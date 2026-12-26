@@ -1,0 +1,174 @@
+namespace dwg.cogo
+
+priv fn count(mut r: bits.stream.MergedBitCursor, data: [u8], min: u64) -> Option<u64> {
+    let n = r.read_bit_long(data)
+    if r.main.has_error || n < 0i32 || n.to_u64() > r.main.remaining_bits() / min { return .None }
+    .Some(n.to_u64())
+}
+
+priv fn read_point(mut r: bits.stream.MergedBitCursor, data: [u8]) -> Option<model.types.Vec3> {
+    let p = r.read_3bit_double(data)
+    if r.main.has_error || !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) || !std.f64.is_finite(p.z) { return .None }
+    .Some(dwg.convert.to_vec3(p))
+}
+
+priv fn index(mut r: bits.stream.MergedBitCursor, data: [u8], db: model.cogo.Database) -> Option<u64> {
+    let n = r.read_bit_long(data)
+    if n < 1i32 || r.main.has_error { return .None }
+    db.index(n.to_u32())
+}
+
+priv fn tags(mut r: bits.stream.MergedBitCursor, data: [u8], mut db: model.cogo.Database, slot: u64) -> bool {
+    let n = count(mut r, data, 4u64) ?? return false
+    let i = 0u64
+    while i < n {
+        let first = r.read_bit_long(data)
+        let second = r.read_bit_long(data)
+        let tag = if slot == 2u64 { first } else { second }
+        let number = if slot == 2u64 { second } else { first }
+        if number < 1i32 || r.main.has_error { return false }
+        let at = db.index(number.to_u32()) ?? return false
+        if tag < 0i32 {
+            let value = r.read_variable_text(data)
+            if r.text.has_error { return false }
+            if slot == 0u64 { db.points[at].format = .Some(move value) }
+            else if slot == 1u64 { db.points[at].name = .Some(move value) }
+            else if slot == 3u64 { db.points[at].description = .Some(move value) }
+        } else if slot == 3u64 { db.points[at].builtin = .Some(tag.to_u32()) }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn property(mut r: bits.stream.MergedBitCursor, data: [u8], db: model.cogo.Database, slot: u64, key: u32) -> Option<model.cogo.Column> {
+    let name = r.read_variable_text(data)
+    let col = model.cogo.Column { key, name, values: Vec.new<(u32, model.cogo.Value)>() }
+    if (col.slot() ?? 0u64) != slot { return .None }
+    let n = count(mut r, data, 2u64) ?? return .None
+    let i = 0u64
+    while i < n {
+        let at = index(mut r, data, db) ?? return .None
+        let value: model.cogo.Value = match (key >> 24u32) & 63u32 {
+            1u32 => .Integer(r.read_bit_long(data)),
+            2u32 => .Double(r.read_bit_double(data)),
+            3u32 => .Boolean(r.read_bit(data)),
+            4u32 => .Text(r.read_variable_text(data)),
+            13u32 => {
+                let v = r.read_bit_long(data)
+                if v < 0i32 { return .None }
+                .Choice(v.to_u32())
+            }
+            _ => return .None,
+        }
+        if r.main.has_error || r.text.has_error { return .None }
+        col.values.push((db.points[at].number, move value))
+        i = i + 1u64
+    }
+    .Some(move col)
+}
+
+priv fn read_slot(mut r: bits.stream.MergedBitCursor, data: [u8], mut db: model.cogo.Database, slot: u64) -> bool {
+    let n = count(mut r, data, 4u64) ?? return false
+    let i = 0u64
+    while i < n {
+        i = i + 1u64
+        if slot == 1u64 || slot == 2u64 || slot == 3u64 || slot == 11u64 {
+            let at = index(mut r, data, db) ?? return false
+            let x = r.read_bit_double(data)
+            if !std.f64.is_finite(x) { return false }
+            if slot == 1u64 { db.points[at].xy_scale = .Some(x) }
+            else if slot == 2u64 { db.points[at].z_scale = .Some(x) }
+            else if slot == 3u64 { db.points[at].rotation = .Some(x) }
+            else { db.points[at].label_rotation = .Some(x) }
+        } else if slot == 8u64 || slot == 9u64 {
+            let at = index(mut r, data, db) ?? return false
+            let k = count(mut r, data, if slot == 8u64 { 8u64 } else { 2u64 }) ?? return false
+            let j = 0u64
+            while j < k {
+                let code = r.read_bit_long(data)
+                if slot == 8u64 {
+                    let p = read_point(mut r, data) ?? return false
+                    db.points[at].offsets.push((code, p))
+                } else {
+                    let component = r.read_handle_resolved(data)
+                    let text = r.read_variable_text(data)
+                    db.points[at].labels.push(move model.cogo.Label { component, justification: code, text })
+                }
+                if r.main.has_error || r.text.has_error || r.handle.has_error { return false }
+                j = j + 1u64
+            }
+        } else if slot == 12u64 {
+            let at = index(mut r, data, db) ?? return false
+            db.points[at].leader = .Some(r.read_bit_long(data))
+        } else {
+            let key = r.read_bit_long(data).to_u32() & 0xBFFFFFFFu32
+            let col = property(mut r, data, db, slot, key) ?? return false
+            db.columns.push(move col)
+        }
+    }
+    !r.main.has_error
+}
+
+pub fn read_database(mut r: bits.stream.MergedBitCursor, data: [u8], handle: u64, root: u64) -> Option<model.cogo.Database> {
+    if r.read_bit_short(data) != 0x04BEi16 || r.read_bit_long(data) != 34i32 || r.read_bit_long(data) != 0i32 || r.read_bit_long(data) != 0i32 { return .None }
+    let _ = r.main.read_2bits(data)
+    let _ = r.read_bit(data)
+    let n = count(mut r, data, 22u64) ?? return .None
+    let db = model.cogo.Database.new(handle, root)
+    let _ = r.read_variable_text(data)
+    let i = 0u64
+    while i < n {
+        if r.read_bit_long(data) != 1i32 { return .None }
+        let p = read_point(mut r, data) ?? return .None
+        let number = r.read_bit_long(data)
+        let marker = r.read_bit_short(data).to_u16()
+        if r.main.has_error || number < 1i32 || (marker & 0xC1CEu16) != 0u16 { return .None }
+        let row = model.cogo.Point.new(0u64, number.to_u32(), p)
+        row.flags = marker ^ 0x0420u16
+        if !db.add(move row) { return .None }
+        i = i + 1u64
+    }
+    for labels in [false, true] {
+        let k = count(mut r, data, 2u64) ?? return .None
+        i = 0u64
+        while i < k {
+            let at = index(mut r, data, db) ?? return .None
+            let h = r.read_handle_resolved(data)
+            if labels { db.points[at].label_style = h } else { db.points[at].style = h }
+            i = i + 1u64
+        }
+    }
+    db.class_node = r.read_handle_resolved(data)
+    i = 0u64
+    while i < 4u64 {
+        if !tags(mut r, data, mut db, i) { return .None }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < 13u64 {
+        if !read_slot(mut r, data, mut db, i) { return .None }
+        i = i + 1u64
+    }
+    if r.main.has_error || r.text.has_error || r.handle.has_error { return .None }
+    .Some(move db)
+}
+
+fn apply(mut s: model.aec.civil.Store, move db: model.cogo.Database) {
+    let i = 0u64
+    while i < s.cogo_points.len() {
+        let number = s.cogo_points.view_of().point_number[i]
+        if db.index(number) is .Some(at) { db.points[at].handle = s.cogo_points.view_of().handle[i] }
+        i = i + 1u64
+    }
+    let rows = model.aec.civil.CogoPointRow.SoA.new()
+    for p in db.points {
+        let name = if p.name is .Some(x) { x.clone() } else { "" }
+        let desc = if p.description is .Some(x) { x.clone() } else { "" }
+        rows.push(move model.aec.civil.CogoPointRow {
+            handle: p.handle, point_number: p.number, name, raw_desc: desc,
+            easting: p.position.x, northing: p.position.y, elevation: p.position.z,
+        })
+    }
+    s.cogo_points = move rows
+    s.database = .Some(move db)
+}
