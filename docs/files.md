@@ -36,7 +36,7 @@ The CLI reads binary DXF and writes it with the `dxf-binary` conversion target. 
 
 Some older drawings store a separate copy of a label for each scale. The drawing reader uses the recomposition dictionary and scale records to show one logical entity in source order. It keeps unrelated entities on the same layers. Use `dwg.reader.read_stored_bytes` or `dxf.reader.read_stored_bytes` for the physical records. Both namespaces expose `read_annotations` to list scale copies and column pieces.
 
-Use `dxf.writer.write_dxf_delta_checked` for edits to source-backed text DXF. A logical annotation can occupy several physical records. Translations of text, multiline text and inserts update their stored copies. The CLI checks the edit before writing to the destination. The nonthrowing delta writer returns the original bytes if it cannot apply an annotation edit. A full rewrite exports the logical geometry and loses the separate scale records.
+Use [checked DXF writes](dxf.md) to preserve the individual records behind each annotation. The full and delta writers update the stored copies of translated text, multiline text and inserts. The CLI checks an edit before writing to its destination.
 
 ## Mesh interchange
 
