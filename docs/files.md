@@ -2,7 +2,7 @@
 
 | Format | Versions we mean to read and write |
 | --- | --- |
-| DWG | R12, and R13 to R2018 |
+| DWG | R10 (read only), R12, and R13 to R2018 |
 | DXF | R12 to R2018, text and binary |
 
 - Opening a drawing and saving it changes nothing a person could see.
@@ -13,6 +13,8 @@
 - When a file and its written specification disagree, the file made by the original program wins, and the reason goes in this folder.
 
 ## Editing and inspection
+
+The R10 DWG reader accepts AC1006 drawings with 158 or 160 header variables. It follows relocation records and assigns handles when the file omits them. Converting these drawings to DXF uses R12. An unknown numeric DWG signature returns an error.
 
 The `dwg-ac15` and `dwg-ac21` conversion targets select R2000 and R2007 respectively.
 
