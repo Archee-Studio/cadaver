@@ -32,3 +32,13 @@ These writers emit surface geometry with an empty definition list. They do not r
 In `dwg.civil_network`, `write_system`, `write_pipe`, `write_structure` and `write_pressure` return bodies for the same R2018 writer. A gravity pipe uses the corrugated metal record layout with a supplied family name. A null structure has a rotated placement and a four-arc plan outline. Supply a distinct 16-byte identifier for each gravity part. The writer sets the version and variant bits.
 
 Pressure pipes use twelve ductile iron sizes from 4 through 36 inches. The bulge is the tangent of one quarter of the signed plan angle, from −1 to 1. Port directions point outwards along the sloped tangents. An open port has part handle zero and port number −1. These APIs leave catalog definitions, connection objects and rules to the caller. A drawing with null style and catalog references carries geometry and membership only.
+
+## Sites and parcels
+
+`scan.network.sites` and `members` identify the site container a lot line or feature line belongs to. Match a member's container handle and edge ID to the corresponding graph in `topologies`. The graph includes node coordinates, arc bulges, elevation keys, attachments and faces. `parcels` keeps each part's label and range in the parcel's face list.
+
+Use `scan.network.parcel_boundary(index)` to get all closed loops, plan area and perimeter. `Topology.boundary(faces)` also accepts a subset of face IDs. A shared edge vanishes when both faces are selected. Arc lengths and circular segment areas use the bulges directly. For display, `model.civil_network.polyline(vertices, limit)` samples an arc and interpolates elevation up to the given point limit.
+
+`dwg.civil_network.write_site`, `write_member`, `write_topology` and `write_parcel` return bodies for `NamedObjects.aec`. Supply the graph's member and face handles in edge and face order. Use the site's handle for the outside face. Supply each distinct parcel number once. Edge endpoints must agree at shared nodes. Finish a closed edge by repeating its first point with zero bulge and zero face IDs.
+
+These writers accept a precomputed graph. They do not split intersections, rebuild grading records or generate proxy images. Keep the source drawing for graded sites and unknown container layouts.
