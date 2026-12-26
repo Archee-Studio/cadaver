@@ -10,14 +10,10 @@ priv fn batch_rejected(data: [u8], operations: [(u64, Edit)]) -> bool {
 }
 
 priv fn rectangle(scan: DwgScan, handle: u64) -> Option<Graphics> {
-    let bytes = scan.object_bytes.view_of()
-    for row in scan.records {
-        if row.handle == handle {
-            let rec = read_object_record_at(bytes, row.span_start.to_u64(), .AC1032)
-            let preview = bits.stream.BitCursor.empty(.AC1032)
-            let _ = skip_common_entity_data(mut rec.mr, bytes, .AC1032, mut preview)
-            return read_graphics(preview, bytes)
-        }
+    let i = 0u64
+    while i < scan.records.len() {
+        if scan.records[i].handle == handle { return scan.graphics(i) }
+        i = i + 1u64
     }
     .None
 }
@@ -142,4 +138,77 @@ test "architecture patch changes a chain in one drawing transaction" {
     assert result[0u64].height == 3.5 && result[0u64].width == 0.45
     assert changed_scan.arch.total_wall_length() == 11.0
     assert result[0u64].points[1u64].x == 7.0 && result[0u64].points[2u64].y == 4.0
+}
+
+test "architecture bounds follow the original wall direction and reject slanted walls" {
+    let objects = dwg.writer_ac32.NamedObjects.new()
+    let styles = dwg.architecture.standard(mut objects, 500u64, [.Wall]) ?? dwg.architecture.Styles { material: 0u64 }
+    let a = model.aec.arch.WallRow { handle: 401u64, x1: 5.0, height: 4.0 }
+    let b = model.aec.arch.WallRow { handle: 402u64, y1: 5.0 }
+    if styles.wall(a) is .Some(body) { objects.aec.push(move body) }
+    if styles.wall(b) is .Some(body) { objects.aec.push(move body) }
+    let data = dwg.writer_ac32.write_dwg_ac32_objects(model.doc.CadDocument.new(), objects)?
+    let scan = scan_dwg_aec(data.view_of())?
+    let h = scan.arch.walls.view_of().handle
+    let low = model.types.Vec2 { x: -2.0, y: 1.0 }
+    let high = model.types.Vec2 { x: 4.0, y: 5.0 }
+    let edit = Edit.Bounds(low, high)
+    let out = patch_architecture(data.view_of(), [(h[0u64], edit), (h[1u64], edit)])?
+    let result = scan_dwg_aec(out.view_of())?
+    let walls = result.arch.walls.view_of()
+    assert walls.x1[0u64] == 4.0 && walls.x2[0u64] == -2.0 && walls.y1[0u64] == 3.0
+    assert walls.y1[1u64] == 5.0 && walls.y2[1u64] == 1.0 && walls.x2[1u64] == 1.0
+    assert walls.width[0u64] == 4.0 && walls.height[0u64] == 4.0 && walls.width[1u64] == 6.0
+    assert batch_rejected(out.view_of(), [(h[0u64], Edit.Bounds(high, low))])
+    let edge = Edit.Rectangle(model.types.Vec2 {}, model.types.Vec2 { x: 3.0, y: 4.0 }, 2.0)
+    let diagonal = patch_architecture(out.view_of(), [(h[0u64], edge)])?
+    let updated = scan_dwg_aec(diagonal.view_of())?
+    let v = updated.arch.walls.view_of()
+    assert near_dimension(v.x1[0u64], -0.8) && near_dimension(v.y1[0u64], 0.6)
+    assert near_dimension(v.x2[0u64], 2.2) && near_dimension(v.y2[0u64], 4.6)
+    assert v.width[0u64] == 2.0 && v.height[0u64] == 4.0
+    assert batch_rejected(diagonal.view_of(), [(h[0u64], edit)])
+}
+
+test "architecture profile edits accept only uniform XY shifts and preserve the native frame" {
+    let objects = dwg.writer_ac32.NamedObjects.new()
+    let styles = dwg.architecture.standard(mut objects, 500u64, [.Wall]) ?? dwg.architecture.Styles { material: 0u64 }
+    let wall = model.aec.arch.WallRow { handle: 401u64, x2: 3.0, y2: 4.0 }
+    if styles.wall(wall) is .Some(body) { objects.aec.push(move body) }
+    let data = dwg.writer_ac32.write_dwg_ac32_objects(model.doc.CadDocument.new(), objects)?
+    let scan = scan_dwg_aec(data.view_of())?
+    let h = scan.arch.walls.view_of().handle[0u64]
+    assert scan.graphics(scan.records.len()) is .None
+    let shape = rectangle(scan, h)
+    assert shape is .Some(_)
+    if shape is .Some(g) {
+        let target = Vec.new<bits.version.Pt3>()
+        for p in g.points { target.push(bits.version.Pt3 { x: p.x + 8.0, y: p.y - 4.0, z: p.z }) }
+        let edit = g.reshape(target.view_of())
+        assert edit is .Some(_)
+        if edit is .Some(action) {
+            let out = patch_architecture(data.view_of(), [(h, action)])?
+            let result = scan_dwg_aec(out.view_of())?
+            let v = result.arch.walls.view_of()
+            assert near_dimension(v.x1[0u64], 8.0) && near_dimension(v.y1[0u64], -4.0)
+            assert near_dimension(v.x2[0u64], 11.0) && near_dimension(v.y2[0u64], 0.0)
+            let preview = rectangle(result, h)
+            assert preview is .Some(_)
+            if preview is .Some(q) {
+                assert q.profiles.len() == 1u64 && q.points.len() == target.len()
+                let i = 0u64
+                while i < q.points.len() {
+                    assert near_dimension(q.points[i].x, target[i].x) && near_dimension(q.points[i].y, target[i].y)
+                    i = i + 1u64
+                }
+            }
+        }
+        target[1u64].x = target[1u64].x + 0.001
+        assert g.reshape(target.view_of()) is .None
+        target[1u64].x = g.points[1u64].x + 8.0
+        target[0u64].z = 1.0
+        assert g.reshape(target.view_of()) is .None
+        let _ = target.pop()?
+        assert g.reshape(target.view_of()) is .None
+    }
 }
