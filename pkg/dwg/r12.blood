@@ -356,7 +356,7 @@ fn decode_tables(
             let start: u64 = loc.address.to_u64()
             let total: u64 = rec_sz * cnt
             if start > data_len || total > data_len - start {
-                fail Error { msg: "AC1009 table exceeds file bounds" }
+                fail Error { msg: "pre-R13 table exceeds file bounds" }
             }
             if !is_r10 {
                 let ri: u64 = 0u64
@@ -413,6 +413,7 @@ fn decode_tables(
             if (flags & 0x80u8) == 0u8 {
                 let base: u64 = p + 33u64 + usage_len
                 let color_raw: i16 = read_i16_le(data, base)
+                if color_raw == -32768i16 { fail Error { msg: "Invalid pre-R13 layer color" } }
                 let ltype_idx: i16 = read_i16_le(data, base + 2u64)
                 let is_on: bool = color_raw >= 0i16
                 let color_aci: i16 = if is_on { color_raw } else { 0i16 - color_raw }
@@ -596,24 +597,26 @@ fn flush_polyline_raw(mut doc: model.doc.CadDocument, mut st: DecodeState, span_
     flushed
 }
 
-fn decode_entity_record(
-    data: [u8],
-    rec_start: u64,
-    rec_size: u64,
-    crc_end: u64,
-    tables: R12Tables,
-    is_r10: bool,
-    mut doc: model.doc.CadDocument,
-    mut st: DecodeState,
-) fails { Error } {
+@derive(Copy)
+struct RecordHeader {
+    cursor: Cursor
+    handle: u64
+    kind: u8
+    flag: u8
+    layer_id: u32
+    options: u16
+    ent_flags: u16
+    color_aci: i16
+    elevation: f64
+}
+
+fn read_record_header(
+    data: [u8], rec_start: u64, crc_end: u64, tables: R12Tables, is_r10: bool,
+) -> RecordHeader fails { Error } {
     let c: Cursor = Cursor { pos: rec_start, end: crc_end }
     let kind: u8 = cur_u8(data, mut c)? & 127u8
     let flag: u8 = cur_u8(data, mut c)?
     let _ = cur_u16(data, mut c)?
-
-    if kind == 18u8 {
-        return
-    }
 
     let layer_idx: i16 = cur_i16(data, mut c)?
     let layer_id: u32 = resolve_layer_id(tables, layer_idx)
@@ -664,6 +667,22 @@ fn decode_entity_record(
     if (extra & 4u8) != 0u8 {
         let _ = cur_u16(data, mut c)?
     }
+    RecordHeader { cursor: c, handle, kind, flag, layer_id, options: opts, ent_flags, color_aci, elevation }
+}
+
+fn decode_entity_record(
+    data: [u8], rec_start: u64, rec_size: u64, header: RecordHeader, tables: R12Tables,
+    mut doc: model.doc.CadDocument, mut st: DecodeState,
+) fails { Error } {
+    let c = header.cursor
+    let kind = header.kind
+    let flag = header.flag
+    let handle = header.handle
+    let layer_id = header.layer_id
+    let opts = header.options
+    let ent_flags = header.ent_flags
+    let color_aci = header.color_aci
+    let elevation = header.elevation
     let has_follow: bool = (flag & 128u8) != 0u8 && (kind == 14u8 || kind == 19u8)
 
     let span_start: u32 = rec_start.to_u32()
@@ -1140,106 +1159,209 @@ fn decode_entity_record(
     )
 }
 
-fn decode_section(
-    data: [u8],
-    sec_start: u64,
-    sec_end: u64,
-    ent_start: u64,
-    ent_end: u64,
-    blk_start: u64,
-    blk_end: u64,
-    ext_start: u64,
-    ext_end: u64,
-    tables: R12Tables,
-    is_r10: bool,
+fn first_import_handle(data: [u8], locators: [TableLocator; 10]) -> u64 fails { Error } {
+    let seed = 0u64
+    let i = 0x4EEu64
+    while i < 0x4F6u64 {
+        seed = (seed << 8u64) | data[i].to_u64()
+        i = i + 1u64
+    }
+    if seed == 0u64 { seed = 1u64 }
+    let reserved: [u64; 8] = [0u64, 1u64, 2u64, 1u64, 0u64, 0u64, 0u64, 1u64]
+    let offset = 114u64 + 4u64
+    i = 0u64
+    while i < 8u64 {
+        let count = locators[i].count.to_u64()
+        if count > reserved[i] { offset = offset + count - reserved[i] }
+        i = i + 1u64
+    }
+    let vp = locators[6u64]
+    let active = false
+    i = 0u64
+    while i < vp.count.to_u64() {
+        let p = vp.address.to_u64() + i * vp.record_size.to_u64()
+        if (data[p] & 128u8) == 0u8 {
+            let name = decode_cstr_fixed(data[p + 1u64..p + 33u64])
+            if name == "*ACTIVE" || name == "*Active" { active = true }
+        }
+        i = i + 1u64
+    }
+    if !active { offset = offset + 1u64 }
+    if seed > 0xFFFFFFFFFFFFFFFFu64 - offset { fail Error { msg: "AC1006 import handle overflow" } }
+    seed + offset
+}
+
+fn reserve_identity(mut doc: model.doc.CadDocument) -> u64 fails { Error } {
+    let handle = doc.handseed
+    if handle == 0xFFFFFFFFFFFFFFFFu64 { fail Error { msg: "AC1006 import handle overflow" } }
+    doc.handseed = handle + 1u64
+    handle
+}
+
+fn text_font(data: [u8], header: RecordHeader, styles: TableLocator) -> Option<str> fails { Error } {
+    let c = header.cursor
+    let _ = cur_take(mut c, 24u64)?
+    cur_skip_str(data, mut c)?
+    let opts = header.options
+    if header.kind != 7u8 {
+        if header.kind == 15u8 { cur_skip_str(data, mut c)? }
+        cur_skip_str(data, mut c)?
+        let _ = cur_u8(data, mut c)?
+        opts = opts >> 1u16
+    }
+    if (opts & 1u16) != 0u16 { let _ = cur_take(mut c, 8u64)? }
+    if (opts & 2u16) != 0u16 { let _ = cur_take(mut c, 8u64)? }
+    if (opts & 4u16) != 0u16 { let _ = cur_take(mut c, 8u64)? }
+    let index = if (opts & 8u16) == 0u16 { 0u64 } else { cur_u8(data, mut c)?.to_u64() }
+    if index >= styles.count.to_u64() { return .None }
+    let p = styles.address.to_u64() + index * styles.record_size.to_u64() + 66u64
+    let key = std.bytes.Bytes.new()
+    let k = 0u64
+    while k < 2u64 {
+        let start = p + k * 64u64
+        let j = start
+        while j < start + 64u64 && data[j] != 0u8 {
+            let b = data[j]
+            key.push_byte(if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b })
+            j = j + 1u64
+        }
+        key.push_byte(0u8)
+        k = k + 1u64
+    }
+    .Some(key.to_str() ?? "")
+}
+
+fn jump_target(raw: u32, spans: [Cursor; 3], blocks: bool) -> (u64, u64) fails { Error } {
+    let tag = raw >> 24u32
+    let offset = (raw & 0xFFFFFFu32).to_u64()
+    let section = 1u64
+    if tag == 0x80u32 {
+        section = 2u64
+    } else if tag == 0x40u32 {
+        section = 0u64
+    } else if tag != 0u32 {
+        fail Error { msg: "Invalid pre-R13 JUMP tag" }
+    } else if offset >= spans[1u64].pos && offset <= spans[1u64].end {
+        offset = offset - spans[1u64].pos
+    } else if spans[0u64].end > spans[0u64].pos && offset >= spans[0u64].pos && offset <= spans[0u64].end {
+        section = 0u64
+        offset = offset - spans[0u64].pos
+    }
+    if (blocks && section == 1u64) || (!blocks && section == 0u64) {
+        fail Error { msg: "JUMP crosses entity and block sections" }
+    }
+    let pos = spans[section].pos + offset
+    if pos > spans[section].end { fail Error { msg: "JUMP exceeds section bounds" } }
+    (pos, spans[section].end)
+}
+
+fn decode_streams(
+    data: [u8], spans: [Cursor; 3], tables: R12Tables, styles: TableLocator, is_r10: bool,
     mut doc: model.doc.CadDocument,
 ) fails { Error } {
-    let st: DecodeState = DecodeState {}
-    let pos: u64 = sec_start
-    let steps: u64 = 0u64
-    let max_steps: u64 = data.len() + 64u64
-    let cur_end: u64 = sec_end
-
-    while pos < cur_end {
-        steps = steps + 1u64
-        if steps > max_steps {
-            fail Error { msg: "AC1009 JUMP cycle detected" }
-        }
-        if pos + 4u64 > cur_end {
-            fail Error { msg: "truncated R12 entity header" }
-        }
-        let kind_raw: u8 = data[pos]
-        let kind: u8 = kind_raw & 127u8
-        let deleted: bool = (kind_raw & 128u8) != 0u8
-        let rec_size: u64 = read_u16_le(data, pos + 2u64).to_u64()
-        if rec_size < 6u64 || rec_size > cur_end - pos {
-            fail Error { msg: "invalid R12 entity record size" }
-        }
-        let is_jump: bool = kind == 18u8
-        let crc_end: u64 = if is_r10 {
-            if is_jump && rec_size >= 8u64 { pos + 8u64 } else { pos + rec_size }
-        } else if is_jump {
-            if rec_size < 10u64 {
-                fail Error { msg: "truncated R12 JUMP record" }
+    let i_span = 0u64
+    while i_span < 3u64 {
+        let span = spans[i_span]
+        let j = 0u64
+        while j < i_span && span.pos < span.end {
+            let previous = spans[j]
+            if previous.pos < previous.end && span.pos < previous.end && previous.pos < span.end {
+                fail Error { msg: "Overlapping pre-R13 sections" }
             }
-            pos + 8u64
-        } else {
-            pos + rec_size - 2u64
+            j = j + 1u64
         }
-
-        if !is_r10 {
-            let stored_crc: u16 = read_u16_le(data, crc_end)
-            let calc_crc: u16 = bits.crc.crc16(bits.crc.CRC16_SEED, data[pos..crc_end])
-            if calc_crc != stored_crc {
-                fail Error { msg: "AC1009 entity CRC mismatch" }
-            }
-        }
-
-        if is_jump {
-            let raw_target: u32 = read_u32_le(data, pos + 4u64)
-            let tag: u32 = raw_target >> 24u32
-            let off: u64 = (raw_target & 0x00FFFFFFu32).to_u64()
-            if tag == 0x80u32 {
-                if ext_start + off < ext_end {
-                    pos = ext_start + off
-                    cur_end = ext_end
-                    continue
-                }
-                break
-            } else if tag == 0x40u32 {
-                if blk_start + off < blk_end {
-                    pos = blk_start + off
-                    cur_end = blk_end
-                    continue
-                }
-                break
-            } else {
-                let target64: u64 = raw_target.to_u64()
-                if target64 >= ent_start && target64 < ent_end {
-                    pos = target64
-                    cur_end = ent_end
-                    continue
-                } else if blk_end > blk_start && target64 >= blk_start && target64 < blk_end {
-                    pos = target64
-                    cur_end = blk_end
-                    continue
-                } else if ent_start + off < ent_end {
-                    pos = ent_start + off
-                    cur_end = ent_end
-                    continue
-                }
-                break
-            }
-        }
-
-        if !deleted {
-            decode_entity_record(data, pos, rec_size, crc_end, tables, is_r10, mut doc, mut st)?
-        }
-        pos = pos + rec_size
+        i_span = i_span + 1u64
     }
-
-    if st.in_polyline {
-        let _ = flush_polyline_raw(mut doc, mut st, cur_end.to_u32())
+    let offsets = Vec.new<u64>()
+    let imported = Map.new<u64, u64>()
+    let fonts = Map.new<str, bool>()
+    let si = 0u64
+    while si < 3u64 {
+        let pos = spans[si].pos
+        let end = spans[si].end
+        while pos < end {
+            if end - pos < 4u64 { fail Error { msg: "Truncated pre-R13 entity header" } }
+            let kind = data[pos] & 127u8
+            let size = read_u16_le(data, pos + 2u64).to_u64()
+            if size < 6u64 || size > end - pos { fail Error { msg: "Invalid pre-R13 record size" } }
+            let jump = kind == 18u8
+            if jump && size < (if is_r10 { 8u64 } else { 10u64 }) {
+                fail Error { msg: "Truncated pre-R13 JUMP" }
+            }
+            if !is_r10 {
+                let stop = if jump { pos + 8u64 } else { pos + size - 2u64 }
+                if read_u16_le(data, stop) != bits.crc.crc16(bits.crc.CRC16_SEED, data[pos..stop]) {
+                    fail Error { msg: "AC1009 entity CRC mismatch" }
+                }
+            }
+            let handle = 0u64
+            if is_r10 && !jump && (data[pos] & 128u8) == 0u8 && kind != 5u8 {
+                let text = kind == 7u8 || kind == 15u8 || kind == 16u8
+                if !text && (data[pos + 1u64] & 32u8) == 0u8 {
+                    handle = reserve_identity(mut doc)?
+                } else {
+                    let header = read_record_header(data, pos, pos + size, tables, true)?
+                    if header.handle == 0u64 { handle = reserve_identity(mut doc)? }
+                    if text {
+                        if text_font(data, header, styles)? is .Some(font) {
+                            if fonts.lookup(font) is .None {
+                                fonts.insert(font, true)
+                                let _ = reserve_identity(mut doc)?
+                            }
+                        }
+                    }
+                }
+            }
+            imported.insert(pos, handle)
+            offsets.push(pos)
+            pos = pos + size
+        }
+        si = si + 1u64
+    }
+    let i = 0u64
+    while i < offsets.len() {
+        let pos = offsets[i]
+        let section = if pos >= spans[0u64].pos && pos < spans[0u64].end { 0u64 }
+            else if pos >= spans[1u64].pos && pos < spans[1u64].end { 1u64 } else { 2u64 }
+        i = i + 1u64
+        if imported.lookup(pos) is .None { continue }
+        let end = spans[section].end
+        let st = DecodeState {}
+        while pos < end {
+            let generated = match imported.remove(pos) {
+                .Some(h) => h
+                .None => fail Error { msg: "JUMP does not point to an unvisited record boundary" }
+            }
+            let kind = data[pos] & 127u8
+            if kind == 18u8 {
+                let target = jump_target(read_u32_le(data, pos + 4u64), spans, section == 0u64)?
+                pos = target.0
+                end = target.1
+                continue
+            }
+            let size = read_u16_le(data, pos + 2u64).to_u64()
+            if (data[pos] & 128u8) == 0u8 {
+                if (kind == 20u8 && !st.in_polyline) || (kind == 16u8 && !st.in_insert_attribs)
+                    || (kind == 17u8 && !st.in_polyline && !st.in_insert_attribs) {
+                    fail Error { msg: "Orphan pre-R13 compound record" }
+                }
+                if (st.in_polyline && kind != 20u8 && kind != 17u8)
+                    || (st.in_insert_attribs && kind != 16u8 && kind != 17u8) {
+                    fail Error { msg: "Interrupted pre-R13 compound record" }
+                }
+                if (kind == 12u8 && (section != 0u64 || st.in_block)) || (kind == 13u8 && !st.in_block) {
+                    fail Error { msg: "Invalid pre-R13 block ownership" }
+                }
+                let stop = if is_r10 { pos + size } else { pos + size - 2u64 }
+                let header = read_record_header(data, pos, stop, tables, is_r10)?
+                if generated != 0u64 { header.handle = generated }
+                decode_entity_record(data, pos, size, header, tables, mut doc, mut st)?
+            }
+            pos = pos + size
+        }
+        if st.in_polyline || st.in_insert_attribs || st.in_block {
+            fail Error { msg: "Unterminated pre-R13 compound record" }
+        }
     }
 }
 
@@ -1305,15 +1427,15 @@ pub fn read_r12_bytes(data: [u8]) -> model.doc.CadDocument fails { Error } {
 
     let sentinels: u64 = if is_r10 { 0u64 } else { 18u64 }
     if ent_start < vars_end + sentinels || ent_end < ent_start || ent_end > data_len {
-        fail Error { msg: "invalid AC1009 entities section bounds" }
+        fail Error { msg: "invalid pre-R13 entities section bounds" }
     }
     let blk_end: u64 = blk_start + blk_size
     if blk_size > 0u64 && (blk_start < 16u64 || blk_end + (if is_r10 { 0u64 } else { 16u64 }) > data_len) {
-        fail Error { msg: "invalid AC1009 blocks section bounds" }
+        fail Error { msg: "invalid pre-R13 blocks section bounds" }
     }
     let ext_end: u64 = ext_start + ext_size
     if ext_size > 0u64 && (ext_start < 16u64 || ext_end + (if is_r10 { 0u64 } else { 16u64 }) > data_len) {
-        fail Error { msg: "invalid AC1009 extras section bounds" }
+        fail Error { msg: "invalid pre-R13 extras section bounds" }
     }
 
     if !is_r10 {
@@ -1351,26 +1473,18 @@ pub fn read_r12_bytes(data: [u8]) -> model.doc.CadDocument fails { Error } {
     let est: u64 = ((ent_end - ent_start) + blk_size) / 24u64
     if est < 16u64 { est = 16u64 }
     let doc: model.doc.CadDocument = model.doc.CadDocument.with_capacity(est)
-    doc.version = .AC1009
+    doc.version = if is_r10 { .AC1006 } else { .AC1009 }
     doc.entities_section_start = ent_start.to_u32()
     doc.entities_section_end = ent_end.to_u32()
 
     let tables: R12Tables = decode_tables(data, locators, is_r10, mut doc)?
 
-    if blk_size > 0u64 {
-        decode_section(
-            data, blk_start, blk_end,
-            ent_start, ent_end, blk_start, blk_end, ext_start, ext_end,
-            tables, is_r10, mut doc,
-        )?
-    }
-    if ent_end > ent_start {
-        decode_section(
-            data, ent_start, ent_end,
-            ent_start, ent_end, blk_start, blk_end, ext_start, ext_end,
-            tables, is_r10, mut doc,
-        )?
-    }
-
+    if is_r10 { doc.handseed = first_import_handle(data, locators)? }
+    let spans: [Cursor; 3] = [
+        Cursor { pos: blk_start, end: blk_end },
+        Cursor { pos: ent_start, end: ent_end },
+        Cursor { pos: ext_start, end: ext_end },
+    ]
+    decode_streams(data, spans, tables, locators[TBL_STYLE], is_r10, mut doc)?
     doc
 }
