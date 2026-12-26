@@ -1,6 +1,6 @@
 namespace dwg.writer_ac32
 
-const STYLES: [(str, str); 7] = [
+const STYLES: [(str, str); 9] = [
     ("AEC_MATERIAL_DEF", "AEC_MATERIAL_DEFS"),
     ("AEC_ENDCAP_STYLE", "AEC_ENDCAP_STYLES"),
     ("AEC_FRAME_DEF", "AEC_OPENING_ENDCAP_STYLES"),
@@ -8,11 +8,22 @@ const STYLES: [(str, str); 7] = [
     ("AEC_WALL_STYLE", "AEC_WALL_STYLES"),
     ("AEC_DOOR_STYLE", "AEC_DOOR_STYLES"),
     ("AEC_WINDOW_STYLE", "AEC_WINDOW_STYLES"),
+    ("AEC_SCHEDULE_DATA_FORMAT", "AEC_PROPERTY_FORMAT_DEFS"),
+    ("AEC_PROPERTY_SET_DEF", "AEC_PROPERTY_SET_DEFS"),
 ]
 
+priv struct Attachments {
+    host: u64
+    entries: Vec<u64>
+}
+
 priv struct Directories {
-    owners: [u64; 7] = [0u64; 7]
-    entries: [u64; 7] = [0u64; 7]
+    owners: [u64; 9] = [0u64; 9]
+    entries: [u64; 9] = [0u64; 9]
+    first: u64
+    definitions: Vec<(str, u64)>
+    by_host: Map<u64, u64>
+    attached: Vec<Attachments>
     count: u64 = 0u64
 }
 
@@ -25,18 +36,34 @@ priv fn style_index(name: str) -> Option<u64> {
     .None
 }
 
-priv fn style_directories(a: NamedObjects, first: u64, start: u64) -> Directories {
-    let plan = Directories {}
+priv fn style_directories(a: NamedObjects, first: u64, start: u64, ids: Map<u64, u64>) -> Directories {
+    let plan = Directories { first, definitions: Vec.new<(str, u64)>(), by_host: Map.new<u64, u64>(), attached: Vec.new<Attachments>() }
     let h = start
     for body in a.aec {
         if style_index(body.dxf_name) is .Some(i) {
-            plan.owners[i] = first + plan.count
-            plan.entries[i] = h
-            plan.count = plan.count + 1u64
+            if plan.owners[i] == 0u64 {
+                plan.owners[i] = first + plan.count
+                plan.entries[i] = h
+                plan.count = plan.count + 1u64
+            }
+            if body.dxf_name == "AEC_PROPERTY_SET_DEF" { plan.definitions.push((body.key.clone(), h)) }
+        } else if body.dxf_name == "AecDbPropertySet" {
+            let host = ids.lookup(body.owner) ?? 0u64
+            let slot = plan.by_host.lookup(host) ?? plan.attached.len()
+            if slot == plan.attached.len() {
+                plan.by_host.insert(host, slot)
+                plan.attached.push(move Attachments { host, entries: Vec.new<u64>() })
+            }
+            plan.attached[slot].entries.push(h)
         }
         h = h + 1u64
     }
     plan
+}
+
+priv fn extension(plan: Directories, host: u64) -> u64 {
+    let index = plan.by_host.lookup(host) ?? return 0u64
+    plan.first + plan.count + index * 2u64
 }
 
 priv fn directory_entries(mut b: ObjBuilder32, plan: Directories) {
@@ -54,13 +81,42 @@ priv fn emit_directories(mut os: ObjectStream32, plan: Directories, first: u64) 
         if h != 0u64 {
             let b = ObjBuilder32.new()
             ob_common_reactors(mut b, OBJ_DICTIONARY, h, H_NOD, 0u64, [H_NOD])
-            b.main.write_bit_long(1i32)
+            let named = STYLES[i].0 == "AEC_PROPERTY_SET_DEF"
+            b.main.write_bit_long(if named { plan.definitions.len().to_i32() } else { 1i32 })
             b.main.write_bit_short(1i16)
             b.main.write_byte(0u8)
-            dictionary_entry(mut b, "Standard", plan.entries[i])
+            if named {
+                for entry in plan.definitions { dictionary_entry(mut b, entry.0, entry.1) }
+            } else { dictionary_entry(mut b, "Standard", plan.entries[i]) }
             ObjectStream32.emit(mut os, h, move b)
         }
         i = i + 1u64
     }
-    first + plan.count
+    let h = first + plan.count
+    for a in plan.attached {
+        let ext = ObjBuilder32.new()
+        ob_common_non_entity(mut ext, OBJ_DICTIONARY, h, a.host)
+        ext.main.write_bit_long(1i32)
+        ext.main.write_bit_short(1i16)
+        ext.main.write_byte(1u8)
+        ext.text.write_variable_text("AEC_PROPERTY_SETS")
+        ext.handle.write_handle(REF_HARD_OWN, h + 1u64)
+        ObjectStream32.emit(mut os, h, move ext)
+        let sets = ObjBuilder32.new()
+        ob_common_non_entity(mut sets, OBJ_DICTIONARY, h + 1u64, h)
+        sets.main.write_bit_long(a.entries.len().to_i32())
+        sets.main.write_bit_short(1i16)
+        sets.main.write_byte(1u8)
+        let n = 1u64
+        for entry in a.entries {
+            let key = std.bytes.Bytes.from_vec(move std.bytes.of_str("*A"))
+            model.types.push_u64_ascii(mut key, n)
+            sets.text.write_variable_text(key.to_str() ?? "")
+            sets.handle.write_handle(REF_HARD_OWN, entry)
+            n = n + 1u64
+        }
+        ObjectStream32.emit(mut os, h + 1u64, move sets)
+        h = h + 2u64
+    }
+    h
 }
