@@ -19,3 +19,11 @@ Call `catalog.properties(objects, definition, instance)`. A default `dwg.dynamic
 The result follows graph order. Each property carries the parameter handle, display name, description, type, units, flags, value and choices. Unit 1 is an angle in radians. Units 2 and 3 scale with absolute insertion scale and its square. The visibility state controls which other properties appear. Lookup choices keep the first occurrence of each label.
 
 The catalog reads stored and default values. It does not solve a new constraint system or regenerate the geometry of a changed insert. On five R2018 drawings with distance, angle, lookup, point, polar and XY parameters, 61 rows matched acadrust on handle, name, value, type, units, flags and choice count. That comparison excluded choice contents and descriptions.
+
+## Editing definitions
+
+Call `objects.definition(handle)` for an owned parameter, grip or action. Move the record into a match, edit its payload and put it back into the matching `dwg.dynamic.DefinitionRecord` variant. Pass the original drawing and the list of records to `dwg.delta.patch_dynamic`. The operation returns new drawing bytes. It accepts R2010, R2013 and R2018 files.
+
+Keep the original class, graph node, parent and ordered object references. The writer verifies those against the source, retains the common header, handle stream and trailing data, then rebuilds record sizes, checksums and page offsets. One failed edit rejects the batch. A handle can appear only once.
+
+Use `name` and `description` for the user-facing parameter label. The element identity is separate. A constraint parameter still points at its existing dependency after a definition edit. The patch does not run actions, solve constraints or refresh saved insert geometry.
