@@ -15,3 +15,13 @@ A data table has one value per row in every column. `References` stores object I
 Geodata stores paired source and destination points with zero-based triangle indices. The writer checks every index and accepts at most 50,000 points and 50,000 faces. It writes version 2 with the model space block as host. The reader also recognizes version 1 and 3. Legacy observation and Civil fields remain in the original record.
 
 A full write builds a new dictionary tree. Keep the source drawing and use a DWG delta for supported edits when the original dictionaries and opaque records must survive.
+
+## Dynamic blocks and dependencies
+
+`parameters` keeps block parameter definitions, expression headers, property connections and states. It includes alignment, base point, lookup, point, XY, polar, user and constraint parameters. For an XY parameter the primary fields describe X and `details` holds Y and its own value set. A polar parameter uses distance first and angle second. The original label order in DWG differs between them.
+
+Property tables keep both parameter handles for each column, typed defaults, row IDs and cells in row order. The code on a cell distinguishes a Boolean or blank from an integer. An unknown cell code invalidates the table so later rows cannot be misread.
+
+Follow a constraint dependency handle with `decode(handle)`. A `Component` can hold an associative dependency, variable, action parameter, surface action, annotation action or dimension dependency body. Geometry links carry persistent subentity identifiers. A parameter containing an unsupported embedded solid remains available as source bytes.
+
+These records describe how the drawing was built. Reading them does not run the actions or solve the constraints.
