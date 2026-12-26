@@ -47,3 +47,11 @@ A straight LEADER can store a short hook as a vertex just before its endpoint. T
 A MULTILEADER has separate settings at the entity, context, root and line levels. A nonzero `MultiLeaderRow.context_index` locates the entry at `context_index - 1` in `ExtendedEntities.leader_contexts`. Each root holds a connection point, dogleg, breaks and independent lines. A line indexes a range of `mleader_verts`. The plotter draws each line to its own connection point, leaving gaps at segment breaks. It draws each dogleg once. Curved leader lines currently use straight segments.
 
 The extended writer carries through stored object records that lack a typed writer, including referenced multileader styles and materials. Edits to their typed projections do not change those stored records.
+
+## Tables
+
+Use `dxf.ext.read_dxf_extended` for ACAD_TABLE records in ASCII and binary DXF. Each table indexes a row-major slice of `ExtendedEntities.table_cells`. Empty and merged cells still occupy a slot. For a nonzero `grid_index`, look up `table_grids[grid_index - 1]` for row heights, column widths, merge spans and cell metadata.
+
+The extended writer keeps typed values, formats and field references when the display text is unchanged. To replace a value with plain text, edit the corresponding `table_cells` entry. This clears the stale field reference on save. The reader uses cached field results and does not evaluate formulas.
+
+Plotting follows the table direction and the stored dimensions. The layout skips internal borders of merged cells. Missing dimensions use estimated spacing. Cell fonts, border styles and block previews are approximate. Layout skips grids with more than one million cells.
