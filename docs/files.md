@@ -32,6 +32,14 @@ The CLI requires a recognizable drawing header. Text DXF can start with a UTF-8 
 
 The CLI reads binary DXF and writes it with the `dxf-binary` conversion target. Extended entity serialization covers the fields in the model. Complex leader contexts, table styles, mesh property overrides and multiline formatting can contain additional data.
 
+## Dimension styles
+
+The DXF readers and the serial and parallel DWG readers store DIMSTYLE entries in `tables.dim_styles`. Each entry carries the scale, arrows, extension lines, text, tolerances, units, precision, alternate measurements and colors. The jog angle uses radians in memory and degrees in DXF.
+
+R2018 output links DIMENSION and LEADER to their named styles and resolves arrow blocks against the new block table. Unknown styles use Standard. R2018 writes use the Standard text style and omit custom dimension linetype references. Native true colors and measurement suffixes survive a DWG round trip. DXF output uses indexed colors.
+
+The DWG reader uses block control order to resolve anonymous picture names. A dimension keeps its picture block across conversions. DXF group 70 bit 128 marks user placement of the text. DWG bit zero marks default placement.
+
 ## Helices
 
 A HELIX stores a spline followed by the axis, radius, pitch, turn count, handedness and constraint. Vellum keeps the spline in `helix_splines` and shares the knot, weight and control point arrays with standalone splines. The embedded curve contributes no extra drawing entity. DXF and R2007 through R2018 DWG readers retain it for plotting and R2018 or DXF output.
