@@ -44,3 +44,5 @@ The runner prints one CSV record with the mode, input bytes, elapsed nanoseconds
 | original.dxf | `5e2ac1525f2703872fc57fed4617766513f35850ed659f17b6268e9e0e9660c1` |
 
 For CPU profiling, build the benchmark with `--symbols` and run `perf record -e cycles:u -F 400 -- /tmp/measure dwg "$dir/original.dwg"` followed by `perf report --no-children`. Samples cover the whole process.
+
+See the [continuous wall benchmark](walls/README.md) for an in-memory comparison of chain assembly.
