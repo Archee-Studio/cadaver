@@ -137,3 +137,20 @@ Map 3D stores table descriptors and entity records in separate objects. `ObjectD
 Use `ObjectEdit.MapValues(record, values)` for typed changes. Supply one `model.map_data.Value` per field using `Real`, `Integer` or `Character`. An unknown field type stays visible in the table as `Other`. Its records remain available as raw bytes through `decode`. Typed edits preserve the record header and any trailing private data. Embedded NUL characters are omitted when encoding strings.
 
 For a standalone payload, `table.descriptor()` encodes the schema and `table.record(values)` encodes a row. `model.map_data.read_table(bytes)` and `table.values(bytes)` decode those payloads. A table with field defaults needs the raw descriptor API.
+
+## Writing Map 3D attributes
+
+Add each `model.map_data.Table` to `NamedObjects.map_tables`. Add one `model.map_data.Row` to `map_records` for each attachment. Set `entity` to the source entity handle and `table` to the zero-based index in `map_tables`. Supply `values` in field order. Use `write_dwg_ac32_objects` to assign the final handles.
+
+```blood
+let a = dwg.writer_ac32.NamedObjects.new()
+let fields = Vec.new<model.map_data.Field>()
+fields.push(model.map_data.Field { name: "Diameter", kind: .Real })
+a.map_tables.push(model.map_data.Table { name: "Drainage", fields: move fields })
+let values = Vec.new<model.map_data.Value>()
+values.push(.Real(62.75))
+a.map_records.push(model.map_data.Row { entity: line, table: 0u64, values: move values })
+let bytes = dwg.writer_ac32.write_dwg_ac32_objects(doc, a)?
+```
+
+The writer creates the five base type descriptors once. It checks table names without regard to ASCII case and rejects missing hosts, missing table indexes and values that disagree with the schema. Attachments can share an extension dictionary with text fields or insert clipping. Hosts must belong to the document's entity order. Separately supplied raster and AEC objects cannot host these rows.
