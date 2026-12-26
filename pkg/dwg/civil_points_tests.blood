@@ -1,0 +1,103 @@
+namespace dwg.cogo
+
+priv fn add_property(mut d: model.cogo.Database, key: u32, name: str, move value: model.cogo.Value) {
+    let col = model.cogo.Column { name: name.clone(), key, values: Vec.new<(u32, model.cogo.Value)>() }
+    col.values.push((7u32, move value))
+    d.columns.push(move col)
+}
+
+priv fn sample_points() -> model.cogo.Database {
+    let db = model.cogo.Database.new(201u64, 200u64)
+    let a = model.cogo.Point.new(202u64, 7u32, model.types.Vec3 { x: 3180.0, y: 4000.0, z: 72.25 })
+    a.name = .Some("A")
+    a.description = .Some("Contrôle")
+    a.format = .Some("$*")
+    a.flags = 0x0801u16
+    a.xy_scale = .Some(2.5)
+    a.z_scale = .Some(0.9)
+    a.rotation = .Some(0.125)
+    a.label_rotation = .Some(0.5)
+    a.offsets.push((63i32, model.types.Vec3 { x: 3065.0, y: 4002.5, z: 70.75 }))
+    a.leader = .Some(0i32)
+    let b = model.cogo.Point.new(203u64, 12u32, model.types.Vec3 { x: 1.0, y: -42.5 })
+    b.builtin = .Some(0x0200D214u32)
+    let _ = db.add(move a)
+    let _ = db.add(move b)
+    db
+}
+
+test "COGO point database joins native entity numbers and patches point values" {
+    let db = sample_points()
+    assert !db.add(move model.cogo.Point.new(204u64, 7u32, model.types.Vec3 {}))
+    assert !db.set_positions([(7u32, model.types.Vec3 {}), (8u32, model.types.Vec3 {})])
+    assert db.points[0u64].position.x == 3180.0
+    let objects = dwg.writer_ac32.NamedObjects.new()
+    assert add_points(mut objects, db, 0u32)
+    let bytes = dwg.writer_ac32.write_dwg_ac32_objects(model.doc.CadDocument.new(), objects)?
+    let scan = dwg.aec.scan_dwg_aec(bytes.view_of())?
+    let obj = dwg.objects_reader.read_dwg_objects(bytes.view_of())?
+    assert scan.records.len() == 4u64
+    let root_handle = obj.store.resolve_dict_path(obj.named_objects_dict_handle, ["Root"]) ?? 0u64
+    assert root_handle == scan.records[0u64].handle
+    let rows = scan.civil.cogo_points.view_of()
+    assert scan.civil.cogo_points.len() == 2u64 && rows.handle[0u64] == scan.records[2u64].handle
+    assert rows.point_number[0u64] == 7u32 && rows.elevation[0u64] == 72.25
+    assert rows.easting[0u64] == 3180.0 && rows.northing[1u64] == -42.5
+    assert rows.name[0u64] == "A" && rows.raw_desc[0u64] == "Contrôle"
+    let updated = scan.civil.database ?? model.cogo.Database.new(0u64, 0u64)
+    assert updated.root == root_handle && updated.handle == scan.records[1u64].handle
+    assert updated.points[0u64].offsets[0u64].1.z == 70.75
+    assert updated.points[0u64].flags == 0x0801u16 && updated.points[0u64].leader is .Some(0i32)
+    assert (updated.points[0u64].label_rotation ?? 0.0) == 0.5
+    assert updated.points[1u64].builtin is .Some(0x0200D214u32)
+    assert updated.set_positions([(12u32, model.types.Vec3 { x: 838.0, y: 12.0, z: -8.0 })])
+    updated.points[1u64].name = .Some("Outlet")
+    let patched = patch_database(bytes.view_of(), updated)?
+    let after = dwg.aec.scan_dwg_aec(patched.view_of())?
+    let changed = after.civil.cogo_points.view_of()
+    assert changed.handle[1u64] == rows.handle[1u64] && changed.name[1u64] == "Outlet"
+    assert changed.easting[1u64] == 838.0 && changed.elevation[1u64] == -8.0
+    assert changed.raw_desc[0u64] == "Contrôle"
+    updated.points[1u64].handle = 63u64
+    let rejected = false
+    try { let _ = patch_database(bytes.view_of(), updated)? } catch { dwg.aec.Error { .. } => { rejected = true } }
+    assert rejected
+}
+
+test "COGO point database retains typed columns and label components in separate streams" {
+    let db = sample_points()
+    db.class_node = 300u64
+    db.points[0u64].style = 301u64
+    db.points[1u64].label_style = 302u64
+    db.points[1u64].labels.push(move model.cogo.Label { component: 0x24BAu64, justification: 4i32, text: "OVR8" })
+    add_property(mut db, 0x82000001u32, "Length", move .Double(12.5))
+    add_property(mut db, 0x83000001u32, "Locked", move .Boolean(true))
+    add_property(mut db, 0x84000001u32, "Type", move .Text("Survey"))
+    add_property(mut db, 0x81000001u32, "Zone", move .Integer(-41i32))
+    add_property(mut db, 0x8D000001u32, "Choice", move .Choice(2u32))
+    let b = database(db) ?? dwg.aec.Body.new("", 0u64)
+    assert b.handle == db.handle
+    let w = dwg.writer_ac32.ObjBuilder32.new()
+    dwg.writer_ac32.ob_common_non_entity(mut w, 500i16, b.handle, b.owner)
+    dwg.writer_ac32.append_stream(mut w.main, b.main)
+    dwg.writer_ac32.append_stream(mut w.text, b.text)
+    dwg.writer_ac32.append_stream(mut w.handle, b.references)
+    let (payload, n) = w.finish_three_stream()
+    let start = payload.len() * 8u64 - n
+    let record = dwg.delta.wrap_body(move payload, start)
+    let data = record.view_of()
+    let rec = dwg.aec.read_object_record_at(data, 0u64, .AC1032)
+    let common = dwg.objects_reader.read_common_non_entity_data(mut rec.mr, data, .AC1032)
+    let loaded = read_database(mut rec.mr, data, common.handle, common.owner_handle) ?? model.cogo.Database.new(0u64, 0u64)
+    assert loaded.points.len() == 2u64 && loaded.columns.len() == db.columns.len()
+    assert loaded.class_node == 300u64 && loaded.points[0u64].style == 301u64 && loaded.points[1u64].label_style == 302u64
+    assert loaded.points[1u64].labels[0u64].component == 0x24BAu64 && loaded.points[1u64].labels[0u64].text == "OVR8"
+    let i = 0u64
+    while i < loaded.columns.len() {
+        assert loaded.columns[i].key == db.columns[i].key && loaded.columns[i].name == db.columns[i].name
+        assert loaded.columns[i].values[0u64].1 == db.columns[i].values[0u64].1
+        i = i + 1u64
+    }
+    db.columns[0u64].values[0u64].1 = .Text("wrong type")
+    assert database(db) is .None
+}
