@@ -83,3 +83,13 @@ External references are data only. The reader never opens a linked file, connect
 `ObjectEdit.Values` takes an XRecord handle and pairs of zero-based entry positions with `model.objects.XRecordVal` values. Position distinguishes repeated group codes. Use the existing value type. Reference changes, duplicate edits, missing keys and name collisions reject the whole batch.
 
 `objects.xrecord_bytes(handle)` returns the original inline payload. When `entries_complete` is false, the entry list is only the decoded prefix. A source patch copies untouched bytes, including a private suffix, and preserves the complete handle stream. Creating a fresh drawing from an incomplete record is refused. `references` keeps the original reference codes and resolved targets. A decoded record's `preserve_references` flag retains even an empty reference list when creating a new drawing. New records normally derive reference kinds from group codes 330 through 369.
+
+## XRecord schemas
+
+Use `objects.store.record_kind(handle)` to classify an XRecord from its owning dictionary or `model.objects.record_kind(key)` if the key is already known. Unknown keys keep their entries.
+
+`record.sections()` returns balanced code 102 groups in closing order. Each section's `start` is the first entry inside the group. Its `end` is the closing marker, excluded from the range. Nested groups retain their original delimiters in the parent range. `record.section(name)` compares ASCII letters without regard to case.
+
+`record.first(code)` gives the first matching entry index. `viewport_overrides()` returns each viewport, typed override and entry index. Use that index in `ObjectEdit.Values` to edit an existing color, alpha or lineweight. `annotation_scale()` reads the scale handle. `texture_coordinates()` reads ordered mesh UVW triples. `handle_list()` combines both reference sources, sorts and removes duplicates.
+
+For a new drawing, use `set_section`, `set_viewport_override`, `set_texture_coordinates` and `set_annotation_scale` before adding the record to `NamedObjects`. These methods reject incomplete payloads. If you change object IDs directly in the entry list, call `synchronize_references()` before writing.
