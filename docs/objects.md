@@ -40,6 +40,12 @@ For table styles, `base` and `overrides` hold the modern named cell styles. Olde
 
 The creation API accepts a subset of the settings. Keep the source file when preserving custom style properties and texture trees across edits.
 
+## Table entities
+
+Use `dwg.ext_entities.read_dwg_extended_entities` to read ACAD_TABLE geometry from R2004 through R2018. R2004 and R2007 have a flat grid. R2010 and later store linked table content inside the entity. Both paths produce the [same grid as DXF](dxf.md#tables) for plotting, including merged cells and nonuniform spacing.
+
+`dwg.writer_ac32_ext.write_dwg_ac32_ext` emits an INSERT-derived table with a block record, a Standard style and the cell values. It remaps references to saved lines and blocks. DWG to DXF conversion writes a default style for each referenced table style handle in the ACAD_TABLESTYLE dictionary. Each displayed cell uses its first content item. Multiple items, live fields, custom table styles, break ranges and per-edge formatting can lose detail when converting. The writer accepts up to one million cells and 65,536 columns.
+
 ## Linked tables
 
 `decode` reads the same column, row and cell tree for `TABLECONTENT` and `TABLETEMPLATE`. A row carries its own cell count. Each cell can hold multiple values, fields or blocks. The result keeps link dimensions, block attributes, custom data, geometry, field handles and merged ranges. `StyleRef.Inherited` keeps the source type code. An explicit style indexes `styles`, and each optional content format index refers to `formats`.
@@ -69,3 +75,21 @@ See [dynamic block properties](dynamic-blocks.md) for saved parameter values and
 A `Registered` result distinguishes point cloud definitions and color ramps, render settings and backgrounds, motion paths, section and detail styles, model views, object data records and context managers. A point count joins two raw 32-bit words. A model view keeps every model, each sketch's geometry, references and path data. A view standard uses five values in R2010 and six from R2013.
 
 External references are data only. The reader never opens a linked file, connects to a data source or executes project content. A project record exposes its declared size and inline bytes if present. An external project section remains in the source drawing. Spatial indexes remain opaque.
+
+## Editing dictionaries and XRecords
+
+`dwg.delta.patch_objects(data, edits)` updates existing R2010, R2013 and R2018 records. Group changes by object handle. Each `dwg.delta.ObjectEdit.Keys` takes a dictionary handle and a vector of old and new key pairs. Keys match without ASCII case distinctions. A rename preserves the target and position of the key. The dictionary's `default_handle` distinguishes a plain dictionary from one with a default. `get_or_default(key)` checks the key first.
+
+`ObjectEdit.Values` takes an XRecord handle and pairs of zero-based entry positions with `model.objects.XRecordVal` values. Position distinguishes repeated group codes. Use the existing value type. Reference changes, duplicate edits, missing keys and name collisions reject the whole batch.
+
+`objects.xrecord_bytes(handle)` returns the original inline payload. When `entries_complete` is false, the entry list is only the decoded prefix. A source patch copies untouched bytes, including a private suffix, and preserves the complete handle stream. Creating a fresh drawing from an incomplete record is refused. `references` keeps the original reference codes and resolved targets. A decoded record's `preserve_references` flag retains even an empty reference list when creating a new drawing. New records normally derive reference kinds from group codes 330 through 369.
+
+## XRecord schemas
+
+Use `objects.store.record_kind(handle)` to classify an XRecord from its owning dictionary or `model.objects.record_kind(key)` if the key is already known. Unknown keys keep their entries.
+
+`record.sections()` returns balanced code 102 groups in closing order. Each section's `start` is the first entry inside the group. Its `end` is the closing marker, excluded from the range. Nested groups retain their original delimiters in the parent range. `record.section(name)` compares ASCII letters without regard to case.
+
+`record.first(code)` gives the first matching entry index. `viewport_overrides()` returns each viewport, typed override and entry index. Use that index in `ObjectEdit.Values` to edit an existing color, alpha or lineweight. `annotation_scale()` reads the scale handle. `texture_coordinates()` reads ordered mesh UVW triples. `handle_list()` combines both reference sources, sorts and removes duplicates.
+
+For a new drawing, use `set_section`, `set_viewport_override`, `set_texture_coordinates` and `set_annotation_scale` before adding the record to `NamedObjects`. These methods reject incomplete payloads. If you change object IDs directly in the entry list, call `synchronize_references()` before writing.
