@@ -1,0 +1,274 @@
+namespace solid.gltf
+
+@derive(Copy, Eq, Hash)
+struct Corner {
+    x: u32
+    y: u32
+    z: u32
+    nx: u32
+    ny: u32
+    nz: u32
+}
+
+priv fn corner(v: solid.mesh.MeshVert) -> Corner {
+    Corner {
+        x: std.f32.to_bits(v.x), y: std.f32.to_bits(v.y), z: std.f32.to_bits(v.z),
+        nx: std.f32.to_bits(v.nx), ny: std.f32.to_bits(v.ny), nz: std.f32.to_bits(v.nz),
+    }
+}
+
+priv fn vertex(m: solid.mesh.MeshBuffer, i: u64) -> solid.mesh.MeshVert fails { Error } {
+    let idx = m.indices[i].to_u64()
+    if idx >= m.verts.len() { fail Error { msg: "mesh index outside vertex array" } }
+    let v = m.verts.view_of()
+    let p = solid.mesh.MeshVert {
+        x: v.x[idx], y: v.y[idx], z: v.z[idx],
+        nx: v.nx[idx], ny: v.ny[idx], nz: v.nz[idx],
+    }
+    if !std.f64.is_finite(p.x.to_f64()) || !std.f64.is_finite(p.y.to_f64()) || !std.f64.is_finite(p.z.to_f64())
+        || !std.f64.is_finite(p.nx.to_f64()) || !std.f64.is_finite(p.ny.to_f64()) || !std.f64.is_finite(p.nz.to_f64()) {
+        fail Error { msg: "non-finite vertex" }
+    }
+    p
+}
+
+priv fn weld(mut m: solid.mesh.MeshBuffer, mut ids: Map<Corner, u32>, v: solid.mesh.MeshVert) {
+    let key = corner(v)
+    if ids.lookup(key) is .Some(id) {
+        m.indices.push(id)
+    } else {
+        let id = m.verts.len().to_u32()
+        ids.insert(key, id)
+        m.indices.push(id)
+        m.bounds.expand_pt(v.x.to_f64(), v.y.to_f64(), v.z.to_f64())
+        m.verts.push(move v)
+    }
+}
+
+pub fn partition(m: solid.mesh.MeshBuffer, limit: u64) -> Vec<solid.mesh.MeshBuffer> fails { Error } {
+    if limit < 3u64 || limit > 65535u64 || m.indices.len() % 3u64 != 0u64 {
+        fail Error { msg: "expected triangles and a vertex limit between 3 and 65535" }
+    }
+    let output = Vec.new<solid.mesh.MeshBuffer>()
+    let ids = Map.new<Corner, u32>()
+    let part = solid.mesh.MeshBuffer.new()
+    let i = 0u64
+    while i < m.indices.len() {
+        let a = vertex(m, i)?
+        let b = vertex(m, i + 1u64)?
+        let c = vertex(m, i + 2u64)?
+        i = i + 3u64
+        let ux = b.x.to_f64() - a.x.to_f64()
+        let uy = b.y.to_f64() - a.y.to_f64()
+        let uz = b.z.to_f64() - a.z.to_f64()
+        let vx = c.x.to_f64() - a.x.to_f64()
+        let vy = c.y.to_f64() - a.y.to_f64()
+        let vz = c.z.to_f64() - a.z.to_f64()
+        let nx = uy * vz - uz * vy
+        let ny = uz * vx - ux * vz
+        let nz = ux * vy - uy * vx
+        if nx == 0.0 && ny == 0.0 && nz == 0.0 { continue }
+        let dot = nx * (a.nx.to_f64() + b.nx.to_f64() + c.nx.to_f64())
+            + ny * (a.ny.to_f64() + b.ny.to_f64() + c.ny.to_f64())
+            + nz * (a.nz.to_f64() + b.nz.to_f64() + c.nz.to_f64())
+        if part.verts.len() + 3u64 > limit {
+            let needed = part.verts.len()
+            if ids.lookup(corner(a)) is .None { needed = needed + 1u64 }
+            if ids.lookup(corner(b)) is .None { needed = needed + 1u64 }
+            if ids.lookup(corner(c)) is .None { needed = needed + 1u64 }
+            if needed > limit {
+                output.push(move part)
+                part = solid.mesh.MeshBuffer.new()
+                ids = Map.new<Corner, u32>()
+            }
+        }
+        weld(mut part, mut ids, a)
+        weld(mut part, mut ids, if dot < 0.0 { c } else { b })
+        weld(mut part, mut ids, if dot < 0.0 { b } else { c })
+    }
+    if part.indices.len() > 0u64 { output.push(move part) }
+    output
+}
+
+pub struct Instance {
+    pub name: str
+    pub parent: Option<u64> = .None
+    pub mesh: Option<u64> = .None
+    pub matrix: [f64; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+priv fn hierarchy(mut json: std.bytes.Bytes, nodes: [Instance], meshes: u64) fails { Error } {
+    let children = Vec.new<Vec<u64>>()
+    let n = nodes.len()
+    if n == 0u64 { fail Error { msg: "empty assembly" } }
+    let i = 0u64
+    while i <= n {
+        children.push(move Vec.new<u64>())
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < n {
+        let parent = match nodes[i].parent {
+            .Some(p) => {
+                if p >= i { fail Error { msg: "assembly parents must precede children" } }
+                p
+            }
+            .None => n
+        }
+        children[parent].push(i)
+        i = i + 1u64
+    }
+    json.push_str("{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[")
+    i = 0u64
+    while i < children[n].len() {
+        if i > 0u64 { json.push_byte(44u8) }
+        json.push_u64(children[n][i])
+        i = i + 1u64
+    }
+    json.push_str("]}],\"nodes\":[")
+    i = 0u64
+    while i < n {
+        if i > 0u64 { json.push_byte(44u8) }
+        json.push_str("{\"name\":")
+        solid.interchange.push_json_str(mut json, nodes[i].name)
+        if nodes[i].mesh is .Some(idx) {
+            if idx >= meshes { fail Error { msg: "assembly mesh index out of bounds" } }
+            json.push_str(",\"mesh\":")
+            json.push_u64(idx)
+        }
+        if children[i].len() > 0u64 {
+            json.push_str(",\"children\":[")
+            let k = 0u64
+            while k < children[i].len() {
+                if k > 0u64 { json.push_byte(44u8) }
+                json.push_u64(children[i][k])
+                k = k + 1u64
+            }
+            json.push_byte(93u8)
+        }
+        json.push_str(",\"matrix\":[")
+        let j = 0u64
+        while j < 16u64 {
+            if j > 0u64 { json.push_byte(44u8) }
+            let x = nodes[i].matrix[j]
+            if !std.f64.is_finite(x) { fail Error { msg: "non-finite assembly matrix" } }
+            model.types.push_f64_compact(mut json, x)
+            j = j + 1u64
+        }
+        json.push_str("]}")
+        i = i + 1u64
+    }
+    json.push_byte(93u8)
+}
+
+priv fn emit_part(part: solid.mesh.MeshBuffer, id: u64, mut json: std.bytes.Bytes, mut views: std.bytes.Bytes, mut acc: std.bytes.Bytes, mut bin: Vec<u8>) {
+    let v = part.verts.view_of()
+    let n = part.verts.len()
+    let first = id * 3u64
+    json.push_str("{\"attributes\":{\"POSITION\":")
+    json.push_u64(first)
+    json.push_str(",\"NORMAL\":")
+    json.push_u64(first + 1u64)
+    json.push_str("},\"indices\":")
+    json.push_u64(first + 2u64)
+    json.push_byte(125u8)
+    let k = 0u64
+    while k < 3u64 {
+        if first + k > 0u64 {
+            views.push_byte(44u8)
+            acc.push_byte(44u8)
+        }
+        let start = bin.len()
+        acc.push_str("{\"bufferView\":")
+        acc.push_u64(first + k)
+        let i = 0u64
+        if k == 2u64 {
+            acc.push_str(",\"type\":\"SCALAR\",\"componentType\":5123,\"count\":")
+            acc.push_u64(part.indices.len())
+            while i < part.indices.len() {
+                solid.mesh.push_u16_le(mut bin, part.indices[i].to_u16())
+                i = i + 1u64
+            }
+        } else {
+            acc.push_str(",\"type\":\"VEC3\",\"componentType\":5126,\"count\":")
+            acc.push_u64(n)
+            if k == 0u64 {
+                acc.push_str(",\"min\":")
+                solid.mesh.push_json_vec3(mut acc, part.bounds.min_x, part.bounds.min_y, part.bounds.min_z)
+                acc.push_str(",\"max\":")
+                solid.mesh.push_json_vec3(mut acc, part.bounds.max_x, part.bounds.max_y, part.bounds.max_z)
+            }
+            while i < n {
+                solid.mesh.push_f32_le(mut bin, if k == 0u64 { v.x[i] } else { v.nx[i] })
+                solid.mesh.push_f32_le(mut bin, if k == 0u64 { v.y[i] } else { v.ny[i] })
+                solid.mesh.push_f32_le(mut bin, if k == 0u64 { v.z[i] } else { v.nz[i] })
+                i = i + 1u64
+            }
+        }
+        acc.push_byte(125u8)
+        views.push_str("{\"buffer\":0,\"byteOffset\":")
+        views.push_u64(start)
+        views.push_str(",\"byteLength\":")
+        views.push_u64(bin.len() - start)
+        views.push_byte(125u8)
+        while bin.len() % 4u64 != 0u64 { bin.push(0u8) }
+        k = k + 1u64
+    }
+}
+
+pub fn write_assembly(meshes: [solid.mesh.MeshBuffer], nodes: [Instance]) -> Vec<u8> fails { Error } {
+    let json = std.bytes.Bytes.with_capacity(1024u64)
+    let views = std.bytes.Bytes.with_capacity(512u64)
+    let acc = std.bytes.Bytes.with_capacity(512u64)
+    let bin = Vec.new<u8>()
+    if meshes.len() == 0u64 { fail Error { msg: "assembly has no meshes" } }
+    hierarchy(mut json, nodes, meshes.len())?
+    json.push_str(",\"meshes\":[")
+    let i = 0u64
+    let primitive = 0u64
+    while i < meshes.len() {
+        if i != 0u64 { json.push_byte(44u8) }
+        json.push_str("{\"primitives\":[")
+        let parts = partition(meshes[i], 65535u64)?
+        if parts.len() == 0u64 { fail Error { msg: "assembly mesh has no valid triangles" } }
+        let j = 0u64
+        while j < parts.len() {
+            if j > 0u64 { json.push_byte(44u8) }
+            emit_part(parts[j], primitive, mut json, mut views, mut acc, mut bin)
+            primitive = primitive + 1u64
+            j = j + 1u64
+        }
+        json.push_str("]}")
+        i = i + 1u64
+    }
+    json.push_str("],\"accessors\":[")
+    json.push_bytes(acc.into_vec().view_of())
+    json.push_str("],\"bufferViews\":[")
+    json.push_bytes(views.into_vec().view_of())
+    json.push_str("],\"buffers\":[{\"byteLength\":")
+    json.push_u64(bin.len())
+    json.push_str("}]}")
+    while json.len() % 4u64 != 0u64 { json.push_byte(32u8) }
+    let total = 28u64 + json.len() + bin.len()
+    if total > 4294967295u64 { fail Error { msg: "assembly exceeds GLB size limit" } }
+    let out = Vec.with_capacity<u8>(total)
+    solid.mesh.push_u32_le(mut out, solid.mesh.GLB_MAGIC)
+    solid.mesh.push_u32_le(mut out, solid.mesh.GLB_VERSION)
+    solid.mesh.push_u32_le(mut out, total.to_u32())
+    solid.mesh.push_u32_le(mut out, json.len().to_u32())
+    solid.mesh.push_u32_le(mut out, solid.mesh.GLB_CHUNK_JSON)
+    let raw = json.into_vec()
+    i = 0u64
+    while i < raw.len() {
+        out.push(raw[i])
+        i = i + 1u64
+    }
+    solid.mesh.push_u32_le(mut out, bin.len().to_u32())
+    solid.mesh.push_u32_le(mut out, solid.mesh.GLB_CHUNK_BIN)
+    i = 0u64
+    while i < bin.len() {
+        out.push(bin[i])
+        i = i + 1u64
+    }
+    out
+}

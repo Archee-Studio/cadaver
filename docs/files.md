@@ -21,3 +21,15 @@ The object reader keeps raw spans alongside decoded evaluation graphs, linear, r
 The R2018 named object writer accepts groups, XRecords, scales, plot settings, image definitions, sort order tables and wipeout variables. Use it for new objects. It cannot yet rebuild every object dictionary.
 
 The CLI reads binary DXF and writes it with the `dxf-binary` conversion target. Extended entity serialization covers the fields in the model. Complex leader contexts, table styles, mesh edges and multiline formatting can contain additional data.
+
+## Mesh interchange
+
+`solid.gltf.read_gltf_bytes` takes JSON and a list of resources keyed by exact URI. Supply external buffers explicitly. Embedded base64 buffers need no resources. The result contains geometry in mesh coordinates, primitive ranges and metallic, roughness and base color factors. Textures and node transforms are not applied on import.
+
+`solid.gltf.write_assembly` takes meshes and instances in parent-first order. Multiple instances can share a mesh. It removes zero-area triangles, welds corners that have identical positions and normals, and flips triangles that face away from their supplied normals. Each primitive uses at most 65,535 vertices.
+
+## Plotting and editing
+
+`Drawing.open_plot` also decodes extended records for SVG, PDF and PNG output. Table cell spacing and some dimensions are approximate. Unsupported hatch edges and large solid fills can appear as outlines. Use `plot.viewport.project` for clipped paper-space output.
+
+`edit.region.combine` takes two simple polygon rings. It returns oriented boundaries with ring offsets. Self-crossing input is rejected. `edit.nurbs` accepts clamped knots and positive weights. XY intersections use a supplied tolerance.
