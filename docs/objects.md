@@ -111,3 +111,9 @@ A visual style keeps the property's value type and position. You can change a fa
 `ObjectEdit.TableContent` and `ObjectEdit.TableTemplate` take a handle and the matching decoded table. You can edit cell values, tooltips, attributes, column widths, row heights, formats and explicit styles. For a numeric change, set the typed value and the formatted text together. The writer preserves the existing merged ranges and field, block, data link and style references.
 
 `ObjectEdit.TableGeometry` takes a handle and the vector of decoded cells. The original row and column counts remain in place. `ObjectEdit.DataLink` takes a handle and a decoded link. It writes the stored connection information without opening the external source. The batch rejects changes to record counts, linked handles or custom data sizes.
+
+## Editing data tables, locations and sunlight
+
+`ObjectEdit.DataTable` changes values and column labels in place. Keep the table name, dimensions, column types and object references unchanged. `ObjectEdit.Sun` takes the handle, settings and color. Color and book names use the drawing's text stream.
+
+`ObjectEdit.GeoData` takes a handle and the decoded location. The host block and object version stay fixed. New locations default to version 2. Versions 2 and 3 store separate horizontal and vertical units. Version 1 uses a single unit and scale for both axes and requires `legacy`. Its original north angle survives when the direction is unchanged. Edit `north_x` and `north_y` together to change direction. The optional civil record holds the reference points, angle pair and untyped trailing words. Preserve these words as unsigned integers to retain every bit.

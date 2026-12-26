@@ -26,7 +26,13 @@ Pass fields in `dwg.writer_ac32.NamedObjects.fields` to `write_dwg_ac32_objects`
 
 A breadth-first traversal rejects unreachable cycles, repeated children, mismatched owners and duplicate roots before encoding. With hash table lookups, expected work is linear in fields, links, text hosts and value bytes. A bounded model checks all 64 assignments of three field owners to three fields and one host against direct owner-chain walks.
 
-The native reader exposes FIELDLIST records in `field_lists` and fields in the object store. For an imported root, follow its dictionary owners back to the label when building a new graph.
+Both native and DXF readers expose FIELDLIST and FIELD through `get_field_list` and `get_field` in the object store. For an imported root, follow its dictionary owners back to the label when building a new graph.
+
+## Editing a DXF field
+
+Read the extended document with `dxf.ext.read_dxf_extended`. To save an edit to an existing field or list, call `dxf.ext.patch_fields` with the original bytes, the edited document and the selected handles. This keeps model entities, paper space, block definitions and annotation columns around the changed records. Text DXF keeps unselected bytes. Binary DXF goes through the text transcoder. A missing, repeated or mistyped selection fails.
+
+The extended writer also emits newly authored fields. It writes the extended document only. Use the patch function when a drawing contains base geometry. Modern FIELD values carry flags, units, formats, display strings and typed bodies. Point bodies use group 11 and coordinates. Binary values use groups of up to 127 bytes. Field settings and embedded values have independent scopes for group codes 90 through 98.
 
 ## Resolving a batch
 
