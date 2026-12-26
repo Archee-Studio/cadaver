@@ -43,3 +43,11 @@ Keep the source dependency order, ownership, subentity IDs, group registry and n
 `ModelerParameter` exposes the name of an ASM or trimming body parameter. A rename retains the embedded binary model and all following data from the source. To inspect the model, use `objects.decode(handle)`.
 
 In seven R2010, R2013 and R2018 drawings, acadrust compared 122 dynamic block records and 87 associative records before and after a Vellum rewrite. All matched. A second run changed 14 parameter dependency names. The comparison matched the expected fields after those changes.
+
+## Solid history
+
+Read `ACSH_HISTORY_CLASS` with `objects.definition(handle)`. A `History` record contains the owner, active node and display and recording flags. A `Step` record holds the evaluation expression, transform, color, material and typed operation. `step.node_id()` uses a positive evaluation node ID or falls back to the step ID. Matrices use row-major order. The codec transposes them at the file boundary.
+
+Operations cover box, wedge, sphere, cylinder, cone, pyramid, torus, boolean, face color and material, fillet, chamfer, boundary representation, sweep, extrusion, loft and revolve. A fillet preserves the length of each setback list separately. A loft stores each cross section and guide in source order.
+
+A profile exposes its type code and exact bit count. `curve()` reads points, lines, circles, arcs, ellipses, rays, construction lines, lightweight polylines and splines. Arc and circle centers use the stored world coordinates. `modeler()` reads a recognized inline SAB body. Unrecognized bodies stay in the drawing. Edits through `patch_dynamic` keep embedded profiles, BREP data, operand IDs and object references intact. Changing a history field does not rebuild the finished solid.
