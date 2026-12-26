@@ -4,7 +4,7 @@ The headless AutoCAD agents love, written in Blood. It opens a DWG or DXF drawin
 
 We build the agents that build the machines that build the world, so that more people get to build and more places get the pump. Its part: the drawings of the world we live in stay readable, by any person and any agent, for as long as the bridge stands.
 
-This is the layout. The code is not here yet. The documents describe what we decided to build, so follow them, and change them in the same pull request when a decision changes.
+Change the documentation in the same pull request when a decision changes.
 
 ## Where things are
 
@@ -55,4 +55,4 @@ This is the layout. The code is not here yet. The documents describe what we dec
 
 ## Check
 
-`just check` needs [just](https://just.systems) and [Bun](https://bun.sh). It checks the layout. The first Blood code adds `blood check` and `blood test` to it.
+`just check` needs [just](https://just.systems) and [Bun](https://bun.sh). Install Blood 0.0.24 and run `blood pkg fetch` first. The check covers layout, links, source comments, compilation, lint and release tests. Linux CI runs the suite. Windows CI checks the repository layout and source files.
