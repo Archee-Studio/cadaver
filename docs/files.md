@@ -38,6 +38,12 @@ A STYLE record carries the primary and big font filenames, text generation flags
 
 The filenames describe resources referenced by the drawing. Reading a drawing does not load fonts from the filesystem.
 
+## Image references and wipeouts
+
+The extended readers keep IMAGE and WIPEOUT geometry, including pixel axes, display settings and clip boundaries. An IMAGE references an IMAGEDEF by handle. Multiple placements can share the same definition, dictionary name and source path. Each placement has its own reactor. R2018 saves rebuild these links and modern DXF exports include the image dictionary. The drawing stores a reference to an external file. Reading it never opens that file.
+
+IMAGE polygons in memory omit a repeated closing point from DXF. The DXF writer closes polygonal boundaries and updates their vertex counts. Two vertices represent opposite corners of a rectangle. DWG versions before R2010 have no clip inversion bit. Wipeouts preserve their own polygon coordinates. This path does not render image pixels or apply wipeout masks.
+
 ## Lights
 
 LIGHT records keep the lamp color separate from the entity color. Hotspot and falloff use degrees in memory and DXF. The DWG reader and writer convert these angles to and from radians.
