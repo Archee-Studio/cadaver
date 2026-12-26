@@ -1,0 +1,164 @@
+namespace dwg.writer_ac32
+
+priv fn validate_fields(d: model.doc.CadDocument, a: NamedObjects, ids: Map<u64, u64>) fails { Error } {
+    if a.fields.len() == 0u64 { return }
+    let index = Map.new<u64, u64>()
+    let hosts = Map.new<u64, bool>()
+    let i = 0u64
+    while i < d.texts.len() {
+        hosts.insert(d.texts.view_of().handle[i], false)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < d.mtexts.len() {
+        hosts.insert(d.mtexts.view_of().handle[i], false)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < a.fields.len() {
+        let h = a.fields[i].handle
+        if h == 0u64 || ids.contains(h) || index.contains(h) { fail Error { msg: "Missing or duplicate field handle" } }
+        index.insert(h, i)
+        i = i + 1u64
+    }
+    let seen = Vec.filled<bool>(a.fields.len(), false)
+    let queue = Vec.new<u64>()
+    i = 0u64
+    while i < a.fields.len() {
+        let f = a.fields[i]
+        if f.owner == 0u64 { fail Error { msg: "Missing field owner" } }
+        if hosts.lookup(f.owner) is .Some(used) {
+            if used { fail Error { msg: "Multiple root fields for one label" } }
+            hosts.insert(f.owner, true)
+            queue.push(i)
+            seen[i] = true
+        }
+        if !valid_cell(f.value, ids) || f.child_values.len() > 65536u64 { fail Error { msg: "Invalid field value" } }
+        let j = 0u64
+        while j < f.child_values.len() {
+            if !valid_cell(f.child_values[j].1, ids) { fail Error { msg: "Invalid named field value" } }
+            j = j + 1u64
+        }
+        j = 0u64
+        while j < f.referenced_objects.len() {
+            if !ids.contains(f.referenced_objects[j]) { fail Error { msg: "Missing field object reference" } }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < queue.len() {
+        let f = a.fields[queue[i]]
+        let j = 0u64
+        while j < f.child_fields.len() {
+            let child = index.lookup(f.child_fields[j]) ?? a.fields.len()
+            if child >= a.fields.len() || seen[child] || a.fields[child].owner != f.handle {
+                fail Error { msg: "Invalid field ownership" }
+            }
+            seen[child] = true
+            queue.push(child)
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    if queue.len() != a.fields.len() { fail Error { msg: "Unreachable or cyclic field" } }
+}
+
+priv fn field_dictionary(mut os: ObjectStream32, h: u64, owner: u64, name: str, target: u64) {
+    let b = ObjBuilder32.new()
+    ob_common_non_entity(mut b, OBJ_DICTIONARY, h, owner)
+    b.main.write_bit_long(1i32)
+    b.main.write_bit_short(1i16)
+    b.main.write_byte(1u8)
+    b.text.write_variable_text(name)
+    b.handle.write_handle(REF_HARD_OWN, target)
+    os.emit(h, move b)
+}
+
+priv fn emit_field(mut os: ObjectStream32, f: model.objects.FieldObject, h: u64, owner: u64, fields: Map<u64, u64>, ids: Map<u64, u64>) {
+    let b = ObjBuilder32.new()
+    ob_common_non_entity(mut b, 519i16, h, owner)
+    text(mut b, f.evaluator_id)
+    text(mut b, f.code)
+    long(mut b, f.child_fields.len().to_i32())
+    long(mut b, f.referenced_objects.len().to_i32())
+    long(mut b, f.evaluation_option)
+    long(mut b, f.filing_option)
+    long(mut b, f.state)
+    long(mut b, f.evaluation_status)
+    long(mut b, f.evaluation_error_code)
+    text(mut b, f.evaluation_error_message)
+    write_cell_value(mut b, f.value, ids)
+    text(mut b, f.value_string)
+    long(mut b, f.value_string_length)
+    long(mut b, f.child_values.len().to_i32())
+    let i = 0u64
+    while i < f.child_values.len() {
+        text(mut b, f.child_values[i].0)
+        write_cell_value(mut b, f.child_values[i].1, ids)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < f.child_fields.len() {
+        b.handle.write_handle(REF_HARD_OWN, fields.lookup(f.child_fields[i]) ?? 0u64)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < f.referenced_objects.len() {
+        b.handle.write_handle(REF_HARD_PTR, ids.lookup(f.referenced_objects[i]) ?? 0u64)
+        i = i + 1u64
+    }
+    os.emit(h, move b)
+}
+
+priv fn field_extensions(a: NamedObjects, first: u64, ids: Map<u64, u64>, mut extensions: Map<u64, u64>) {
+    let i = 0u64
+    let next = first + 1u64 + a.fields.len()
+    while i < a.fields.len() {
+        let host = a.fields[i].owner
+        if ids.contains(host) {
+            extensions.insert(host, next)
+            next = next + 2u64
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn emit_fields(mut os: ObjectStream32, a: NamedObjects, first: u64, ids: Map<u64, u64>, extensions: Map<u64, u64>) -> u64 {
+    if a.fields.len() == 0u64 { return first }
+    let fields = Map.new<u64, u64>()
+    let list = ObjBuilder32.new()
+    ob_common_non_entity(mut list, 520i16, first, H_NOD)
+    list.main.write_bit_long(a.fields.len().to_i32())
+    list.main.write_bit(false)
+    let i = 0u64
+    while i < a.fields.len() {
+        let h = first + 1u64 + i
+        fields.insert(a.fields[i].handle, h)
+        list.handle.write_handle(REF_SOFT_PTR, h)
+        i = i + 1u64
+    }
+    os.emit(first, move list)
+    let next = first + 1u64 + a.fields.len()
+    i = 0u64
+    while i < a.fields.len() {
+        let f = a.fields[i]
+        let owner = fields.lookup(f.owner) ?? 0u64
+        if owner == 0u64 {
+            owner = (extensions.lookup(f.owner) ?? 0u64) + 1u64
+            next = next + 2u64
+        }
+        emit_field(mut os, f, first + 1u64 + i, owner, fields, ids)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < a.fields.len() {
+        let host = a.fields[i].owner
+        if extensions.lookup(host) is .Some(dict) {
+            field_dictionary(mut os, dict, ids.lookup(host) ?? 0u64, "ACAD_FIELD", dict + 1u64)
+            field_dictionary(mut os, dict + 1u64, dict, "TEXT", first + 1u64 + i)
+        }
+        i = i + 1u64
+    }
+    next
+}
