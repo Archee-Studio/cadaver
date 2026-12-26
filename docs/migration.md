@@ -36,3 +36,5 @@ For `bits.stream.MergedBitCursor`, replace `from_cursors` and the two flags with
 | `solid.acis.AcisHeader` | `solid.acis.Header` |
 | `solid.mesh.MeshBuffer` | `solid.mesh.Buffer` |
 | `solid.mesh.MeshVert` | `solid.mesh.Vert` |
+| `edit.doc_ops.LayerState` | `model.layer_states.Snapshot` |
+| `edit.doc_ops.LayerStateRecord` | `model.layer_states.Entry` |
