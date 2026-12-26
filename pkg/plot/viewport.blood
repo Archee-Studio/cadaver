@@ -1014,11 +1014,9 @@ pub fn pack_segments_gpu(segs: [PlotSeg], target_dpi: f64) -> GpuDrawBatch {
 }
 
 priv fn project_triangles(
-    src: plot.render.RenderScene, first: u64, end: u64, vp: ViewportSpec, color: u32, mut scene: plot.render.RenderScene,
+    src: plot.render.RenderScene, first: u64, end: u64, vp: ViewportSpec, frame: model.types.BBox3, color: u32, mut scene: plot.render.RenderScene,
 ) {
     let i = first
-    let hw = vp.paper_w * 0.5
-    let hh = vp.paper_h * 0.5
     while i + 2u64 < end {
         let xs = Vec.with_capacity<f64>(3u64)
         let ys = Vec.with_capacity<f64>(3u64)
@@ -1030,7 +1028,16 @@ priv fn project_triangles(
             ys.push(y)
             j = j + 1u64
         }
-        let (cx, cy) = plot.geom2d.clip_polygon_rect(xs.view_of(), ys.view_of(), vp.paper_cx - hw, vp.paper_cy - hh, vp.paper_cx + hw, vp.paper_cy + hh)
+        let (cx, cy) = plot.geom2d.clip_polygon_rect(xs.view_of(), ys.view_of(), frame.min_x, frame.min_y, frame.max_x, frame.max_y)
+        if vp.clip_x.len() >= 3u64 {
+            let pts = clip_polyline_polygon(cx, cy, vp.clip_x, vp.clip_y)
+            cx.clear()
+            cy.clear()
+            for p in pts {
+                cx.push(p.0)
+                cy.push(p.1)
+            }
+        }
         j = 2u64
         while j < cx.len() {
             scene.push_tri(cx[0u64], cy[0u64], cx[j - 1u64], cy[j - 1u64], cx[j], cy[j], color)
@@ -1040,37 +1047,16 @@ priv fn project_triangles(
     }
 }
 
-pub fn project(
-    d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities,
-    index: u64, pens: PlotStyleTable, tolerance: f64,
-) -> Option<ComposedSheet> {
-    if index >= e.viewports.len() { return .None }
-    let v = e.viewports.view_of()
-    let w = v.width[index]
-    let h = v.height[index]
-    if w <= 0.0 || h <= 0.0 || v.view_height[index] <= 0.0 { return .None }
-    let vp = ViewportSpec {
-        paper_cx: v.cx[index], paper_cy: v.cy[index],
-        paper_w: w, paper_h: h,
-        view_cx: v.view_cx[index] + v.target_x[index],
-        view_cy: v.view_cy[index] + v.target_y[index],
-        view_h: v.view_height[index], twist_deg: v.twist_angle[index],
-        frozen_layers: Vec.new<u32>(), clip_x: Vec.new<f64>(), clip_y: Vec.new<f64>(),
-    }
-    let frozen = Map.new<u64, bool>()
-    let k = v.frozen_start[index].to_u64()
-    let stop = k + v.frozen_len[index].to_u64()
-    while k < stop && k < e.vp_frozen_layers.len() {
-        frozen.insert(e.vp_frozen_layers[k], true)
-        k = k + 1u64
-    }
-    let model_scene = plot.render.RenderScene.new()
-    model_scene.collect_sources = true
-    plot.render.compile_extended_into(d, e, tolerance, mut model_scene)
-    let out = ComposedSheet {
-        sheet_w: w, sheet_h: h, segments: Vec.new<PlotSeg>(),
-        scene: plot.render.RenderScene.new(),
-    }
+struct LayoutSources {
+    owner: u64
+    paper: Map<u64, bool>
+    clips: Map<u64, bool>
+}
+
+priv fn project_ranges(
+    d: model.doc.CadDocument, model_scene: plot.render.RenderScene, vp: ViewportSpec, frame: model.types.BBox3,
+    frozen: Map<u64, bool>, sources: LayoutSources, paper: bool, pens: PlotStyleTable, mut out: ComposedSheet,
+) {
     let scale = viewport_scale(vp)
     let (sn, cs) = std.f64.sin_cos(vp.twist_deg * DEG_TO_RAD)
     if model_scene.sources.len() > 0u64 {
@@ -1079,6 +1065,11 @@ pub fn project(
         while i < ranges.len() {
             let src = ranges[i]
             i = i + 1u64
+            if (src.flags & 2u16) != 0u16 || sources.clips.lookup(src.handle) is .Some(_) { continue }
+            let implicit_paper = src.owner == 0u64 && (src.flags & 1u16) != 0u16
+            if paper {
+                if src.owner != sources.owner || (src.owner == 0u64 && !implicit_paper) { continue }
+            } else if implicit_paper || sources.paper.lookup(src.owner) is .Some(_) { continue }
             let aci = src.aci
             if d.tables.layers.get_view(model.tables.LayerId { id: src.layer }) is .Some(layer) {
                 if !layer.is_on || !layer.is_plottable || (layer.flags & 1u16) != 0u16 { continue }
@@ -1093,14 +1084,192 @@ pub fn project(
             let j = src.first_segment
             while j < end {
                 emit_vp_seg(vp, scale, sn, cs,
-                    vp.paper_cx - w * 0.5, vp.paper_cy - h * 0.5, vp.paper_cx + w * 0.5, vp.paper_cy + h * 0.5, false,
+                    frame.min_x, frame.min_y, frame.max_x, frame.max_y, vp.clip_x.len() >= 3u64,
                     model_scene.seg_x0[j].to_f64(), model_scene.seg_y0[j].to_f64(),
                     model_scene.seg_x1[j].to_f64(), model_scene.seg_y1[j].to_f64(),
                     0.0, color, pen.lineweight_mm, mut out)
                 j = j + 1u64
             }
-            project_triangles(model_scene, src.first_triangle, tri_end, vp, color, mut out.scene)
+            project_triangles(model_scene, src.first_triangle, tri_end, vp, frame, color, mut out.scene)
         }
     }
+}
+
+priv fn viewport_bounds(e: model.entities_ext.ExtendedEntities, index: u64) -> model.types.BBox3 {
+    let v = e.viewports.view_of()
+    let x = v.cx[index]
+    let y = v.cy[index]
+    let w = std.f64.abs(v.width[index]) * 0.5
+    let h = std.f64.abs(v.height[index]) * 0.5
+    if w < 1e-9 || h < 1e-9 || !std.f64.is_finite(x + y + w + h) {
+        return model.types.BBox3.empty()
+    }
+    model.types.BBox3.from_bounds(x - w, y - h, 0.0, x + w, y + h, 0.0)
+}
+
+priv fn boundary(scene: plot.render.RenderScene, handle: u64, mut vp: ViewportSpec) -> bool {
+    let ranges = scene.sources.view_of()
+    let i = 0u64
+    while i < ranges.len() {
+        let src = ranges[i]
+        i = i + 1u64
+        if src.handle != handle { continue }
+        let end = if i < ranges.len() { ranges[i].first_segment } else { scene.segment_count() }
+        let j = src.first_segment
+        if end < j + 3u64 { return false }
+        let last = end - 1u64
+        while j < end {
+            let x = scene.seg_x0[j].to_f64()
+            let y = scene.seg_y0[j].to_f64()
+            if !std.f64.is_finite(x + y) || std.f64.abs(scene.seg_x1[last].to_f64() - x) > 0.00001
+                || std.f64.abs(scene.seg_y1[last].to_f64() - y) > 0.00001 { return false }
+            vp.clip_x.push(x)
+            vp.clip_y.push(y)
+            last = j
+            j = j + 1u64
+        }
+        return true
+    }
+    false
+}
+
+priv fn convex(vp: ViewportSpec) -> bool {
+    let n = vp.clip_x.len()
+    let sign = 0.0
+    let i = 0u64
+    while i < n {
+        let j = (i + 1u64) % n
+        let k = (i + 2u64) % n
+        let cross = (vp.clip_x[j] - vp.clip_x[i]) * (vp.clip_y[k] - vp.clip_y[j])
+            - (vp.clip_y[j] - vp.clip_y[i]) * (vp.clip_x[k] - vp.clip_x[j])
+        if cross * sign < 0.0 { return false }
+        if cross != 0.0 { sign = cross }
+        i = i + 1u64
+    }
+    sign != 0.0
+}
+
+priv fn project_window(
+    d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities, index: u64,
+    model_scene: plot.render.RenderScene, sources: LayoutSources, pens: PlotStyleTable, mut out: ComposedSheet,
+) {
+    let v = e.viewports.view_of()
+    let frame = viewport_bounds(e, index)
+    if !frame.valid || !frame.intersects(out.scene.bounds) { return }
+    if frame.min_x < out.scene.bounds.min_x { frame.min_x = out.scene.bounds.min_x }
+    if frame.min_y < out.scene.bounds.min_y { frame.min_y = out.scene.bounds.min_y }
+    if frame.max_x > out.scene.bounds.max_x { frame.max_x = out.scene.bounds.max_x }
+    if frame.max_y > out.scene.bounds.max_y { frame.max_y = out.scene.bounds.max_y }
+    let h = std.f64.abs(v.height[index])
+    let vh = if std.f64.abs(v.view_height[index]) > 1e-10 { std.f64.abs(v.view_height[index]) }
+        else if v.custom_scale[index] > 1e-12 { h / v.custom_scale[index] } else { return }
+    let twist = v.twist_angle[index]
+    if !std.f64.is_finite(vh + twist + v.view_cx[index] + v.view_cy[index] + v.target_x[index] + v.target_y[index]) { return }
+    let (sn, cs) = std.f64.sin_cos(twist * DEG_TO_RAD)
+    let vp = ViewportSpec {
+        paper_cx: v.cx[index], paper_cy: v.cy[index],
+        paper_w: std.f64.abs(v.width[index]), paper_h: h,
+        view_cx: v.target_x[index] + v.view_cx[index] * cs + v.view_cy[index] * sn,
+        view_cy: v.target_y[index] - v.view_cx[index] * sn + v.view_cy[index] * cs,
+        view_h: vh, twist_deg: twist,
+        frozen_layers: Vec.new<u32>(), clip_x: Vec.new<f64>(), clip_y: Vec.new<f64>(),
+    }
+    let frozen = Map.new<u64, bool>()
+    let k = v.frozen_start[index].to_u64()
+    let stop = k + v.frozen_len[index].to_u64()
+    while k < stop && k < e.vp_frozen_layers.len() {
+        frozen.insert(e.vp_frozen_layers[k], true)
+        k = k + 1u64
+    }
+    let clip = v.clip_handle[index]
+    if clip != 0u64 || (v.status_flags[index] & 0x10000u32) != 0u32 {
+        if clip == 0u64 || !boundary(model_scene, clip, mut vp) { return }
+        if !convex(vp) {
+            let ears = plot.render.RenderScene.new()
+            plot.geom2d.triangulate_polygon(vp.clip_x, vp.clip_y, 0u32, mut ears)
+            let i = 0u64
+            while i < ears.tri_idx.len() {
+                vp.clip_x.clear()
+                vp.clip_y.clear()
+                let end = i + 3u64
+                while i < end {
+                    let id = ears.tri_idx[i].to_u64()
+                    vp.clip_x.push(ears.tri_x[id].to_f64())
+                    vp.clip_y.push(ears.tri_y[id].to_f64())
+                    i = i + 1u64
+                }
+                project_ranges(d, model_scene, vp, frame, frozen, sources, false, pens, mut out)
+            }
+            return
+        }
+    }
+    project_ranges(d, model_scene, vp, frame, frozen, sources, false, pens, mut out)
+}
+
+priv fn project_sheet(
+    d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities,
+    index: u64, pens: PlotStyleTable, tolerance: f64, layout: bool,
+) -> Option<ComposedSheet> {
+    if index >= e.viewports.len() { return .None }
+    let v = e.viewports.view_of()
+    let owner = v.owner[index]
+    let sources = LayoutSources { owner, paper: Map.new<u64, bool>(), clips: Map.new<u64, bool>() }
+    let windows = Vec.new<u64>()
+    let page = model.types.BBox3.empty()
+    let extent = model.types.BBox3.empty()
+    let i = 0u64
+    while i < e.viewports.len() {
+        let j = i
+        i = i + 1u64
+        if v.owner[j] != 0u64 { sources.paper.insert(v.owner[j], true) }
+        if v.clip_handle[j] != 0u64 { sources.clips.insert(v.clip_handle[j], true) }
+        if v.owner[j] != owner || (!layout && j != index) { continue }
+        let bounds = viewport_bounds(e, j)
+        if !bounds.valid { continue }
+        if layout && v.vp_id[j] == 1i16 {
+            page = bounds
+        } else if (v.status_flags[j] & 0x20000u32) == 0u32 {
+            extent.expand_box(bounds)
+            windows.push(j)
+        }
+    }
+    if !page.valid { page = extent }
+    if !page.valid { return .None }
+    let model_scene = plot.render.RenderScene.new()
+    model_scene.collect_sources = true
+    plot.render.compile_extended_into(d, e, tolerance, mut model_scene)
+    let out = ComposedSheet {
+        sheet_w: page.max_x - page.min_x, sheet_h: page.max_y - page.min_y,
+        segments: Vec.new<PlotSeg>(), scene: plot.render.RenderScene.new(),
+    }
+    out.scene.bounds = page
+    for window in windows {
+        project_window(d, e, window, model_scene, sources, pens, mut out)
+    }
+    if layout {
+        let x = (page.max_x + page.min_x) * 0.5
+        let y = (page.max_y + page.min_y) * 0.5
+        let vp = ViewportSpec {
+            paper_cx: x, paper_cy: y, paper_w: out.sheet_w, paper_h: out.sheet_h,
+            view_cx: x, view_cy: y, view_h: out.sheet_h,
+            frozen_layers: Vec.new<u32>(), clip_x: Vec.new<f64>(), clip_y: Vec.new<f64>(),
+        }
+        let frozen = Map.new<u64, bool>()
+        project_ranges(d, model_scene, vp, page, frozen, sources, true, pens, mut out)
+    }
     .Some(move out)
+}
+
+pub fn project(
+    d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities,
+    index: u64, pens: PlotStyleTable, tolerance: f64,
+) -> Option<ComposedSheet> {
+    project_sheet(d, e, index, pens, tolerance, false)
+}
+
+pub fn project_layout(
+    d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities,
+    index: u64, pens: PlotStyleTable, tolerance: f64,
+) -> Option<ComposedSheet> {
+    project_sheet(d, e, index, pens, tolerance, true)
 }

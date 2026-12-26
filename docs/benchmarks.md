@@ -64,3 +64,16 @@ Medians of five consecutive release runs on a four-CPU Linux x86-64 VM with Bloo
 | Compute semantic diff | 317.01 ms |
 
 On the same input, acadrust 0.6.9 took a median 1,232.96 ms for `DwgReader::from_stream(...).read()`. Both readers returned a million entities and the ordered handle checksum `e0830e09eb414fed` before and after editing. The line and circle coordinate sums matched to six decimal places. These checks cover aggregate values. The readers materialize different amounts of drawing data.
+
+### Parallel reader and page cache
+
+A follow-up run on the same four-CPU VM alternated the old and new executables five times each. The new reader decodes each catalog shard directly and appends numeric columns in bulk. The patcher addresses edited pages by index. Both original drawings matched byte for byte, as did both patched drawings.
+
+| Operation | Before | After |
+| --- | ---: | ---: |
+| Single-thread open | 299.69 ms | 291.99 ms |
+| Parallel open | 306.65 ms | 159.76 ms |
+| Count 63,359 hits | 47.7 µs | 46.9 µs |
+| Patch 1,024 circles | 106.07 ms | 92.03 ms |
+
+The single-thread reader and spatial query were unchanged. Their timings show the variation between runs.
