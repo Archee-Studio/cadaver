@@ -37,3 +37,36 @@ For text DXF, pack the source offset and entity index into a 64-bit key for each
 An aligned R2010 or newer object with tag 00 or 01 stores its type in ten bits. Decode both bytes together when ten bits remain, then leave six bits in the cursor. Extended types, unaligned starts and short inputs take the sequential path. The test compares all 1,024 prefixes at each bit limit from zero through 24.
 
 In an AC1018 compressed page a match can overlap its destination. Every byte appended advances the readable prefix by one, so a forward copy at constant distance works even when the length exceeds the distance. The output limit caps the work. A match of length n takes Θ(n) byte writes and constant extra space apart from the output.
+
+## Hatch intersections
+
+For a row at height y, include an edge exactly when its lower endpoint is
+at or below y and its upper endpoint is above y. Horizontal edges never
+contribute. Two edges meeting at an ordinary vertex give one crossing.
+At a local minimum both enter together. At a maximum neither remains.
+Sorted crossings form intervals by even-odd parity. For background on
+vertex cases see [the even-odd point-in-polygon problem](https://arxiv.org/abs/1207.3502).
+
+Bucket each edge by the first row it reaches. On each row, add the new
+bucket and retain previous edges whose upper endpoints are still above
+the row. The intersection uses the original endpoints on every row to
+avoid accumulating a slope rounding error. Signed dash lengths are applied
+after clipping.
+
+With n projected vertices and r equally spaced rows, bucket construction
+takes O(n + r) work. Each of the c crossings is visited a constant number
+of times before sorting. Row i sorts its own cᵢ crossings. A small insertion
+sort handles up to 24 crossings. Larger rows use the standard sort. Temporary
+storage is O(n + r), plus the output. Solid fills first sort vertex heights
+and locate the starting band of each edge by binary search.
+
+Each pattern family stops after 100,001 rows. All families share a budget
+of 16 million projected vertices, rows, crossings and dash steps. A solid
+fill with over two million edge-band intersections falls back to an outline.
+A large vertex count alone no longer forces an outline.
+
+The bounded model checks all 256 subsets of eight directed edges over five
+rows and all 2,048 one-edge transitions. A second test compares the ordered
+intersections of all 81 directed endpoint pairs on a nine-row grid with
+a direct scan. A 5,007-vertex solid with a rectangular hole has filled area
+49,940. An 8,194-vertex pattern reaches the last of its 8,191 visible rows.
