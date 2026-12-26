@@ -1,0 +1,233 @@
+namespace dwg.civil_surface
+
+pub struct Intersection {
+    pub handle: u64
+    pub name: str
+    pub main: u64
+    pub other: u64
+    pub layer: u32 = 0u32
+    pub main_set: str = ""
+    pub other_set: str = ""
+}
+
+@derive(Copy)
+priv struct Road {
+    handle: u64
+    start: model.types.Vec2
+    delta: model.types.Vec2
+    station: f64
+    reliable: bool
+}
+
+priv struct Junction {
+    main: Road
+    other: Road
+    point: model.types.Vec2
+    tee: bool
+    ends: bool
+}
+
+@derive(Copy)
+priv struct Arm {
+    handle: u64
+    forward: bool
+    heading: f64
+}
+
+@derive(Copy)
+priv struct Sector {
+    quadrant: u64
+    angle: f64
+    incoming: Arm
+    outgoing: Arm
+}
+
+priv fn road_lines(a: dwg.writer_ac32.NamedObjects, handle: u64) -> Option<Vec<Road>> {
+    for body in a.aec {
+        if body.handle != handle || body.dxf_name != "AECC_ALIGNMENT" { continue }
+        let data = body.main.buffer.clone()
+        if body.main.bit_shift > 0u8 { data.push(body.main.last_byte) }
+        let r = bits.stream.BitCursor.slice(0u64,data.len(),.AC1032)
+        r.set_end_bit(body.main.bit_position())
+        let store = model.aec.civil.Store.new()
+        if !read_alignment(r,data.view_of(),handle,mut store) || store.alignments.len() != 1u64 { return .None }
+        let station = store.alignments.view_of().start_station[0u64]
+        let segments = store.align_segs.view_of()
+        let lines = Vec.new<Road>()
+        let reliable = true
+        let i = 0u64
+        while i < store.align_segs.len() {
+            if segments.seg_kind[i] == model.aec.civil.SEG_LINE {
+                let start = model.types.Vec2 { x: segments.x1[i], y: segments.y1[i] }
+                let delta = model.types.Vec2 { x: segments.x2[i] - start.x, y: segments.y2[i] - start.y }
+                lines.push(Road { handle, start, delta, station, reliable })
+            } else if segments.seg_kind[i] == model.aec.civil.SEG_SPIRAL { reliable = false }
+            station = station + segments.length[i]
+            i = i + 1u64
+        }
+        return .Some(move lines)
+    }
+    .None
+}
+
+priv fn crossing(a: Road, b: Road, first: bool, last: bool) -> Option<Junction> {
+    let r = a.delta
+    let s = b.delta
+    let den = r.x * s.y - r.y * s.x
+    if !std.f64.is_finite(den) || std.f64.abs(den) <= 1e-12 * std.f64.sqrt((r.x * r.x + r.y * r.y) * (s.x * s.x + s.y * s.y)) { return .None }
+    let x = b.start.x - a.start.x
+    let y = b.start.y - a.start.y
+    let t = (x * s.y - y * s.x) / den
+    let u = (x * r.y - y * r.x) / den
+    if !(t > 1e-9 && t < 1.0 - 1e-9 && u > -1e-9 && u < 1.0 + 1e-9) { return .None }
+    let tee = u <= 1e-9 || u >= 1.0 - 1e-9
+    let ends = u >= 1.0 - 1e-9
+    if tee && ((ends && !last) || (!ends && !first)) { return .None }
+    let point = model.types.Vec2 { x: a.start.x + t * r.x, y: a.start.y + t * r.y }
+    let main = a
+    let other = b
+    main.station = main.station + distance(main.start,point)
+    other.station = other.station + distance(other.start,point)
+    .Some(Junction { main, other, point, tee, ends })
+}
+
+priv fn meet(a: [Road], b: [Road]) -> Option<Junction> fails { dwg.writer_ac32.Error } {
+    let found: Option<Junction> = .None
+    for road in a {
+        let i = 0u64
+        while i < b.len() {
+            if crossing(road,b[i],i == 0u64,i + 1u64 == b.len()) is .Some(item) {
+                if found is .Some(_) { fail dwg.writer_ac32.Error { msg: "The roads meet more than once" } }
+                found = .Some(item)
+            }
+            i = i + 1u64
+        }
+    }
+    found
+}
+
+priv fn arm(road: Road, forward: bool) -> Arm {
+    let x = if forward { road.delta.x } else { -road.delta.x }
+    let y = if forward { road.delta.y } else { -road.delta.y }
+    let angle = std.f64.atan2(y,x)
+    Arm { handle: road.handle, forward, heading: if angle < 0.0 { angle + 6.283185307179586 } else { angle } }
+}
+
+priv fn sectors(junction: Junction) -> Vec<Sector> {
+    let arms = Vec.new<Arm>()
+    arms.push(arm(junction.main,true))
+    arms.push(arm(junction.main,false))
+    arms.push(arm(junction.other,!junction.ends))
+    if !junction.tee { arms.push(arm(junction.other,false)) }
+    let i = 1u64
+    while i < arms.len() {
+        let j = i
+        let item = arms[i]
+        while j > 0u64 && arms[j - 1u64].heading > item.heading {
+            arms[j] = arms[j - 1u64]
+            j = j - 1u64
+        }
+        arms[j] = item
+        i = i + 1u64
+    }
+    let out = Vec.new<Sector>()
+    i = 0u64
+    while i < arms.len() {
+        let a = arms[i]
+        let b = arms[(i + 1u64) % arms.len()]
+        if a.handle != b.handle {
+            let angle = b.heading - a.heading
+            if angle < 0.0 { angle = angle + 6.283185307179586 }
+            let center = a.heading + 0.5 * angle
+            if center >= 6.283185307179586 { center = center - 6.283185307179586 }
+            let quadrant = if center < 1.5707963267948966 { 0u64 } else if center < 3.141592653589793 { 3u64 } else if center < 4.71238898038469 { 2u64 } else { 1u64 }
+            let sector = Sector { quadrant, angle, incoming: a, outgoing: b }
+            let j = out.len()
+            out.push(sector)
+            while j > 0u64 && out[j - 1u64].quadrant > quadrant {
+                out[j] = out[j - 1u64]
+                j = j - 1u64
+            }
+            out[j] = sector
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn intersection_body(config: Intersection, junction: Junction, style: u64) -> dwg.aec.Body {
+    let b = dwg.aec.Body.new("AECC_INTERSECTION",config.handle)
+    b.layer = config.layer
+    b.bounds.expand_pt(junction.point.x,junction.point.y,0.0)
+    let header = [80i32,0i32,80i32,80i32,0i32,0x10025F04i32,0x4000836Bi32]
+    for word in header { b.main.write_bit_long(word) }
+    b.main.write_2bits(0u8)
+    b.main.write_byte(128u8)
+    b.main.write_bytes([0u8;15])
+    b.main.write_2bits(0u8)
+    b.main.write_bit_long(if junction.tee { 2i32 } else { 1i32 })
+    b.main.write_bit_long(1i32)
+    b.main.write_bit_long(2i32)
+    b.main.write_bit_long(1i32)
+    b.references.write_handle(4u8,0u64)
+    b.references.write_handle(5u8,style)
+    let roads = [junction.main,junction.other]
+    for road in roads {
+        b.main.write_bit_double(road.station)
+        b.references.write_handle(5u8,road.handle)
+        let i = 0u64
+        while i < 5u64 {
+            let value = if i < 4u64 { 1i32 } else if junction.tee || road.handle == junction.main.handle { 2i32 } else { 4i32 }
+            b.main.write_bit_long(value)
+            b.references.write_handle(4u8,0u64)
+            i = i + 1u64
+        }
+    }
+    b.text.write_variable_text("AeccImpIntersection")
+    b.text.write_variable_text("")
+    b.text.write_variable_text(config.name)
+    b.text.write_variable_text("")
+    let names = ["NE - Quadrant","SE - Quadrant","SW - Quadrant","NW - Quadrant"]
+    let codes = [2i32,4i32,3i32,1i32]
+    let index = 0i32
+    for sector in sectors(junction) {
+        index = index + 1i32
+        b.main.write_bit_long(index)
+        b.main.write_bit_long(codes[sector.quadrant])
+        b.main.write_bit_double(sector.angle)
+        b.main.write_bit(sector.incoming.forward)
+        b.main.write_bit(sector.outgoing.forward)
+        b.text.write_variable_text(names[sector.quadrant])
+        b.references.write_handle(4u8,0u64)
+        b.references.write_handle(4u8,0u64)
+        b.references.write_handle(4u8,sector.incoming.handle)
+        b.references.write_handle(4u8,sector.outgoing.handle)
+    }
+    b.references.write_handle(4u8,0u64)
+    b.text.write_variable_text(config.main_set)
+    b.text.write_variable_text(config.other_set)
+    let tail = "10010011010100110011001100110011001100110011001100110101001001111110001111011000101001010111001000111111000010111101010100100001111110100000001000000000000000000000000000000000000000000000000000100100101000000101000100001011111000000100"
+    for bit in std.bytes.of_str(tail) { b.main.write_bit(bit == 49u8) }
+    b
+}
+
+pub fn add_intersection(mut objects: dwg.writer_ac32.NamedObjects, config: Intersection) fails { dwg.writer_ac32.Error } {
+    if config.handle == 0u64 || config.main == config.other || config.name == "" {
+        fail dwg.writer_ac32.Error { msg: "An intersection needs a name, a handle and two different roads" }
+    }
+    for body in objects.aec {
+        if body.handle == config.handle { fail dwg.writer_ac32.Error { msg: "Duplicate intersection handle" } }
+    }
+    let main = road_lines(objects,config.main) ?? fail dwg.writer_ac32.Error { msg: "Missing or invalid main alignment" }
+    let other = road_lines(objects,config.other) ?? fail dwg.writer_ac32.Error { msg: "Missing or invalid secondary alignment" }
+    let hit = meet(main.view_of(),other.view_of())?
+    if hit is .None { hit = meet(other.view_of(),main.view_of())? }
+    let junction = hit ?? fail dwg.writer_ac32.Error { msg: "The roads must meet on line elements" }
+    if !junction.main.reliable || !junction.other.reliable || !std.f64.is_finite(junction.main.station) || !std.f64.is_finite(junction.other.station) {
+        fail dwg.writer_ac32.Error { msg: "Invalid station or a spiral before the junction" }
+    }
+    let style = dwg.aec.intersection_style(mut objects,config.handle) ?? fail dwg.writer_ac32.Error { msg: "Cannot link Civil style tree" }
+    objects.aec.push(move intersection_body(config,junction,style))
+    objects.civil_actions.push(dwg.writer_ac32.CivilAction.LockProfiles(config.handle,junction.main.handle,junction.other.handle,0u64,0u64))
+    objects.civil_actions.push(dwg.writer_ac32.CivilAction.Intersection(junction.main.handle,junction.other.handle,config.handle))
+}

@@ -181,3 +181,11 @@ Add the native alignment, profile and intersection bodies to `NamedObjects.aec`.
 The writer rejects missing, repeated and wrong-class dependency targets. The actions describe relationships between the supplied bodies. Callers provide the resulting geometry, including vertical changes at a crossing.
 
 On read, follow the model space network's action handles with `DwgObjectsResult.civil_action`. It returns the action body class, references and ordered dependencies, including the previous and next handles on each host.
+
+## Road intersections
+
+`dwg.civil_surface.add_intersection` takes a named object set and an `Intersection` with a unique handle, name and two alignment handles. Add the native alignment bodies first. The roads must meet once on straight elements. Either road may end at the junction. The through road becomes the main alignment for a tee.
+
+The writer adds the intersection, shared roadway markers and intersection styles, profile lock and intersection action. Style dates are zero for deterministic output. The builder currently handles roads without profiles or offsets. A spiral before the junction, multiple crossings and parallel roads are rejected before the drawing changes.
+
+Use `DwgScan.intersection_layout` with an AEC record index to read road stations and region angles in radians. The reader also supports corridor target layouts.
