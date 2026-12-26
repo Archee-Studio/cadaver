@@ -79,3 +79,7 @@ A follow-up run on the same four-CPU VM alternated the old and new executables f
 | Patch 1,024 circles | 106.07 ms | 92.03 ms |
 
 The single-thread reader and spatial query were unchanged. Their timings show the variation between runs.
+
+### Reverse-order DXF edits
+
+One release executable compared the previous and new ordering routines on macOS. It translated 10,000 lines in reverse file order in a 1,047,035-byte text DXF. After two warmups, 24 paired trials alternated which routine ran first. The median write took 138.93 ms with insertion sorting and 3.03 ms with packed keys. Each pair produced identical 1,047,051-byte output. The machine was shared. This case stresses ordering and does not predict the cost of a single edit.
