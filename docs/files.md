@@ -32,6 +32,12 @@ The CLI requires a recognizable drawing header. Text DXF can start with a UTF-8 
 
 The CLI reads binary DXF and writes it with the `dxf-binary` conversion target. Extended entity serialization covers the fields in the model. Complex leader contexts, table styles, mesh property overrides and multiline formatting can contain additional data.
 
+## Helices
+
+A HELIX stores a spline followed by the axis, radius, pitch, turn count, handedness and constraint. Vellum keeps the spline in `helix_splines` and shares the knot, weight and control point arrays with standalone splines. The embedded curve contributes no extra drawing entity. DXF and R2007 through R2018 DWG readers retain it for plotting and R2018 or DXF output.
+
+When a new helix has only parameters, Vellum generates a bounded linear spline around the normalized axis. The plotter draws the projected axis when its endpoints differ. An imported spline takes precedence over parameter-based sampling.
+
 ## Meshes
 
 DXF and R2010 through R2018 DWG carry the control points, ordered face loops, indexed edges and crease weights of a MESH. Each face starts with a count followed by zero-based vertex indices. The readers discard faces with invalid indices and stop at a truncated loop. The R2018 writer preserves the subdivision level and crease blending flag. Plots trace the control faces, including concave outlines, without subdividing the surface.
