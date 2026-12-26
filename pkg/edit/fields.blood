@@ -372,24 +372,29 @@ priv fn apply_text_format_owned(move s: str, fmt: str) -> str {
 
 priv fn format_fixed_f64(val: f64, prec: u32) -> str {
     if !std.f64.is_finite(val) { return "####" }
-    let p = if prec > 12u32 { 12u64 } else { prec.to_u64() }
+    let p = if prec > 16u32 { 16u64 } else { prec.to_u64() }
     let raw = std.f64.to_bits(std.f64.abs(val))
     let exponent = (raw >> 52u64).to_i64()
     let significand = (raw & 4503599627370495u64) | 4503599627370496u64
     let shift = exponent-1075i64+p.to_i64()
-    let limbs: [u64; 36] = [0u64; 36]
+    let limbs: [u64; 37] = [0u64; 37]
     let base = 1000000000u64
     limbs[0u64] = significand%base
     limbs[1u64] = significand/base
     let n = 2u64
-    let factor = 1u64
     let i = 0u64
-    while i < p {
-        factor = factor*5u64
-        i = i+1u64
-    }
-    while factor > 1u64 || shift > 0i64 {
-        if factor == 1u64 {
+    let fives = p
+    while fives > 0u64 || shift > 0i64 {
+        let factor = 1u64
+        if fives > 0u64 {
+            let chunk = if fives > 12u64 { 12u64 } else { fives }
+            i = 0u64
+            while i < chunk {
+                factor = factor * 5u64
+                i = i + 1u64
+            }
+            fives = fives - chunk
+        } else {
             let k = if shift > 29i64 { 29i64 } else { shift }
             factor = 1u64 << k.to_u64()
             shift = shift-k
@@ -406,7 +411,6 @@ priv fn format_fixed_f64(val: f64, prec: u32) -> str {
             limbs[n] = carry
             n = n+1u64
         }
-        factor = 1u64
     }
     let sticky = false
     while shift < 0i64 {
@@ -434,7 +438,7 @@ priv fn format_fixed_f64(val: f64, prec: u32) -> str {
         if n == 1u64 && limbs[0u64] == 0u64 { break }
         sticky = sticky || rem != 0u64
     }
-    let digits_buf: [u8; 324] = [48u8; 324]
+    let digits_buf: [u8; 333] = [48u8; 333]
     let len = 0u64
     i = 0u64
     while i < n {
@@ -460,17 +464,27 @@ priv fn format_fixed_f64(val: f64, prec: u32) -> str {
     out.to_str() ?? ""
 }
 
+priv fn format_unit_decimal(val: f64, prec: u32) -> str {
+    let p = if prec > 16u32 { 16u32 } else { prec }
+    let factor: f64 = 1.0
+    let i = 0u32
+    while i < p { factor = factor * 10.0; i = i + 1u32 }
+    let scaled = val * factor
+    if !std.f64.is_finite(scaled) { return format_fixed_f64(val, p) }
+    format_fixed_f64(std.f64.round(scaled) / factor, p)
+}
+
 priv fn format_number_with_fmt(val: f64, is_exact_int: bool, fmt: str, hdr: model.header.Variables) -> str {
     if !std.f64.is_finite(val) { return "####" }
     let pr_opt: Option<u32> = parse_fmt_flag_u32(fmt, "%pr")
     let lu_opt: Option<u32> = parse_fmt_flag_u32(fmt, "%lu")
     let raw: str = match pr_opt {
-        .Some(p) => format_fixed_f64(val, p)
+        .Some(p) => format_unit_decimal(val, p)
         .None => {
             match lu_opt {
                 .Some(_) => {
                     let hp: u32 = if hdr.luprec >= 0i16 { hdr.luprec.to_u32() } else { 4u32 }
-                    format_fixed_f64(val, hp)
+                    format_unit_decimal(val, hp)
                 }
                 .None => {
                     if is_exact_int {
@@ -498,6 +512,12 @@ struct Operand {
 }
 
 struct ExprState {
+    sheet: u64 = 0u64
+    level: u8 = 0u8
+    foreign: bool = false
+    used_cells: bool = false
+    unresolved: bool = false
+    remaining: u64 = 16777216u64
     src: Vec<u8>
     pos: u64 = 0u64
     depth: u64 = 0u64
@@ -553,7 +573,7 @@ priv fn expr_parse_number(mut st: ExprState) -> Operand {
     operand(mut st,n,real)
 }
 
-priv fn expr_parse_primary(mut st: ExprState) -> Operand {
+priv fn expr_parse_primary(mut st: ExprState, book: TableResolver) -> Operand {
     expr_skip_ws(mut st)
     if st.pos >= st.src.len() || st.depth >= 64u64 { return invalid_operand(mut st) }
     let c = st.src[st.pos]
@@ -564,6 +584,7 @@ priv fn expr_parse_primary(mut st: ExprState) -> Operand {
         st.pos = st.pos+1u64
         return operand(mut st,value,true)
     }
+    let start = st.pos
     let name = std.bytes.Bytes.with_capacity(6u64)
     while st.pos < st.src.len() {
         let ch = to_lower_ascii(st.src[st.pos])
@@ -573,10 +594,23 @@ priv fn expr_parse_primary(mut st: ExprState) -> Operand {
     }
     let op = name.to_str() ?? ""
     if op == "pi" { return operand(mut st,PI,true) }
+    if st.sheet != 0u64 && op != "" {
+        if st.pos >= st.src.len() || st.src[st.pos] != 40u8 {
+            st.pos = start
+            let address = match cell_address(mut st) { .Some(v) => v, .None => return invalid_operand(mut st) }
+            if read_operand(mut st, book, address) is .Some(value) { return value }
+            return invalid_operand(mut st)
+        }
+        st.pos = st.pos + 1u64
+        st.depth = st.depth + 1u64
+        let result = if op == "table" { other_table(mut st, book) } else { aggregate(mut st, book, op) }
+        st.depth = st.depth - 1u64
+        return result
+    }
     if st.pos >= st.src.len() || st.src[st.pos] != 40u8 { return invalid_operand(mut st) }
     st.pos = st.pos+1u64
     st.depth = st.depth+1u64
-    let v = expr_parse_add(mut st)
+    let v = expr_parse_add(mut st, book)
     st.depth = st.depth-1u64
     if !st.ok || !expr_eat(mut st,41u8) { return invalid_operand(mut st) }
     if op == "" { return v }
@@ -586,31 +620,31 @@ priv fn expr_parse_primary(mut st: ExprState) -> Operand {
     invalid_operand(mut st)
 }
 
-priv fn expr_parse_unary(mut st: ExprState) -> Operand {
+priv fn expr_parse_unary(mut st: ExprState, book: TableResolver) -> Operand {
     let neg = expr_eat(mut st,45u8)
     if !neg { let _ = expr_eat(mut st,43u8) }
-    let v = expr_parse_primary(mut st)
+    let v = expr_parse_primary(mut st, book)
     if neg { return operand(mut st,0.0-v.n,v.real) }
     v
 }
 
-priv fn expr_parse_power(mut st: ExprState) -> Operand {
-    let v = expr_parse_unary(mut st)
+priv fn expr_parse_power(mut st: ExprState, book: TableResolver) -> Operand {
+    let v = expr_parse_unary(mut st, book)
     while st.ok && expr_eat(mut st,94u8) {
-        let rhs = expr_parse_unary(mut st)
+        let rhs = expr_parse_unary(mut st, book)
         v = operand(mut st,std.f64.pow(v.n,rhs.n),true)
     }
     v
 }
 
-priv fn expr_parse_mul(mut st: ExprState) -> Operand {
-    let v = expr_parse_power(mut st)
+priv fn expr_parse_mul(mut st: ExprState, book: TableResolver) -> Operand {
+    let v = expr_parse_power(mut st, book)
     while st.ok {
         if expr_eat(mut st,42u8) {
-            let rhs = expr_parse_power(mut st)
+            let rhs = expr_parse_power(mut st, book)
             v = operand(mut st,v.n*rhs.n,v.real || rhs.real)
         } else if expr_eat(mut st,47u8) {
-            let rhs = expr_parse_power(mut st)
+            let rhs = expr_parse_power(mut st, book)
             if rhs.n == 0.0 { return invalid_operand(mut st) }
             v = operand(mut st,v.n/rhs.n,true)
         } else { break }
@@ -618,14 +652,14 @@ priv fn expr_parse_mul(mut st: ExprState) -> Operand {
     v
 }
 
-priv fn expr_parse_add(mut st: ExprState) -> Operand {
-    let v = expr_parse_mul(mut st)
+priv fn expr_parse_add(mut st: ExprState, book: TableResolver) -> Operand {
+    let v = expr_parse_mul(mut st, book)
     while st.ok {
         if expr_eat(mut st,43u8) {
-            let rhs = expr_parse_mul(mut st)
+            let rhs = expr_parse_mul(mut st, book)
             v = operand(mut st,v.n+rhs.n,v.real || rhs.real)
         } else if expr_eat(mut st,45u8) {
-            let rhs = expr_parse_mul(mut st)
+            let rhs = expr_parse_mul(mut st, book)
             v = operand(mut st,v.n-rhs.n,v.real || rhs.real)
         } else { break }
     }
@@ -634,7 +668,8 @@ priv fn expr_parse_add(mut st: ExprState) -> Operand {
 
 priv fn parse_operand(text: str) -> Option<f64> {
     let st = ExprState { src: std.bytes.of_str(text), values: Vec.new<f64>() }
-    let v = expr_parse_unary(mut st)
+    let book = TableResolver.new()
+    let v = expr_parse_unary(mut st, book)
     expr_skip_ws(mut st)
     if !st.ok || st.pos != st.src.len() { return .None }
     .Some(v.n)
@@ -664,7 +699,8 @@ priv fn eval_acexpr(expr: str, fmt: str, doc: model.doc.CadDocument, hdr: model.
         }
         i = i+1u64
     }
-    let val = expr_parse_add(mut st)
+    let book = TableResolver.new()
+    let val = expr_parse_add(mut st, book)
     expr_skip_ws(mut st)
     if !st.ok || st.pos != st.src.len() { return "####" }
     if val.real && fmt.len() == 0u64 {

@@ -4,9 +4,9 @@ Pass a field or a mixture of text and fields to `edit.fields.evaluate_field_code
 
 Integer sums, differences, products and rounded results have signed 32-bit bounds. Division and powers give real numbers. Without a format, a real result has six decimal places. For example, `%<\AcExpr (10 - 3) * (6 / 2)>%` displays `21.000000`. Division by zero, malformed operands and nesting deeper than 64 levels return `####`. Nonfinite powers follow the reference display for unformatted results.
 
-Fixed precision uses the binary significand times five to the requested precision, with the remaining power of two applied in chunks. Discarded bits decide ties only at the last division. This avoids rounding once in floating point and again to decimal. At most 309 integer digits and 12 fractional digits fit in 36 base-billion limbs. Negative zero prints without a sign.
+Fixed precision uses the binary significand times five to the requested precision, with the remaining power of two applied in chunks. Discarded bits decide ties only at the last division. An explicit decimal precision scales the number by a power of ten and rounds half away from zero before formatting. The formatter holds up to 309 integer digits and 16 fractional digits in 37 base-billion limbs. Negative zero prints without a sign.
 
-A comparison against acadrust checked 849 displays, including random finite binary64 values, half steps, nested functions and invalid input. Host table formulas still need a table resolver.
+A comparison against acadrust checked 849 displays, including random finite binary64 values, half steps, nested functions and invalid input.
 
 ## Stored fields
 
@@ -37,3 +37,13 @@ The extended writer also emits newly authored fields. It writes the extended doc
 ## Resolving a batch
 
 Use `edit.fields.Graph.build_for(store, doc)` when resolving many fields against the same document. This indexes MTEXT handles once so each host lookup can determine how to escape child text in expected constant time. Rebuild the index after inserting, removing or renumbering MTEXT. The store-only constructor still works across documents and checks the current document for each call.
+
+## Table formulas
+
+Create an `edit.fields.TableResolver` and bind each table handle to a `model.cells.Grid` and an object store. The binding captures a snapshot. Rebuild it after a cell or field changes. The grid must have one height per row, one width per column and exactly one cell per position in row order.
+
+Call `evaluate` with a host handle, formula, referenced handles and drawing header. The evaluator accepts direct cell addresses, arithmetic, and ranges inside sum, average, mean, min, max, count and product. A reversed range visits the same rectangle in row order. Blanks are skipped in ranges. Referencing a blank directly yields `####`. Missing field links, unknown tables and cycles return no display so the caller can keep the stored value.
+
+`Table(%<\_ObjIdx 0>%).Evaluate(A1+B2)` evaluates against the first referenced table. A nested expression can refer back to a host cell after the closing parenthesis. Evaluation follows up to eight levels of stored cell formulas. One evaluation has a budget of 16,777,216 cell visits and nested formula bytes. A range is clipped to the grid before visiting cells. Each aggregate keeps a fixed number of running totals.
+
+A comparison with acadrust checked 2,890 results, including 2,500 generated formulas with nested operations and formatting.
