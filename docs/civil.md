@@ -66,3 +66,15 @@ Walls use a horizontal centerline. Doors and windows stand alone and use the sta
 `scan.arch.continuous_walls()` joins centered walls in the world XY plane. A chain can grow at either end. When several ends match, the earliest remaining wall in drawing order wins. Endpoint distance must be at most 0.000001 drawing units. Width and height must match to a relative tolerance of 0.000001, with an absolute tolerance of 0.000001 for values below one.
 
 `model.aec.arch.continuous_wall_outline(points, width)` returns a closed plan polygon with mitered joins. Parallel segments use the incoming normal. `store.set_continuous_wall(chain, points, width, height)` requires one point per joint plus both endpoints. It checks every segment and handle before updating the in-memory wall rows. Missing or repeated handles leave the store unchanged.
+
+### Editing an R2018 drawing
+
+Pass `dwg.aec.patch_architecture` the source bytes and a list of handle and `dwg.aec.Edit` pairs. The function prepares every replacement before returning new bytes. It rejects duplicate handles, unsupported records, invalid dimensions and incompatible preview geometry.
+
+| Edit | Changes |
+| --- | --- |
+| `Wall(start, end, width, height)` | XY endpoints of a centered horizontal wall, local axes, length, width, height and closed five-point preview |
+| `Opening(width, height)` | Door, window or opening dimensions and the corresponding local preview extents |
+| `Member(length)` | Both stored lengths and all corners in a rectangular structural member's preview |
+
+`patch_continuous_wall` accepts a chain from `scan.arch.continuous_walls()`, the new XY vertices, width and height. It applies one wall edit per handle in the same pass. The existing elevation stays fixed. A compact numeric field can grow to a full double. The writer updates offsets and checksums while preserving the remaining object payload. These edits do not regenerate dependent objects or drawing-wide extents.
