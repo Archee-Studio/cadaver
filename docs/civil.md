@@ -32,6 +32,16 @@ Each selection has a unique name, optional description and a `model.cogo.Query`.
 
 Read `scan.civil.groups` for stored membership, bounds, overrides, classification and serial. `dwg.cogo.group_query(scan, group)` returns a named group's query when its streams match a supported statement. Use `query.members(database)` to recalculate sorted membership. Custom expressions and group references retain their source records. `dwg.cogo.set_draw_order` takes R2018 drawing bytes and an ordered slice of group handles, top first. It changes only their serials.
 
+## Sample lines and sections
+
+Read `scan.profiles.groups`, `sample_lines` and `sections` together. Each linked group lists its alignment, lines in station order and pairs of section style and TIN source handles. Lines hold the signed offset and station change of each vertex. The left side comes first, with the nearest point first on each side. `line.path(scan.civil, alignment_index)` returns drawing coordinates in traversal order.
+
+To create a group, use `model.aec.profile.Sampling.new(handle, name)`. Call `add` with a new handle, line name, station and two positive widths. For bends or a one-sided line, use `through` with station and signed offset pairs. A one-sided line must start at its nearest vertex's station. Negative offsets are left of the alignment.
+
+Add a `model.aec.profile.Source` per TIN to `sampling.sources`, with its surface handle, name, section style and first free section handle. Reserve one handle per line from that handle for each source. Include the TIN in the same drawing. `dwg.civil_surface.add_sections` accepts the arguments to `add_profiles` followed by a slice of sampling groups. With no profiles use zero for the first helper handle and an empty profile slice. The writer records a dynamic section for each line and source. It leaves the sampled point cache empty until a surface rebuild. Styles default to zero.
+
+`dwg.profile.set_stations` takes R2018 drawing bytes, a group handle and a slice of `LineEdit` values. Use `station` to move a two-sided line and `widths` to change the swath of a line with one vertex on each side. Edits must stay within the alignment. The patch preserves section and view links, reorders the group's line references by station and retains the original order of ties. It leaves existing section geometry unchanged.
+
 ## Vertical profiles
 
 `scan.profiles.profiles` contains a `model.aec.profile.Chain` for each readable profile. Use `alignment`, `surface` and `style` to find its related records. A zero handle means there is no known link. Stations are horizontal distances. Grades are rise over run.
