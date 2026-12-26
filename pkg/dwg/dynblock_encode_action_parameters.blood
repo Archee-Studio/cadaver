@@ -1,0 +1,154 @@
+namespace dwg.dynamic
+
+priv fn write_parameter_name(mut w: Encoded, marker: i16, version: i32, name: str) {
+    w.main.write_bit_short(marker)
+    if w.main.version >= .AC1027 { w.main.write_bit_long(version) }
+    label(mut w, name)
+}
+
+priv fn write_child(mut w: Encoded, c: Child) {
+    w.main.write_bit_short(c.status)
+    w.main.write_bit_long(c.id)
+    w.references.push(c.parameter)
+    if c.id != 0i32 {
+        w.references.push(c.secondary)
+        w.main.write_bit_long(c.marker)
+        w.references.push(c.tertiary)
+    }
+}
+
+priv fn write_curve(mut w: Encoded, curve: [CurveValue]) {
+    let i = 0u64
+    while i < curve.len() {
+        match curve[i] {
+            .Point(p) => vector(mut w, p),
+            .Integer(n) => w.main.write_bit_long(n),
+            .Real(x) => scalar(mut w, x),
+            .Flag(b) => w.main.write_bit(b),
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn write_action_parameter(mut w: Encoded, p: ActionParameter) {
+    if p.modeler is .Some(_) { w.valid = false; return }
+    write_parameter_name(mut w, p.marker, p.version, p.name)
+    match p.target {
+        .Basic => {},
+        .Dependency(version, h, id) => {
+            w.main.write_bit_long(version)
+            w.references.push(h)
+            w.main.write_bit_long(id)
+        }
+        .Compound(version, status, handles, child) => {
+            w.main.write_bit_short(version)
+            w.main.write_bit_short(status)
+            write_refs(mut w, handles.view_of())
+            if child is .Some(c) { write_child(mut w, c) }
+        }
+    }
+    match p.value {
+        .Empty => {},
+        .View(v) => w.main.write_bit_short(v),
+        .Path(v) => w.main.write_bit_long(v),
+        .Vertex(point) => vector(mut w, point),
+        .Face(v, index) => {
+            w.main.write_bit(false)
+            w.main.write_bit_long(v)
+            w.main.write_bit_long(index)
+        }
+        .Edge(h, code, curve) => {
+            w.references.push(h)
+            if code is .Some(n) {
+                w.main.write_bit(true)
+                w.main.write_bit_long(n)
+                write_curve(mut w, curve.view_of())
+            } else { w.main.write_bit(false) }
+        }
+        .Hatch(v, normal, index, state) => {
+            w.main.write_bit_short(v)
+            vector(mut w, normal)
+            w.main.write_bit_long(index)
+            w.main.write_bit_long(state)
+        }
+        .Label(v, version, offset, flag) => {
+            w.main.write_bit_short(v)
+            w.main.write_bit_short(version)
+            raw_pair(mut w, offset.x, offset.y)
+            w.main.write_byte(flag)
+        }
+        .HatchManager(v, entries) => {
+            w.main.write_bit_short(v)
+            length(mut w, entries.len())
+            let i = 0u64
+            while i < entries.len() {
+                let item = entries[i]
+                w.main.write_bit_long_long(item.0)
+                w.main.write_bit_long_long(item.1)
+                w.main.write_bit_long(item.2)
+                w.references.push(item.3)
+                i = i + 1u64
+            }
+        }
+        .Osnap(state, mode, distance) => {
+            w.main.write_bit_short(state)
+            w.main.write_byte(mode)
+            scalar(mut w, distance)
+        }
+        .TrimPath(v, version, direction, flag) => {
+            w.main.write_bit_long(v)
+            w.main.write_bit_long(version)
+            vector(mut w, direction)
+            w.main.write_byte(flag)
+        }
+        .TrimBody(_, _, _, _) => w.valid = false,
+    }
+}
+
+priv fn same_curve(a: [CurveValue], b: [CurveValue]) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        let valid = match a[i] {
+            .Point(_) => b[i] is .Point(_),
+            .Real(_) => b[i] is .Real(_),
+            .Flag(_) => b[i] is .Flag(_),
+            .Integer(n) => if b[i] is .Integer(m) { n == m } else { false },
+        }
+        if !valid { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn same_parameter_target(a: ParameterTarget, b: ParameterTarget) -> bool {
+    match a {
+        .Basic => b is .Basic,
+        .Dependency(v, _, id) => if b is .Dependency(w, _, n) { v == w && id == n } else { false },
+        .Compound(v, _, handles, child) => {
+            if b is .Compound(w, _, refs, next) {
+                if v != w || handles.len() != refs.len() { return false }
+                if child is .Some(x) { if next is .Some(y) { return x.id == y.id }; return false }
+                return next is .None
+            }
+            false
+        }
+    }
+}
+
+priv fn same_parameter_value(a: ParameterValue, b: ParameterValue) -> bool {
+    match a {
+        .Edge(_, code, curve) => if b is .Edge(_, next, values) { code == next && same_curve(curve.view_of(), values.view_of()) } else { false },
+        .View(_) => b is .View(_),
+        .Hatch(_, _, _, _) => b is .Hatch(_, _, _, _),
+        .Label(_, _, _, _) => b is .Label(_, _, _, _),
+        .HatchManager(_, entries) => if b is .HatchManager(_, other) { entries.len() == other.len() } else { false },
+        .Empty => b is .Empty,
+        .Osnap(_, _, _) => b is .Osnap(_, _, _),
+        .Path(_) => b is .Path(_),
+        .TrimPath(_, _, _, _) => b is .TrimPath(_, _, _, _),
+        .Face(_, _) => b is .Face(_, _),
+        .Vertex(_) => b is .Vertex(_),
+        .TrimBody(_, _, _, _) => false,
+    }
+}
