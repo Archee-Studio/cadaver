@@ -8,7 +8,7 @@ Decimal strings are parsed into a 64-bit significand and base-10 exponent, then 
 
 ## 2D Morton BVH (`pkg/model/bvh.blood`)
 
-Entity bounding boxes are quantized to 16-bit centers, interleaved into 32-bit Morton Z-order codes, and sorted with a 4-pass 8-bit LSD radix sort in `O(N)` time. Ranges are split iteratively on the highest differing bit with a leaf size of 16, then refit bottom-up into flat SoA columns. Queries traverse with a fixed 64-entry stack, allocate nothing, and match linear `query_bbox_and_layer` counts exactly. Lauterbach et al., *Fast BVH Construction on GPUs* (2009); Karras, *Maximizing Parallelism in the Construction of BVHs, Octrees, and k-d Trees* (2012).
+Entity bounding boxes are quantized to 16-bit centers, interleaved into 32-bit Morton Z-order codes, and sorted with a 4-pass 8-bit LSD radix sort in `O(N)` time. Ranges are split iteratively on the highest differing bit with a leaf size of 16, then refit bottom-up into flat SoA columns. Each node stores a 32-bit link to the next node after its subtree. A left child links to its right sibling and a right child inherits its parent’s link. Queries use these links without a stack and skip Z comparisons when the window covers the root’s Z interval. Lauterbach et al., *Fast BVH Construction on GPUs* (2009); Karras, *Maximizing Parallelism in the Construction of BVHs, Octrees, and k-d Trees* (2012).
 
 ## SIMD 2-stage DXF scanner (`pkg/dxf/simd_reader.blood`)
 
@@ -16,7 +16,7 @@ A register-resident `u8x32` scanner keeps the current 32-byte newline bitmask in
 
 ## Lazy and sharded DWG open (`pkg/dwg/lazy.blood`)
 
-`LazyDwgIndex.open` extracts sections, reads `AcDb:Classes` and `AcDb:Handles` into flat SoA columns, and keeps the object stream unparsed. `lookup_offset` binary-searches handles in `O(log H)` time, and single-entity readers decode only that record through `BitCursor` and `MergedBitCursor`.
+`LazyDwgIndex.open` extracts sections, reads `AcDb:Classes` and `AcDb:Handles` into flat SoA columns, and keeps the object stream unparsed. A dense run of handles has a constant difference between handle and row. Predict the row using the middle entry and verify the key and its successor. A hit takes constant time. Gaps and duplicates fall back to an upper-bound search with logarithmic worst-case cost. Single-entity readers decode only that record. See [Adaptive Search over Sorted Sets](https://arxiv.org/abs/1502.03845) for related search strategies.
 
 ## Page-preserving DWG delta patch (`pkg/dwg`)
 
@@ -24,7 +24,7 @@ Edits to existing records patch only the affected object stream bytes and rebuil
 
 ## Counting a window
 
-The two children of an internal Morton node occupy adjacent slots. Storing the first slot leaves room for a subtree count in the same footprint. When a query contains all six bounds, the traversal adds that count and skips the descendants. A query that contains the root takes constant time after construction. Overlapping boxes can still require a linear scan. This follows the [range counting technique for compressed spatial trees](https://arxiv.org/pdf/1603.02063#page=16).
+The two children of an internal Morton node occupy adjacent slots. Each node stores its subtree count and the next node to visit after skipping that subtree. This costs one extra 32-bit index per node and removes the traversal stack. Queries spanning the full height skip Z comparisons. When a query contains all six bounds, the traversal adds that count and skips the descendants. A query that contains the root takes constant time after construction. Overlapping boxes can still require a linear scan. This follows the [range counting technique for compressed spatial trees](https://arxiv.org/pdf/1603.02063#page=16).
 
 ## Batch edits
 

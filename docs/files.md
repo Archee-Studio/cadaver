@@ -14,11 +14,13 @@
 
 ## Editing and inspection
 
+The `dwg-ac15` and `dwg-ac21` conversion targets select R2000 and R2007 respectively.
+
 An R2018 DWG batch accepts one operation per handle. Combine translation, indexed color, layer handle and supported text or rotation changes in that operation. Text replacement requires R2010 or newer. MTEXT rotation is in the XY plane. Ambiguous framed and background layouts can be refused.
 
-The object reader keeps raw spans alongside decoded evaluation graphs, linear, rotation, flip and visibility parameters, and simple associative actions and networks. Graph ordering rejects cycles, duplicate IDs and missing endpoints. It does not solve geometric constraints. Actions with value parameters retain their raw span.
+The object reader keeps raw spans alongside decoded evaluation graphs, linear, rotation, flip and visibility parameters, and simple associative actions and networks. Graph ordering rejects cycles, duplicate IDs and missing endpoints. It does not solve geometric constraints. The reader also exposes action values, constraint groups, block actions and grips. These are read-only.
 
-The R2018 named object writer accepts groups, XRecords, scales, plot settings, image definitions, sort order tables and wipeout variables. Use it for new objects. It cannot yet rebuild every object dictionary.
+The R2018 named object writer accepts groups, XRecords, scales, plot settings, image definitions, sort order tables and wipeout variables. It can create default table styles, materials with diffuse textures, default visual styles, sun settings, version 2 geodata without a mesh, typed data tables and text table content. Use it for new objects. It cannot yet rebuild every object dictionary.
 
 The CLI reads binary DXF and writes it with the `dxf-binary` conversion target. Extended entity serialization covers the fields in the model. Complex leader contexts, table styles, mesh edges and multiline formatting can contain additional data.
 

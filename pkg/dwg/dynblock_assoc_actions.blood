@@ -1,0 +1,178 @@
+namespace dwg.dynamic
+
+pub struct Grip {
+    pub handle: u64
+    pub kind: str
+    pub element: Element
+    pub flags91: i32
+    pub flags92: i32
+    pub location: bits.version.Pt3
+    pub cycling: bool
+    pub weight: i32
+    pub state: i32
+    pub orientation: bits.version.Pt3
+}
+
+pub fn read_grip(mut r: bits.stream.MergedBitCursor, data: [u8], handle: u64, kind: str) -> Option<Grip> {
+    let flip = kind == "BLOCKFLIPGRIP"
+    let oriented = flip || kind == "BLOCKALIGNMENTGRIP" || kind == "BLOCKLINEARGRIP"
+    if !oriented && kind != "BLOCKLOOKUPGRIP" && kind != "BLOCKPOLARGRIP" && kind != "BLOCKROTATIONGRIP"
+        && kind != "BLOCKVISIBILITYGRIP" && kind != "BLOCKXYGRIP" && kind != "BLOCKPROPERTIESTABLEGRIP" { return .None }
+    let element = match read_element(mut r, data) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let flags91 = r.read_bit_long(data)
+    let flags92 = r.read_bit_long(data)
+    let location = r.read_3bit_double(data)
+    let cycling = r.read_bit(data)
+    let weight = r.read_bit_long(data)
+    let state = if flip { r.read_bit_long(data) } else { 0i32 }
+    let orientation = if oriented { r.read_3bit_double(data) } else { bits.version.Pt3.zero() }
+    if damaged(r) { return .None }
+    .Some(Grip { handle, kind: kind.clone(), element, flags91, flags92, location, cycling, weight, state, orientation })
+}
+
+pub struct Column {
+    pub node: i32
+    pub value_type: i32
+    pub property_type: i32
+    pub lookup: bool
+    pub unmatched: str
+    pub writable: bool
+    pub connection: str
+}
+
+pub struct Binding {
+    pub handle: u64
+    pub code: i32
+    pub indexes: Vec<i32>
+}
+
+pub enum Operation {
+    Move(f64, f64, u8),
+    Flip,
+    Base(bits.version.Pt3, bool, bits.version.Pt3, u8),
+    Array(f64, f64),
+    Lookup(u64, Vec<str>, Vec<Column>, bool),
+    Stretch(Vec<(f64, f64)>, Vec<u64>, Vec<Binding>, Vec<Binding>, f64, f64, u8, Vec<i32>),
+}
+
+pub struct BlockAction {
+    pub handle: u64
+    pub kind: str
+    pub element: Element
+    pub location: bits.version.Pt3
+    pub dependencies: Vec<u64>
+    pub actions: Vec<i32>
+    pub connections: Vec<(i32, str)>
+    pub operation: Operation
+}
+
+priv fn bindings(mut r: bits.stream.MergedBitCursor, data: [u8], polar: bool, entity: bool) -> Vec<Binding> {
+    let n = count(mut r, data, 4u64)
+    let out = Vec.new<Binding>()
+    while out.len() < n && !damaged(r) {
+        let handle = if entity { r.read_handle_resolved(data) } else { 0u64 }
+        let code = if entity { 0i32 } else { r.read_bit_long(data) }
+        let size = if polar { r.read_bit_long(data) } else { r.read_bit_short(data).to_i32() }
+        if size < 0i32 || size.to_u64() > r.main.remaining_bits() / 2u64 {
+            r.main.has_error = true
+            break
+        }
+        let indexes = Vec.new<i32>()
+        while indexes.len() < size.to_u64() && !damaged(r) { indexes.push(r.read_bit_long(data)) }
+        out.push(move Binding { handle, code, indexes })
+    }
+    out
+}
+
+priv fn lookup(mut r: bits.stream.MergedBitCursor, data: [u8]) -> Operation {
+    let rows = r.read_bit_long(data)
+    let cols = count(mut r, data, 8u64)
+    let available = if r.has_text { r.text.remaining_bits() } else { r.main.remaining_bits() }
+    if rows < 0i32 || rows.to_u64() * cols > available / 2u64 {
+        r.main.has_error = true
+        return .Flip
+    }
+    let expressions = Vec.new<str>()
+    while expressions.len() < rows.to_u64() * cols && !damaged(r) { expressions.push(r.read_variable_text(data)) }
+    let columns = Vec.new<Column>()
+    while columns.len() < cols && !damaged(r) {
+        let node = r.read_bit_long(data)
+        let value_type = r.read_bit_long(data)
+        let property_type = r.read_bit_long(data)
+        let named = r.read_bit(data)
+        let unmatched = r.read_variable_text(data)
+        let writable = r.read_bit(data)
+        let connection = r.read_variable_text(data)
+        columns.push(move Column { node, value_type, property_type, lookup: named, unmatched, writable, connection })
+    }
+    .Lookup(rows.to_u64(), move expressions, move columns, r.read_bit(data))
+}
+
+priv fn stretch(mut r: bits.stream.MergedBitCursor, data: [u8], polar: bool) -> Operation {
+    let n = count(mut r, data, 128u64)
+    let points = Vec.new<(f64, f64)>()
+    while points.len() < n && !damaged(r) {
+        let x = r.read_raw_double(data)
+        let y = r.read_raw_double(data)
+        points.push((x, y))
+    }
+    let targets = Vec.new<u64>()
+    if polar { targets = handles(mut r, data) }
+    let entities = bindings(mut r, data, polar, true)
+    let codes = bindings(mut r, data, polar, false)
+    let multiplier = r.read_bit_double(data)
+    let angle = r.read_bit_double(data)
+    let flags = if polar { 0u8 } else { r.read_byte(data) }
+    let extra = Vec.new<i32>()
+    if polar { extra = ids(mut r, data) }
+    .Stretch(move points, move targets, move entities, move codes, multiplier, angle, flags, move extra)
+}
+
+pub fn read_block_action(mut r: bits.stream.MergedBitCursor, data: [u8], handle: u64, kind: str) -> Option<BlockAction> {
+    let scale = kind == "BLOCKSCALEACTION"
+    let based = scale || kind == "BLOCKROTATEACTION"
+    let polar = kind == "BLOCKPOLARSTRETCHACTION"
+    let n = 2u64
+    if kind == "BLOCKLOOKUPACTION" { n = 0u64 }
+    else if polar { n = 6u64 }
+    else if kind == "BLOCKARRAYACTION" || kind == "BLOCKFLIPACTION" { n = 4u64 }
+    else if !based && kind != "BLOCKSTRETCHACTION" && kind != "BLOCKMOVEACTION" { return .None }
+    let element = match read_element(mut r, data) {
+        .Some(v) => v
+        .None => return .None
+    }
+    let location = r.read_3bit_double(data)
+    let dependencies = handles(mut r, data)
+    let actions = ids(mut r, data)
+    let connections = Vec.new<(i32, str)>()
+    let offset = if based { r.read_3bit_double(data) } else { bits.version.Pt3.zero() }
+    while connections.len() < n {
+        let code = r.read_bit_long(data)
+        connections.push((code, r.read_variable_text(data)))
+    }
+    let operation = Operation.Flip
+    if based {
+        let dependent = r.read_bit(data)
+        let base = r.read_3bit_double(data)
+        let total = if scale { 5u64 } else { 3u64 }
+        while connections.len() < total {
+            let code = r.read_bit_long(data)
+            connections.push((code, r.read_variable_text(data)))
+        }
+        let tail = if scale && r.main.remaining_bits() >= 8u64 { r.read_byte(data) } else { 0u8 }
+        operation = .Base(offset, dependent, base, tail)
+    } else if kind == "BLOCKMOVEACTION" {
+        let multiplier = r.read_bit_double(data)
+        let angle = r.read_bit_double(data)
+        operation = .Move(multiplier, angle, r.read_byte(data))
+    } else if kind == "BLOCKARRAYACTION" {
+        let row = r.read_bit_double(data)
+        operation = .Array(row, r.read_bit_double(data))
+    } else if kind == "BLOCKLOOKUPACTION" { operation = lookup(mut r, data) }
+    else if polar || kind == "BLOCKSTRETCHACTION" { operation = stretch(mut r, data, polar) }
+    if damaged(r) { return .None }
+    .Some(BlockAction { handle, kind: kind.clone(), element, location, dependencies, actions, connections, operation })
+}
