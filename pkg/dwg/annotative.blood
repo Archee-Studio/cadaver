@@ -1,0 +1,122 @@
+namespace dwg.reader
+
+struct Apps {
+    acad: u64 = 0u64
+    decomposition: u64 = 0u64
+    mtext: u64 = 0u64
+}
+
+priv fn annotation_apps(t: model.tables.Tables) -> Apps {
+    let a = Apps {}
+    let i = 0u64
+    while i < t.app_ids.len() {
+        if t.app_ids.get_view(model.tables.AppIdId { id: i.to_u32() }) is .Some(app) {
+            if app.name == "ACAD" { a.acad = app.handle }
+            if app.name == "AcadAnnotativeDecomposition" { a.decomposition = app.handle }
+            if app.name == "AcadAnnotativeMTextDecomposition" { a.mtext = app.handle }
+        }
+        i = i + 1u64
+    }
+    a
+}
+
+priv fn mtext_xdata(mut r: bits.stream.BitCursor, data: [u8], wide: bool, mut meta: model.annotative.Metadata) {
+    let section = 0u8
+    while r.remaining_bits() >= 8u64 {
+        let code = r.read_byte(data)
+        if code == 0u8 {
+            let n = if wide { r.read_raw_ushort(data).to_u64() * 2u64 } else { r.read_byte(data).to_u64() }
+            if !wide { let _ = r.read_raw_ushort(data) }
+            if n > r.remaining_bits() / 8u64 { return }
+            let bytes = Vec.new<u8>()
+            let i = 0u64
+            while i < n { bytes.push(r.read_byte(data)); i = i + 1u64 }
+            let name = if wide { bits.stream.decode_utf16le_to_str(bytes.view_of()) } else { std.text.from_utf8_slice(bytes.view_of()) ?? "" }
+            if name == "ACAD_MTEXT_COLUMNS_BEGIN" { section = 1u8 }
+            if name == "ACAD_MTEXT_TEXT_BORDERS_BEGIN" { section = 2u8 }
+            if name == "ACAD_MTEXT_COLUMNS_END" || name == "ACAD_MTEXT_TEXT_BORDERS_END" { section = 0u8 }
+        } else if code == 5u8 {
+            let h = 0u64
+            let i = 0u64
+            while i < 8u64 { h = (h << 8u64) | r.read_byte(data).to_u64(); i = i + 1u64 }
+            if h != 0u64 && !r.has_error {
+                if section == 1u8 { meta.columns.push(h) }
+                if section == 2u8 { meta.borders.push(h) }
+            }
+        } else {
+            let n = if code == 2u8 { 1u64 }
+                else if code == 3u8 || (code >= 40u8 && code <= 42u8) { 8u64 }
+                else if code == 4u8 { r.read_byte(data).to_u64() }
+                else if code >= 10u8 && code <= 13u8 { 24u64 }
+                else if code == 70u8 { 2u64 }
+                else if code == 71u8 { 4u64 }
+                else { return }
+            skip_bytes(mut r, data, n)
+        }
+    }
+}
+
+priv fn annotation_meta(d: model.doc.CadDocument, ord: u64, objects: [u8], apps: Apps) -> model.annotative.Metadata {
+    let m = model.annotative.Metadata { columns: Vec.new<u64>(), borders: Vec.new<u64>() }
+    let rec = read_object_record_at(objects, d.entity_span_at(ord).start.to_u64(), d.version)
+    if !rec.ok { return m }
+    let r = rec.mr.main
+    if !is_r2007_plus(d.version) { let _ = r.read_raw_long(objects) }
+    let _ = r.read_handle(objects)
+    while !r.has_error {
+        let size = r.read_bit_short(objects)
+        if size <= 0i16 { break }
+        let app = r.read_handle(objects).1
+        if size.to_u64() > r.remaining_bits() / 8u64 { break }
+        let next = r.bit_position() + size.to_u64() * 8u64
+        if app != 0u64 && (app == apps.decomposition || app == apps.mtext) { m.decomposed = true }
+        if app == apps.acad && d.order_kind[ord] == model.entities.KIND_MTEXT {
+            let chunk = r
+            chunk.set_end_bit(next)
+            mtext_xdata(mut chunk, objects, is_r2007_plus(d.version), mut m)
+        }
+        r.set_bit_position(objects, next)
+    }
+    if d.order_kind[ord] == model.entities.KIND_INSERT {
+        let _ = read_common_entity_data(mut rec.mr, objects, d.version)
+        m.block = rec.mr.read_handle_resolved(objects)
+        if rec.mr.handle.has_error { m.block = 0u64 }
+    }
+    m
+}
+
+priv fn gather_annotations(data: [u8], d: model.doc.CadDocument, apps: Apps) -> Option<(model.annotative.Evidence, Vec<model.annotative.Annotation>)> {
+    let obj = try { dwg.objects_reader.read_dwg_objects(data)? } catch { _ => return .None }
+    let root = obj.named_objects_dict_handle
+    let listed = model.annotative.listed_handles(obj.store, root)
+    if listed.len() == 0u64 { return .None }
+    let layers = model.annotative.layer_scales(d.tables, obj.store)
+    if layers.len() == 0u64 { return .None }
+    let e = model.annotative.Evidence.new(d, move layers)
+    let sec = try { dwg.headers.extract_sections(data)? } catch { _ => return .None }
+    let i = 0u64
+    while i < d.order_kind.len() {
+        if d.order_kind[i] == model.entities.KIND_INSERT || d.order_kind[i] == model.entities.KIND_MTEXT {
+            e.meta.push(move annotation_meta(d, i, sec.objects.view_of(), apps))
+        } else {
+            e.meta.push(move model.annotative.Metadata { columns: Vec.new<u64>(), borders: Vec.new<u64>() })
+        }
+        i = i + 1u64
+    }
+    let plans = model.annotative.plans(d, e, listed.view_of())
+    .Some((move e, move plans))
+}
+
+pub fn read_annotations(data: [u8]) -> Vec<model.annotative.Annotation> fails { DwgReadError } {
+    let d = read_stored_bytes(data)?
+    if gather_annotations(data, d, annotation_apps(d.tables)) is .Some(pair) { return pair.1 }
+    Vec.new<model.annotative.Annotation>()
+}
+
+pub fn recompose_annotations(data: [u8], mut doc: model.doc.CadDocument) {
+    let apps = annotation_apps(doc.tables)
+    if apps.decomposition == 0u64 && apps.mtext == 0u64 { return }
+    if gather_annotations(data, doc, apps) is .Some(pair) {
+        model.annotative.apply(mut doc, pair.0, pair.1.view_of())
+    }
+}
