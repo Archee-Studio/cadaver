@@ -56,6 +56,10 @@ vellum convert plan.dxf sheet.pdf pdf --viewport 0
 
 This option also accepts SVG and PNG. It plots 2D top views, clips projected geometry to each visible window and draws the paper geometry once. A missing clip boundary suppresses that window. Layouts without owner handles cannot be distinguished.
 
+The top view expands nested INSERT and MINSERT references. Each array cell starts at the block base point. Rotation applies to the row and column spacing, and scale applies to the block geometry. A member on layer 0 inherits the insertion layer. BYBLOCK color and lineweight follow the parent. With `Scene.collect_sources` enabled, `SourceRange.handle` identifies the outer reference and `member` identifies the original geometry.
+
+`Scene.skipped_inserts` reports missing targets, cycles, empty arrays and arrays over one million cells. A scene stops expanding blocks after eight million work units, counting traversal steps, source ranges, segments and triangle indices. Reaching that limit also increments the counter. Members are tessellated in local XY before placement, so the result is a top view and does not preserve the depth of individual vertices. Use `dwg.writer_ac32.write_dwg_ac32` when saving named block geometry to DWG. The earlier and extended writers still target model space.
+
 `edit.spatial.rotate3d` and `mirror3d` take a selection of handles and return the number processed. They support lines, points, circles, arcs, solids, 3D faces, rays and construction lines. Angles are in radians. Use `reference_angle` to measure a signed turn about an axis. Circles and arcs keep their centers in object coordinates. DXF output includes the extrusion direction for tilted planes.
 
 `edit.region.combine` takes two simple polygon rings. It returns oriented boundaries with ring offsets. Self-crossing input is rejected. `edit.nurbs` accepts clamped knots and positive weights. XY intersections use a supplied tolerance.

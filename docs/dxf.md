@@ -32,6 +32,8 @@ R2007 through R2013 store columns in ACAD extended data. R2018 stores them in an
 
 ## Block attributes
 
+The INSERT row carries its block name and the resolved block record handle. `InsertPattern` stores row and column counts, spacing and the extrusion normal. The scalar, SIMD and binary readers bind BLOCK base points to their BLOCK_RECORD entries. The block name drives a new write, so handles can be reassigned without changing the definition.
+
 An INSERT and its ATTRIB records through SEQEND form one editable span. The scalar, SIMD and binary readers keep the source for those spans. Saving a translation moves each attribute insertion and alignment point in the attribute’s coordinate system. The embedded MTEXT insertion moves in world coordinates and its direction vector stays fixed. An unchanged sequence can be copied directly. The writer reserves handles for the child records before it allocates table handles.
 
 Use `dxf.ext.read_dxf_extended` for typed ATTRIB and ATTDEF values. The sequence determines the parent INSERT even in files that put the block record handle in group 330. A nonzero `embedded_index` selects the entry at `embedded_index - 1` in `attribute_text`. Each entry holds the original group 1 fallback and the embedded MTEXT layout. Use `ext_entities.set_attribute_value` to change the formatted value. The R2018 extended writer retains a matching fallback, including an explicitly empty one, or derives a plain value when it becomes stale. Earlier versions omit the embedded object.
