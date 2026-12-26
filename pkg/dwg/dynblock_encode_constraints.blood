@@ -1,0 +1,164 @@
+namespace dwg.dynamic
+
+priv fn spline_header(mut w: Encoded, n: u64, header: [i32; 2]) {
+    length(mut w, n)
+    w.main.write_bit_long(header[0])
+    w.main.write_bit_long(header[1])
+}
+
+priv fn spline_array(mut w: Encoded, values: [f64], header: [i32; 2]) {
+    spline_header(mut w, values.len(), header)
+    let i = 0u64
+    while i < values.len() { scalar(mut w, values[i]); i = i + 1u64 }
+}
+
+priv fn write_ends(mut w: Encoded, ends: Option<(bits.version.Pt3, bits.version.Pt3)>, required: bool) {
+    if ends is .Some(pair) {
+        if !required { w.valid = false; return }
+        vector(mut w, pair.0)
+        vector(mut w, pair.1)
+    } else if required { w.valid = false }
+}
+
+priv fn write_geometry(mut w: Encoded, g: Geometry, name: str, registry: bool, attached: bool) {
+    match g {
+        .Point(point) => {
+            if name != "ACCONSTRAINEDPOINT" || attached != (point is .Some(_)) { w.valid = false; return }
+            if point is .Some(p) { vector(mut w, p) }
+        }
+        .Implicit(point, kind, index, curve) => {
+            if name != "ACCONSTRAINEDIMPLICITPOINT" || attached != (point is .Some(_)) { w.valid = false; return }
+            if point is .Some(p) { vector(mut w, p) }
+            w.main.write_byte(kind)
+            w.main.write_bit_long(index)
+            w.main.write_bit_long(curve)
+        }
+        .Line(a, b) => {
+            if name != "ACCONSTRAINEDLINE" && name != "ACCONSTRAINEDCONSTRUCTIONLINE"
+                && name != "ACCONSTRAINED2POINTSCONSTRUCTIONLINE" && name != "ACCONSTRAINEDDATUMLINE" { w.valid = false; return }
+            vector(mut w, a)
+            vector(mut w, b)
+        }
+        .BoundedLine(a, b, ray, start, end) => {
+            if name != "ACCONSTRAINEDBOUNDEDLINE" { w.valid = false; return }
+            vector(mut w, a)
+            vector(mut w, b)
+            w.main.write_bit(ray)
+            vector(mut w, start)
+            vector(mut w, end)
+        }
+        .Ellipse(a, b, ratio, ends) => {
+            if name != "ACCONSTRAINEDELLIPSE" && name != "ACCONSTRAINEDBOUNDEDELLIPSE" { w.valid = false; return }
+            vector(mut w, a)
+            vector(mut w, b)
+            scalar(mut w, ratio)
+            write_ends(mut w, ends, name == "ACCONSTRAINEDBOUNDEDELLIPSE")
+        }
+        .Circular(c) => {
+            if name != "ACCONSTRAINEDCIRCLE" && name != "ACCONSTRAINEDARC" { w.valid = false; return }
+            vector(mut w, c.center)
+            vector(mut w, c.normal)
+            vector(mut w, c.direction)
+            scalar(mut w, c.radius)
+            scalar(mut w, c.start)
+            scalar(mut w, c.end)
+            if registry { scalar(mut w, c.reserved) }
+            write_ends(mut w, c.endpoints, name == "ACCONSTRAINEDARC")
+        }
+        .Rigid(flag, matrix, members) => {
+            if name != "ACCONSTRAINEDRIGIDSET" { w.valid = false; return }
+            w.main.write_bit(flag)
+            let i = 0u64
+            while i < 16u64 { scalar(mut w, matrix[i]); i = i + 1u64 }
+            write_ids(mut w, members.view_of())
+        }
+        .Spline(s) => {
+            if name != "ACCONSTRAINEDSPLINE" { w.valid = false; return }
+            w.main.write_bit(s.rational)
+            w.main.write_bit(s.periodic)
+            w.main.write_bit_long(s.degree)
+            scalar(mut w, s.tolerance)
+            spline_array(mut w, s.knots.view_of(), s.knot_header)
+            spline_array(mut w, s.weights.view_of(), s.weight_header)
+            spline_header(mut w, s.controls.len(), s.control_header)
+            let i = 0u64
+            while i < s.controls.len() { vector(mut w, s.controls[i]); i = i + 1u64 }
+            write_ids(mut w, s.implicit.view_of())
+        }
+    }
+}
+
+priv fn write_constraint(mut w: Encoded, node: ConstraintNode, layout: Layout) {
+    let name = node.class_name
+    if layout != .Registry { label(mut w, node.source_class) }
+    w.main.write_bit_long(node.source_id)
+    if layout != .Legacy && w.main.version < .AC1027 { w.main.write_byte(node.status) }
+    write_ids(mut w, node.links.view_of())
+    if layout != .Legacy && w.main.version >= .AC1027 { w.main.write_byte(node.status) }
+    match node.data {
+        .Root => w.valid = false,
+        .Help(value, flag) => {
+            if name != "ACHELPPARAMETER" { w.valid = false; return }
+            scalar(mut w, value)
+            w.main.write_bit(flag)
+        }
+        .Geometry(dep, id, g) => {
+            w.references.push(dep)
+            w.main.write_bit_long(id)
+            write_geometry(mut w, g, name, layout == .Registry, dep != 0u64)
+        }
+        .Relation(rule) => {
+            w.main.write_bit_long(rule.owner)
+            w.main.write_bit(rule.implied)
+            if layout != .Legacy { w.main.write_bit(rule.active) }
+            else if !rule.active { w.valid = false }
+            if explicit_rule(name) {
+                w.references.push(rule.value)
+                w.references.push(rule.dimension)
+                w.main.write_byte(rule.mode)
+                if name == "ACDISTANCECONSTRAINT" && rule.mode != 0u8 { vector(mut w, rule.distance) }
+            } else if name == "ACHORIZONTALCONSTRAINT" || name == "ACVERTICALCONSTRAINT" {
+                w.main.write_bit_long(rule.datum)
+            } else if name == "ACG2SMOOTHCONSTRAINT" { write_ids(mut w, rule.children.view_of()) }
+            else if !plain(name) { w.valid = false }
+        }
+    }
+}
+
+priv fn write_group(mut w: Encoded, g: ConstraintGroup) {
+    write_associative(mut w, g.action, false)
+    w.main.write_bit_long(if g.layout == .Legacy { 0i32 } else { g.version })
+    w.main.write_bit(g.flag)
+    vector(mut w, g.plane[0])
+    vector(mut w, g.plane[1])
+    vector(mut w, g.plane[2])
+    w.references.push(g.dependency)
+    write_refs(mut w, g.actions.view_of())
+    w.main.write_bit_long(g.next_id)
+    let n = g.nodes.len()
+    if n == 0u64 {
+        if g.layout != .Registry { length(mut w, 0u64) }
+        return
+    }
+    if g.layout == .Registry {
+        let root = g.nodes[0]
+        if root.status > 1u8 { w.valid = false; return }
+        w.main.write_bit_long(root.id)
+        write_ids(mut w, root.links.view_of())
+        w.main.write_bit(root.status != 0u8)
+        length(mut w, g.classes.len())
+        let j = 0u64
+        while j < g.classes.len() { label(mut w, g.classes[j]); j = j + 1u64 }
+        length(mut w, n - 1u64)
+        j = 1u64
+        while j < n {
+            let node = g.nodes[j]
+            w.main.write_bit(node.registered)
+            w.main.write_bit_long(node.class_index)
+            w.main.write_bit_long(node.registry_id)
+            j = j + 1u64
+        }
+    } else { length(mut w, n - 1u64) }
+    let i = 1u64
+    while i < n && w.valid { write_constraint(mut w, g.nodes[i], g.layout); i = i + 1u64 }
+}
