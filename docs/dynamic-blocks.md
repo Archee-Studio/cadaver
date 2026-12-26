@@ -78,3 +78,24 @@ Call `catalog.definition(block)` with a dynamic definition or the anonymous bloc
 Call `catalog.bind(doc)` after loading a drawing to include direct inserts and tagged variants in `catalog.instances`. A saved representation takes priority over a block pointer. `catalog.visibility(objects, handle)` returns the visibility parameter for a definition, anonymous block or bound insert when present.
 
 To change a tag, use `dwg.dynamic.representation_tag(definition)` as an application update for the anonymous block record in `ObjectEdit.XData`. This writes the tag alone. Keep the representation geometry and saved values consistent with the selected definition.
+
+## Authoring a definition
+
+Start with a declared block record in `doc.tables.block_records`. Give its geometry the block's source handle as owner. Add a `dwg.dynamic.Block` with the same block handle and a separate evaluation graph handle. Each expression needs a distinct source handle and node ID.
+
+```blood
+let block = dwg.dynamic.Block.new(700u64, 710u64)
+let origin = bits.version.Pt3.zero()
+let end = bits.version.Pt3 { x: 3.0, y: 4.0 }
+let distance = dwg.dynamic.Parameter.linear(711u64, 1i32, "Length", origin, end)
+distance.choices.push(5.0)
+distance.choices.push(10.0)
+block.add(move dwg.dynamic.DefinitionRecord.Parameter(move distance))
+let objects = dwg.writer_ac32.NamedObjects.new()
+objects.dynamic_blocks.push(move block)
+let variant = objects.create_evaluated_block(mut doc, 700u64)?
+```
+
+`Block.add` maintains node order. Set `block.graph.edges` to supply directed links. The writer checks expression identities, graph order and referenced handles. It writes native evaluation graphs, geometric parameters, visibility states, grips and actions. Constraint parameters that need separate associative objects and user property tables still require an existing drawing.
+
+`create_evaluated_block` adds a new empty anonymous block with the next `*U` number, sets its representation tag and returns its source handle. Use that handle as the owner of the evaluated geometry. The caller supplies the geometry and any inserts. `objects.copy_evaluated_block_metadata(doc, source, target)` copies application records between declared anonymous blocks in this drawing. Call `write_dwg_ac32_objects(doc, objects)` once to assign final handles and write the drawing.
