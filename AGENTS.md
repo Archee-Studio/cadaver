@@ -2,6 +2,8 @@
 
 The headless AutoCAD agents love, written in Blood. It opens a DWG or DXF drawing, reads it, changes it, plots it and saves it, with no window.
 
+We build the agents that build the machines that build the world, so that more people get to build and more places get the pump. Its part: the drawings of the world we live in stay readable, by any person and any agent, for as long as the bridge stands.
+
 This is the layout. The code is not here yet. The documents describe what we decided to build, so follow them, and change them in the same pull request when a decision changes.
 
 ## Where things are
@@ -28,6 +30,15 @@ This is the layout. The code is not here yet. The documents describe what we dec
 | a record | [docs/records.md](docs/records.md) |
 | anything ported from acadrust | [docs/port.md](docs/port.md) |
 | a version or a release | [docs/release.md](docs/release.md) |
+
+## Around it
+
+| Repository | How it connects |
+| --- | --- |
+| arc | writes machines as text, and will use Vellum to read and write drawings |
+| [archee-studio](https://github.com/Archee-Studio/archee-studio) | the app, which will open drawings with it |
+| [homebrew-tap](https://github.com/Archee-Studio/homebrew-tap) | will install it |
+| [linesman](https://github.com/Archee-Studio/linesman) | tests whether agents can draw proper mechanical work |
 
 ## Rules
 
