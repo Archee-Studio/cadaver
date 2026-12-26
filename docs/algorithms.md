@@ -70,3 +70,11 @@ rows and all 2,048 one-edge transitions. A second test compares the ordered
 intersections of all 81 directed endpoint pairs on a nine-row grid with
 a direct scan. A 5,007-vertex solid with a rectangular hole has filled area
 49,940. An 8,194-vertex pattern reaches the last of its 8,191 visible rows.
+
+## Nested block copies
+
+`edit.doc_ops.ncopy_block_entities` indexes each block’s members by owner in drawing order. An explicit stack stores the current transform, the next member and the next cell of an array insert. The active bit for a block is cleared when its frame exits. A back edge records a cycle. Reusing the same block from a sibling is valid.
+
+A child transform subtracts the block base point before scaling. Column and row spacing apply before rotation and the change of coordinate system. The caller supplies the outer transform. A copy stops after eight million visits or before overflowing a handle. Arrays above one million cells are skipped. Inspect `expansion_limit_hit`, `depth_limit_hit` and `cycle_detected` before using a partial result.
+
+With expected constant-time map operations and bounded names, the index costs O(B + N) time and space for B definitions and N input entities. Traversal adds O(V + P) time for V expanded member visits and P copied payload elements, and O(D) stack space for depth D. V can exceed N when references repeat. The [Linux benchmark](../bench/nested/README.md) includes indexing. The copy operation flattens base geometry. Circular entities under nonuniform scales still use a scalar radius approximation.
