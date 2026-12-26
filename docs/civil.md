@@ -42,6 +42,14 @@ Add a `model.aec.profile.Source` per TIN to `sampling.sources`, with its surface
 
 `dwg.profile.set_stations` takes R2018 drawing bytes, a group handle and a slice of `LineEdit` values. Use `station` to move a two-sided line and `widths` to change the swath of a line with one vertex on each side. Edits must stay within the alignment. The patch preserves section and view links, reorders the group's line references by station and retains the original order of ties. It leaves existing section geometry unchanged.
 
+### Section views
+
+Before calling `add_sections`, use `line.add_view(handle, name, origin, style)` for a standalone view. For a grid of views, add all the lines to the sampling group first. Call `sampling.add_plot(origin, first, style, plot_style)` with one free consecutive handle per line. Plots arrange the views by station, with column widths set by the widest swaths and two units between frames. Plot rows start 42.5 units apart. A group can have several plots.
+
+Section views use the offset limits of each line with a 20-unit margin rounded outward to tens. New sections have an elevation range of −20 to 20. `scan.profiles.views` exposes the frame, line handle, style, section handles and plot index. Plot zero denotes a standalone view. `frame.to_drawing(offset, elevation)` returns the drawing position.
+
+`dwg.profile.set_section_view_location` updates all three stored origins in an R2018 section view and checks the moved frame and links before replacing the record. It rejects layouts with additional per-section data after the graph. Moving an individual view leaves the parent plot origin unchanged.
+
 ## Vertical profiles
 
 `scan.profiles.profiles` contains a `model.aec.profile.Chain` for each readable profile. Use `alignment`, `surface` and `style` to find its related records. A zero handle means there is no known link. Stations are horizontal distances. Grades are rise over run.
