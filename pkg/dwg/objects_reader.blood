@@ -486,7 +486,7 @@ fn read_dictionary_obj(
     }
 
     if with_default {
-        let _default_handle: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        dict.default_handle = .Some(mr.read_handle_resolved(data))
     }
 
     dict
@@ -692,7 +692,6 @@ fn raw_f64_le(raw: [u8], pos: u64) -> f64 {
 }
 
 fn push_utf8_cp(mut out: Vec<u8>, cp: u32) {
-    if cp == 0u32 { return }
     if cp < 0x80u32 {
         out.push(cp.to_u8())
     } else if cp < 0x800u32 {
@@ -743,9 +742,7 @@ fn decode_latin1_slice(raw: [u8], pos: u64, count: u64) -> str {
     let i: u64 = 0u64
     while i < count {
         let b: u8 = raw[pos + i]
-        if b != 0u8 {
-            push_utf8_cp(mut out, b.to_u32())
-        }
+        push_utf8_cp(mut out, b.to_u32())
         i = i + 1u64
     }
     std.text.from_utf8_slice(out) ?? ""
@@ -820,91 +817,56 @@ fn xrecord_value_type(code: i32) -> u8 {
     XREC_UNKNOWN
 }
 
-fn decode_xrecord_entries(raw: [u8], unicode: bool) -> Vec<(i32, model.objects.XRecordVal)> {
-    let entries: Vec<(i32, model.objects.XRecordVal)> = Vec.new<(i32, model.objects.XRecordVal)>()
-    let pos: u64 = 0u64
-    let n: u64 = raw.len()
-    while pos + 2u64 <= n {
-        let code: i32 = raw_u16_le(raw, pos).to_i16().to_i32()
-        pos = pos + 2u64
-        let vtype: u8 = xrecord_value_type(code)
-        if vtype == XREC_HANDLE || vtype == XREC_OBJECT_ID {
-            if n - pos < 8u64 { break }
-            let h: u64 = raw_u64_le(raw, pos)
-            pos = pos + 8u64
-            entries.push((code, .Handle(h)))
-        } else if vtype == XREC_STRING {
-            if n - pos < 2u64 { break }
-            let slen: u64 = raw_u16_le(raw, pos).to_u64()
-            pos = pos + 2u64
-            if unicode {
-                let blen: u64 = slen * 2u64
-                if n - pos < blen { break }
-                let text: str = decode_utf16le_slice(raw, pos, slen)
-                pos = pos + blen
-                entries.push((code, .Str(text)))
-            } else {
-                if n - pos < 1u64 + slen { break }
-                pos = pos + 1u64
-                let text: str = decode_latin1_slice(raw, pos, slen)
-                pos = pos + slen
-                entries.push((code, .Str(text)))
-            }
-        } else if vtype == XREC_POINT3D {
-            if n - pos < 24u64 { break }
-            let x: f64 = raw_f64_le(raw, pos)
-            let y: f64 = raw_f64_le(raw, pos + 8u64)
-            let z: f64 = raw_f64_le(raw, pos + 16u64)
-            pos = pos + 24u64
-            entries.push((code, .Point3D(x, y, z)))
-        } else if vtype == XREC_DOUBLE {
-            if n - pos < 8u64 { break }
-            let v: f64 = raw_f64_le(raw, pos)
-            pos = pos + 8u64
-            entries.push((code, .Double(v)))
-        } else if vtype == XREC_INT64 {
-            if n - pos < 8u64 { break }
-            let v: i64 = raw_u64_le(raw, pos).to_i64()
-            pos = pos + 8u64
-            entries.push((code, .I64(v)))
-        } else if vtype == XREC_INT16 {
-            if n - pos < 2u64 { break }
-            let v: i16 = raw_u16_le(raw, pos).to_i16()
-            pos = pos + 2u64
-            entries.push((code, .I16(v)))
-        } else if vtype == XREC_INT32 {
-            if n - pos < 4u64 { break }
-            let v: i32 = raw_u32_le(raw, pos).to_i32()
-            pos = pos + 4u64
-            entries.push((code, .I32(v)))
-        } else if vtype == XREC_BYTE {
-            if n - pos < 1u64 { break }
-            let v: u8 = raw[pos]
-            pos = pos + 1u64
-            entries.push((code, .Byte(v)))
-        } else if vtype == XREC_BOOL {
-            if n - pos < 1u64 { break }
-            let v: bool = raw[pos] != 0u8
-            pos = pos + 1u64
-            entries.push((code, .Bool(v)))
-        } else if vtype == XREC_CHUNK {
-            if n - pos < 1u64 { break }
-            let clen: u64 = raw[pos].to_u64()
-            pos = pos + 1u64
-            if n - pos < clen { break }
-            let chunk: Vec<u8> = Vec.with_capacity<u8>(clen)
-            let ci: u64 = 0u64
-            while ci < clen {
-                chunk.push(raw[pos + ci])
-                ci = ci + 1u64
-            }
-            pos = pos + clen
-            entries.push((code, .Chunk(chunk)))
-        } else {
-            break
-        }
+fn record_entry_end(raw: [u8], start: u64, unicode: bool) -> u64 {
+    if start + 2u64 > raw.len() { return 0u64 }
+    let t = xrecord_value_type(raw_u16_le(raw, start).to_i16().to_i32())
+    let pos = start + 2u64
+    let end = if t == XREC_STRING {
+        if pos + 2u64 > raw.len() { return 0u64 }
+        let n = raw_u16_le(raw, pos).to_u64()
+        if unicode { pos + 2u64 + n * 2u64 } else { pos + 3u64 + n }
+    } else if t == XREC_CHUNK {
+        if pos >= raw.len() { return 0u64 }
+        pos + 1u64 + raw[pos].to_u64()
+    } else if t == XREC_DOUBLE || t == XREC_INT64 || t == XREC_HANDLE || t == XREC_OBJECT_ID { pos + 8u64 }
+    else if t == XREC_POINT3D { pos + 24u64 }
+    else if t == XREC_BYTE || t == XREC_BOOL { pos + 1u64 }
+    else if t == XREC_INT16 { pos + 2u64 }
+    else if t == XREC_INT32 { pos + 4u64 }
+    else { return 0u64 }
+    if end <= raw.len() { end } else { 0u64 }
+}
+
+fn decode_xrecord_entries(raw: [u8], unicode: bool) -> (Vec<(i32, model.objects.XRecordVal)>, bool) {
+    let entries = Vec.new<(i32, model.objects.XRecordVal)>()
+    let start = 0u64
+    while start < raw.len() {
+        let end = record_entry_end(raw, start, unicode)
+        if end == 0u64 { break }
+        let code = raw_u16_le(raw, start).to_i16().to_i32()
+        let pos = start + 2u64
+        let t = xrecord_value_type(code)
+        let value: model.objects.XRecordVal = if t == XREC_STRING {
+            let size = raw_u16_le(raw, pos).to_u64()
+            if unicode { .Str(decode_utf16le_slice(raw, pos + 2u64, size)) }
+            else { .Str(decode_latin1_slice(raw, pos + 3u64, size)) }
+        } else if t == XREC_POINT3D { .Point3D(raw_f64_le(raw, pos), raw_f64_le(raw, pos + 8u64), raw_f64_le(raw, pos + 16u64)) }
+        else if t == XREC_DOUBLE { .Double(raw_f64_le(raw, pos)) }
+        else if t == XREC_INT64 { .I64(raw_u64_le(raw, pos).to_i64()) }
+        else if t == XREC_INT32 { .I32(raw_u32_le(raw, pos).to_i32()) }
+        else if t == XREC_INT16 { .I16(raw_u16_le(raw, pos).to_i16()) }
+        else if t == XREC_BYTE { .Byte(raw[pos]) }
+        else if t == XREC_BOOL { .Bool(raw[pos] != 0u8) }
+        else if t == XREC_CHUNK {
+            let chunk = Vec.with_capacity<u8>(end - pos - 1u64)
+            let i = pos + 1u64
+            while i < end { chunk.push(raw[i]); i = i + 1u64 }
+            .Chunk(move chunk)
+        } else { .Handle(raw_u64_le(raw, pos)) }
+        entries.push((code, move value))
+        start = end
     }
-    entries
+    (move entries, start == raw.len())
 }
 
 fn read_xrecord_obj(
@@ -928,17 +890,19 @@ fn read_xrecord_obj(
         0i16
     }
 
-    let entries: Vec<(i32, model.objects.XRecordVal)> = decode_xrecord_entries(
+    let decoded = decode_xrecord_entries(
         raw_data.view_of(),
         is_r2007_plus(ver),
     )
 
-    let obj_refs: Vec<u64> = Vec.new<u64>()
+    let entries = move decoded.0
+    let obj_refs = Vec.new<model.objects.RecordReference>()
     if mr.has_handle {
         while bits.stream.BitCursor.remaining_bits(mr.handle) >= 8u64 && !mr.handle.has_error {
-            let h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
-            if h == 0u64 { break }
-            obj_refs.push(h)
+            let pair = mr.read_handle(data)
+            let h = bits.stream.resolve_handle(pair.0, pair.1, mr.ref_handle)
+            if h == 0u64 || mr.handle.has_error { break }
+            obj_refs.push(model.objects.RecordReference { code: pair.0, handle: h })
         }
     }
 
@@ -949,7 +913,7 @@ fn read_xrecord_obj(
     while ei < nent && ri < nrefs {
         let (code, _) = entries[ei]
         if code >= 330i32 && code <= 369i32 {
-            entries[ei] = (code, .Handle(obj_refs[ri]))
+            entries[ei] = (code, .Handle(obj_refs[ri].handle))
             ri = ri + 1u64
         }
         ei = ei + 1u64
@@ -959,6 +923,9 @@ fn read_xrecord_obj(
         handle: common.handle,
         owner: common.owner_handle,
         cloning_flags: cloning_flags,
+        entries_complete: decoded.1 && declared_size >= 0i32 && declared_size.to_u64() == data_size && !mr.main.has_error,
+        preserve_references: true,
+        references: move obj_refs,
         entries: entries,
     }
 }
@@ -1196,6 +1163,8 @@ pub fn read_dwg_objects(data: [u8]) -> DwgObjectsResult fails { Error } {
         let raw_tc: i16 = tc_pair.0
         let kind: i16 = if raw_tc == OBJ_DICTIONARY {
             KIND_DICTIONARY
+        } else if raw_tc == 120i16 {
+            KIND_DICTIONARYWDFLT
         } else if raw_tc == OBJ_GROUP {
             KIND_GROUP
         } else if raw_tc == OBJ_MLINESTYLE {

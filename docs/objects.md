@@ -75,3 +75,11 @@ See [dynamic block properties](dynamic-blocks.md) for saved parameter values and
 A `Registered` result distinguishes point cloud definitions and color ramps, render settings and backgrounds, motion paths, section and detail styles, model views, object data records and context managers. A point count joins two raw 32-bit words. A model view keeps every model, each sketch's geometry, references and path data. A view standard uses five values in R2010 and six from R2013.
 
 External references are data only. The reader never opens a linked file, connects to a data source or executes project content. A project record exposes its declared size and inline bytes if present. An external project section remains in the source drawing. Spatial indexes remain opaque.
+
+## Editing dictionaries and XRecords
+
+`dwg.delta.patch_objects(data, edits)` updates existing R2010, R2013 and R2018 records. Group changes by object handle. Each `dwg.delta.ObjectEdit.Keys` takes a dictionary handle and a vector of old and new key pairs. Keys match without ASCII case distinctions. A rename preserves the target and position of the key. The dictionary's `default_handle` distinguishes a plain dictionary from one with a default. `get_or_default(key)` checks the key first.
+
+`ObjectEdit.Values` takes an XRecord handle and pairs of zero-based entry positions with `model.objects.XRecordVal` values. Position distinguishes repeated group codes. Use the existing value type. Reference changes, duplicate edits, missing keys and name collisions reject the whole batch.
+
+`objects.xrecord_bytes(handle)` returns the original inline payload. When `entries_complete` is false, the entry list is only the decoded prefix. A source patch copies untouched bytes, including a private suffix, and preserves the complete handle stream. Creating a fresh drawing from an incomplete record is refused. `references` keeps the original reference codes and resolved targets. A decoded record's `preserve_references` flag retains even an empty reference list when creating a new drawing. New records normally derive reference kinds from group codes 330 through 369.
