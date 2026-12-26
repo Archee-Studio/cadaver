@@ -93,3 +93,9 @@ Use `objects.store.record_kind(handle)` to classify an XRecord from its owning d
 `record.first(code)` gives the first matching entry index. `viewport_overrides()` returns each viewport, typed override and entry index. Use that index in `ObjectEdit.Values` to edit an existing color, alpha or lineweight. `annotation_scale()` reads the scale handle. `texture_coordinates()` reads ordered mesh UVW triples. `handle_list()` combines both reference sources, sorts and removes duplicates.
 
 For a new drawing, use `set_section`, `set_viewport_override`, `set_texture_coordinates` and `set_annotation_scale` before adding the record to `NamedObjects`. These methods reject incomplete payloads. If you change object IDs directly in the entry list, call `synchronize_references()` before writing.
+
+## Editing materials and visual styles
+
+Pass the handle and the edited result of `decode` to `ObjectEdit.Material` or `ObjectEdit.VisualStyle`. Both use `dwg.delta.patch_objects` and preserve the existing dictionary name and references. A material map with source 1 takes a filename. Source 2 takes a texture. A procedural texture uses mode 2 and supports nested tables to depth eight, with up to 65,536 texture nodes per material.
+
+A visual style keeps the property's value type and position. You can change a face or edge value in `settings` or the matching entry in `properties`. Conflicting edits to the same value reject the batch.
