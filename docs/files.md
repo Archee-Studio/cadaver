@@ -38,6 +38,20 @@ A STYLE record carries the primary and big font filenames, text generation flags
 
 The filenames describe resources referenced by the drawing. Reading a drawing does not load fonts from the filesystem.
 
+## Shape files
+
+DWG identifies a SHAPE by its number and STYLE handle. DXF uses the shape name. Supply the SHX file that pairs these values when converting between formats or plotting the strokes.
+
+```sh
+vellum convert drawing.dwg drawing.dxf dxf --shx panel.shx
+vellum convert drawing.dxf drawing.dwg dwg-ac32 --shx panel.shx
+vellum convert drawing.dxf view.svg svg --shx panel.shx
+```
+
+Repeat `--shx` for each shape file. The command matches the filename to the shape STYLE and only opens files you specify. When a DXF omits the STYLE, the first supplied font containing the name wins. Conversion to R2018 DWG or modern DXF fails if the destination needs a missing shape number or name. A plot skips unresolved shapes.
+
+Library callers can pass a parsed `plot.shx.Font` and its STYLE to `plot.render.bind_shapes(mut ext, style, font)` before plotting or saving. The low-level R2018 writer expects numbers to be resolved already. Repeated shapes share strokes. Bounds and plots apply size, width, oblique angle and rotation in the extrusion plane.
+
 ## Dimension styles
 
 The DXF readers and the serial and parallel DWG readers store DIMSTYLE entries in `tables.dim_styles`. Each entry carries the scale, arrows, extension lines, text, tolerances, units, precision, alternate measurements and colors. The jog angle uses radians in memory and degrees in DXF.
