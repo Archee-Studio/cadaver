@@ -19,3 +19,11 @@ The graph follows owner links through dictionaries. Child indices follow the sto
 Some older drawings store a compatible rendering in the entity and the original contents in an extension dictionary. The reader follows the MTEXT dictionary to ACAD_MTEXT_2008_RT. It checks the sum of the legacy UTF-16 code units multiplied by their one-based positions before joining the saved chunks or substituting cached FIELD values. This runs before column assembly. A stale checksum, missing child or malformed index leaves the legacy text in place.
 
 FIELD and TABLE share the typed value representation in model.objects.CellValue. The DWG reader also retains field evaluation settings, error information, display strings and named child values.
+
+## Writing a field graph
+
+Pass fields in `dwg.writer_ac32.NamedObjects.fields` to `write_dwg_ac32_objects`. Set a root field’s owner to the input TEXT or MTEXT handle. Give each child its parent’s handle and list child handles in field-index order. Input records may appear in any order. The writer creates the host extension dictionary, the ACAD_FIELD dictionary and the drawing’s ACAD_FIELDLIST. Object references and typed handle values use input entity handles.
+
+A breadth-first traversal rejects unreachable cycles, repeated children, mismatched owners and duplicate roots before encoding. With hash table lookups, expected work is linear in fields, links, text hosts and value bytes. A bounded model checks all 64 assignments of three field owners to three fields and one host against direct owner-chain walks.
+
+The native reader exposes FIELDLIST records in `field_lists` and fields in the object store. For an imported root, follow its dictionary owners back to the label when building a new graph.

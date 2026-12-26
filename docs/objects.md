@@ -99,3 +99,15 @@ For a new drawing, use `set_section`, `set_viewport_override`, `set_texture_coor
 Pass the handle and the edited result of `decode` to `ObjectEdit.Material` or `ObjectEdit.VisualStyle`. Both use `dwg.delta.patch_objects` and preserve the existing dictionary name and references. A material map with source 1 takes a filename. Source 2 takes a texture. A procedural texture uses mode 2 and supports nested tables to depth eight, with up to 65,536 texture nodes per material.
 
 A visual style keeps the property's value type and position. You can change a face or edge value in `settings` or the matching entry in `properties`. Conflicting edits to the same value reject the batch.
+
+## Editing table styles
+
+`ObjectEdit.TableStyle` takes a handle and a decoded table style. Change `settings` for flow direction, header and title visibility or base margins. Use `base` and `overrides` for the individual content formats, colors and borders. A background set to ByBlock disables the fill. An edit to a disabled margin requires enabling its margin flags.
+
+`ObjectEdit.CellStyleMap` takes the handle and the decoded vector of named cell styles. Both edits preserve cell IDs, override keys, text style and linetype references. Keep cells and borders in their original order.
+
+## Editing linked tables
+
+`ObjectEdit.TableContent` and `ObjectEdit.TableTemplate` take a handle and the matching decoded table. You can edit cell values, tooltips, attributes, column widths, row heights, formats and explicit styles. For a numeric change, set the typed value and the formatted text together. The writer preserves the existing merged ranges and field, block, data link and style references.
+
+`ObjectEdit.TableGeometry` takes a handle and the vector of decoded cells. The original row and column counts remain in place. `ObjectEdit.DataLink` takes a handle and a decoded link. It writes the stored connection information without opening the external source. The batch rejects changes to record counts, linked handles or custom data sizes.
