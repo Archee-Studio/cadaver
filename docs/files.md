@@ -48,13 +48,15 @@ Use `read_gltf_assembly(data, resources)` or `read_glb_assembly(data)` for stati
 
 ## Plotting and editing
 
-`Drawing.open_plot` also decodes extended records for SVG, PDF and PNG output. Table cell spacing and some dimensions are approximate. Unsupported hatch edges and large solid fills can appear as outlines. Use `plot.viewport.project` for a single viewport. For a full layout, select any viewport on it by zero-based index.
+`Drawing.open_plot` also decodes extended records for SVG, PDF and PNG output. When a DIMENSION references a populated drawing block, Vellum uses its stored lines, arrowheads and labels at the group 12 offset. Dimensions without a usable block and table cell spacing are approximate. Unsupported hatch edges and large solid fills can appear as outlines. Use `plot.viewport.project` for a single viewport. For a full layout, select any viewport on it by zero-based index.
 
 ```sh
 vellum convert plan.dxf sheet.pdf pdf --viewport 0
 ```
 
 This option also accepts SVG and PNG. It plots 2D top views, clips projected geometry to each visible window and draws the paper geometry once. A missing clip boundary suppresses that window. Layouts without owner handles cannot be distinguished.
+
+A visible ATTRIB is drawn once at its stored position in the parent coordinate system, even for an array. Standalone ATTDEF shows the tag. In a block the attached values replace the definitions. TEXT and attribute labels respect alignment, fit, mirror flags, width, oblique angle and extrusion. Built-in stroke glyphs approximate font metrics.
 
 The top view expands nested INSERT and MINSERT references. Each array cell starts at the block base point. Rotation applies to the row and column spacing, and scale applies to the block geometry. A member on layer 0 inherits the insertion layer. BYBLOCK color and lineweight follow the parent. With `Scene.collect_sources` enabled, `SourceRange.handle` identifies the outer reference and `member` identifies the original geometry.
 

@@ -3,6 +3,12 @@ namespace plot.render
 priv const MAX_CELLS: u64 = 1000000u64
 priv const MAX_EXPANSION: u64 = 8000000u64
 
+priv struct Picture {
+    pen: SourceRange
+    target: u64
+    offset: model.types.Vec3
+}
+
 priv struct Frame {
     world: model.transform.Mat4
     pen: SourceRange
@@ -87,22 +93,26 @@ priv fn project_member(
 }
 
 priv fn enter(
-    d: model.doc.CadDocument, i: u64, target: u64, zero: u32,
+    d: model.doc.CadDocument, pictures: Vec<Picture>, i: u64, target: u64, zero: u32,
     mut active: Vec<bool>, mut stack: Vec<Frame>, mut out: Scene,
 ) {
     let v = d.inserts.view_of()
-    let p = v.pattern[i]
+    let p = if i < d.inserts.len() { v.pattern[i] } else { model.entities.InsertPattern {} }
     let cells = p.columns.to_u64() * p.rows.to_u64()
     if target >= active.len() || active[target] || cells == 0u64 || cells > MAX_CELLS {
         out.skipped_inserts = out.skipped_inserts + 1u64
         return
     }
-    let flags = if d.entities_section_start == 0u32 { v.flags[i] } else { (v.flags[i] & 1u16) << 1u16 }
-    let pen = SourceRange {
-        first_segment: 0u64, first_triangle: 0u64,
-        handle: v.handle[i], owner: v.owner[i], layer: v.layer[i],
-        aci: v.color_aci[i], rgb: v.color_rgb[i], weight: v.line_weight[i], flags,
+    let pen = if i < d.inserts.len() {
+        SourceRange {
+            first_segment: 0u64, first_triangle: 0u64,
+            handle: v.handle[i], owner: v.owner[i], layer: v.layer[i],
+            aci: v.color_aci[i], rgb: v.color_rgb[i], weight: v.line_weight[i], flags: v.flags[i],
+        }
+    } else {
+        pictures[i - d.inserts.len()].pen
     }
+    if d.entities_section_start != 0u32 { pen.flags = (pen.flags & 1u16) << 1u16 }
     if d.tables.layers.get_view(model.tables.LayerId { id: pen.layer }) is .Some(layer) {
         if !layer.is_on || !layer.is_plottable || (layer.flags & 1u16) != 0u16 { pen.flags = pen.flags | 2u16 }
     }
@@ -111,7 +121,7 @@ priv fn enter(
     stack.push(Frame { world: model.transform.Mat4.identity(), pen, target, index: i })
 }
 
-priv fn expand_blocks(d: model.doc.CadDocument, input: Scene, mut plan: model.blocks.Plan, mut out: Scene) {
+priv fn expand_blocks(d: model.doc.CadDocument, input: Scene, pictures: Vec<Picture>, mut plan: model.blocks.Plan, mut out: Scene) {
     let zero = d.tables.find_layer("0") ?? model.tables.LayerId { id: 0u32 }
     let active = Vec.new<bool>()
     let targets = Vec.new<u64>()
@@ -142,16 +152,25 @@ priv fn expand_blocks(d: model.doc.CadDocument, input: Scene, mut plan: model.bl
         targets.push(plan.by_name.lookup(model.blocks.block_key(v.block_name[i])) ?? active.len())
         i = i + 1u64
     }
+    for picture in pictures {
+        if plan.by_handle.lookup(picture.pen.owner) is .Some(target) {
+            plan.references[target].push(i)
+        } else {
+            roots.push(i)
+        }
+        targets.push(picture.target)
+        i = i + 1u64
+    }
     let remaining = MAX_EXPANSION
     for root in roots {
-        enter(d, root, targets[root], zero.id, mut active, mut stack, mut out)
+        enter(d, pictures, root, targets[root], zero.id, mut active, mut stack, mut out)
         while !stack.is_empty() {
             if remaining == 0u64 { out.skipped_inserts = out.skipped_inserts + 1u64; return }
             remaining = remaining - 1u64
             let k = stack.len() - 1u64
             let target = stack[k].target
             let idx = stack[k].index
-            let p = v.pattern[idx]
+            let p = if idx < d.inserts.len() { v.pattern[idx] } else { model.entities.InsertPattern {} }
             let cell = stack[k].cell
             let cols = p.columns.to_u64()
             if cell >= cols * p.rows.to_u64() {
@@ -160,7 +179,12 @@ priv fn expand_blocks(d: model.doc.CadDocument, input: Scene, mut plan: model.bl
                 continue
             }
             if stack[k].child == 0u64 {
-                let local = model.blocks.cell_transform(d, idx, plan.records[target].base_point, cell % cols, cell / cols)
+                let local = if idx < d.inserts.len() {
+                    model.blocks.cell_transform(d, idx, plan.records[target].base_point, cell % cols, cell / cols)
+                } else {
+                    let offset = pictures[idx - d.inserts.len()].offset
+                    model.transform.Mat4.translation(offset.x, offset.y, offset.z)
+                }
                 let m = if k == 0u64 { move local } else { stack[k - 1u64].world.mul(local) }
                 stack[k].world = move m
                 for source in plan.members[target] {
@@ -175,7 +199,7 @@ priv fn expand_blocks(d: model.doc.CadDocument, input: Scene, mut plan: model.bl
             if child < plan.references[target].len() {
                 let next = plan.references[target][child]
                 stack[k].child = child + 1u64
-                enter(d, next, targets[next], zero.id, mut active, mut stack, mut out)
+                enter(d, pictures, next, targets[next], zero.id, mut active, mut stack, mut out)
             } else {
                 stack[k].cell = cell + 1u64
                 stack[k].child = 0u64
@@ -199,18 +223,19 @@ pub fn compile_into(d: model.doc.CadDocument, tol: f64, mut out: Scene) {
     let input = Scene.new()
     input.collect_sources = true
     compile_core(d, tol, mut input)
-    expand_blocks(d, input, mut plan, mut out)
+    expand_blocks(d, input, Vec.new<Picture>(), mut plan, mut out)
 }
 
 pub fn compile_extended_into(d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities, tol: f64, mut out: Scene) {
+    let pictures = Vec.new<Picture>()
     let plan = model.blocks.Plan.from_tables(d.tables)
     if plan.records.is_empty() {
         out.skipped_inserts = out.skipped_inserts + d.inserts.len()
-        compile_full(d, e, tol, mut out)
+        compile_full(d, e, tol, plan, mut pictures, mut out)
         return
     }
     let input = Scene.new()
     input.collect_sources = true
-    compile_full(d, e, tol, mut input)
-    expand_blocks(d, input, mut plan, mut out)
+    compile_full(d, e, tol, plan, mut pictures, mut input)
+    expand_blocks(d, input, pictures, mut plan, mut out)
 }
