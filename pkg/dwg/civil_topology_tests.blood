@@ -1,0 +1,108 @@
+namespace dwg.civil_network
+
+priv fn lot_vertex(id: i32, x: f64, y: f64, face: i32) -> model.civil_network.Vertex {
+    model.civil_network.Vertex {
+        node: id, position: model.types.Vec3 { x: x, y: y, z: 3.0 }, left: face, right: if face == 0i32 { 0i32 } else { 1i32 },
+    }
+}
+
+priv fn lot_edge(id: i32, points: [model.civil_network.Vertex]) -> model.civil_network.SiteEdge {
+    let vertices = Vec.new<model.civil_network.Vertex>()
+    for v in points { vertices.push(v) }
+    model.civil_network.SiteEdge { id: id, flags: 0i32, vertices: vertices, lists: Vec.new<Vec<i32>>() }
+}
+
+priv fn two_lots() -> model.civil_network.Topology {
+    let edges = Vec.new<model.civil_network.SiteEdge>()
+    let a = lot_vertex(1i32, 0.0, 0.0, 2i32)
+    let b = lot_vertex(2i32, 1.0, 0.0, 3i32)
+    let c = lot_vertex(3i32, 2.0, 0.0, 3i32)
+    let d = lot_vertex(4i32, 2.0, 1.0, 3i32)
+    let e = lot_vertex(5i32, 1.0, 1.0, 2i32)
+    let f = lot_vertex(6i32, 0.0, 1.0, 2i32)
+    c.flags = 0x400000i32
+    c.key = 1i32
+    edges.push(move lot_edge(1i32, [a, b, c, d, e, f, lot_vertex(1i32, 0.0, 0.0, 0i32)]))
+    b.left = 2i32
+    b.right = 3i32
+    edges.push(move lot_edge(2i32, [b, lot_vertex(5i32, 1.0, 1.0, 0i32)]))
+    let faces = Vec.new<model.civil_network.SiteFace>()
+    for id in [1i32, 2i32, 3i32] {
+        let entries = Vec.new<(i32, i32)>()
+        entries.push((id, 0i32))
+        faces.push(model.civil_network.SiteFace { id: id, flags: if id == 1i32 { 6i32 } else { 0i32 }, entries: entries })
+    }
+    model.civil_network.Topology {
+        handle: 200u64, owner: 100u64, head: 0i32, next_key: 2i32, next_node: 7i32, next_edge: 3i32, next_face: 4i32,
+        edges: edges, faces: faces, attachment: Vec.new<model.civil_network.Attachment>(), vacant: Vec.new<u32>(),
+    }
+}
+
+test "parcel topology merges shared faces and keeps circular area when traversing in reverse" {
+    let graph = two_lots()
+    graph.edges[1u64].vertices[0u64].bulge = 1.0
+    let right = graph.boundary([3i32])
+    assert right is .Some(_)
+    if right is .Some(boundary) {
+        assert std.f64.abs(boundary.area - (1.0 - 3.141592653589793 / 8.0)) < 1e-12
+        assert std.f64.abs(boundary.perimeter - (3.0 + 3.141592653589793 / 2.0)) < 1e-12
+        assert polyline_check(boundary.loops[0u64].view_of())
+    }
+    let merged = graph.boundary([2i32, 3i32])
+    assert merged is .Some(_)
+    if merged is .Some(boundary) {
+        assert boundary.loops.len() == 1u64 && boundary.area == 2.0 && boundary.perimeter == 6.0
+    }
+    graph.edges[1u64].vertices[1u64].node = 7i32
+    assert graph.boundary([3i32]) is .None
+    assert write_topology(graph, [400u64, 401u64], [100u64, 300u64, 300u64], [5i32]) is .None
+}
+
+priv fn polyline_check(points: [model.civil_network.Vertex]) -> bool {
+    if model.civil_network.polyline(points, 7u64) is .Some(_) { return false }
+    let path = model.civil_network.polyline(points, 8u64) ?? return false
+    path.len() == 8u64 && path[0u64].z == 3.0
+}
+
+test "parcel topology resolves native lot and feature lines and multipart labels through a site" {
+    let d = model.doc.CadDocument.new()
+    let _ = d.tables.intern_layer_name("0")
+    let objects = dwg.writer_ac32.NamedObjects.new()
+    let graph = two_lots()
+    let site = model.civil_network.Site { handle: 100u64, container: 200u64, id: 7i32, name: "West", description: "Lots" }
+    let parcel = model.civil_network.Parcel {
+        handle: 300u64, site: 100u64, number: 5i32, label: model.types.Vec2 { x: 0.5, y: 0.5 }, elevation: 3.0,
+        faces: Vec.new<i32>(), parts: Vec.new<model.civil_network.ParcelEntry>(), pinned: true,
+    }
+    for face in [2i32, 3i32] {
+        let point = model.types.Vec3 { x: face.to_f64() - 1.5, y: 0.5, z: 3.0 }
+        parcel.parts.push(model.civil_network.ParcelEntry { label: point, first: parcel.faces.len(), count: 1u64 })
+        parcel.faces.push(face)
+    }
+    let lot = model.civil_network.Member { handle: 400u64, container: 200u64, edge: 1i32 }
+    let line = model.civil_network.Member { handle: 401u64, container: 200u64, edge: 2i32, feature: true, name: "Fence" }
+    assert include_body(mut objects, move write_site(site))
+    assert include_body(mut objects, move write_topology(graph, [400u64, 401u64], [100u64, 300u64, 300u64], [5i32]))
+    assert include_body(mut objects, move write_parcel(parcel))
+    assert include_body(mut objects, move write_member(lot))
+    assert include_body(mut objects, move write_member(line))
+    let raw = dwg.writer_ac32.write_dwg_ac32_objects(d, objects)?
+    let scan = dwg.aec.scan_dwg_aec(raw.view_of())?
+    assert scan.records.len() == 5u64 && scan.aec_class_count == 4u64
+    assert scan.network.sites.len() == 1u64
+    assert scan.network.sites[0u64].name == "West" && scan.network.sites[0u64].id == 7i32
+    assert scan.network.members.len() == 2u64 && scan.network.members[1u64].name == "Fence"
+    assert scan.network.members[0u64].container == scan.network.sites[0u64].container
+    assert scan.network.parcels.len() == 1u64 && scan.network.parcels[0u64].pinned
+    assert scan.network.parcels[0u64].parts[1u64].label.x == 1.5
+    assert scan.network.topologies.len() == 1u64
+    assert scan.network.topologies[0u64].edges[0u64].vertices[2u64].key == 1i32
+    assert scan.network.sites[0u64].container == scan.network.topologies[0u64].handle
+    let result = scan.network.parcel_boundary(0u64)
+    assert result is .Some(_)
+    if result is .Some(boundary) {
+        assert boundary.area == 2.0 && boundary.perimeter == 6.0
+    }
+    parcel.parts[1u64].count = 2u64
+    assert write_parcel(parcel) is .None
+}
