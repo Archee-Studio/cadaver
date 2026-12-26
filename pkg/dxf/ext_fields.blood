@@ -1,0 +1,188 @@
+namespace dxf.ext
+
+priv fn read_field_value(src: [u8], mut cur: ExtCursor) -> model.objects.CellValue {
+    let v = model.objects.CellValue { flags: 0i32, type_code: 0i32 }
+    let x = 0.0
+    let y = 0.0
+    let z = 0.0
+    let binary = Vec.new<u8>()
+    let typed = false
+    while true {
+        let p = next_pair(src, mut cur)
+        if !p.valid { break }
+        let c = p.code
+        if c == 304i64 { break }
+        if c == 93i64 && !typed { v.flags = pair_i64(src, p).to_i32() }
+        else if c == 90i64 && !typed { v.type_code = pair_i64(src, p).to_i32(); typed = true }
+        else if c == 91i64 { v.body = .Integer(pair_i64(src, p).to_i32()) }
+        else if c == 140i64 { v.body = .Real(pair_f64(src, p)) }
+        else if c == 1i64 { v.body = .Text(pair_raw_str(src, p)) }
+        else if c == 92i64 { v.size = pair_i64(src, p).to_i32() }
+        else if c == 310i64 { append_hex_bytes(mut binary, pair_bytes(src, p)) }
+        else if c == 11i64 { x = pair_f64(src, p) }
+        else if c == 21i64 { y = pair_f64(src, p) }
+        else if c == 31i64 { z = pair_f64(src, p) }
+        else if c == 330i64 { v.body = .Handle(pair_handle(src, p)) }
+        else if c == 94i64 { v.unit = pair_i64(src, p).to_i32() }
+        else if c == 300i64 { v.format = pair_raw_str(src, p) }
+        else if c == 302i64 { v.formatted = pair_raw_str(src, p) }
+        else { unread_pair(mut cur, p); break }
+    }
+    if (v.flags & 1i32) == 0i32 {
+        if v.type_code == 8i32 { v.body = .Date(move binary) }
+        if v.type_code == 16i32 { v.body = .Point2(bits.version.Pt2 { x, y }) }
+        if v.type_code == 32i32 { v.body = .Point3(bits.version.Pt3 { x, y, z }) }
+    }
+    v
+}
+
+priv fn parse_field(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, list: bool) {
+    let f = model.objects.FieldObject.new(0u64, 0u64, "", "")
+    let xd = model.xdata.ExtendedData.new()
+    let has_xd = false
+    let depth = 0u64
+    let id_set = false
+    let ids = model.objects.FieldList {}
+    let groups = std.bytes.Bytes.new()
+    while true {
+        let p = next_pair(src, mut cur)
+        if !p.valid { break }
+        let c = p.code
+        if c == 0i64 { unread_pair(mut cur, p); break }
+        let raw = src[p.val_start..p.val_end]
+        if c == 102i64 || depth > 0u64 {
+            groups.push_bytes(src[p.pair_start..cur.at])
+            if c == 102i64 {
+                let t = model.types.trim_ascii(raw)
+                if is_brace_open(t) { depth = depth + 1u64 }
+                else if is_brace_close(t) && depth > 0u64 { depth = depth - 1u64 }
+            }
+            continue
+        }
+        if record_xdata_pair(mut xd, mut has_xd, c, raw) { continue }
+        if c == 5i64 { f.handle = pair_handle(src, p) }
+        else if c == 330i64 && !id_set { f.owner = pair_handle(src, p) }
+        else if list {
+            if c == 90i64 { id_set = true }
+            if c == 330i64 { ids.fields.push(pair_handle(src, p)) }
+            if c == 290i64 { ids.flag = pair_i64(src, p) != 0i64 }
+        }
+        else if c == 1i64 { f.evaluator_id = pair_raw_str(src, p) }
+        else if c == 2i64 { f.code = pair_raw_str(src, p) }
+        else if c == 4i64 { f.format = pair_raw_str(src, p) }
+        else if c == 360i64 { f.child_fields.push(pair_handle(src, p)) }
+        else if c == 331i64 { f.referenced_objects.push(pair_handle(src, p)) }
+        else if c == 91i64 { f.evaluation_option = pair_i64(src, p).to_i32() }
+        else if c == 92i64 { f.filing_option = pair_i64(src, p).to_i32() }
+        else if c == 94i64 { f.state = pair_i64(src, p).to_i32() }
+        else if c == 95i64 { f.evaluation_status = pair_i64(src, p).to_i32() }
+        else if c == 96i64 { f.evaluation_error_code = pair_i64(src, p).to_i32() }
+        else if c == 300i64 { f.evaluation_error_message = pair_raw_str(src, p) }
+        else if c == 6i64 { f.child_values.push((pair_raw_str(src, p), read_field_value(src, mut cur))) }
+        else if c == 7i64 { f.value = read_field_value(src, mut cur) }
+        else if c == 301i64 { f.value_string = pair_raw_str(src, p) }
+        else if c == 98i64 { f.value_string_length = pair_i64(src, p).to_i32() }
+    }
+    let h = f.handle
+    if groups.len() > 0u64 { doc.field_groups.insert(h, move groups.into_vec()) }
+    if list {
+        ids.handle = h
+        ids.owner = f.owner
+        let _ = doc.objects.insert_field_list(move ids)
+    } else { let _ = doc.objects.insert_field(move f) }
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+priv fn write_field_value(v: model.objects.CellValue, modern: bool, mut out: std.bytes.Bytes) {
+    if modern { w_i64(mut out, 93i64, v.flags.to_i64()) }
+    let code = if modern || v.type_code != 512i32 { v.type_code } else { 4i32 }
+    w_i64(mut out, 90i64, code.to_i64())
+    if !modern || (v.flags & 1i32) == 0i32 {
+        match v.body {
+            .Integer(n) => w_i64(mut out, 91i64, n.to_i64())
+            .Real(n) => w_f64(mut out, 140i64, n)
+            .Text(s) => w_str(mut out, 1i64, s)
+            .Date(data) => {
+                w_i64(mut out, 92i64, data.len().to_i64())
+                let i = 0u64
+                while i < data.len() {
+                    let end = if data.len() - i > 127u64 { i + 127u64 } else { data.len() }
+                    w_binary(mut out, 310i64, data[i..end])
+                    i = end
+                }
+            }
+            .Point2(p) => {
+                w_f64(mut out, 11i64, p.x)
+                w_f64(mut out, 21i64, p.y)
+            }
+            .Point3(p) => {
+                w_f64(mut out, 11i64, p.x)
+                w_f64(mut out, 21i64, p.y)
+                w_f64(mut out, 31i64, p.z)
+            }
+            .Handle(h) => w_hex(mut out, 330i64, h)
+            .Empty => { if !modern && (code == 0i32 || code == 1i32) { w_i64(mut out, 91i64, 0i64) } }
+        }
+    }
+    if modern {
+        w_i64(mut out, 94i64, v.unit.to_i64())
+        w_str(mut out, 300i64, v.format)
+        if v.unit != 12i32 { w_str(mut out, 302i64, v.formatted) }
+        w_str(mut out, 304i64, "ACVALUE_END")
+    }
+}
+
+priv fn field_start(ext: ExtendedDxfDoc, kind: str, h: u64, owner: u64, mut out: std.bytes.Bytes) {
+    w_str(mut out, 0i64, kind)
+    w_hex(mut out, 5i64, h)
+    if ext.field_groups.lookup(h) is .Some(groups) { out.push_bytes(groups.view_of()) }
+    w_hex(mut out, 330i64, owner)
+}
+
+priv fn write_fields(ext: ExtendedDxfDoc, mut out: std.bytes.Bytes) {
+    let modern = ext.header.version >= .AC1021
+    let i = 0u64
+    while i < ext.objects.fields.len() {
+        if ext.objects.fields.get_view(model.objects.FieldObjectId { id: i.to_u32() }) is .Some(f) {
+            field_start(ext, "FIELD", f.handle, f.owner, mut out)
+            w_str(mut out, 100i64, "AcDbField")
+            w_str(mut out, 1i64, f.evaluator_id)
+            w_str(mut out, 2i64, f.code)
+            w_i64(mut out, 90i64, f.child_fields.len().to_i64())
+            for h in f.child_fields { w_hex(mut out, 360i64, h) }
+            w_i64(mut out, 97i64, f.referenced_objects.len().to_i64())
+            for h in f.referenced_objects { w_hex(mut out, 331i64, h) }
+            if !modern { w_str(mut out, 4i64, f.format) }
+            w_i64(mut out, 91i64, f.evaluation_option.to_i64())
+            w_i64(mut out, 92i64, f.filing_option.to_i64())
+            w_i64(mut out, 94i64, f.state.to_i64())
+            w_i64(mut out, 95i64, f.evaluation_status.to_i64())
+            w_i64(mut out, 96i64, f.evaluation_error_code.to_i64())
+            w_str(mut out, 300i64, f.evaluation_error_message)
+            w_i64(mut out, 93i64, f.child_values.len().to_i64())
+            for item in f.child_values {
+                w_str(mut out, 6i64, item.0)
+                write_field_value(item.1, modern, mut out)
+            }
+            w_str(mut out, 7i64, "ACFD_FIELD_VALUE")
+            write_field_value(f.value, modern, mut out)
+            w_str(mut out, 301i64, f.value_string)
+            w_i64(mut out, 98i64, f.value_string_length.to_i64())
+            w_xdata(ext, f.handle, mut out)
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < ext.objects.field_lists.len() {
+        if ext.objects.field_lists.get_view(model.objects.FieldListId { id: i.to_u32() }) is .Some(l) {
+            field_start(ext, "FIELDLIST", l.handle, l.owner, mut out)
+            w_str(mut out, 100i64, "AcDbIdSet")
+            w_i64(mut out, 90i64, l.fields.len().to_i64())
+            if l.flag { w_i64(mut out, 290i64, 1i64) }
+            for h in l.fields { w_hex(mut out, 330i64, h) }
+            w_str(mut out, 100i64, "AcDbFieldList")
+            w_xdata(ext, l.handle, mut out)
+        }
+        i = i + 1u64
+    }
+}
