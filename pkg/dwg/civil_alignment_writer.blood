@@ -1,0 +1,172 @@
+namespace dwg.civil_surface
+
+priv fn put_point(mut w: bits.stream.BitWriter, p: model.types.Vec2) {
+    w.write_raw_double(p.x)
+    w.write_raw_double(p.y)
+}
+
+priv fn put_element(mut w: bits.stream.BitWriter, e: model.aec.civil.Element, speed: Option<f64>) {
+    let kind = match e.kind {
+        .Line => 257i32
+        .Arc | .FreeArc => 258i32
+        .SpiralCurveSpiral => 260i32
+        _ => 259i32
+    }
+    w.write_bit_long(kind)
+    w.write_bit_short(2i16)
+    w.write_bit(false)
+    if e.kind == .Line {
+        w.write_bit_short(0i16)
+    } else {
+        w.write_bit(speed is .Some(_))
+        w.write_bit_double(speed ?? -1.0)
+        w.write_bit_double(-1.0)
+        w.write_bit_short(1i16)
+        w.write_bit_double(-1.0)
+        w.write_bit_long(match e.kind {
+            .FreeArc => 29i32
+            .Arc | .Compound => 2i32
+            .SpiralOut => 1i32
+            _ => 0i32
+        })
+        if kind == 258i32 { w.write_bit(false) }
+    }
+    w.write_bit_long(e.id)
+    w.write_bit_long(e.previous)
+    w.write_bit_long(e.next)
+    if e.kind == .Line || e.kind == .Arc {
+        put_point(mut w, e.a)
+        if e.kind == .Arc { put_point(mut w, e.mid) }
+        put_point(mut w, e.b)
+    } else if e.kind == .FreeArc {
+        w.write_bit_double(e.radius)
+    } else if e.kind == .SpiralCurveSpiral {
+        w.write_bit_long(e.shape)
+        w.write_bit_double(e.length)
+        w.write_bit_double(e.radius)
+        w.write_bit_double(e.exit_length)
+    } else {
+        w.write_bit_long(e.shape)
+        w.write_bit(e.clockwise)
+        if e.kind == .SpiralOut {
+            w.write_bit_double(e.radius)
+            w.write_bit_double(e.length)
+        }
+        put_point(mut w, e.a)
+        put_point(mut w, e.b)
+        if e.kind != .SpiralOut {
+            if e.kind == .Compound { w.write_bit_double(e.start_radius) }
+            w.write_bit_double(e.length)
+            w.write_bit_double(e.radius)
+        }
+        w.write_bit_double(0.0)
+        w.write_bit_double(0.0)
+        w.write_bit_double(1.0)
+    }
+}
+
+priv fn put_intervals(mut w: bits.stream.BitWriter, design: model.aec.civil.AlignmentDesign) {
+    for n in design.related { w.write_bit_long(n) }
+    w.write_bit_long(design.anchors.len().to_i32())
+    for anchor in design.anchors {
+        w.write_bytes(anchor.id)
+        w.write_bit(anchor.flag)
+        w.write_bit_long(anchor.kind)
+        w.write_bit_double(anchor.value)
+        w.write_bit_double(anchor.station)
+        w.write_bit_double(anchor.along)
+        w.write_bit_double(anchor.remaining)
+        w.write_bit_long(anchor.element)
+        w.write_bit_long(anchor.previous)
+        w.write_bit_long(anchor.next)
+        put_point(mut w, anchor.start)
+        put_point(mut w, anchor.end)
+        put_point(mut w, anchor.point)
+    }
+    w.write_bit_long(design.equations.len().to_i32())
+    for eq in design.equations {
+        w.write_bit_short(0x04BEi16)
+        w.write_bit_double(eq.raw)
+        w.write_bytes(eq.id)
+        w.write_bit_double(eq.back)
+        w.write_bit_double(eq.ahead)
+        w.write_bit(eq.increasing)
+    }
+    w.write_bit_long(1i32)
+    w.write_bit_long(design.speeds.len().to_i32())
+    for speed in design.speeds {
+        w.write_bit_long(1i32)
+        w.write_bit_double(speed.station)
+        w.write_bit_double(speed.speed)
+        w.write_bytes(speed.id)
+    }
+}
+
+pub fn write_alignment(mut w: bits.stream.BitWriter, design: model.aec.civil.AlignmentDesign) -> bool {
+    if design.kind != 1i32 && design.kind != 4i32 && design.kind != 5i32 { return false }
+    if design.edge == 0u8 || design.criteria > 127u8 || design.anchors.len() > 2147483647u64 || design.equations.len() > 64u64 || design.speeds.len() > 256u64 { return false }
+    for n in design.related { if n < 0i32 { return false } }
+    for a in design.anchors {
+        if !finite_point(a.start) || !finite_point(a.end) || !finite_point(a.point) { return false }
+        if !std.f64.is_finite(a.station) || !std.f64.is_finite(a.value) || !std.f64.is_finite(a.along) || !std.f64.is_finite(a.remaining) { return false }
+    }
+    for eq in design.equations { if !valid_equation(eq) { return false } }
+    for row in design.speeds { if !valid_speed(row) { return false } }
+    let solution = solve(design) ?? return false
+    let first = 0i32
+    let found = false
+    for e in design.elements {
+        if e.previous == 0i32 { first = e.id }
+        if e.id == design.reference { found = true }
+    }
+    if !found { return false }
+    let head = [80i32, 0i32, 80i32, 80i32, 0i32, 0x10025F04i32]
+    for v in head { w.write_bit_long(v) }
+    w.write_3bits(2u8)
+    w.write_3bits(5u8)
+    w.write_byte(1u8)
+    w.write_bit_long(0x0B001081i32)
+    w.write_bit_long(2i32)
+    w.write_bit_long(0i32)
+    w.write_bit_long(0i32)
+    w.write_2bits(1u8)
+    w.write_byte(0u8)
+    let i = 0u64
+    while i < 115u64 { w.write_bit(false); i = i + 1u64 }
+    w.write_byte(2u8)
+    w.write_byte(64u8 | (design.edge >> 2u8))
+    w.write_2bits(design.edge & 3u8)
+    w.write_3bits(6u8)
+    w.write_2bits(2u8)
+    w.write_bit_long(design.reference)
+    w.write_bit_double(design.fraction)
+    w.write_bit_double(design.station)
+    w.write_3bits(design.criteria >> 4u8)
+    w.write_2bits((design.criteria >> 2u8) & 3u8)
+    w.write_2bits(design.criteria & 3u8)
+    w.write_bit_double(design.gauge)
+    w.write_bit(false)
+    w.write_bit_long(first)
+    w.write_bit_long(design.elements.len().to_i32())
+    i = 0u64
+    while i < design.elements.len() {
+        let e = design.elements[i]
+        let speed = if design.speeds.len() == 0u64 { e.speed } else { design.design_speed(solution.ends[i]) }
+        put_element(mut w, e, speed)
+        i = i + 1u64
+    }
+    put_intervals(mut w, design)
+    w.write_bit_double(100.0)
+    w.write_bit_long(0i32)
+    w.write_bit_long(0i32)
+    w.write_bit_long(design.kind)
+    w.write_bit_long(2i32)
+    w.write_bit_long(2i32)
+    w.write_bit_long(2i32)
+    w.write_bit_long(0i32)
+    if design.kind == 5i32 { w.write_bit_long(0i32) }
+    w.write_bit_long(3i32)
+    w.write_bit(false)
+    w.write_bit_short(0x04BEi16)
+    true
+}
