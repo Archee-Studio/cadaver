@@ -28,6 +28,10 @@ pub enum AecClassKind {
     Pipe,
     Structure,
     Parcel,
+    ParcelSegment,
+    Pond,
+    Channel,
+    UndergroundStorage,
     Profile,
     Corridor,
     FeatureLine,
@@ -147,7 +151,7 @@ pub fn classify_dxf_class(dxf_name: str, cpp_name: str) -> Option<AecClassKind> 
     if du == "AEC_DOOR" || cu == "AECDBDOOR" { return .Some(.Door) }
     if du == "AEC_WINDOW" || cu == "AECDBWINDOW" { return .Some(.Window) }
     if du == "AEC_SLAB" || cu == "AECDBSLAB" { return .Some(.Slab) }
-    if du == "AEC_ROOF" || cu == "AECDBROOF" { return .Some(.Roof) }
+    if du == "AEC_ROOF" || du == "AEC_ROOFSLAB" || cu == "AECDBROOFSLAB" || cu == "AECDBROOF" { return .Some(.Roof) }
     if du == "AEC_SPACE" || cu == "AECDBSPACE" { return .Some(.Space) }
     if du == "AEC_STAIR" || cu == "AECDBSTAIR" { return .Some(.Stair) }
 
@@ -156,12 +160,16 @@ pub fn classify_dxf_class(dxf_name: str, cpp_name: str) -> Option<AecClassKind> 
     if du == "AECC_TIN_SURFACE" || cu == "AECCDBSURFACETIN" { return .Some(.TinSurface) }
     if du == "AECC_PIPE" || cu == "AECCDBPIPE" { return .Some(.Pipe) }
     if du == "AECC_STRUCTURE" || cu == "AECCDBSTRUCTURE" { return .Some(.Structure) }
+    if du == "AECC_POND" || cu == "AECCDBPOND" { return .Some(.Pond) }
+    if du == "AECC_CHANNEL" || cu == "AECCDBCHANNEL" { return .Some(.Channel) }
+    if du == "AECC_UNDERGROUNDSTORAGE" || cu == "AECCDBUNDERGROUNDSTORAGE" { return .Some(.UndergroundStorage) }
+    if du == "AECC_PARCEL_SEGMENT" || cu == "AECCDBLOTLINE" { return .Some(.ParcelSegment) }
     if du == "AECC_PARCEL" || cu == "AECCDBFACE" || cu == "AECCDBPARCEL" { return .Some(.Parcel) }
     if du == "AECC_PROFILE" || cu == "AECCDBVALIGNMENT" || cu == "AECCDBPROFILE" { return .Some(.Profile) }
     if du == "AECC_CORRIDOR" || cu == "AECCDBCORRIDOR" { return .Some(.Corridor) }
     if du == "AECC_FEATURE_LINE" || cu == "AECCDBFEATURELINE" { return .Some(.FeatureLine) }
 
-    if has_prefix(du, "AEC_") || has_prefix(du, "AECC_") {
+    if du == "AECS_MEMBER" || cu == "AECSDBMEMBER" || has_prefix(du, "AEC_") || has_prefix(du, "AECC_") {
         return .Some(.OtherAec)
     }
     if has_prefix(cu, "AECDB") || has_prefix(cu, "AECCDB") {
@@ -635,7 +643,7 @@ fn skip_extended_data(mut mr: bits.stream.MergedBitCursor, data: [u8]) {
     }
 }
 
-fn skip_common_entity_data(mut mr: bits.stream.MergedBitCursor, data: [u8], ver: model.types.DxfVersion) -> u64 {
+fn skip_common_entity_data(mut mr: bits.stream.MergedBitCursor, data: [u8], ver: model.types.DxfVersion, mut preview: bits.stream.BitCursor) -> u64 {
     if is_r2000_plus(ver) && !is_r2007_plus(ver) {
         let _size_in_bits: i32 = bits.stream.MergedBitCursor.read_raw_long(mut mr, data)
     }
@@ -654,7 +662,9 @@ fn skip_common_entity_data(mut mr: bits.stream.MergedBitCursor, data: [u8], ver:
             let rem_bytes: u64 = bits.stream.BitCursor.remaining_bits(mr.main) / 8u64
             let gsize: u64 = gsize_i64.to_u64()
             if gsize <= rem_bytes {
-                skip_bytes(mut mr.main, data, gsize)
+                preview = mr.main
+                preview.set_end_bit(preview.bit_position() + gsize * 8u64)
+                mr.main.set_bit_position(data, preview.end_bit)
             } else {
                 mr.main.has_error = true
             }
@@ -945,19 +955,25 @@ pub fn scan_dwg_aec(data: [u8]) -> AecDwgScan fails { Error } {
                 span_end: rec.span_end,
             })
 
+            let preview = bits.stream.BitCursor.empty(rec.mr.main.version)
             let actual = if entry.is_object {
                 dwg.objects_reader.common_handle(mut rec.mr, objects, ver)
             } else {
-                skip_common_entity_data(mut rec.mr, objects, ver)
+                skip_common_entity_data(mut rec.mr, objects, ver, mut preview)
             }
             if actual != h || rec.mr.main.has_error || rec.mr.handle.has_error { continue }
             let body = rec.mr.main
-            if !entry.is_object && has_prefix(entry.dxf_name, "AEC_") {
-                if placement(mut rec.mr, objects, h) is .Some(frame) {
-                    let _ = plan_geometry(mut rec.mr, objects, frame, entry.kind, mut arch)
-                    placements.push(move frame)
-                    continue
-                }
+            if entry.kind == .Pond || entry.kind == .Channel || entry.kind == .UndergroundStorage {
+                let style = if rec.mr.has_handle && rec.mr.handle.remaining_bits() >= 8u64 { rec.mr.read_handle_resolved(objects) } else { 0u64 }
+                if storm_control(entry.kind, body, preview, objects, h, style) is .Some(control) { network.controls.push(move control) }
+                continue
+            }
+            if entry.kind == .ParcelSegment {
+                if lot_bounds(body, preview, objects, h) is .Some(bounds) { network.lot_bounds.push(bounds) }
+                continue
+            }
+            if !entry.is_object && (has_prefix(entry.dxf_name, "AEC_") || entry.dxf_name == "AECS_MEMBER") {
+                if decode_architecture(rec.mr, objects, h, entry.kind, entry.dxf_name, preview, mut arch, mut placements) { continue }
             }
             if dwg.civil_network.decode(entry.dxf_name, h, rec.mr, objects, mut network, mut civil) { continue }
             if dwg.profile.decode(entry.dxf_name, h, body, objects, mut profiles) { continue }
