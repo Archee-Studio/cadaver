@@ -16,6 +16,14 @@ For a complete R2018 drawing, use `tin_body`, `grid_body` or `alignment_body` to
 
 These writers emit surface geometry with an empty definition list. They do not reconstruct build history, style dictionaries or companion objects. Keep the original drawing to retain that information.
 
+## Survey points
+
+An `AECC_COGO_POINT` entity stores its point number. The `AECC_POINT_NODE` database stores the position and descriptions. The scanner joins those records by number, so `scan.civil.cogo_points` supplies coordinates and entity handles in database order. A missing entity has handle zero. `scan.civil.database` also retains point styles, built-in description IDs, description formats, rotations and scales, marker flags, label offsets, text overrides and property columns. Offsets are absolute positions when the pinned flag 0x0800 is set.
+
+Build a `model.cogo.Database` with distinct database and root handles and call `add` with each `Point.new(handle, number, position)`. Numbers must be positive and unique. Call `dwg.cogo.add_points` once with the named objects, database and layer ID. The writer links the Civil root to the point database and writes each symbol. Supply referenced styles and label components separately. This operation leaves group queries, defaults and proxy graphics to the caller.
+
+Use `set_positions` for a checked batch of point-number and position pairs. `dwg.cogo.patch_database` writes the updated R2018 point node and checks every stored point and property column before replacing it. It keeps entity handles and point numbers fixed. Group membership, display geometry and extents stay unchanged.
+
 ## Alignments
 
 `civil.designs` keeps the original element IDs, links, anchors, station equations and design speeds of each decoded alignment. Match a design to the solved alignment by handle. `AlignmentDesign.display_station` applies the last applicable station equation. Use raw stations for `station_to_xy` and `station_offset`.
