@@ -35,3 +35,14 @@ blood test pkg/bits --release
 vellum bench path/to/drawing.dxf
 vellum bench path/to/drawing.dwg
 ```
+
+## Million-entity stress test
+
+Build with Blood 0.0.24 and run on a machine with enough memory for the original drawing, two decodes, the edited drawing and the display list.
+
+```sh
+blood build examples/headless-pipeline --release -o /tmp/headless-pipeline
+/tmp/headless-pipeline --stress --out /tmp/network
+```
+
+This preset generates one million entities and translates 1,024 circles distributed across the network. It fails if the open counts or spatial counts disagree, the handle lookup misses, the patch falls back to a full rewrite, the semantic diff deviates from 1,024 changes and 998,976 unchanged entities, or the internal audit reports a problem. AutoCAD 2027 for Mac counted one million entities on both files and found zero errors and zero erasures on copies.

@@ -369,7 +369,7 @@ priv fn collect_dwg_patch_targets(doc: model.doc.CadDocument, max_ops: u64) -> (
             primary_is_circle = true
             ops.push(dwg.delta.PatchOp { handle: h, dx: 2.5, dy: -1.5, dz: 0.0 })
         }
-        let step_c: u64 = if nc > 4u64 { nc / 4u64 } else { 1u64 }
+        let step_c: u64 = if nc > max_ops { nc / max_ops } else { 1u64 }
         let k: u64 = 0u64
         while ops.len() < max_ops && k < nc {
             let ch: u64 = doc.circles.view_of().handle[k]
@@ -386,7 +386,7 @@ priv fn collect_dwg_patch_targets(doc: model.doc.CadDocument, max_ops: u64) -> (
             primary_handle = lh0
             primary_is_circle = false
         }
-        let step_l: u64 = if nl > 4u64 { nl / 4u64 } else { 1u64 }
+        let step_l: u64 = if nl > max_ops { nl / max_ops } else { 1u64 }
         let j: u64 = 0u64
         while ops.len() < max_ops && j < nl {
             let lh: u64 = doc.lines.view_of().handle[j]
@@ -432,6 +432,7 @@ priv fn collect_dxf_patch_ords(doc: model.doc.CadDocument, max_ops: u64) -> (Vec
 priv fn run_dwg_pipeline(
     raw_dwg: Vec<u8>,
     is_synthetic: bool,
+    patch_limit: u64,
     gen_ns: u64,
     encode_ns: u64,
     keep_bytes: bool,
@@ -461,7 +462,7 @@ priv fn run_dwg_pipeline(
     let par_entities: u64 = par_doc.entity_count()
 
     let (ops, primary_handle, primary_is_circle): (Vec<dwg.delta.PatchOp>, u64, bool) =
-        collect_dwg_patch_targets(cold_doc, 4u64)
+        collect_dwg_patch_targets(cold_doc, patch_limit)
 
     let lazy_index_ns: u64 = 0u64
     let lazy_lookup_ns: u64 = 0u64
@@ -746,6 +747,10 @@ pub fn run_synthetic_pipeline(
     count: u64,
     keep_bytes: bool,
 ) -> PipelineReport needs { std.tasks.Tasks } fails { PipelineError } {
+    run_network(count, 4u64, keep_bytes)?
+}
+
+priv fn run_network(count: u64, patch_limit: u64, keep_bytes: bool) -> PipelineReport needs { std.tasks.Tasks } fails { PipelineError } {
     let tg0: u64 = std.perf.now_ns()
     let doc: model.doc.CadDocument = build_municipal_network(count)
     let gen_ns: u64 = std.perf.now_ns() - tg0
@@ -754,7 +759,7 @@ pub fn run_synthetic_pipeline(
     let dwg_bytes: Vec<u8> = dwg.writer_ac32.write_dwg_ac32(doc)
     let encode_ns: u64 = std.perf.now_ns() - te0
 
-    run_dwg_pipeline(dwg_bytes, true, gen_ns, encode_ns, keep_bytes)?
+    run_dwg_pipeline(dwg_bytes, true, patch_limit, gen_ns, encode_ns, keep_bytes)?
 }
 
 priv fn push_pad(mut out: std.bytes.Bytes, s: str, width: u64) {
@@ -946,6 +951,7 @@ priv fn join_path(dir: str, name: str) -> str {
 pub fn main() -> u8 {
     provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let args: Vec<str> = std.os.args()
+        let stress: bool = false
         let count: u64 = DEFAULT_COUNT
         let out_dir: str = ""
         let input_path: str = ""
@@ -955,7 +961,7 @@ pub fn main() -> u8 {
         while ai < args.len() {
             let arg: str = args[ai].clone()
             if arg == "--help" || arg == "-h" {
-                let usage: str = "usage: headless-pipeline [file.dwg|file.dxf] [--count N] [--out DIR]\n"
+                let usage: str = "usage: headless-pipeline [file.dwg|file.dxf] [--count N] [--stress] [--out DIR]\n"
                 try {
                     std.sys.Stdio.write_out(std.bytes.of_str(usage).view_of())?
                 } catch {
@@ -964,6 +970,8 @@ pub fn main() -> u8 {
                     }
                 }
                 return 0u8
+            } else if arg == "--stress" {
+                stress = true
             } else if arg == "--count" && ai + 1u64 < args.len() {
                 ai = ai + 1u64
                 if parse_u64(args[ai].clone()) is .Some(n) {
@@ -984,19 +992,34 @@ pub fn main() -> u8 {
             ai = ai + 1u64
         }
 
+        if stress && input_path.len() > 0u64 {
+            std.sys.Stdio.eprintln("--stress requires a generated network")
+            return 2u8
+        }
         try {
             let report: PipelineReport = if input_path.len() > 0u64 {
                 let raw: Vec<u8> = std.sys.Fs.read(input_path)?
                 let as_dwg: bool = is_dwg_signature(raw.view_of()) || ends_with_ci(input_path, ".dwg")
                 if as_dwg {
-                    run_dwg_pipeline(raw, false, 0u64, 0u64, write_out)?
+                    run_dwg_pipeline(raw, false, 4u64, 0u64, 0u64, write_out)?
                 } else {
                     run_dxf_pipeline(raw, write_out)
                 }
             } else {
-                run_synthetic_pipeline(count, write_out)?
+                if stress {
+                    run_network(1000000u64, 1024u64, write_out)?
+                } else {
+                    run_synthetic_pipeline(count, write_out)?
+                }
             }
 
+            if stress && (report.entity_count != 1000000u64 || report.par_entities != report.entity_count
+                || report.bvh_hits != report.simd_hits || !report.lazy_found || report.patch_fallback
+                || report.diff_added != 0u64 || report.diff_removed != 0u64 || report.diff_modified != 1024u64
+                || report.diff_unchanged != 998976u64 || report.audit_errors != 0u64 || report.audit_warnings != 0u64) {
+                std.sys.Stdio.eprintln(format_report(report, "failed stress check"))
+                return 1u8
+            }
             let source_label: str = if input_path.len() > 0u64 {
                 input_path
             } else {

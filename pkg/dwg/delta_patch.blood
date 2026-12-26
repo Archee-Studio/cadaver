@@ -5,12 +5,15 @@ pub struct Error {
     pub msg: str
 }
 
-@derive(Copy)
 pub struct PatchOp {
     pub handle: u64
-    pub dx: f64
-    pub dy: f64
-    pub dz: f64
+    pub dx: f64 = 0.0
+    pub dy: f64 = 0.0
+    pub dz: f64 = 0.0
+    pub text: Option<str> = .None
+    pub rotation_deg: Option<f64> = .None
+    pub color_aci: Option<i16> = .None
+    pub layer_handle: Option<u64> = .None
 }
 
 const AC18_INNER_HEADER_OFFSET: u64 = 0x80u64
@@ -375,6 +378,9 @@ fn extract_section_bytes(data: [u8], sec: RawSection) -> Vec<u8> fails { Error }
     if sec.data_size == 0u64 {
         return Vec.new<u8>()
     }
+    if sec.data_size > sec.max_decomp_size * sec.pages.len() || sec.data_size > 2147483648u64 {
+        fail Error { msg: "Invalid section size" }
+    }
     let is_comp: bool = sec.compressed_code == 2i32
     let out: Vec<u8> = zero_vec(sec.data_size)
     let pi: u64 = 0u64
@@ -482,9 +488,9 @@ fn finalize_handle_chunk(mut output: Vec<u8>, chunk_start: u64) {
     push_u16_be(mut output, crc)
 }
 
-fn sift_down_handle_idx(
+fn sift_down(
     mut order: Vec<u64>,
-    handles: dwg.sections.HandleEntry.SoA,
+    keys: [u64],
     root_in: u64,
     end: u64,
 ) {
@@ -493,11 +499,11 @@ fn sift_down_handle_idx(
         let left: u64 = root * 2u64 + 1u64
         if left >= end { break }
         let swap: u64 = root
-        if handles.handle[order[swap]] < handles.handle[order[left]] {
+        if keys[order[swap]] < keys[order[left]] {
             swap = left
         }
         let right: u64 = left + 1u64
-        if right < end && handles.handle[order[swap]] < handles.handle[order[right]] {
+        if right < end && keys[order[swap]] < keys[order[right]] {
             swap = right
         }
         if swap == root { break }
@@ -508,8 +514,8 @@ fn sift_down_handle_idx(
     }
 }
 
-fn sort_handle_order(handles: dwg.sections.HandleEntry.SoA) -> Vec<u64> {
-    let n: u64 = handles.len()
+fn sorted_indices(keys: [u64]) -> Vec<u64> {
+    let n: u64 = keys.len()
     let order: Vec<u64> = Vec.with_capacity<u64>(n)
     let i: u64 = 0u64
     while i < n {
@@ -522,7 +528,7 @@ fn sort_handle_order(handles: dwg.sections.HandleEntry.SoA) -> Vec<u64> {
     let start: u64 = n / 2u64
     while start > 0u64 {
         start = start - 1u64
-        sift_down_handle_idx(mut order, handles, start, n)
+        sift_down(mut order, keys, start, n)
     }
     let end: u64 = n
     while end > 1u64 {
@@ -530,7 +536,7 @@ fn sort_handle_order(handles: dwg.sections.HandleEntry.SoA) -> Vec<u64> {
         let tmp: u64 = order[0u64]
         order[0u64] = order[end]
         order[end] = tmp
-        sift_down_handle_idx(mut order, handles, 0u64, end)
+        sift_down(mut order, keys, 0u64, end)
     }
     order
 }
@@ -757,7 +763,7 @@ fn skip_common_entity_header(
     mut mr: bits.stream.MergedBitCursor,
     data: [u8],
     ver: model.types.DxfVersion,
-) {
+) -> (u64, u64, u64, u64) {
     if !is_r2007_plus(ver) {
         let _size_in_bits: i32 = bits.stream.MergedBitCursor.read_raw_long(mut mr, data)
     }
@@ -800,12 +806,16 @@ fn skip_common_entity_header(
     if is_r2013_plus(ver) {
         let _has_ds: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
     }
+    let color_start = bits.stream.BitCursor.bit_position(mr.main)
     let has_book: bool = skip_enc_color_compat(mut mr, data)
+    let color_end = bits.stream.BitCursor.bit_position(mr.main)
     if has_book {
         let _cb_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
     }
     let _lt_scale: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let layer_start = bits.stream.BitCursor.bit_position(mr.handle)
     let _layer_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    let layer_end = bits.stream.BitCursor.bit_position(mr.handle)
     let lt_flags: u8 = bits.stream.BitCursor.read_2bits(mut mr.main, data)
     if lt_flags == 3u8 {
         let _lt_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
@@ -834,6 +844,7 @@ fn skip_common_entity_header(
     }
     let _inv: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
     let _lw: u8 = bits.stream.MergedBitCursor.read_byte(mut mr, data)
+    (color_start, color_end, layer_start, layer_end)
 }
 
 fn read_dd_with_code(mut r: bits.stream.BitCursor, data: [u8], def: f64) -> (u8, f64) {
@@ -914,8 +925,20 @@ fn patch_object_record(
     }
     let ot_end_bit: u64 = bits.stream.BitCursor.bit_position(main_r)
 
-    if type_code != OBJ_LINE && type_code != OBJ_CIRCLE && type_code != OBJ_ARC && type_code != OBJ_POINT {
+    if type_code != OBJ_LINE && type_code != OBJ_CIRCLE && type_code != OBJ_ARC && type_code != OBJ_POINT
+        && type_code != OBJ_TEXT && type_code != OBJ_MTEXT && type_code != OBJ_INSERT && type_code != OBJ_ELLIPSE
+        && type_code != OBJ_LWPOLYLINE && type_code != OBJ_SOLID && type_code != OBJ_3DFACE && type_code != OBJ_RAY && type_code != OBJ_XLINE {
         fail Error { msg: "Unsupported entity type code for delta translate" }
+    }
+    if op.text is .Some(value) {
+        if !is_r10 || (type_code != OBJ_TEXT && type_code != OBJ_MTEXT) || value.len() > 32767u64 {
+            fail Error { msg: "Text replacement needs AC1024+ TEXT or MTEXT and at most 32767 bytes" }
+        }
+    }
+    if op.rotation_deg is .Some(angle) {
+        if !std.f64.is_finite(angle) || (type_code != OBJ_TEXT && type_code != OBJ_MTEXT && type_code != OBJ_INSERT) {
+            fail Error { msg: "Invalid rotation or entity type" }
+        }
     }
 
     let handle_start: u64 = 0u64
@@ -951,16 +974,46 @@ fn patch_object_record(
         bits.stream.MergedBitCursor.two_stream(move main_r, move handle_r, dwg.convert.to_bits_ver(ver))
     }
 
-    skip_common_entity_header(mut mr, payload, ver)
-    if mr.main.has_error {
+    bits.stream.BitCursor.set_end_bit(mut mr.main, main_end_bit)
+    let fields = skip_common_entity_header(mut mr, payload, ver)
+    if mr.main.has_error || mr.handle.has_error || mr.ref_handle != op.handle {
         fail Error { msg: "Failed to parse common entity header" }
     }
 
     let coord_start_bit: u64 = bits.stream.BitCursor.bit_position(mr.main)
     let w: bits.stream.BitWriter = bits.stream.BitWriter.new(dwg.convert.to_bits_ver(ver))
-    copy_bit_range(mut w, payload, 0u64, coord_start_bit)
+    if op.color_aci is .Some(aci) {
+        if aci < 0i16 || aci > 256i16 || fields.1 - fields.0 > 18u64 {
+            fail Error { msg: "Only indexed colors can be replaced" }
+        }
+        let color = bits.stream.BitCursor.slice(0u64, size, dwg.convert.to_bits_ver(ver))
+        bits.stream.BitCursor.set_bit_position(mut color, payload, fields.0)
+        if bits.stream.BitCursor.read_bit_short(mut color, payload).to_u16() > 256u16 {
+            fail Error { msg: "Only indexed colors can be replaced" }
+        }
+        copy_bit_range(mut w, payload, 0u64, fields.0)
+        bits.stream.BitWriter.write_bit_short(mut w, aci)
+        copy_bit_range(mut w, payload, fields.1, coord_start_bit)
+    } else {
+        copy_bit_range(mut w, payload, 0u64, coord_start_bit)
+    }
 
-    if type_code == OBJ_LINE {
+    if op.dx == 0.0 && op.dy == 0.0 && op.dz == 0.0 && op.rotation_deg is .None {
+        copy_bit_range(mut w, payload, coord_start_bit, main_end_bit)
+        bits.stream.BitCursor.set_bit_position(mut mr.main, payload, main_end_bit)
+    } else if type_code == OBJ_3DFACE {
+        shift_face(mut mr.main, payload, mut w, op)
+    } else if type_code == OBJ_SOLID {
+        shift_solid(mut mr.main, payload, mut w, op)
+    } else if type_code == OBJ_LWPOLYLINE {
+        shift_polyline(mut mr.main, payload, mut w, op)?
+    } else if type_code == OBJ_TEXT {
+        edit_text(mut mr.main, payload, mut w, op)
+    } else if type_code == OBJ_MTEXT {
+        edit_mtext(mut mr.main, payload, mut w, op, ver)?
+    } else if type_code == OBJ_INSERT {
+        edit_insert(mut mr.main, payload, mut w, op)
+    } else if type_code == OBJ_LINE {
         let z_is_zero: bool = bits.stream.BitCursor.read_bit(mut mr.main, payload)
         let x1: f64 = bits.stream.BitCursor.read_raw_double(mut mr.main, payload)
         let x2_pair: (u8, f64) = read_dd_with_code(mut mr.main, payload, x1)
@@ -996,11 +1049,7 @@ fn patch_object_record(
             }
         }
     } else {
-        let p: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.BitCursor.read_3bit_double(mut mr.main, payload))
-        bits.stream.BitWriter.write_3bit_double(
-            mut w,
-            bits.version.Pt3 { x: p.x + op.dx, y: p.y + op.dy, z: p.z + op.dz },
-        )
+        shift_point(mut mr.main, payload, mut w, op)
     }
 
     if mr.main.has_error {
@@ -1011,29 +1060,43 @@ fn patch_object_record(
         fail Error { msg: "Entity coordinates extended past main stream boundary" }
     }
 
-    let new_handle_bits: u64 = handle_bits
-    let new_payload: Vec<u8> = if is_r10 {
-        copy_bit_range(mut w, payload, coord_end_bit, main_end_bit)
-        copy_bit_range(mut w, payload, main_end_bit, total_data_bits)
-        let cur_bits: u64 = bits.stream.BitWriter.bit_position(w)
-        let rem: u64 = cur_bits % 8u64
-        let pad: u64 = if rem == 0u64 { 0u64 } else { 8u64 - rem }
-        let pi: u64 = 0u64
-        while pi < pad {
-            bits.stream.BitWriter.write_bit(mut w, true)
-            pi = pi + 1u64
+    copy_bit_range(mut w, payload, coord_end_bit, main_end_bit)
+    if op.text is .Some(value) {
+        if mr.text.is_empty || mr.text.has_error { fail Error { msg: "Missing text stream" } }
+        if mr.text.text_stream_pos < 0i64 { fail Error { msg: "Missing text offset" } }
+        let old_start = mr.text.text_stream_pos.to_u64()
+        bits.stream.BitCursor.set_bit_position(mut mr.text, payload, old_start)
+        let units = bits.stream.BitCursor.read_bit_short(mut mr.text, payload)
+        if units < 0i16 { fail Error { msg: "Invalid text length" } }
+        let old_end = bits.stream.BitCursor.bit_position(mr.text) + units.to_u64() * 16u64
+        if mr.text.has_error || old_start < main_end_bit || old_end > mr.text.end_bit {
+            fail Error { msg: "Invalid text stream" }
         }
-        new_handle_bits = handle_bits + pad
-        bits.stream.BitWriter.into_bytes(move w)
+        let new_start = bits.stream.BitWriter.bit_position(w)
+        copy_bit_range(mut w, payload, main_end_bit, old_start)
+        bits.stream.BitWriter.write_variable_text(mut w, value)
+        copy_bit_range(mut w, payload, old_end, mr.text.end_bit)
+        let length = bits.stream.BitWriter.bit_position(w) - new_start
+        bits.stream.BitWriter.set_position_by_flag(mut w, length)
+        bits.stream.BitWriter.write_bit(mut w, true)
     } else {
-        copy_bit_range(mut w, payload, coord_end_bit, handle_start)
-        let new_handle_start: u64 = bits.stream.BitWriter.bit_position(w)
-        copy_bit_range(mut w, payload, handle_start, total_data_bits)
-        let bytes: Vec<u8> = bits.stream.BitWriter.into_bytes(move w)
-        if new_handle_start != handle_start {
-            patch_raw_i32_at_bit(mut bytes, ot_end_bit, new_handle_start.to_i32())
-        }
-        bytes
+        copy_bit_range(mut w, payload, main_end_bit, handle_start)
+    }
+    let new_handle_start = bits.stream.BitWriter.bit_position(w)
+    let handle_end = total_data_bits - (total_data_bits - handle_start) % 8u64
+    if fields.3 > handle_end { fail Error { msg: "Truncated layer reference" } }
+    if op.layer_handle is .Some(layer) {
+        copy_bit_range(mut w, payload, handle_start, fields.2)
+        bits.stream.BitWriter.write_handle(mut w, 5u8, layer)
+        copy_bit_range(mut w, payload, fields.3, handle_end)
+    } else {
+        copy_bit_range(mut w, payload, handle_start, handle_end)
+    }
+    bits.stream.BitWriter.write_spear_shift_ones(mut w)
+    let new_payload = bits.stream.BitWriter.into_bytes(move w)
+    let new_handle_bits = new_payload.len() * 8u64 - new_handle_start
+    if !is_r10 && new_handle_start != handle_start {
+        patch_raw_i32_at_bit(mut new_payload, ot_end_bit, new_handle_start.to_i32())
     }
 
     let out: Vec<u8> = Vec.with_capacity<u8>(new_payload.len() + 10u64)
@@ -1063,6 +1126,7 @@ fn read_record_span(objects: [u8], offset: u64, ver: model.types.DxfVersion) -> 
         }
         pos = pos + mc.1
     }
+    if ms.0 > objects.len() { fail Error { msg: "Invalid object length" } }
     let end: u64 = pos + ms.0 + 2u64
     if end > objects.len() {
         fail Error { msg: "Object record extends past AcDb:AcDbObjects" }
@@ -1084,14 +1148,16 @@ fn read_record_span_from_pages(
     }
     let p0: u64 = offset / ps
     let in_p0: u64 = offset % ps
-    let b0: Vec<u8> = get_cached_page(data, sec, p0, mut cache_idx, mut cache_buf)?
+    let b0_idx = cache_page(data, sec, p0, mut cache_idx, mut cache_buf)?
+    let b0: [u8] = cache_buf[b0_idx]
     let need_prefix: u64 = if is_r2010_plus(ver) { 12u64 } else { 4u64 }
     let hdr_bytes: Vec<u8> = Vec.with_capacity<u8>(need_prefix)
     let avail0: u64 = if in_p0 < b0.len() { b0.len() - in_p0 } else { 0u64 }
     let take_p: u64 = if need_prefix < avail0 { need_prefix } else { avail0 }
     append_range(mut hdr_bytes, b0, in_p0, in_p0 + take_p)
     if hdr_bytes.len() < need_prefix && p0 + 1u64 < sec.pages.len() {
-        let b1: Vec<u8> = get_cached_page(data, sec, p0 + 1u64, mut cache_idx, mut cache_buf)?
+        let b1_idx = cache_page(data, sec, p0 + 1u64, mut cache_idx, mut cache_buf)?
+        let b1: [u8] = cache_buf[b1_idx]
         let rem: u64 = need_prefix - hdr_bytes.len()
         let take1: u64 = if rem < b1.len() { rem } else { b1.len() }
         append_range(mut hdr_bytes, b1, 0u64, take1)
@@ -1109,6 +1175,7 @@ fn read_record_span_from_pages(
         }
         pos = pos + mc.1
     }
+    if ms.0 > sec.data_size - offset || ms.0 > AC18_MAX_SYSTEM_PAGE { fail Error { msg: "Invalid paged object length" } }
     let total_len: u64 = pos + ms.0 + 2u64
     if offset + total_len > sec.data_size {
         fail Error { msg: "Object record extends past paged section" }
@@ -1120,7 +1187,8 @@ fn read_record_span_from_pages(
     while rem_total > 0u64 {
         let pi: u64 = cur / ps
         let in_p: u64 = cur % ps
-        let bp: Vec<u8> = get_cached_page(data, sec, pi, mut cache_idx, mut cache_buf)?
+        let bp_idx = cache_page(data, sec, pi, mut cache_idx, mut cache_buf)?
+        let bp: [u8] = cache_buf[bp_idx]
         if in_p >= bp.len() {
             fail Error { msg: "Unexpected end of decompressed page" }
         }
@@ -1144,15 +1212,15 @@ fn find_cached_slot(cache_idx: [u64], page_idx: u64) -> Option<u64> {
     .None
 }
 
-fn get_cached_page(
+fn cache_page(
     data: [u8],
     sec: RawSection,
     page_idx: u64,
     mut cache_idx: Vec<u64>,
     mut cache_buf: Vec<Vec<u8>>,
-) -> Vec<u8> fails { Error } {
+) -> u64 fails { Error } {
     if find_cached_slot(cache_idx, page_idx) is .Some(slot) {
-        return clone_range(cache_buf[slot], 0u64, cache_buf[slot].len())
+        return slot
     }
     if page_idx >= sec.pages.len() {
         fail Error { msg: "Section page index out of bounds" }
@@ -1160,8 +1228,8 @@ fn get_cached_page(
     let is_comp: bool = sec.compressed_code == 2i32
     let buf: Vec<u8> = decompress_one_page(data, sec.pages[page_idx], sec.max_decomp_size, is_comp)?
     cache_idx.push(page_idx)
-    cache_buf.push(clone_range(buf, 0u64, buf.len()))
-    buf
+    cache_buf.push(move buf)
+    cache_idx.len() - 1u64
 }
 
 fn write_bytes_to_cached_pages(
@@ -1179,16 +1247,8 @@ fn write_bytes_to_cached_pages(
     while rem > 0u64 {
         let pi: u64 = cur / ps
         let in_p: u64 = cur % ps
-        let slot: u64 = match find_cached_slot(cache_idx, pi) {
-            .Some(s) => s
-            .None => {
-                let is_comp: bool = sec.compressed_code == 2i32
-                let b: Vec<u8> = decompress_one_page(data, sec.pages[pi], sec.max_decomp_size, is_comp)?
-                cache_idx.push(pi)
-                cache_buf.push(b)
-                cache_idx.len() - 1u64
-            }
-        }
+        let slot = cache_page(data, sec, pi, mut cache_idx, mut cache_buf)?
+        if in_p >= cache_buf[slot].len() { fail Error { msg: "Incomplete DWG object page" } }
         let avail: u64 = cache_buf[slot].len() - in_p
         let take: u64 = if rem < avail { rem } else { avail }
         let k: u64 = 0u64
@@ -1570,8 +1630,8 @@ pub fn patch_dwg_translate(data: [u8], ops: [PatchOp]) -> Vec<u8> fails { Error 
         fail Error { msg: "Section map truncated" }
     }
     let num_desc_i32: i32 = read_i32_le(sm_bytes, 0u64)
-    if num_desc_i32 < 0i32 {
-        fail Error { msg: "Section map has negative descriptor count" }
+    if num_desc_i32 < 0i32 || num_desc_i32.to_u64() > (sm_bytes.len() - 20u64) / 96u64 {
+        fail Error { msg: "Invalid section descriptor count" }
     }
     let sm_hdr_words: Vec<i32> = Vec.with_capacity<i32>(3u64)
     sm_hdr_words.push(read_i32_le(sm_bytes, 4u64))
@@ -1598,6 +1658,9 @@ pub fn patch_dwg_translate(data: [u8], ops: [PatchOp]) -> Vec<u8> fails { Error 
         sp = sp + 96u64
 
         let page_count: u64 = if page_count_i32 > 0i32 { page_count_i32.to_u64() } else { 0u64 }
+        if page_count_i32 < 0i32 || page_count > (sm_len - sp) / 16u64 || max_decomp_i32 > 67108864i32 {
+            fail Error { msg: "Invalid section page count or size" }
+        }
         let pages: Vec<RawPage> = Vec.with_capacity<RawPage>(page_count)
         let pj: u64 = 0u64
         while pj < page_count && sp + 16u64 <= sm_len {
@@ -1661,18 +1724,33 @@ pub fn patch_dwg_translate(data: [u8], ops: [PatchOp]) -> Vec<u8> fails { Error 
     let order: Vec<u64> = if is_sorted {
         Vec.new<u64>()
     } else {
-        sort_handle_order(handles)
+        sorted_indices(handles.handle)
     }
 
     let cache_idx: Vec<u64> = Vec.new<u64>()
     let cache_buf: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
     let size_changed: bool = false
-    let pending_ops_idx: Vec<u64> = Vec.new<u64>()
+    let offsets = Vec.new<u64>()
     let pending_recs: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
 
+    let seen = Map.new<u64, u64>()
     let k: u64 = 0u64
     while k < ops.len() {
         let op: PatchOp = ops[k]
+        if seen.lookup(op.handle) is .Some(_) { fail Error { msg: "Duplicate patch target" } }
+        seen.insert(op.handle, k)
+        if !std.f64.is_finite(op.dx) || !std.f64.is_finite(op.dy) || !std.f64.is_finite(op.dz) {
+            fail Error { msg: "Non-finite translation" }
+        }
+        if op.layer_handle is .Some(layer) {
+            let layer_idx = if is_sorted { bsearch_handle_direct(handles, layer) } else { bsearch_handle_ordered(handles, order, layer) }
+            let li = match layer_idx {
+                .Some(i) => i
+                .None => fail Error { msg: "Unknown layer handle" }
+            }
+            let rec = read_record_span_from_pages(data, sections[oi], handles.offset[li], ver, mut cache_idx, mut cache_buf)?
+            validate_layer(rec.0, ver, layer)?
+        }
         let entry_opt: Option<u64> = if is_sorted {
             bsearch_handle_direct(handles, op.handle)
         } else {
@@ -1703,7 +1781,7 @@ pub fn patch_dwg_translate(data: [u8], ops: [PatchOp]) -> Vec<u8> fails { Error 
             )?
         } else {
             size_changed = true
-            pending_ops_idx.push(k)
+            offsets.push(obj_off)
             pending_recs.push(patched)
         }
         k = k + 1u64
@@ -1737,49 +1815,48 @@ pub fn patch_dwg_translate(data: [u8], ops: [PatchOp]) -> Vec<u8> fails { Error 
         let nh: u64 = handles.len()
         let h_ids: Vec<u64> = Vec.with_capacity<u64>(nh)
         let h_offs: Vec<u64> = Vec.with_capacity<u64>(nh)
-        let hi_copy: u64 = 0u64
-        while hi_copy < nh {
-            h_ids.push(handles.handle[hi_copy])
-            h_offs.push(handles.offset[hi_copy])
-            hi_copy = hi_copy + 1u64
+        let sorted = sorted_indices(offsets.view_of())
+        let shifts = Vec.with_capacity<i64>(sorted.len() + 1u64)
+        shifts.push(0i64)
+        let rebuilt = Vec.with_capacity<u8>(objects.len())
+        let cursor = 0u64
+        let k_sorted = 0u64
+        while k_sorted < sorted.len() {
+            let idx = sorted[k_sorted]
+            let off = offsets[idx]
+            if off < cursor { fail Error { msg: "Overlapping DWG object records" } }
+            let span = read_record_span(objects, off, ver)?
+            append_range(mut rebuilt, objects, cursor, off)
+            append_slice(mut rebuilt, pending_recs[idx])
+            cursor = span.1
+            shifts.push(rebuilt.len().to_i64() - cursor.to_i64())
+            k_sorted = k_sorted + 1u64
         }
-
-        let pk: u64 = 0u64
-        while pk < pending_ops_idx.len() {
-            let op_i: u64 = pending_ops_idx[pk]
-            let op: PatchOp = ops[op_i]
-            let entry_opt: Option<u64> = if is_sorted {
-                bsearch_handle_direct(handles, op.handle)
-            } else {
-                bsearch_handle_ordered(handles, order, op.handle)
-            }
-            let entry_idx: u64 = match entry_opt {
-                .Some(idx) => idx
-                .None => fail Error { msg: "Handle not found during splice" }
-            }
-            let old_off: u64 = h_offs[entry_idx]
-            let span: (u64, u64) = read_record_span(objects, old_off, ver)?
-            let new_rec: [u8] = pending_recs[pk]
-            let old_len: u64 = span.1 - span.0
-            let new_len: u64 = new_rec.len()
-            let delta: i64 = new_len.to_i64() - old_len.to_i64()
-
-            let rebuilt: Vec<u8> = Vec.with_capacity<u8>((objects.len().to_i64() + delta).to_u64())
-            append_range(mut rebuilt, objects, 0u64, span.0)
-            append_slice(mut rebuilt, new_rec)
-            append_range(mut rebuilt, objects, span.1, objects.len())
-            objects = rebuilt
-
-            if delta != 0i64 {
-                let hj: u64 = 0u64
-                while hj < nh {
-                    if h_offs[hj] > old_off {
-                        h_offs[hj] = (h_offs[hj].to_i64() + delta).to_u64()
-                    }
-                    hj = hj + 1u64
+        append_range(mut rebuilt, objects, cursor, objects.len())
+        objects = rebuilt
+        let i_handle = 0u64
+        let before = 0u64
+        let previous = 0u64
+        while i_handle < nh {
+            let off = handles.offset[i_handle]
+            if off < previous {
+                let lo = 0u64
+                let hi_bound = before
+                while lo < hi_bound {
+                    let mid = (lo + hi_bound) / 2u64
+                    if offsets[sorted[mid]] < off { lo = mid + 1u64 } else { hi_bound = mid }
                 }
+                before = lo
             }
-            pk = pk + 1u64
+            while before < sorted.len() && offsets[sorted[before]] < off {
+                before = before + 1u64
+            }
+            let shifted = off.to_i64() + shifts[before]
+            if shifted < 0i64 { fail Error { msg: "Invalid shifted DWG object offset" } }
+            h_ids.push(handles.handle[i_handle])
+            h_offs.push(shifted.to_u64())
+            previous = off
+            i_handle = i_handle + 1u64
         }
 
         let obj_pages: Vec<RawPage> = rebuild_section_pages(
