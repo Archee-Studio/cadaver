@@ -78,6 +78,7 @@ const TBL_APPID: u8 = 6u8
 const HDR_NONE: u8 = 0u8
 const HDR_ACADVER: u8 = 1u8
 const HDR_HANDSEED: u8 = 2u8
+const HDR_CODEPAGE: u8 = 3u8
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn is_binary_dxf(data: [u8]) -> bool {
@@ -169,6 +170,9 @@ priv struct BinCursor {
     at: u64 = 0u64
     len: u64 = 0u64
     single_byte_codes: bool = false
+    codepage: dxf.codepage.CodePage = .Utf8
+    block_owner: u64 = 0u64
+    retain_source: bool = false
     has_peek: bool = false
     peek: BinPair = BinPair {}
 }
@@ -366,7 +370,8 @@ fn open_binary_cursor(data: [u8]) -> BinCursor fails { BinaryDxfError } {
     if n < 24u64 {
         fail BinaryDxfError { msg: "Truncated binary DXF header" }
     }
-    let single_byte: bool = data[22u64] == 0u8 && data[23u64] >= 32u8 && data[23u64] < 127u8
+    let single_byte = (data[22u64] == 0u8 && data[23u64] >= 32u8 && data[23u64] < 127u8)
+        || (n >= 25u64 && data[22u64] == 255u8 && read_i16_le(data, 23u64) == 999i16)
     BinCursor {
         at: 22u64,
         len: n,
@@ -416,6 +421,7 @@ fn read_pair(src: [u8], mut cur: BinCursor) -> BinPair fails { BinaryDxfError } 
             }
             let vs: u64 = cur.at
             let fv: f64 = read_f64_le(src, vs)
+            if !std.f64.is_finite(fv) { fail BinaryDxfError { msg: "Non-finite binary DXF double" } }
             cur.at = vs + 8u64
             BinPair {
                 eof: false, code, vtype: vt, pair_start,
@@ -463,7 +469,8 @@ fn read_pair(src: [u8], mut cur: BinCursor) -> BinPair fails { BinaryDxfError } 
                 fail BinaryDxfError { msg: "Truncated bool value in binary DXF" }
             }
             let vs: u64 = cur.at
-            let iv: i64 = if src[vs] != 0u8 { 1i64 } else { 0i64 }
+            if src[vs] > 1u8 { fail BinaryDxfError { msg: "Invalid binary DXF boolean" } }
+            let iv: i64 = src[vs].to_i64()
             cur.at = vs + 1u64
             BinPair {
                 eof: false, code, vtype: vt, pair_start,
@@ -486,6 +493,7 @@ fn read_pair(src: [u8], mut cur: BinCursor) -> BinPair fails { BinaryDxfError } 
                 val_start: vs, val_end: cur.at, fval: 0.0, ival: 0i64,
             }
         }
+        .Unknown => fail BinaryDxfError { msg: "Unknown binary DXF group code" }
         _ => {
             let vs: u64 = cur.at
             let p: u64 = vs
@@ -510,14 +518,20 @@ fn push_back(mut cur: BinCursor, p: BinPair) {
     cur.has_peek = true
 }
 
-@inline
-fn pair_str_raw(src: [u8], p: BinPair) -> str {
-    std.text.from_utf8_lossy(src[p.val_start..p.val_end])
+priv fn decode_string(raw: [u8], cp: dxf.codepage.CodePage) -> str {
+    if cp == .Utf8 { return std.text.from_utf8_lossy(raw) }
+    let decoded = dxf.codepage.decode_bytes_cp(raw, cp)
+    dxf.codepage.decode_cif_escapes(decoded)
 }
 
 @inline
-fn pair_str_trimmed(src: [u8], p: BinPair) -> str {
-    std.text.from_utf8_lossy(model.types.trim_ascii(src[p.val_start..p.val_end]))
+fn pair_str_raw(src: [u8], p: BinPair, cp: dxf.codepage.CodePage) -> str {
+    decode_string(src[p.val_start..p.val_end], cp)
+}
+
+@inline
+fn pair_str_trimmed(src: [u8], p: BinPair, cp: dxf.codepage.CodePage) -> str {
+    decode_string(model.types.trim_ascii(src[p.val_start..p.val_end]), cp)
 }
 
 @inline
@@ -526,7 +540,7 @@ fn pair_handle(src: [u8], p: BinPair) -> u64 {
 }
 
 @inline
-fn resolve_layer(src: [u8], p: BinPair, mut lcache: LayerCache, mut tables: model.tables.Tables) -> u32 {
+fn resolve_layer(src: [u8], p: BinPair, cp: dxf.codepage.CodePage, mut lcache: LayerCache, mut tables: model.tables.Tables) -> u32 {
     let raw: [u8] = model.types.trim_ascii(src[p.val_start..p.val_end])
     if raw.len() == 0u64 { return 0u32 }
     if lcache.valid {
@@ -542,7 +556,7 @@ fn resolve_layer(src: [u8], p: BinPair, mut lcache: LayerCache, mut tables: mode
         lcache.valid = true
         return existing.id
     }
-    let name: str = std.text.from_utf8_lossy(raw)
+    let name = decode_string(raw, cp)
     let id: model.tables.LayerId = model.tables.Tables.intern_layer_name(mut tables, name)
     lcache.start = p.val_start
     lcache.end = p.val_end
@@ -601,11 +615,19 @@ fn parse_header(src: [u8], mut cur: BinCursor, mut doc: model.doc.CadDocument) f
                 var_kind = HDR_ACADVER
             } else if model.types.bytes_eq(vname, KW_HANDSEED) {
                 var_kind = HDR_HANDSEED
+            } else if model.types.bytes_eq(vname, "$$DWGCODEPAGE") {
+                var_kind = HDR_CODEPAGE
             } else {
                 var_kind = HDR_NONE
             }
         } else if var_kind == HDR_ACADVER && p.code == 1i64 {
             doc.version = model.types.DxfVersion.parse_bytes(src[p.val_start..p.val_end])
+            if doc.version < .AC1021 { cur.codepage = .Ansi1252 }
+            var_kind = HDR_NONE
+        } else if var_kind == HDR_CODEPAGE && p.code == 3i64 {
+            if doc.version < .AC1021 {
+                cur.codepage = dxf.codepage.parse_dxf_codepage(pair_str_trimmed(src, p, .Utf8))
+            }
             var_kind = HDR_NONE
         } else if var_kind == HDR_HANDSEED && p.code == 5i64 {
             doc.handseed = pair_handle(src, p)
@@ -626,7 +648,7 @@ fn parse_table_layer(src: [u8], mut cur: BinCursor, mut doc: model.doc.CadDocume
         }
         let c: i64 = p.code
         if c == 2i64 {
-            layer.name = pair_str_trimmed(src, p)
+            layer.name = pair_str_trimmed(src, p, cur.codepage)
             has_name = true
         } else if c == 5i64 {
             layer.handle = pair_handle(src, p)
@@ -634,12 +656,13 @@ fn parse_table_layer(src: [u8], mut cur: BinCursor, mut doc: model.doc.CadDocume
             layer.owner = pair_handle(src, p)
         } else if c == 62i64 {
             let aci: i16 = p.ival.to_i16()
-            layer.color_aci = aci
-            if aci < 0i16 { layer.is_on = false }
+            if aci == -32768i16 { fail BinaryDxfError { msg: "Invalid layer color index" } }
+            layer.color_aci = if aci < 0i16 { -aci } else { aci }
+            layer.is_on = aci >= 0i16
         } else if c == 420i64 {
             layer.color_rgb = p.ival.to_i32()
         } else if c == 6i64 {
-            layer.line_type = pair_str_trimmed(src, p)
+            layer.line_type = pair_str_trimmed(src, p, cur.codepage)
         } else if c == 370i64 {
             layer.line_weight = p.ival.to_i16()
         } else if c == 70i64 {
@@ -665,12 +688,12 @@ fn parse_table_ltype(src: [u8], mut cur: BinCursor, mut doc: model.doc.CadDocume
         }
         let c: i64 = p.code
         if c == 2i64 {
-            rec.name = pair_str_trimmed(src, p)
+            rec.name = pair_str_trimmed(src, p, cur.codepage)
             has_name = true
         } else if c == 5i64 {
             rec.handle = pair_handle(src, p)
         } else if c == 3i64 {
-            rec.description = pair_str_raw(src, p)
+            rec.description = pair_str_raw(src, p, cur.codepage)
         } else if c == 70i64 {
             rec.flags = p.ival.to_u16()
         }
@@ -692,12 +715,12 @@ fn parse_table_style(src: [u8], mut cur: BinCursor, mut doc: model.doc.CadDocume
         }
         let c: i64 = p.code
         if c == 2i64 {
-            rec.name = pair_str_trimmed(src, p)
+            rec.name = pair_str_trimmed(src, p, cur.codepage)
             has_name = true
         } else if c == 5i64 {
             rec.handle = pair_handle(src, p)
         } else if c == 3i64 {
-            rec.font = pair_str_trimmed(src, p)
+            rec.font = pair_str_trimmed(src, p, cur.codepage)
         } else if c == 40i64 {
             rec.height = p.fval
         } else if c == 41i64 {
@@ -725,12 +748,15 @@ fn parse_table_block_record(src: [u8], mut cur: BinCursor, mut doc: model.doc.Ca
         }
         let c: i64 = p.code
         if c == 2i64 {
-            rec.name = pair_str_trimmed(src, p)
+            rec.name = pair_str_trimmed(src, p, cur.codepage)
             has_name = true
         } else if c == 5i64 {
             rec.handle = pair_handle(src, p)
         } else if c == 70i64 {
-            rec.flags = p.ival.to_u16()
+            rec.units = p.ival.to_i16()
+        } else if c == 340i64 { rec.layout = pair_handle(src, p)
+        } else if c == 280i64 { rec.explodable = p.ival != 0i64
+        } else if c == 281i64 { rec.scale_uniformly = p.ival != 0i64
         }
     }
     if has_name {
@@ -750,7 +776,7 @@ fn parse_table_dimstyle(src: [u8], mut cur: BinCursor, mut doc: model.doc.CadDoc
         }
         let c: i64 = p.code
         if c == 2i64 {
-            rec.name = pair_str_trimmed(src, p)
+            rec.name = pair_str_trimmed(src, p, cur.codepage)
             has_name = true
         } else if c == 105i64 || (c == 5i64 && rec.handle == 0u64) {
             rec.handle = pair_handle(src, p)
@@ -775,7 +801,7 @@ fn parse_table_appid(src: [u8], mut cur: BinCursor, mut doc: model.doc.CadDocume
         }
         let c: i64 = p.code
         if c == 2i64 {
-            rec.name = pair_str_trimmed(src, p)
+            rec.name = pair_str_trimmed(src, p, cur.codepage)
             has_name = true
         } else if c == 5i64 {
             rec.handle = pair_handle(src, p)
@@ -864,13 +890,14 @@ fn parse_line(
         else if c == 21i64 { row.y2 = p.fval }
         else if c == 31i64 { row.z2 = p.fval }
         else if c == 5i64 { row.handle = pair_handle(src, p) }
-        else if c == 8i64 { row.layer = resolve_layer(src, p, mut lcache, mut doc.tables) }
+        else if c == 8i64 { row.layer = resolve_layer(src, p, cur.codepage, mut lcache, mut doc.tables) }
         else if c == 330i64 { row.owner = pair_handle(src, p) }
         else if c == 62i64 { row.color_aci = p.ival.to_i16() }
         else if c == 420i64 { row.color_rgb = p.ival.to_i32() }
         else if c == 370i64 { row.line_weight = p.ival.to_i16() }
         else if c == 60i64 { row.flags = p.ival.to_u16() }
     }
+    if row.owner == 0u64 { row.owner = cur.block_owner }
     row.span_end = end_off.to_u32()
     let _ = model.doc.CadDocument.push_line(mut doc, move row)
 }
@@ -902,13 +929,14 @@ fn parse_circle(
         else if c == 220i64 { row.ny = p.fval }
         else if c == 230i64 { row.nz = p.fval }
         else if c == 5i64 { row.handle = pair_handle(src, p) }
-        else if c == 8i64 { row.layer = resolve_layer(src, p, mut lcache, mut doc.tables) }
+        else if c == 8i64 { row.layer = resolve_layer(src, p, cur.codepage, mut lcache, mut doc.tables) }
         else if c == 330i64 { row.owner = pair_handle(src, p) }
         else if c == 62i64 { row.color_aci = p.ival.to_i16() }
         else if c == 420i64 { row.color_rgb = p.ival.to_i32() }
         else if c == 370i64 { row.line_weight = p.ival.to_i16() }
         else if c == 60i64 { row.flags = p.ival.to_u16() }
     }
+    if row.owner == 0u64 { row.owner = cur.block_owner }
     row.span_end = end_off.to_u32()
     let _ = model.doc.CadDocument.push_circle(mut doc, move row)
 }
@@ -942,13 +970,14 @@ fn parse_arc(
         else if c == 220i64 { row.ny = p.fval }
         else if c == 230i64 { row.nz = p.fval }
         else if c == 5i64 { row.handle = pair_handle(src, p) }
-        else if c == 8i64 { row.layer = resolve_layer(src, p, mut lcache, mut doc.tables) }
+        else if c == 8i64 { row.layer = resolve_layer(src, p, cur.codepage, mut lcache, mut doc.tables) }
         else if c == 330i64 { row.owner = pair_handle(src, p) }
         else if c == 62i64 { row.color_aci = p.ival.to_i16() }
         else if c == 420i64 { row.color_rgb = p.ival.to_i32() }
         else if c == 370i64 { row.line_weight = p.ival.to_i16() }
         else if c == 60i64 { row.flags = p.ival.to_u16() }
     }
+    if row.owner == 0u64 { row.owner = cur.block_owner }
     row.span_end = end_off.to_u32()
     let _ = model.doc.CadDocument.push_arc(mut doc, move row)
 }
@@ -976,13 +1005,14 @@ fn parse_point(
         else if c == 20i64 { row.y = p.fval }
         else if c == 30i64 { row.z = p.fval }
         else if c == 5i64 { row.handle = pair_handle(src, p) }
-        else if c == 8i64 { row.layer = resolve_layer(src, p, mut lcache, mut doc.tables) }
+        else if c == 8i64 { row.layer = resolve_layer(src, p, cur.codepage, mut lcache, mut doc.tables) }
         else if c == 330i64 { row.owner = pair_handle(src, p) }
         else if c == 62i64 { row.color_aci = p.ival.to_i16() }
         else if c == 420i64 { row.color_rgb = p.ival.to_i32() }
         else if c == 370i64 { row.line_weight = p.ival.to_i16() }
         else if c == 60i64 { row.flags = p.ival.to_u16() }
     }
+    if row.owner == 0u64 { row.owner = cur.block_owner }
     row.span_end = end_off.to_u32()
     let _ = model.doc.CadDocument.push_point(mut doc, move row)
 }
@@ -1053,7 +1083,7 @@ fn parse_lwpolyline(
         else if c == 38i64 { row.elevation = p.fval }
         else if c == 43i64 { row.const_width = p.fval }
         else if c == 5i64 { row.handle = pair_handle(src, p) }
-        else if c == 8i64 { row.layer = resolve_layer(src, p, mut lcache, mut doc.tables) }
+        else if c == 8i64 { row.layer = resolve_layer(src, p, cur.codepage, mut lcache, mut doc.tables) }
         else if c == 330i64 { row.owner = pair_handle(src, p) }
         else if c == 62i64 { row.color_aci = p.ival.to_i16() }
         else if c == 420i64 { row.color_rgb = p.ival.to_i32() }
@@ -1085,6 +1115,7 @@ fn parse_lwpolyline(
     row.min_y = min_y
     row.max_x = max_x
     row.max_y = max_y
+    if row.owner == 0u64 { row.owner = cur.block_owner }
     row.span_end = end_off.to_u32()
     let _ = model.doc.CadDocument.push_lwpolyline(mut doc, move row)
 }
@@ -1120,16 +1151,17 @@ fn parse_text(
         else if c == 51i64 { row.oblique = p.fval }
         else if c == 72i64 { row.halign = p.ival.to_i16() }
         else if c == 73i64 { row.valign = p.ival.to_i16() }
-        else if c == 7i64 { row.style = pair_str_trimmed(src, p) }
-        else if c == 1i64 { row.value = pair_str_raw(src, p) }
+        else if c == 7i64 { row.style = pair_str_trimmed(src, p, cur.codepage) }
+        else if c == 1i64 { row.value = pair_str_raw(src, p, cur.codepage) }
         else if c == 5i64 { row.handle = pair_handle(src, p) }
-        else if c == 8i64 { row.layer = resolve_layer(src, p, mut lcache, mut doc.tables) }
+        else if c == 8i64 { row.layer = resolve_layer(src, p, cur.codepage, mut lcache, mut doc.tables) }
         else if c == 330i64 { row.owner = pair_handle(src, p) }
         else if c == 62i64 { row.color_aci = p.ival.to_i16() }
         else if c == 420i64 { row.color_rgb = p.ival.to_i32() }
         else if c == 370i64 { row.line_weight = p.ival.to_i16() }
         else if c == 60i64 { row.flags = p.ival.to_u16() }
     }
+    if row.owner == 0u64 { row.owner = cur.block_owner }
     row.span_end = end_off.to_u32()
     let _ = model.doc.CadDocument.push_text(mut doc, move row)
 }
@@ -1163,7 +1195,7 @@ fn parse_mtext(
         else if c == 50i64 { row.rotation = p.fval }
         else if c == 71i64 { row.attachment = p.ival.to_i16() }
         else if c == 72i64 { row.drawing_dir = p.ival.to_i16() }
-        else if c == 7i64 { row.style = pair_str_trimmed(src, p) }
+        else if c == 7i64 { row.style = pair_str_trimmed(src, p, cur.codepage) }
         else if c == 3i64 {
             has_chunks = true
             buf.push_bytes(src[p.val_start..p.val_end])
@@ -1171,11 +1203,11 @@ fn parse_mtext(
             if has_chunks {
                 buf.push_bytes(src[p.val_start..p.val_end])
             } else {
-                row.value = pair_str_raw(src, p)
+                row.value = pair_str_raw(src, p, cur.codepage)
             }
         }
         else if c == 5i64 { row.handle = pair_handle(src, p) }
-        else if c == 8i64 { row.layer = resolve_layer(src, p, mut lcache, mut doc.tables) }
+        else if c == 8i64 { row.layer = resolve_layer(src, p, cur.codepage, mut lcache, mut doc.tables) }
         else if c == 330i64 { row.owner = pair_handle(src, p) }
         else if c == 62i64 { row.color_aci = p.ival.to_i16() }
         else if c == 420i64 { row.color_rgb = p.ival.to_i32() }
@@ -1183,8 +1215,9 @@ fn parse_mtext(
         else if c == 60i64 { row.flags = p.ival.to_u16() }
     }
     if has_chunks {
-        row.value = buf.to_str() ?? ""
+        row.value = decode_string(buf.view_of(), cur.codepage)
     }
+    if row.owner == 0u64 { row.owner = cur.block_owner }
     row.span_end = end_off.to_u32()
     let _ = model.doc.CadDocument.push_mtext(mut doc, move row)
 }
@@ -1215,9 +1248,9 @@ fn parse_insert(
         else if c == 42i64 { row.sy = p.fval }
         else if c == 43i64 { row.sz = p.fval }
         else if c == 50i64 { row.rotation = p.fval }
-        else if c == 2i64 { row.block_name = pair_str_trimmed(src, p) }
+        else if c == 2i64 { row.block_name = pair_str_trimmed(src, p, cur.codepage) }
         else if c == 5i64 { row.handle = pair_handle(src, p) }
-        else if c == 8i64 { row.layer = resolve_layer(src, p, mut lcache, mut doc.tables) }
+        else if c == 8i64 { row.layer = resolve_layer(src, p, cur.codepage, mut lcache, mut doc.tables) }
         else if c == 330i64 { row.owner = pair_handle(src, p) }
         else if c == 62i64 { row.color_aci = p.ival.to_i16() }
         else if c == 420i64 { row.color_rgb = p.ival.to_i32() }
@@ -1232,6 +1265,7 @@ fn parse_insert(
         if sub.code == 0i64 {
             let st: [u8] = model.types.trim_ascii(src[sub.val_start..sub.val_end])
             if model.types.bytes_eq(st, KW_ATTRIB) {
+                cur.retain_source = true
                 end_off = skip_until_next_zero(src, mut cur)?
             } else if model.types.bytes_eq(st, KW_SEQEND) {
                 end_off = skip_until_next_zero(src, mut cur)?
@@ -1245,6 +1279,7 @@ fn parse_insert(
         }
     }
 
+    if row.owner == 0u64 { row.owner = cur.block_owner }
     row.span_end = end_off.to_u32()
     let _ = model.doc.CadDocument.push_insert(mut doc, move row)
 }
@@ -1278,13 +1313,14 @@ fn parse_ellipse(
         else if c == 41i64 { row.start_param = p.fval }
         else if c == 42i64 { row.end_param = p.fval }
         else if c == 5i64 { row.handle = pair_handle(src, p) }
-        else if c == 8i64 { row.layer = resolve_layer(src, p, mut lcache, mut doc.tables) }
+        else if c == 8i64 { row.layer = resolve_layer(src, p, cur.codepage, mut lcache, mut doc.tables) }
         else if c == 330i64 { row.owner = pair_handle(src, p) }
         else if c == 62i64 { row.color_aci = p.ival.to_i16() }
         else if c == 420i64 { row.color_rgb = p.ival.to_i32() }
         else if c == 370i64 { row.line_weight = p.ival.to_i16() }
         else if c == 60i64 { row.flags = p.ival.to_u16() }
     }
+    if row.owner == 0u64 { row.owner = cur.block_owner }
     row.span_end = end_off.to_u32()
     let _ = model.doc.CadDocument.push_ellipse(mut doc, move row)
 }
@@ -1323,13 +1359,14 @@ fn parse_solid(
         else if c == 23i64 { row.y4 = p.fval }
         else if c == 33i64 { row.z4 = p.fval }
         else if c == 5i64 { row.handle = pair_handle(src, p) }
-        else if c == 8i64 { row.layer = resolve_layer(src, p, mut lcache, mut doc.tables) }
+        else if c == 8i64 { row.layer = resolve_layer(src, p, cur.codepage, mut lcache, mut doc.tables) }
         else if c == 330i64 { row.owner = pair_handle(src, p) }
         else if c == 62i64 { row.color_aci = p.ival.to_i16() }
         else if c == 420i64 { row.color_rgb = p.ival.to_i32() }
         else if c == 370i64 { row.line_weight = p.ival.to_i16() }
         else if c == 60i64 { row.flags = p.ival.to_u16() }
     }
+    if row.owner == 0u64 { row.owner = cur.block_owner }
     row.span_end = end_off.to_u32()
     let _ = model.doc.CadDocument.push_solid(mut doc, move row)
 }
@@ -1362,13 +1399,14 @@ fn parse_ray(
         else if c == 21i64 { row.dy = p.fval }
         else if c == 31i64 { row.dz = p.fval }
         else if c == 5i64 { row.handle = pair_handle(src, p) }
-        else if c == 8i64 { row.layer = resolve_layer(src, p, mut lcache, mut doc.tables) }
+        else if c == 8i64 { row.layer = resolve_layer(src, p, cur.codepage, mut lcache, mut doc.tables) }
         else if c == 330i64 { row.owner = pair_handle(src, p) }
         else if c == 62i64 { row.color_aci = p.ival.to_i16() }
         else if c == 420i64 { row.color_rgb = p.ival.to_i32() }
         else if c == 370i64 { row.line_weight = p.ival.to_i16() }
         else if c == 60i64 { row.flags = p.ival.to_u16() }
     }
+    if row.owner == 0u64 { row.owner = cur.block_owner }
     row.span_end = end_off.to_u32()
     let _ = model.doc.CadDocument.push_ray(mut doc, move row)
 }
@@ -1405,6 +1443,8 @@ fn parse_raw_entity(
         type_name: type_name.clone(),
         span_start: span_start.to_u32(),
     }
+    let vertex = false
+    cur.retain_source = true
     let has_x: bool = false
     let cur_x: f64 = 0.0
     let cur_y: f64 = 0.0
@@ -1413,13 +1453,22 @@ fn parse_raw_entity(
         let p: BinPair = read_pair(src, mut cur)?
         if p.eof { break }
         if p.code == 0i64 {
+            if type_name == "POLYLINE" {
+                let tag = model.types.trim_ascii(src[p.val_start..p.val_end])
+                if model.types.bytes_eq(tag, "VERTEX") { vertex = true; continue }
+                if model.types.bytes_eq(tag, KW_SEQEND) {
+                    end_off = skip_until_next_zero(src, mut cur)?
+                    break
+                }
+            }
             end_off = p.pair_start
             push_back(mut cur, p)
             break
         }
         let c: i64 = p.code
+        if vertex && c != 10i64 && c != 20i64 && c != 30i64 { continue }
         if c == 5i64 { row.handle = pair_handle(src, p) }
-        else if c == 8i64 { row.layer = resolve_layer(src, p, mut lcache, mut doc.tables) }
+        else if c == 8i64 { row.layer = resolve_layer(src, p, cur.codepage, mut lcache, mut doc.tables) }
         else if c == 330i64 { row.owner = pair_handle(src, p) }
         else if c == 62i64 { row.color_aci = p.ival.to_i16() }
         else if c == 10i64 || c == 11i64 {
@@ -1434,6 +1483,7 @@ fn parse_raw_entity(
             has_x = false
         }
     }
+    if row.owner == 0u64 { row.owner = cur.block_owner }
     row.span_end = end_off.to_u32()
     let _ = model.doc.CadDocument.push_raw(mut doc, move row)
 }
@@ -1493,10 +1543,36 @@ fn parse_blocks(src: [u8], mut cur: BinCursor, mut doc: model.doc.CadDocument) f
                 push_back(mut cur, p)
                 return
             } else if model.types.bytes_eq(tv, KW_BLOCK) {
-                let _ = skip_until_next_zero(src, mut cur)?
+                let name = ""
+                let owner = 0u64
+                while true {
+                    let tag = read_pair(src, mut cur)?
+                    if tag.eof { fail BinaryDxfError { msg: "Truncated BLOCK record" } }
+                    if tag.code == 0i64 { push_back(mut cur, tag); break }
+                    if tag.code == 2i64 { name = pair_str_trimmed(src, tag, cur.codepage) }
+                    if tag.code == 330i64 { owner = pair_handle(src, tag) }
+                }
+                if owner == 0u64 && name != "" {
+                    let key = model.blocks.block_key(name)
+                    let i = 0u64
+                    while i < doc.tables.block_records.len() {
+                        if doc.tables.block_records.get_view(model.tables.BlockId { id: i.to_u32() }) is .Some(b) {
+                            if model.blocks.block_key(b.name) == key { owner = b.handle; break }
+                        }
+                        i = i + 1u64
+                    }
+                    if owner == 0u64 && key != "*MODEL_SPACE" && key != "*PAPER_SPACE" {
+                        owner = doc.handseed
+                        if owner == 0u64 || owner >= 0xFFFFFF0000000000u64 { owner = 1u64 }
+                        doc.handseed = owner + 1u64
+                        let _ = doc.tables.block_records.alloc(model.tables.BlockRecord { name, handle: owner })
+                    }
+                }
+                cur.block_owner = owner
                 in_block = true
             } else if model.types.bytes_eq(tv, KW_ENDBLK) {
                 let _ = skip_until_next_zero(src, mut cur)?
+                cur.block_owner = 0u64
                 in_block = false
             } else if in_block {
                 dispatch_entity(src, mut cur, mut doc, mut lcache, tv, p.pair_start)?
@@ -1553,6 +1629,7 @@ pub fn read_binary_dxf(data: [u8]) -> model.doc.CadDocument fails { BinaryDxfErr
         if p.code == 0i64 {
             let tv: [u8] = model.types.trim_ascii(data[p.val_start..p.val_end])
             if model.types.bytes_eq(tv, KW_EOF) {
+                if cur.at != cur.len { fail BinaryDxfError { msg: "Unexpected binary DXF data after EOF" } }
                 saw_eof = true
                 break
             }
@@ -1582,6 +1659,11 @@ pub fn read_binary_dxf(data: [u8]) -> model.doc.CadDocument fails { BinaryDxfErr
 
     if !saw_eof {
         fail BinaryDxfError { msg: "Unexpected end of binary DXF before EOF marker" }
+    }
+    if cur.retain_source {
+        let raw = std.bytes.Bytes.with_capacity(data.len())
+        raw.push_bytes(data)
+        doc.raw_source = raw.into_vec()
     }
     doc
 }
@@ -1636,9 +1718,12 @@ fn write_mtext_value(mut out: std.bytes.Bytes, val: str, short_codes: bool) {
     }
     let off: u64 = 0u64
     while total - off > 250u64 {
+        let end = off + 250u64
+        while end > off && (bs[end] & 192u8) == 128u8 { end = end - 1u64 }
+        if end == off { end = off + 250u64 }
         push_group_code(mut out, 3i64, short_codes)
-        push_null_bytes(mut out, bs.view_of()[off..off + 250u64])
-        off = off + 250u64
+        push_null_bytes(mut out, bs.view_of()[off..end])
+        off = end
     }
     push_group_code(mut out, 1i64, short_codes)
     push_null_bytes(mut out, bs.view_of()[off..total])
@@ -1647,6 +1732,8 @@ fn write_mtext_value(mut out: std.bytes.Bytes, val: str, short_codes: bool) {
 fn write_entity_binary(
     d: model.doc.CadDocument,
     ord: u64,
+    fallback: u64,
+    parent: u64,
     mut out: std.bytes.Bytes,
     short_codes: bool,
 ) {
@@ -1654,11 +1741,30 @@ fn write_entity_binary(
     let kind: u8 = d.order_kind[ord]
     let idx: u64 = d.order_index[ord].to_u64()
 
+    if kind == model.entities.KIND_RAW {
+        let r = d.raw_entities[idx]
+        try {
+            raw_span(d.raw_source.view_of(), r.span_start.to_u64(), r.span_end.to_u64(), short_codes, mut out)?
+        } catch { BinaryDxfError { .. } => return }
+        return
+    }
+    let raw = d.entity_handle_at(ord)
+    let handle = if raw != 0u64 { raw } else { fallback }
+    if short_codes && (kind == model.entities.KIND_LWPOLYLINE || kind == model.entities.KIND_MTEXT
+        || kind == model.entities.KIND_ELLIPSE || kind == model.entities.KIND_RAY || kind == model.entities.KIND_XLINE) {
+        let ascii = std.bytes.Bytes.new()
+        dxf.r12_writer.write_r12_entity(d, ord, mut ascii, 1000.0)
+        let lowered = ascii_to_binary_impl(ascii.view_of(), true) ?? Vec.new<u8>()
+        if lowered.len() >= 22u64 {
+            out.push_bytes(lowered.view_of()[22u64..lowered.len()])
+            return
+        }
+    }
+
     if kind == model.entities.KIND_LINE {
         write_entity_header(
             d, mut out, "LINE",
-            d.lines.view_of().handle[idx],
-            d.lines.view_of().owner[idx],
+            handle, parent,
             d.lines.view_of().layer[idx],
             d.lines.view_of().color_aci[idx],
             d.lines.view_of().color_rgb[idx],
@@ -1681,8 +1787,7 @@ fn write_entity_binary(
     if kind == model.entities.KIND_CIRCLE {
         write_entity_header(
             d, mut out, "CIRCLE",
-            d.circles.view_of().handle[idx],
-            d.circles.view_of().owner[idx],
+            handle, parent,
             d.circles.view_of().layer[idx],
             d.circles.view_of().color_aci[idx],
             d.circles.view_of().color_rgb[idx],
@@ -1711,8 +1816,7 @@ fn write_entity_binary(
     if kind == model.entities.KIND_ARC {
         write_entity_header(
             d, mut out, "ARC",
-            d.arcs.view_of().handle[idx],
-            d.arcs.view_of().owner[idx],
+            handle, parent,
             d.arcs.view_of().layer[idx],
             d.arcs.view_of().color_aci[idx],
             d.arcs.view_of().color_rgb[idx],
@@ -1746,8 +1850,7 @@ fn write_entity_binary(
     if kind == model.entities.KIND_POINT {
         write_entity_header(
             d, mut out, "POINT",
-            d.points.view_of().handle[idx],
-            d.points.view_of().owner[idx],
+            handle, parent,
             d.points.view_of().layer[idx],
             d.points.view_of().color_aci[idx],
             d.points.view_of().color_rgb[idx],
@@ -1767,8 +1870,7 @@ fn write_entity_binary(
     if kind == model.entities.KIND_LWPOLYLINE {
         write_entity_header(
             d, mut out, "LWPOLYLINE",
-            d.lwpolylines.view_of().handle[idx],
-            d.lwpolylines.view_of().owner[idx],
+            handle, parent,
             d.lwpolylines.view_of().layer[idx],
             d.lwpolylines.view_of().color_aci[idx],
             d.lwpolylines.view_of().color_rgb[idx],
@@ -1818,8 +1920,7 @@ fn write_entity_binary(
     if kind == model.entities.KIND_TEXT {
         write_entity_header(
             d, mut out, "TEXT",
-            d.texts.view_of().handle[idx],
-            d.texts.view_of().owner[idx],
+            handle, parent,
             d.texts.view_of().layer[idx],
             d.texts.view_of().color_aci[idx],
             d.texts.view_of().color_rgb[idx],
@@ -1834,7 +1935,9 @@ fn write_entity_binary(
         push_f64_pair(mut out, 20i64, d.texts.view_of().y[idx], short_codes)
         push_f64_pair(mut out, 30i64, d.texts.view_of().z[idx], short_codes)
         push_f64_pair(mut out, 40i64, d.texts.view_of().height[idx], short_codes)
-        push_str_pair(mut out, 1i64, d.texts.view_of().value[idx], short_codes)
+        if short_codes || (d.version >= .AC1012 && d.version < .AC1021) {
+            legacy_text(mut out, d.texts.view_of().value[idx], short_codes)
+        } else { push_str_pair(mut out, 1i64, d.texts.view_of().value[idx], short_codes) }
         push_f64_pair(mut out, 50i64, d.texts.view_of().rotation[idx], short_codes)
         let wf: f64 = d.texts.view_of().width_factor[idx]
         if wf != 1.0 {
@@ -1859,8 +1962,7 @@ fn write_entity_binary(
     if kind == model.entities.KIND_MTEXT {
         write_entity_header(
             d, mut out, "MTEXT",
-            d.mtexts.view_of().handle[idx],
-            d.mtexts.view_of().owner[idx],
+            handle, parent,
             d.mtexts.view_of().layer[idx],
             d.mtexts.view_of().color_aci[idx],
             d.mtexts.view_of().color_rgb[idx],
@@ -1878,7 +1980,9 @@ fn write_entity_binary(
         push_f64_pair(mut out, 41i64, d.mtexts.view_of().rect_width[idx], short_codes)
         push_i16_pair(mut out, 71i64, d.mtexts.view_of().attachment[idx], short_codes)
         push_i16_pair(mut out, 72i64, d.mtexts.view_of().drawing_dir[idx], short_codes)
-        write_mtext_value(mut out, d.mtexts.view_of().value[idx], short_codes)
+        if d.version >= .AC1012 && d.version < .AC1021 {
+            write_mtext_value(mut out, dxf.codepage.encode_cif_escapes(d.mtexts.view_of().value[idx]), short_codes)
+        } else { write_mtext_value(mut out, d.mtexts.view_of().value[idx], short_codes) }
         push_str_pair(mut out, 7i64, d.mtexts.view_of().style[idx], short_codes)
         push_f64_pair(mut out, 50i64, d.mtexts.view_of().rotation[idx], short_codes)
         return
@@ -1887,8 +1991,7 @@ fn write_entity_binary(
     if kind == model.entities.KIND_INSERT {
         write_entity_header(
             d, mut out, "INSERT",
-            d.inserts.view_of().handle[idx],
-            d.inserts.view_of().owner[idx],
+            handle, parent,
             d.inserts.view_of().layer[idx],
             d.inserts.view_of().color_aci[idx],
             d.inserts.view_of().color_rgb[idx],
@@ -1899,6 +2002,9 @@ fn write_entity_binary(
         if !short_codes {
             push_str_pair(mut out, 100i64, "AcDbBlockReference", short_codes)
         }
+        let end = d.inserts.view_of().span_end[idx].to_u64()
+        let start = attribute_offset(d.raw_source.view_of(), d.inserts.view_of().span_start[idx].to_u64(), end) ?? end
+        if start < end { push_i16_pair(mut out, 66i64, 1i16, short_codes) }
         push_str_pair(mut out, 2i64, d.inserts.view_of().block_name[idx], short_codes)
         push_f64_pair(mut out, 10i64, d.inserts.view_of().x[idx], short_codes)
         push_f64_pair(mut out, 20i64, d.inserts.view_of().y[idx], short_codes)
@@ -1907,14 +2013,17 @@ fn write_entity_binary(
         push_f64_pair(mut out, 42i64, d.inserts.view_of().sy[idx], short_codes)
         push_f64_pair(mut out, 43i64, d.inserts.view_of().sz[idx], short_codes)
         push_f64_pair(mut out, 50i64, d.inserts.view_of().rotation[idx], short_codes)
+        if start < end {
+            try { raw_span(d.raw_source.view_of(), start, end, short_codes, mut out)? }
+            catch { BinaryDxfError { .. } => return }
+        }
         return
     }
 
     if kind == model.entities.KIND_ELLIPSE {
         write_entity_header(
             d, mut out, "ELLIPSE",
-            d.ellipses.view_of().handle[idx],
-            d.ellipses.view_of().owner[idx],
+            handle, parent,
             d.ellipses.view_of().layer[idx],
             d.ellipses.view_of().color_aci[idx],
             d.ellipses.view_of().color_rgb[idx],
@@ -1943,8 +2052,7 @@ fn write_entity_binary(
         let subclass: str = if is_face { "AcDbFace" } else { "AcDbTrace" }
         write_entity_header(
             d, mut out, ent_name,
-            d.solids.view_of().handle[idx],
-            d.solids.view_of().owner[idx],
+            handle, parent,
             d.solids.view_of().layer[idx],
             d.solids.view_of().color_aci[idx],
             d.solids.view_of().color_rgb[idx],
@@ -1976,8 +2084,7 @@ fn write_entity_binary(
         let subclass: str = if is_xl { "AcDbXline" } else { "AcDbRay" }
         write_entity_header(
             d, mut out, ent_name,
-            d.rays.view_of().handle[idx],
-            d.rays.view_of().owner[idx],
+            handle, parent,
             d.rays.view_of().layer[idx],
             d.rays.view_of().color_aci[idx],
             d.rays.view_of().color_rgb[idx],
@@ -2249,7 +2356,8 @@ fn write_binary_dxf_impl(doc: model.doc.CadDocument, short_codes: bool) -> Vec<u
     push_str_pair(mut out, 2i64, "ENTITIES", short_codes)
     let i: u64 = 0u64
     while i < n_ents {
-        write_entity_binary(doc, i, mut out, short_codes)
+        let parent = model.blocks.entity_owner(doc, doc.order_kind[i], doc.order_index[i].to_u64())
+        write_entity_binary(doc, i, 0u64, parent, mut out, short_codes)
         i = i + 1u64
     }
     push_str_pair(mut out, 0i64, "ENDSEC", short_codes)
@@ -2265,7 +2373,7 @@ fn write_binary_dxf_impl(doc: model.doc.CadDocument, short_codes: bool) -> Vec<u
 }
 
 pub fn write_binary_dxf(doc: model.doc.CadDocument) -> Vec<u8> {
-    write_binary_dxf_impl(doc, false)
+    try_write_binary_dxf(doc) ?? write_binary_dxf_impl(doc, false)
 }
 
 pub fn write_binary_dxf_r12(doc: model.doc.CadDocument) -> Vec<u8> {
@@ -2288,16 +2396,18 @@ pub fn binary_to_ascii_dxf(data: [u8]) -> Vec<u8> fails { BinaryDxfError } {
     let cur: BinCursor = open_binary_cursor(data)?
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() * 2u64 + 64u64)
 
+    let ended = false
     while true {
         let p: BinPair = read_pair(data, mut cur)?
         if p.eof { break }
+        if ended { fail BinaryDxfError { msg: "Unexpected binary DXF data after EOF" } }
+        if p.code == 0i64 && model.types.bytes_eq(model.types.trim_ascii(data[p.val_start..p.val_end]), KW_EOF) {
+            ended = true
+        }
         model.types.push_i64_ascii(mut out, p.code)
         out.push_byte(10u8)
         match p.vtype {
             .Double => {
-                if !std.f64.is_finite(p.fval) {
-                    fail BinaryDxfError { msg: "Non-finite IEEE-754 double in binary DXF" }
-                }
                 let fv: f64 = p.fval
                 let fstr: str = "$fv"
                 out.push_str(fstr)
@@ -2324,6 +2434,7 @@ pub fn binary_to_ascii_dxf(data: [u8]) -> Vec<u8> fails { BinaryDxfError } {
         out.push_byte(10u8)
     }
 
+    if !ended { fail BinaryDxfError { msg: "Missing binary DXF EOF marker" } }
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -2426,6 +2537,11 @@ fn ascii_to_binary_impl(data: [u8], short_codes: bool) -> Vec<u8> fails { Binary
         }
         let (vs, ve) = next_ascii_line(data, mut at)
         let vraw: [u8] = data[vs..ve]
+        let vpos = vs
+        while vpos < ve {
+            if data[vpos] == 0u8 { fail BinaryDxfError { msg: "NUL byte in ASCII DXF value" } }
+            vpos = vpos + 1u64
+        }
         let vt: ValueType = group_code_value_type(code)
         match vt {
             .String => {
