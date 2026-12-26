@@ -21,3 +21,11 @@ A register-resident `u8x32` scanner keeps the current 32-byte newline bitmask in
 ## Page-preserving DWG delta patch (`pkg/dwg`)
 
 Edits to existing records patch only the affected object stream bytes and rebuild the touched section pages, CRC/checksums, and handle offsets while leaving untouched pages intact. Outputs pass AutoCAD 2027 `_.AUDIT` with `0 errors / 0 erased`.
+
+## Counting a window
+
+The two children of an internal Morton node occupy adjacent slots. Storing the first slot leaves room for a subtree count in the same footprint. When a query contains all six bounds, the traversal adds that count and skips the descendants. A query that contains the root takes constant time after construction. Overlapping boxes can still require a linear scan. This follows the [range counting technique for compressed spatial trees](https://arxiv.org/pdf/1603.02063#page=16).
+
+## Batch edits
+
+When a replacement changes length, sort the replacements by their original byte offsets. Copy the gaps and replacements into one new object section. Each replacement contributes a cumulative shift to subsequent handles. Sorted offsets need one forward pass. A backward jump in the handle table requires a binary search. Even a single size change can require rewriting the entire section.
