@@ -38,7 +38,9 @@ priv fn patch_translation(src: [u8], physical: model.doc.CadDocument, ord: u64, 
     let aligned = kind == model.entities.KIND_TEXT && (physical.texts.view_of().halign[idx] != 0i16 || physical.texts.view_of().valign[idx] != 0i16)
     let poly = kind == model.entities.KIND_LWPOLYLINE
     let zcode = if poly { 38i64 } else { 30i64 }
-    let cur = DxfCursor { at: span.start.to_u64(), len: span.end.to_u64() }
+    let cur = annotation_cursor(src)
+    cur.at = span.start.to_u64()
+    cur.len = span.end.to_u64()
     let cursor = cur.at
     let z = false
     let az = false
@@ -62,7 +64,8 @@ priv fn patch_translation(src: [u8], physical: model.doc.CadDocument, ord: u64, 
             let value = pair_f64(src, p) + delta
             if !std.f64.is_finite(value) { return false }
             out.push_bytes(src[cursor..p.val_start])
-            out.push_str("$value")
+            if cur.is_binary { dxf.binary.push_f64_le(mut out, value) }
+            else { out.push_str("$value") }
             cursor = p.val_end
         }
         if shift.z != 0.0 {
@@ -72,7 +75,8 @@ priv fn patch_translation(src: [u8], physical: model.doc.CadDocument, ord: u64, 
                 let code = if primary { zcode } else { 31i64 }
                 let value = shift.z
                 out.push_bytes(src[cursor..cur.at])
-                out.push_str("$code\n$value\n")
+                if cur.is_binary { dxf.binary.push_f64_pair(mut out, code, value, cur.single_byte_codes) }
+                else { out.push_str("$code\n$value\n") }
                 cursor = cur.at
                 if primary { z = true } else { az = true }
             }
@@ -82,16 +86,32 @@ priv fn patch_translation(src: [u8], physical: model.doc.CadDocument, ord: u64, 
     z || shift.z == 0.0
 }
 
+priv fn stored_source(src: [u8]) -> model.doc.CadDocument fails { dxf.writer.DeltaError } {
+    if !is_binary_dxf(src) { return read_stored_bytes(src) }
+    try { dxf.binary.read_stored_binary(src)? }
+    catch { dxf.binary.BinaryDxfError { msg } => fail dxf.writer.DeltaError { msg } }
+}
+
 pub fn annotation_delta(d: model.doc.CadDocument) -> Option<Vec<u8>> fails { dxf.writer.DeltaError } {
-    if !has_annotations(d) { return .None }
+    if d.raw_source.len() == 0u64 || !has_annotations(d) { return .None }
     let src = d.raw_source.view_of()
-    let stored = read_stored_bytes(src)
+    if !is_binary_dxf(src) && !has_text_header(src) { return .None }
+    let stored = stored_source(src)?
     let pair = match gather_annotations(src, stored) { .Some(v) => v, .None => return .None }
     if pair.1.len() == 0u64 { return .None }
-    let before = read_stored_bytes(src)
+    let before = stored_source(src)?
     model.annotative.apply(mut before, pair.0, pair.1.view_of())
-    let unsupported = "Annotation delta requires the original entity order and translation-only edits"
-    if before.entity_count() != d.entity_count() { fail dxf.writer.DeltaError { msg: unsupported } }
+    let unsupported = "Annotation storage requires the original entities in source order and translation-only annotation edits"
+    if before.entity_count() != d.entity_count() || before.version != d.version || before.tables.layers.len() != d.tables.layers.len() {
+        fail dxf.writer.DeltaError { msg: unsupported }
+    }
+    let position = 0u64
+    while position < d.entity_count() {
+        if d.entity_handle_at(position) != before.entity_handle_at(position) || d.order_kind[position] != before.order_kind[position] {
+            fail dxf.writer.DeltaError { msg: unsupported }
+        }
+        position = position + 1u64
+    }
     let items = Map.new<u64, u64>()
     let shifts = Map.new<u64, model.types.Vec3>()
     let rewrite = Map.new<u64, u64>()
@@ -106,7 +126,6 @@ pub fn annotation_delta(d: model.doc.CadDocument) -> Option<Vec<u8>> fails { dxf
         i = i + 1u64
         if ord >= d.entity_count() { fail dxf.writer.DeltaError { msg: unsupported } }
         let h = d.entity_handle_at(ord)
-        if h != before.entity_handle_at(ord) || d.order_kind[ord] != before.order_kind[ord] { fail dxf.writer.DeltaError { msg: unsupported } }
         if items.lookup(h) is .Some(index) {
             let a = pair.1[index]
             let shift = match displacement(d, before, ord) { .Some(v) => v, .None => fail dxf.writer.DeltaError { msg: unsupported } }
@@ -131,7 +150,12 @@ pub fn annotation_delta(d: model.doc.CadDocument) -> Option<Vec<u8>> fails { dxf
         if shifts.lookup(h) is .Some(shift) {
             if !patch_translation(src, stored, ord, shift, mut out) { fail dxf.writer.DeltaError { msg: unsupported } }
         } else if rewrite.lookup(h) is .Some(index) {
-            dxf.writer.write_entity_dxf(d, index, mut out)
+            if is_binary_dxf(src) {
+                let owner = model.blocks.entity_owner(d, d.order_kind[index], d.order_index[index].to_u64())
+                dxf.binary.write_entity_binary(d, index, 0u64, owner, mut out, false)
+            } else {
+                dxf.writer.write_entity_dxf(d, index, mut out)
+            }
         }
         cursor = span.end.to_u64()
     }
