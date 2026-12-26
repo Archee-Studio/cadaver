@@ -1,0 +1,397 @@
+namespace plot.render
+
+priv fn run_color(style: plot.mtext.StyleState, base: u32) -> u32 {
+    if style.has_rgb {
+        return pack_rgba(style.rgb_r.to_u32(), style.rgb_g.to_u32(), style.rgb_b.to_u32())
+    }
+    if style.has_aci && style.aci >= 1i32 && style.aci <= 255i32 {
+        return aci_to_rgba(style.aci.to_i16())
+    }
+    base
+}
+
+@derive(Copy)
+priv struct TextFrame {
+    x: f64
+    y: f64
+    sn: f64
+    cs: f64
+    angle: f64
+}
+
+priv fn TextFrame.point(frame: TextFrame, u: f64, v: f64) -> (f64, f64) {
+    (frame.x + frame.cs * u - frame.sn * v, frame.y + frame.sn * u + frame.cs * v)
+}
+
+priv fn TextFrame.line(frame: TextFrame, x: f64, y: f64, u: f64, v: f64, color: u32, mut scene: RenderScene) {
+    let (ax, ay) = frame.point(x, y)
+    let (bx, by) = frame.point(u, v)
+    scene.push_seg(ax, ay, bx, by, color)
+}
+
+priv fn emit_mtext(
+    mut out: RenderScene, value: str, x: f64, y: f64, height: f64,
+    width: f64, angle: f64, attachment: u8, base: u32,
+) {
+    if value.len() == 0u64 || height <= 0.0 { return }
+    let parsed = plot.mtext.parse_mtext(value, height)
+    let layout = plot.mtext.layout_mtext(parsed, width, 1.0, attachment)
+    let (sn, cs) = std.f64.sin_cos(angle * DEG_TO_RAD)
+    let frame = TextFrame { x, y, sn, cs, angle }
+    let i = 0u64
+    while i < layout.runs.len() {
+        let r = layout.runs[i]
+        let rgba = run_color(r.style, base)
+        let (px, py) = frame.point(r.x, r.y)
+        let len = plot.shx.stroke_builtin_text(r.text, px, py, r.height, angle, r.style.width_factor, rgba, mut out)
+        let end = r.x + len
+        if r.style.underline { frame.line(r.x, r.y - 0.1 * r.height, end, r.y - 0.1 * r.height, rgba, mut out) }
+        if r.style.overline { frame.line(r.x, r.y + 1.1 * r.height, end, r.y + 1.1 * r.height, rgba, mut out) }
+        if r.style.strikethrough { frame.line(r.x, r.y + 0.5 * r.height, end, r.y + 0.5 * r.height, rgba, mut out) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < layout.stacks.len() {
+        let r = layout.stacks[i]
+        let rgba = run_color(r.style, base)
+        let (nx, ny) = frame.point(r.x, r.y + r.height * 0.58)
+        let offset = if r.kind is .Diagonal { r.width * 0.5 } else { 0.0 }
+        let (dx, dy) = frame.point(r.x + offset, r.y)
+        emit_text(mut out, nx, ny, r.height * 0.42, angle, r.style.width_factor, r.numerator, rgba)
+        emit_text(mut out, dx, dy, r.height * 0.42, angle, r.style.width_factor, r.denominator, rgba)
+        if r.has_bar { frame.line(r.bar_x0, r.bar_y0, r.bar_x1, r.bar_y1, rgba, mut out) }
+        i = i + 1u64
+    }
+}
+
+priv fn emit_annotations(doc: model.doc.CadDocument, mut out: RenderScene) {
+    let m = doc.mtexts.view_of()
+    let i = 0u64
+    while i < doc.mtexts.len() {
+        let color = source_color(doc, m.layer[i], m.color_aci[i], m.color_rgb[i], m.line_weight[i], mut out)
+        let anchor = if m.attachment[i] >= 1i16 && m.attachment[i] <= 9i16 { m.attachment[i].to_u8() } else { 1u8 }
+        emit_mtext(mut out, m.value[i], m.x[i], m.y[i], m.height[i], m.rect_width[i], m.rotation[i], anchor, color)
+        i = i + 1u64
+    }
+}
+
+priv fn stroke_paths(d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities, tol: f64, mut out: RenderScene) {
+    let p = e.polylines.view_of()
+    let v = e.poly_verts.view_of()
+    let i = 0u64
+    while i < e.polylines.len() {
+        let first = p.vert_start[i].to_u64()
+        let n = p.vert_len[i].to_u64()
+        let closed = (p.poly_flags[i] & 1u16) != 0u16
+        if n >= 2u64 && first + n <= e.poly_verts.len() && p.poly_kind[i] != model.entities_ext.POLY_POLYFACE && p.poly_kind[i] != model.entities_ext.POLY_POLYGON_MESH {
+            let rgba = source_color(d, p.layer[i], p.color_aci[i], p.color_rgb[i], p.line_weight[i], mut out)
+            let end = first + n
+            let a = first
+            while a + 1u64 < end || (closed && a < end) {
+                let b = if a + 1u64 == end { first } else { a + 1u64 }
+                emit_bulge_segment(mut out, v.x[a], v.y[a], v.x[b], v.y[b], v.bulge[a], tol, rgba)
+                a = a + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    let spl = e.splines.view_of()
+    i = 0u64
+    while i < e.splines.len() {
+        if spl.degree[i] >= 1i32 && spl.degree[i] <= 32i32 {
+            let rgba = source_color(d, spl.layer[i], spl.color_aci[i], spl.color_rgb[i], spl.line_weight[i], mut out)
+            let count = spl.ctrl_len[i].to_u64() * 8u64
+            let steps = if count < 32u64 { 32u64 } else if count > 4096u64 { 4096u64 } else { count }
+            let pts = edit.geom.sample_spline(e, i, steps)
+            let j = 1u64
+            while j < pts.len() {
+                let a = pts[j - 1u64]
+                let b = pts[j]
+                out.push_seg(a.x, a.y, b.x, b.y, rgba)
+                j = j + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn leader_path(points: model.entities_ext.Point3Row.SoA, first: u64, count: u64, arrow: f64, color: u32, mut out: RenderScene) {
+    if count < 2u64 || first + count > points.len() { return }
+    let v = points.view_of()
+    let i = first
+    while i + 1u64 < first + count {
+        let x = v.x[i]
+        let y = v.y[i]
+        let x1 = v.x[i + 1u64]
+        let y1 = v.y[i + 1u64]
+        out.push_seg(x, y, x1, y1, color)
+        if i == first && arrow > 0.0 {
+            let dx = x1 - x
+            let dy = y1 - y
+            let length = std.f64.sqrt(dx * dx + dy * dy)
+            if length > 0.000001 {
+                let scale = if arrow > length { 1.0 } else { arrow / length }
+                let ax = dx * scale
+                let ay = dy * scale
+                out.push_tri(x, y, x + ax - ay * 0.2, y + ay + ax * 0.2, x + ax + ay * 0.2, y + ay - ax * 0.2, color)
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn stroke_leaders(d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities, mut out: RenderScene) {
+    let l = e.leaders.view_of()
+    let i = 0u64
+    while i < e.leaders.len() {
+        let color = source_color(d, l.layer[i], l.color_aci[i], l.color_rgb[i], l.line_weight[i], mut out)
+        let arrow = if l.arrow_enabled[i] { l.arrow_size[i] } else { 0.0 }
+        leader_path(e.leader_verts, l.vert_start[i].to_u64(), l.vert_len[i].to_u64(), arrow, color, mut out)
+        i = i + 1u64
+    }
+    let m = e.multileaders.view_of()
+    i = 0u64
+    while i < e.multileaders.len() {
+        let color = source_color(d, m.layer[i], m.color_aci[i], m.color_rgb[i], m.line_weight[i], mut out)
+        leader_path(e.mleader_verts, m.vert_start[i].to_u64(), m.vert_len[i].to_u64(), m.arrow_size[i], color, mut out)
+        emit_mtext(mut out, m.text[i], m.content_x[i], m.content_y[i], m.text_height[i], m.text_width[i], m.text_rotation[i] / DEG_TO_RAD, 1u8, color)
+        i = i + 1u64
+    }
+}
+
+priv fn hatch_loop(e: model.entities_ext.ExtendedEntities, index: u64, tol: f64, mut path: RenderScene) -> bool {
+    path.clear()
+    let paths = e.hatch_paths.view_of()
+    let edges = e.hatch_edges.view_of()
+    let i = paths.edge_start[index].to_u64()
+    let end = i + paths.edge_len[index].to_u64()
+    if end > e.hatch_edges.len() { return false }
+    while i < end {
+        let kind = edges.edge_type[i]
+        if kind == model.entities_ext.HATCH_EDGE_POLYLINE {
+            let v = e.hatch_ctrls.view_of()
+            let first = edges.ctrl_start[i].to_u64()
+            let stop = first + edges.ctrl_len[i].to_u64()
+            if stop > e.hatch_ctrls.len() { return false }
+            let a = first
+            while a < stop {
+                let b = if a + 1u64 == stop { first } else { a + 1u64 }
+                emit_bulge_segment(mut path, v.x[a], v.y[a], v.x[b], v.y[b], v.w[a], tol, 0u32)
+                a = a + 1u64
+            }
+        } else if kind == model.entities_ext.HATCH_EDGE_LINE {
+            path.push_seg(edges.x1[i], edges.y1[i], edges.x2[i], edges.y2[i], 0u32)
+        } else if kind == model.entities_ext.HATCH_EDGE_ARC || kind == model.entities_ext.HATCH_EDGE_ELLIPSE {
+            let start = edges.start_angle[i]
+            let span = edges.end_angle[i] - start
+            if !std.f64.is_finite(span) { return false }
+            span = span - 360.0 * std.f64.floor(span / 360.0)
+            if span == 0.0 { span = 360.0 }
+            if !edges.ccw[i] { span = 0.0 - span }
+            let arc = kind == model.entities_ext.HATCH_EDGE_ARC
+            let mx = if arc { edges.radius[i] } else { edges.mx[i] }
+            let my = if arc { 0.0 } else { edges.my[i] }
+            let ratio = if arc { 1.0 } else { edges.ratio[i] }
+            emit_ellipse(mut path, edges.cx[i], edges.cy[i], mx, my, ratio, start * DEG_TO_RAD, (start + span) * DEG_TO_RAD, tol, 0u32)
+        } else { return false }
+        i = i + 1u64
+    }
+    path.segment_count() >= 3u64
+}
+
+priv fn fill_rings(rings: Vec<plot.patterns.Loop2D>, rgba: u32, mut out: RenderScene) {
+    let levels = Vec.new<f64>()
+    let li = 0u64
+    while li < rings.len() {
+        let ring = rings[li].points
+        let i = 0u64
+        while i < ring.len() {
+            levels.push(ring[i].y)
+            i = i + 1u64
+        }
+        li = li + 1u64
+    }
+    if levels.len() > 4096u64 {
+        li = 0u64
+        while li < rings.len() {
+            let ring = rings[li].points
+            let j = 0u64
+            while j < ring.len() {
+                let next = if j + 1u64 < ring.len() { j + 1u64 } else { 0u64 }
+                out.push_seg(ring[j].x, ring[j].y, ring[next].x, ring[next].y, rgba)
+                j = j + 1u64
+            }
+            li = li + 1u64
+        }
+        return
+    }
+    plot.patterns.sort_f64_asc(mut levels)
+    let bottom = Vec.new<f64>()
+    let top = Vec.new<f64>()
+    let k = 1u64
+    while k < levels.len() {
+        let y0 = levels[k - 1u64]
+        let y1 = levels[k]
+        k = k + 1u64
+        if y0 >= y1 { continue }
+        bottom.clear()
+        top.clear()
+        li = 0u64
+        while li < rings.len() {
+            let ring = rings[li].points
+            let i = 0u64
+            while i < ring.len() {
+                let a = ring[i]
+                let b = ring[if i + 1u64 == ring.len() { 0u64 } else { i + 1u64 }]
+                if (a.y <= y0 && b.y >= y1) || (b.y <= y0 && a.y >= y1) {
+                    let slope = (b.x - a.x) / (b.y - a.y)
+                    bottom.push(a.x + (y0 - a.y) * slope)
+                    top.push(a.x + (y1 - a.y) * slope)
+                }
+                i = i + 1u64
+            }
+            li = li + 1u64
+        }
+        plot.patterns.sort_f64_asc(mut bottom)
+        plot.patterns.sort_f64_asc(mut top)
+        let j = 0u64
+        while j + 1u64 < bottom.len() {
+            if bottom[j] < bottom[j + 1u64] {
+                out.push_tri(bottom[j], y0, bottom[j + 1u64], y0, top[j], y1, rgba)
+            }
+            if top[j] < top[j + 1u64] {
+                out.push_tri(top[j], y1, bottom[j + 1u64], y0, top[j + 1u64], y1, rgba)
+            }
+            j = j + 2u64
+        }
+    }
+}
+
+priv fn stroke_hatches(d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities, tol: f64, mut out: RenderScene) {
+    let h = e.hatches.view_of()
+    let path = RenderScene.new()
+    let i = 0u64
+    while i < e.hatches.len() {
+        let rgba = source_color(d, h.layer[i], h.color_aci[i], h.color_rgb[i], h.line_weight[i], mut out)
+        let j = h.path_start[i].to_u64()
+        let end = j + h.path_len[i].to_u64()
+        let rings = Vec.new<plot.patterns.Loop2D>()
+        while j < end && j < e.hatch_paths.len() {
+            if !hatch_loop(e, j, tol, mut path) { break }
+            let points = Vec.with_capacity<plot.patterns.Pt2D>(path.segment_count())
+            let k = 0u64
+            while k < path.segment_count() {
+                points.push(plot.patterns.Pt2D { x: path.seg_x0[k].to_f64(), y: path.seg_y0[k].to_f64() })
+                k = k + 1u64
+            }
+            rings.push(move plot.patterns.Loop2D { points })
+            j = j + 1u64
+        }
+        if j == end && rings.len() > 0u64 {
+            if h.is_solid[i] || h.pattern_name[i] == "SOLID" {
+                fill_rings(rings, rgba, mut out)
+            } else if plot.patterns.builtin_pattern(h.pattern_name[i]) is .Some(pattern) {
+                let lines = plot.patterns.generate_hatch_segments(pattern, h.pattern_scale[i], h.pattern_angle[i], rings, 100000u64)
+                let k = 0u64
+                while k < lines.len() {
+                    let s = lines[k]
+                    out.push_seg(s.x0, s.y0, s.x1, s.y1, rgba)
+                    k = k + 1u64
+                }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn stroke_dimensions(d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities, mut out: RenderScene) {
+    let v = e.dimensions.view_of()
+    let i = 0u64
+    while i < e.dimensions.len() {
+        let rgba = source_color(d, v.layer[i], v.color_aci[i], v.color_rgb[i], v.line_weight[i], mut out)
+        let kind = v.dim_type[i]
+        let distance = v.actual_measurement[i]
+        if kind == model.entities_ext.DIM_LINEAR || kind == model.entities_ext.DIM_ALIGNED {
+            let dx = v.d3x[i] - v.d2x[i]
+            let dy = v.d3y[i] - v.d2y[i]
+            let angle = if kind == model.entities_ext.DIM_ALIGNED { std.f64.atan2(dy, dx) } else { v.rotation[i] * DEG_TO_RAD }
+            let (sn, cs) = std.f64.sin_cos(angle)
+            let a = (v.d2x[i] - v.d1x[i]) * cs + (v.d2y[i] - v.d1y[i]) * sn
+            let b = (v.d3x[i] - v.d1x[i]) * cs + (v.d3y[i] - v.d1y[i]) * sn
+            let ax = v.d1x[i] + a * cs
+            let ay = v.d1y[i] + a * sn
+            let bx = v.d1x[i] + b * cs
+            let by = v.d1y[i] + b * sn
+            out.push_seg(v.d2x[i], v.d2y[i], ax, ay, rgba)
+            out.push_seg(ax, ay, bx, by, rgba)
+            out.push_seg(bx, by, v.d3x[i], v.d3y[i], rgba)
+            distance = std.f64.abs(b - a)
+        } else if kind == model.entities_ext.DIM_DIAMETER || kind == model.entities_ext.DIM_RADIUS {
+            out.push_seg(v.d1x[i], v.d1y[i], v.d4x[i], v.d4y[i], rgba)
+            let dx = v.d4x[i] - v.d1x[i]
+            let dy = v.d4y[i] - v.d1y[i]
+            distance = std.f64.sqrt(dx * dx + dy * dy)
+        }
+        let label = v.text_override[i]
+        if label != " " {
+            if label.len() > 0u64 && label != "<>" {
+                emit_mtext(mut out, label, v.text_x[i], v.text_y[i], 2.5, 0.0, v.text_rotation[i], v.attachment[i], rgba)
+            } else if distance > 0.0 {
+                emit_mtext(mut out, "$distance", v.text_x[i], v.text_y[i], 2.5, 0.0, v.text_rotation[i], v.attachment[i], rgba)
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn stroke_tables(d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities, mut out: RenderScene) {
+    let t = e.tables.view_of()
+    let i = 0u64
+    while i < e.tables.len() {
+        let rows = t.row_count[i].to_u64()
+        let cols = t.col_count[i].to_u64()
+        let start = t.cell_start[i].to_u64()
+        let n = t.cell_len[i].to_u64()
+        if rows > 0u64 && cols > 0u64 && n == rows * cols && start + n <= e.table_cells.len() {
+            let color = source_color(d, t.layer[i], t.color_aci[i], t.color_rgb[i], t.line_weight[i], mut out)
+            let angle = std.f64.atan2(t.hy[i], t.hx[i])
+            let (sn, cs) = std.f64.sin_cos(angle)
+            let frame = TextFrame { x: t.x[i], y: t.y[i], sn, cs, angle: angle / DEG_TO_RAD }
+            let width = 12.0
+            let j = 0u64
+            while j < n {
+                let w = e.table_cells[start + j].len().to_f64() * 2.125 + 2.0
+                if w > width { width = w }
+                j = j + 1u64
+            }
+            j = 0u64
+            while j <= cols {
+                let x = j.to_f64() * width
+                frame.line(x, 0.0, x, -4.0 * rows.to_f64(), color, mut out)
+                j = j + 1u64
+            }
+            j = 0u64
+            while j <= rows {
+                let y = -4.0 * j.to_f64()
+                frame.line(0.0, y, width * cols.to_f64(), y, color, mut out)
+                j = j + 1u64
+            }
+            j = 0u64
+            while j < n {
+                let (x, y) = frame.point((j % cols).to_f64() * width + 1.0, -4.0 * (j / cols).to_f64() - 0.75)
+                emit_mtext(mut out, e.table_cells[start + j], x, y, 2.5, 0.0, frame.angle, 1u8, color)
+                j = j + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn compile_extended_into(d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities, tol: f64, mut out: RenderScene) {
+    compile_into(d, tol, mut out)
+    stroke_paths(d, e, tol, mut out)
+    stroke_leaders(d, e, mut out)
+    stroke_hatches(d, e, tol, mut out)
+    stroke_dimensions(d, e, mut out)
+    stroke_tables(d, e, mut out)
+}

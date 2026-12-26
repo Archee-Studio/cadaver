@@ -1012,3 +1012,95 @@ pub fn pack_segments_gpu(segs: [PlotSeg], target_dpi: f64) -> GpuDrawBatch {
         vertex_stride: GPU_VERTEX_STRIDE,
     }
 }
+
+priv fn project_triangles(
+    src: plot.render.RenderScene, first: u64, end: u64, vp: ViewportSpec, color: u32, mut scene: plot.render.RenderScene,
+) {
+    let i = first
+    let hw = vp.paper_w * 0.5
+    let hh = vp.paper_h * 0.5
+    while i + 2u64 < end {
+        let xs = Vec.with_capacity<f64>(3u64)
+        let ys = Vec.with_capacity<f64>(3u64)
+        let j = 0u64
+        while j < 3u64 {
+            let id = src.tri_idx[i + j].to_u64()
+            let (x, y) = model_to_paper(vp, src.tri_x[id].to_f64(), src.tri_y[id].to_f64())
+            xs.push(x)
+            ys.push(y)
+            j = j + 1u64
+        }
+        let (cx, cy) = plot.geom2d.clip_polygon_rect(xs.view_of(), ys.view_of(), vp.paper_cx - hw, vp.paper_cy - hh, vp.paper_cx + hw, vp.paper_cy + hh)
+        j = 2u64
+        while j < cx.len() {
+            scene.push_tri(cx[0u64], cy[0u64], cx[j - 1u64], cy[j - 1u64], cx[j], cy[j], color)
+            j = j + 1u64
+        }
+        i = i + 3u64
+    }
+}
+
+pub fn project(
+    d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities,
+    index: u64, pens: PlotStyleTable, tolerance: f64,
+) -> Option<ComposedSheet> {
+    if index >= e.viewports.len() { return .None }
+    let v = e.viewports.view_of()
+    let w = v.width[index]
+    let h = v.height[index]
+    if w <= 0.0 || h <= 0.0 || v.view_height[index] <= 0.0 { return .None }
+    let vp = ViewportSpec {
+        paper_cx: v.cx[index], paper_cy: v.cy[index],
+        paper_w: w, paper_h: h,
+        view_cx: v.view_cx[index] + v.target_x[index],
+        view_cy: v.view_cy[index] + v.target_y[index],
+        view_h: v.view_height[index], twist_deg: v.twist_angle[index],
+        frozen_layers: Vec.new<u32>(), clip_x: Vec.new<f64>(), clip_y: Vec.new<f64>(),
+    }
+    let frozen = Map.new<u64, bool>()
+    let k = v.frozen_start[index].to_u64()
+    let stop = k + v.frozen_len[index].to_u64()
+    while k < stop && k < e.vp_frozen_layers.len() {
+        frozen.insert(e.vp_frozen_layers[k], true)
+        k = k + 1u64
+    }
+    let model_scene = plot.render.RenderScene.new()
+    model_scene.collect_sources = true
+    plot.render.compile_extended_into(d, e, tolerance, mut model_scene)
+    let out = ComposedSheet {
+        sheet_w: w, sheet_h: h, segments: Vec.new<PlotSeg>(),
+        scene: plot.render.RenderScene.new(),
+    }
+    let scale = viewport_scale(vp)
+    let (sn, cs) = std.f64.sin_cos(vp.twist_deg * DEG_TO_RAD)
+    if model_scene.sources.len() > 0u64 {
+        let ranges = model_scene.sources.view_of()
+        let i = 0u64
+        while i < ranges.len() {
+            let src = ranges[i]
+            i = i + 1u64
+            let aci = src.aci
+            if d.tables.layers.get_view(model.tables.LayerId { id: src.layer }) is .Some(layer) {
+                if !layer.is_on || !layer.is_plottable || (layer.flags & 1u16) != 0u16 { continue }
+                if frozen.lookup(layer.handle) is .Some(_) { continue }
+                if aci == 256i16 { aci = layer.color_aci }
+            }
+            let id = if aci > 0i16 && aci <= 255i16 { aci.to_u8() } else { 7u8 }
+            let pen = resolve_pen(pens, id, resolve_entity_lw_mm(d, src.layer, src.weight))
+            let color = (pen.color_rgb << 8u32) | 255u32
+            let end = if i < ranges.len() { ranges[i].first_segment } else { model_scene.segment_count() }
+            let tri_end = if i < ranges.len() { ranges[i].first_triangle } else { model_scene.tri_idx.len() }
+            let j = src.first_segment
+            while j < end {
+                emit_vp_seg(vp, scale, sn, cs,
+                    vp.paper_cx - w * 0.5, vp.paper_cy - h * 0.5, vp.paper_cx + w * 0.5, vp.paper_cy + h * 0.5, false,
+                    model_scene.seg_x0[j].to_f64(), model_scene.seg_y0[j].to_f64(),
+                    model_scene.seg_x1[j].to_f64(), model_scene.seg_y1[j].to_f64(),
+                    0.0, color, pen.lineweight_mm, mut out)
+                j = j + 1u64
+            }
+            project_triangles(model_scene, src.first_triangle, tri_end, vp, color, mut out.scene)
+        }
+    }
+    .Some(move out)
+}

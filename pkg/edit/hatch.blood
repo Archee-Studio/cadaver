@@ -1,0 +1,138 @@
+namespace edit.hatch
+
+priv fn origin_index(app: model.xdata.AppXData) -> Option<u64> {
+    let i = 0u64
+    let depth = 0u64
+    while i < app.values.len() {
+        if app.values[i] is .ControlBrace(open) {
+            if open { depth = depth + 1u64 } else if depth > 0u64 { depth = depth - 1u64 }
+        } else if depth == 0u64 && app.values[i] is .Real3(_) {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn stored_origin(data: model.xdata.ExtendedData) -> Option<model.types.Vec2> {
+    if data.get_app("ACAD") is .Some(app) {
+        if origin_index(app) is .Some(i) {
+            if app.values[i] is .Real3(p) {
+                if std.f64.is_finite(p.x) && std.f64.is_finite(p.y) {
+                    return .Some(model.types.Vec2 { x: p.x, y: p.y })
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn set_origin(mut data: model.xdata.ExtendedData, mut bases: Vec<model.types.Vec2>, target: model.types.Vec2) -> bool {
+    if !std.f64.is_finite(target.x) || !std.f64.is_finite(target.y) { return false }
+    let previous = stored_origin(data) ?? model.types.Vec2 {}
+    let dx = target.x - previous.x
+    let dy = target.y - previous.y
+    if !std.f64.is_finite(dx) || !std.f64.is_finite(dy) { return false }
+    let i = 0u64
+    while i < bases.len() {
+        if !std.f64.is_finite(bases[i].x + dx) || !std.f64.is_finite(bases[i].y + dy) { return false }
+        i = i + 1u64
+    }
+    let old = data.active_app
+    data.add_app("ACAD")
+    let idx = data.active_app
+    let p = model.types.Vec3 { x: target.x, y: target.y }
+    if origin_index(data.apps[idx]) is .Some(index) {
+        data.apps[idx].values[index] = .Real3(p)
+    } else {
+        data.push_value("ACAD", move model.xdata.XDataValue.Real3(p))
+    }
+    data.active_app = old
+    i = 0u64
+    while i < bases.len() {
+        bases[i].x = bases[i].x + dx
+        bases[i].y = bases[i].y + dy
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn recompute(
+    d: model.doc.CadDocument,
+    ext: model.entities_ext.ExtendedEntities,
+    index: u64,
+    step_degrees: f64,
+) -> Option<edit.layout.HatchEval> {
+    if index >= ext.hatches.len() || !std.f64.is_finite(step_degrees) || step_degrees <= 0.0 { return .None }
+    let h = ext.hatches.view_of()
+    let paths = ext.hatch_paths.view_of()
+    let begin = h.path_start[index].to_u64()
+    let end = begin + h.path_len[index].to_u64()
+    if !h.is_associative[index] || begin == end || end > ext.hatch_paths.len() { return .None }
+    let by_handle = Map.new<u64, u64>()
+    let i = 0u64
+    while i < d.entity_count() {
+        let handle = d.entity_handle_at(i)
+        if handle != 0u64 { by_handle.insert(handle, i) }
+        i = i + 1u64
+    }
+    let xs = Vec.new<f64>()
+    let ys = Vec.new<f64>()
+    let starts = Vec.new<u32>()
+    let lengths = Vec.new<u32>()
+    let flags = Vec.new<u32>()
+    let verts = Vec.new<edit.layout.HatchBulgeVertex>()
+    i = begin
+    while i < end {
+        let first = paths.handle_start[i].to_u64()
+        let count = paths.handle_len[i].to_u64()
+        if count == 0u64 || first + count > ext.hatch_boundary_handles.len() { return .None }
+        starts.push(xs.len().to_u32())
+        flags.push(paths.path_flags[i])
+        verts.clear()
+        let j = first
+        let last = model.types.Vec2 {}
+        while j < first + count {
+            let handle = ext.hatch_boundary_handles[j]
+            let ord = match by_handle.lookup(handle) {
+                .Some(o) => o
+                .None => return .None
+            }
+            let row = d.order_index[ord].to_u64()
+            let kind = d.order_kind[ord]
+            if kind == model.entities.KIND_LWPOLYLINE && count == 1u64 {
+                let poly = d.lwpolylines.view_of()
+                if (poly.poly_flags[row] & 1u16) == 0u16 { return .None }
+                let start = poly.vert_start[row].to_u64()
+                let stop = start + poly.vert_len[row].to_u64()
+                if stop > d.lw_verts.len() { return .None }
+                let k = start
+                let v = d.lw_verts.view_of()
+                while k < stop {
+                    verts.push(edit.layout.HatchBulgeVertex { x: v.x[k], y: v.y[k], bulge: v.bulge[k] })
+                    k = k + 1u64
+                }
+            } else if kind == model.entities.KIND_LINE {
+                let line = d.lines.view_of()
+                if j != first && (last.x != line.x1[row] || last.y != line.y1[row]) { return .None }
+                verts.push(edit.layout.HatchBulgeVertex { x: line.x1[row], y: line.y1[row] })
+                last = model.types.Vec2 { x: line.x2[row], y: line.y2[row] }
+                if j + 1u64 == first + count && (last.x != verts[0u64].x || last.y != verts[0u64].y) { return .None }
+            } else if kind == model.entities.KIND_CIRCLE && count == 1u64 {
+                let circle = d.circles.view_of()
+                let radius = circle.radius[row]
+                if radius <= 0.0 || !std.f64.is_finite(radius) { return .None }
+                verts.push(edit.layout.HatchBulgeVertex { x: circle.cx[row] - radius, y: circle.cy[row], bulge: 1.0 })
+                verts.push(edit.layout.HatchBulgeVertex { x: circle.cx[row] + radius, y: circle.cy[row], bulge: 1.0 })
+            } else {
+                return .None
+            }
+            j = j + 1u64
+        }
+        let n = edit.layout.tessellate_bulge_polyline(verts.view_of(), true, step_degrees, 4096u32, mut xs, mut ys)
+        if n < 3u32 { return .None }
+        lengths.push(n)
+        i = i + 1u64
+    }
+    .Some(edit.layout.eval_hatch_loops(xs.view_of(), ys.view_of(), starts.view_of(), lengths.view_of(), flags.view_of(), h.style[index]))
+}

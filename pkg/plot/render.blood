@@ -14,7 +14,18 @@ pub struct TriVert {
     pub rgba: u32 = 0xFFFFFFFFu32
 }
 
+@derive(Copy)
+pub struct SourceRange {
+    pub first_segment: u64
+    pub first_triangle: u64
+    pub layer: u32
+    pub aci: i16
+    pub weight: i16
+}
+
 pub struct RenderScene {
+    pub sources: Vec<SourceRange>
+    pub collect_sources: bool = false
     pub seg_x0: Vec<f32>
     pub seg_y0: Vec<f32>
     pub seg_x1: Vec<f32>
@@ -31,6 +42,7 @@ pub struct RenderScene {
 
 pub fn RenderScene.new() -> RenderScene {
     RenderScene {
+        sources: Vec.new<SourceRange>(),
         seg_x0: Vec.new<f32>(),
         seg_y0: Vec.new<f32>(),
         seg_x1: Vec.new<f32>(),
@@ -47,6 +59,7 @@ pub fn RenderScene.new() -> RenderScene {
 pub fn RenderScene.with_capacity(est_segs: u64) -> RenderScene {
     let est_tris: u64 = if est_segs >= 16u64 { est_segs / 4u64 } else { 4u64 }
     RenderScene {
+        sources: Vec.new<SourceRange>(),
         seg_x0: Vec.with_capacity<f32>(est_segs),
         seg_y0: Vec.with_capacity<f32>(est_segs),
         seg_x1: Vec.with_capacity<f32>(est_segs),
@@ -61,6 +74,7 @@ pub fn RenderScene.with_capacity(est_segs: u64) -> RenderScene {
 }
 
 pub fn RenderScene.clear(mut s: RenderScene) {
+    s.sources.clear()
     s.seg_x0.clear()
     s.seg_y0.clear()
     s.seg_x1.clear()
@@ -185,6 +199,18 @@ pub fn aci_to_rgba(raw_aci: i16) -> u32 {
 }
 
 @inline
+fn source_color(d: model.doc.CadDocument, layer: u32, aci: i16, rgb: i32, weight: i16, mut scene: RenderScene) -> u32 {
+    if scene.collect_sources {
+        scene.sources.push(SourceRange {
+            first_segment: scene.seg_x0.len(),
+            first_triangle: scene.tri_idx.len(),
+            layer, aci, weight,
+        })
+    }
+    resolve_color(d, layer, aci, rgb)
+}
+
+@inline
 fn resolve_color(d: model.doc.CadDocument, layer_id: u32, color_aci: i16, color_rgb: i32) -> u32 {
     if color_rgb >= 0i32 {
         return rgb24_to_rgba(color_rgb)
@@ -224,7 +250,9 @@ fn adaptive_segments(radius: f64, abs_sweep: f64, chord_tol: f64) -> u64 {
         if step <= 0.0000001 { 128.0 } else { std.f64.ceil(TAU / step) }
     }
     let ratio: f64 = abs_sweep / TAU
-    let est: u64 = std.f64.ceil(n_full * ratio).to_u64()
+    let raw = n_full * ratio
+    if !std.f64.is_finite(raw) || raw >= 128.0 { return 128u64 }
+    let est: u64 = std.f64.ceil(raw).to_u64()
     if est < 8u64 { 8u64 } else if est > 128u64 { 128u64 } else { est }
 }
 
@@ -277,8 +305,10 @@ fn emit_arc(
     if radius <= 0.0 { return }
     let a0: f64 = start_deg * DEG_TO_RAD
     let sweep_deg: f64 = end_deg - start_deg
-    while sweep_deg <= 0.0 {
-        sweep_deg = sweep_deg + 360.0
+    if !std.f64.is_finite(sweep_deg) { return }
+    if sweep_deg <= 0.0 {
+        sweep_deg = sweep_deg - 360.0 * std.f64.floor(sweep_deg / 360.0)
+        if sweep_deg == 0.0 { sweep_deg = 360.0 }
     }
     if sweep_deg > 360.0 {
         sweep_deg = 360.0
@@ -424,12 +454,30 @@ fn emit_text(
 }
 
 pub fn compile_into(d: model.doc.CadDocument, chord_tol: f64, mut out: RenderScene) {
+    let styles = Vec.new<Vec<f64>>()
+    let li = 0u64
+    while li < d.tables.layers.len() {
+        if d.tables.layers.get_view(model.tables.LayerId { id: li.to_u32() }) is .Some(layer) {
+            if layer.line_type != "Continuous" && layer.line_type != "CONTINUOUS" {
+                if plot.patterns.builtin_linetype(layer.line_type) is .Some(pattern) {
+                    while styles.len() < li { styles.push(Vec.new<f64>()) }
+                    styles.push(move pattern)
+                }
+            }
+        }
+        li = li + 1u64
+    }
     let nl: u64 = d.lines.len()
     let i: u64 = 0u64
     while i < nl {
         if d.lines.get_view(i) is .Some(row) {
-            let rgba: u32 = resolve_color(d, row.layer, row.color_aci, row.color_rgb)
-            RenderScene.push_seg(mut out, row.x1, row.y1, row.x2, row.y2, rgba)
+            let rgba: u32 = source_color(d, row.layer, row.color_aci, row.color_rgb, row.line_weight, mut out)
+            let layer = row.layer.to_owned().to_u64()
+            if layer < styles.len() && styles[layer].len() > 0u64 {
+                let _ = plot.geom2d.expand_dashed_segment(row.x1, row.y1, row.x2, row.y2, styles[layer].view_of(), 0.0, rgba, mut out)
+            } else {
+                RenderScene.push_seg(mut out, row.x1, row.y1, row.x2, row.y2, rgba)
+            }
         }
         i = i + 1u64
     }
@@ -438,7 +486,7 @@ pub fn compile_into(d: model.doc.CadDocument, chord_tol: f64, mut out: RenderSce
     i = 0u64
     while i < nc {
         if d.circles.get_view(i) is .Some(row) {
-            let rgba: u32 = resolve_color(d, row.layer, row.color_aci, row.color_rgb)
+            let rgba: u32 = source_color(d, row.layer, row.color_aci, row.color_rgb, row.line_weight, mut out)
             emit_circle(mut out, row.cx, row.cy, row.radius, chord_tol, rgba)
         }
         i = i + 1u64
@@ -448,7 +496,7 @@ pub fn compile_into(d: model.doc.CadDocument, chord_tol: f64, mut out: RenderSce
     i = 0u64
     while i < na {
         if d.arcs.get_view(i) is .Some(row) {
-            let rgba: u32 = resolve_color(d, row.layer, row.color_aci, row.color_rgb)
+            let rgba: u32 = source_color(d, row.layer, row.color_aci, row.color_rgb, row.line_weight, mut out)
             emit_arc(
                 mut out,
                 row.cx,
@@ -471,12 +519,7 @@ pub fn compile_into(d: model.doc.CadDocument, chord_tol: f64, mut out: RenderSce
             if vlen >= 2u64 {
                 let vstart: u64 = poly.vert_start.to_owned().to_u64()
                 let closed: bool = (poly.poly_flags.to_owned() & 1u16) != 0u16
-                let rgba: u32 = resolve_color(
-                    d,
-                    poly.layer,
-                    poly.color_aci,
-                    poly.color_rgb,
-                )
+                let rgba: u32 = source_color(d, poly.layer, poly.color_aci, poly.color_rgb, poly.line_weight, mut out)
                 let j: u64 = 0u64
                 while j + 1u64 < vlen {
                     let a: u64 = vstart + j
@@ -523,12 +566,7 @@ pub fn compile_into(d: model.doc.CadDocument, chord_tol: f64, mut out: RenderSce
     i = 0u64
     while i < ne {
         if d.ellipses.get_view(i) is .Some(row) {
-            let rgba: u32 = resolve_color(
-                d,
-                row.layer,
-                row.color_aci,
-                row.color_rgb,
-            )
+            let rgba: u32 = source_color(d, row.layer, row.color_aci, row.color_rgb, row.line_weight, mut out)
             emit_ellipse(
                 mut out,
                 row.cx,
@@ -549,7 +587,7 @@ pub fn compile_into(d: model.doc.CadDocument, chord_tol: f64, mut out: RenderSce
     i = 0u64
     while i < ns {
         if d.solids.get_view(i) is .Some(row) {
-            let rgba: u32 = resolve_color(d, row.layer, row.color_aci, row.color_rgb)
+            let rgba: u32 = source_color(d, row.layer, row.color_aci, row.color_rgb, row.line_weight, mut out)
             let x1: f64 = row.x1.to_owned()
             let y1: f64 = row.y1.to_owned()
             let x2: f64 = row.x2.to_owned()
@@ -578,7 +616,7 @@ pub fn compile_into(d: model.doc.CadDocument, chord_tol: f64, mut out: RenderSce
     i = 0u64
     while i < nt {
         if d.texts.get_view(i) is .Some(row) {
-            let rgba: u32 = resolve_color(d, row.layer, row.color_aci, row.color_rgb)
+            let rgba: u32 = source_color(d, row.layer, row.color_aci, row.color_rgb, row.line_weight, mut out)
             emit_text(
                 mut out,
                 row.x,
@@ -593,12 +631,13 @@ pub fn compile_into(d: model.doc.CadDocument, chord_tol: f64, mut out: RenderSce
         i = i + 1u64
     }
 
+    emit_annotations(d, mut out)
     let np: u64 = d.points.len()
     let mark: f64 = if chord_tol > 0.0 { chord_tol * 2.0 } else { 0.5 }
     i = 0u64
     while i < np {
         if d.points.get_view(i) is .Some(row) {
-            let rgba: u32 = resolve_color(d, row.layer, row.color_aci, row.color_rgb)
+            let rgba: u32 = source_color(d, row.layer, row.color_aci, row.color_rgb, row.line_weight, mut out)
             let px: f64 = row.x.to_owned()
             let py: f64 = row.y.to_owned()
             RenderScene.push_seg(mut out, px - mark, py, px + mark, py, rgba)
