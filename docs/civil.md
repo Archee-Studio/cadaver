@@ -42,3 +42,13 @@ Use `scan.network.parcel_boundary(index)` to get all closed loops, plan area and
 `dwg.civil_network.write_site`, `write_member`, `write_topology` and `write_parcel` return bodies for `NamedObjects.aec`. Supply the graph's member and face handles in edge and face order. Use the site's handle for the outside face. Supply each distinct parcel number once. Edge endpoints must agree at shared nodes. Finish a closed edge by repeating its first point with zero bulge and zero face IDs.
 
 These writers accept a precomputed graph. They do not split intersections, rebuild grading records or generate proxy images. Keep the source drawing for graded sites and unknown container layouts.
+
+## Corridors
+
+`scan.profiles.corridors` contains the corridor headers. Check `geometry_complete` before using a corridor's `baselines`. An unsupported or truncated baseline leaves the header available with an empty baseline list.
+
+Each baseline names its alignment, profile and feature line by handle. Its regions contain station ranges, frequency settings, targets and applied sections. Follow a section's links by point index and its shapes by link index. When references are available, the reader adds each parent point's offset and elevation to the child subassembly's points. A cycle or missing parent prevents that geometry from loading.
+
+The corridor's `codes` list is the catalog. Match a baseline feature by `code`, since different baselines can use different subsets. Each piece holds stations and world coordinates. `Feature.position_at` interpolates inside one piece and leaves gaps empty. Surface outlines use the boundary's `group` as an index into `outline_surfaces`.
+
+A main-stream body alone contains geometry in local coordinates and lacks names and object links. Use the full DWG scanner for linked sections. Corridor rebuilding and authoring are outside this reader.
