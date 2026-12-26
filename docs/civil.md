@@ -138,6 +138,14 @@ Editing a profile view style's vertical exaggeration through `patch_display_styl
 `write_alignment` emits a native centerline, utility or rail main-stream body. It rejects broken links and curves that cannot fit. It writes the geometry stamp and timing tables, without a superelevation block or custom keys. Offsets, intersections, best-fit records and companion objects need additional data. Keep the original drawing when these are present.
 
 
+### Offset alignments
+
+Use `dwg.civil_surface.add_offsets` with the named objects, parent design, name, layer ID, Civil root handle, first unused handle and a slice of `model.aec.civil.OffsetDraft` values. Each draft needs its own handle, name and signed distance. Negative offsets go left. The optional `range` measures distances from the parent start. The parent can use lines, fixed arcs and free arcs between tangents. A range outside the parent or an offset that reaches an arc center fails without adding records.
+
+This operation creates the parent and its children together. Reserve three consecutive helper handles plus one per offset, starting at the first unused handle. The parent needs edge 1 and no existing site or profile links. Each drawing accepts one such set. Assign a style by its source handle. The writer builds the companion paths and pairs the parent's range anchors with the offsets using deterministic identifiers based on the child handle.
+
+After reading, inspect `design.offset` for the parent, side, locks, regions, transitions, element map and anchor identifiers. The geometry builder creates constant offsets. Other offset records can expose existing widening parameters when the underlying alignment elements are readable. Rewriting a nonlinear transition is unsupported.
+
 ## Pipe networks
 
 `scan.network.systems` lists gravity and pressure systems, names, part lists and member handles. The scan resolves membership after visiting every record. Members it cannot classify stay in `unresolved`. Use `scan.network.links` with a part handle to find its network, style and definition.
