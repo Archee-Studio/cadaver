@@ -7,6 +7,9 @@ pub struct ExtendedDxfDoc {
     pub objects: model.objects.Store
     pub xdata_by_handle: Map<u64, model.xdata.ExtendedData>
     pub attribute_blocks: Map<u64, str>
+    pub attribute_text: Vec<AttributeText>
+    pub attribute_inserts: Map<u64, Vec<u8>>
+    pub attribute_ends: Map<u64, Vec<u8>>
 }
 
 pub fn ExtendedDxfDoc.new() -> ExtendedDxfDoc {
@@ -17,6 +20,9 @@ pub fn ExtendedDxfDoc.new() -> ExtendedDxfDoc {
         objects: model.objects.Store.new(),
         xdata_by_handle: Map.new<u64, model.xdata.ExtendedData>(),
         attribute_blocks: Map.new<u64, str>(),
+        attribute_text: Vec.new<AttributeText>(),
+        attribute_inserts: Map.new<u64, Vec<u8>>(),
+        attribute_ends: Map.new<u64, Vec<u8>>(),
     }
 }
 
@@ -31,9 +37,9 @@ priv struct ExtPair {
 
 @derive(Copy)
 priv struct ExtCursor {
+    insert: u64 = 0u64
     at: u64 = 0u64
     len: u64 = 0u64
-    has_peek: bool = false
     peek: ExtPair = ExtPair {}
 }
 
@@ -60,9 +66,10 @@ fn read_line_span(src: [u8], mut cur: ExtCursor) -> (bool, u64, u64) {
 
 @inline
 fn next_pair(src: [u8], mut cur: ExtCursor) -> ExtPair {
-    if cur.has_peek {
-        cur.has_peek = false
-        return cur.peek
+    if cur.peek.valid {
+        let p = cur.peek
+        cur.peek.valid = false
+        return p
     }
     let (ok1, cs, ce) = read_line_span(src, mut cur)
     if !ok1 {
@@ -85,7 +92,6 @@ fn next_pair(src: [u8], mut cur: ExtCursor) -> ExtPair {
 @inline
 fn unread_pair(mut cur: ExtCursor, p: ExtPair) {
     cur.peek = p
-    cur.has_peek = true
 }
 
 @inline
@@ -309,7 +315,7 @@ fn parse_tables_ext(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc) {
             }
             if eq_kw(tv, "LAYER") {
                 parse_layer_record(src, mut cur, mut doc)
-            }
+            } else if eq_kw(tv, "BLOCK_RECORD") { read_block_record(src, mut cur, mut doc) }
         }
     }
 }
@@ -1387,8 +1393,7 @@ fn parse_attdef(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, start_of
     let end_off: u64 = start_off
 
     let attribute = false
-    let embedded = false
-    let text = std.bytes.Bytes.with_capacity(0u64)
+    let reader = AttributeReader {}
     while true {
         let p: ExtPair = next_pair(src, mut cur)
         if !p.valid { end_off = cur.len; break }
@@ -1411,16 +1416,16 @@ fn parse_attdef(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, start_of
             continue
         }
         if p.code == 101i64 && eq_kw(pair_bytes(src, p), "Embedded Object") {
-            embedded = true
+            reader.active = true
             if row.mtext_flag == 0u8 { row.mtext_flag = 4u8 }
             continue
         }
-        if embedded {
-            if p.code == 3i64 || p.code == 1i64 { text.push_str(pair_raw_str(src, p)) }
+        if reader.active {
+            embedded_pair(mut reader, src, p)
             continue
         }
         if attribute && p.code == 71i64 { row.mtext_flag = pair_i64(src, p).to_u8(); continue }
-        if attribute && p.code == 72i64 { continue }
+        if attribute && (p.code == 11i64 || p.code == 21i64 || p.code == 31i64 || p.code == 72i64) { continue }
         if p.code == 5i64 { row.handle = pair_handle(src, p) }
         else if p.code == 330i64 { row.owner = pair_handle(src, p) }
         else if p.code == 8i64 { row.layer = intern_layer(mut doc, pair_str(src, p)) }
@@ -1439,8 +1444,8 @@ fn parse_attdef(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, start_of
         else if p.code == 50i64 { row.rotation = pair_f64(src, p) }
         else if p.code == 41i64 { row.width_factor = pair_f64(src, p) }
         else if p.code == 51i64 { row.oblique = pair_f64(src, p) }
-        else if p.code == 1i64 { row.default_value = pair_str(src, p) }
-        else if p.code == 2i64 { row.tag = pair_str(src, p) }
+        else if p.code == 1i64 { reader.has_value = true; row.default_value = pair_raw_str(src, p) }
+        else if p.code == 2i64 { reader.has_tag = true; row.tag = pair_str(src, p) }
         else if p.code == 3i64 { row.prompt = pair_str(src, p) }
         else if p.code == 7i64 { row.style = pair_str(src, p) }
         else if p.code == 70i64 { row.att_flags = pair_i64(src, p).to_u8() }
@@ -1448,12 +1453,12 @@ fn parse_attdef(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, start_of
         else if p.code == 72i64 { row.halign = pair_i64(src, p).to_i16() }
         else if p.code == 73i64 { row.field_length = pair_i64(src, p).to_i16() }
         else if p.code == 74i64 { row.valign = pair_i64(src, p).to_i16() }
-        else if p.code == 280i64 { row.lock_position = pair_i64(src, p) != 0i64 }
+        else if reader.has_tag && p.code == 280i64 { row.lock_position = pair_i64(src, p) != 0i64 }
         else if p.code == 210i64 { row.nx = pair_f64(src, p) }
         else if p.code == 220i64 { row.ny = pair_f64(src, p) }
         else if p.code == 230i64 { row.nz = pair_f64(src, p) }
     }
-    if embedded { row.default_value = text.to_str() ?? "" }
+    row.embedded_index = finish_attribute(mut doc, mut row.default_value, move reader)
     row.span_end = end_off.to_u32()
     let h: u64 = row.handle
     doc.ext_entities.attdefs.push(move row)
@@ -1470,8 +1475,7 @@ fn parse_attrib(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, start_of
     let end_off: u64 = start_off
 
     let attribute = false
-    let embedded = false
-    let text = std.bytes.Bytes.with_capacity(0u64)
+    let reader = AttributeReader {}
     while true {
         let p: ExtPair = next_pair(src, mut cur)
         if !p.valid { end_off = cur.len; break }
@@ -1494,16 +1498,16 @@ fn parse_attrib(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, start_of
             continue
         }
         if p.code == 101i64 && eq_kw(pair_bytes(src, p), "Embedded Object") {
-            embedded = true
+            reader.active = true
             if row.mtext_flag == 0u8 { row.mtext_flag = 2u8 }
             continue
         }
-        if embedded {
-            if p.code == 3i64 || p.code == 1i64 { text.push_str(pair_raw_str(src, p)) }
+        if reader.active {
+            embedded_pair(mut reader, src, p)
             continue
         }
         if attribute && p.code == 71i64 { row.mtext_flag = pair_i64(src, p).to_u8(); continue }
-        if attribute && p.code == 72i64 { continue }
+        if attribute && (p.code == 11i64 || p.code == 21i64 || p.code == 31i64 || p.code == 72i64) { continue }
         if p.code == 5i64 { row.handle = pair_handle(src, p) }
         else if p.code == 330i64 { row.owner = pair_handle(src, p) }
         else if p.code == 8i64 { row.layer = intern_layer(mut doc, pair_str(src, p)) }
@@ -1522,20 +1526,21 @@ fn parse_attrib(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, start_of
         else if p.code == 50i64 { row.rotation = pair_f64(src, p) }
         else if p.code == 41i64 { row.width_factor = pair_f64(src, p) }
         else if p.code == 51i64 { row.oblique = pair_f64(src, p) }
-        else if p.code == 1i64 { row.value = pair_str(src, p) }
-        else if p.code == 2i64 { row.tag = pair_str(src, p) }
+        else if p.code == 1i64 { reader.has_value = true; row.value = pair_raw_str(src, p) }
+        else if p.code == 2i64 { reader.has_tag = true; row.tag = pair_str(src, p) }
         else if p.code == 7i64 { row.style = pair_str(src, p) }
         else if p.code == 70i64 { row.att_flags = pair_i64(src, p).to_u8() }
         else if p.code == 71i64 { row.text_gen_flags = pair_i64(src, p).to_i16() }
         else if p.code == 72i64 { row.halign = pair_i64(src, p).to_i16() }
         else if p.code == 73i64 { row.field_length = pair_i64(src, p).to_i16() }
         else if p.code == 74i64 { row.valign = pair_i64(src, p).to_i16() }
-        else if p.code == 280i64 { row.lock_position = pair_i64(src, p) != 0i64 }
+        else if reader.has_tag && p.code == 280i64 { row.lock_position = pair_i64(src, p) != 0i64 }
         else if p.code == 210i64 { row.nx = pair_f64(src, p) }
         else if p.code == 220i64 { row.ny = pair_f64(src, p) }
         else if p.code == 230i64 { row.nz = pair_f64(src, p) }
     }
-    if embedded { row.value = text.to_str() ?? "" }
+    row.embedded_index = finish_attribute(mut doc, mut row.value, move reader)
+    if cur.insert != 0u64 { row.owner = cur.insert }
     row.span_end = end_off.to_u32()
     let h: u64 = row.handle
     doc.ext_entities.attribs.push(move row)
@@ -2042,7 +2047,10 @@ fn scan_xdata_only(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc) {
 }
 
 fn dispatch_ext_entity(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, kw: [u8], start_off: u64) {
-    if eq_kw(kw, "SPLINE") { parse_spline(src, mut cur, mut doc, start_off) }
+    if cur.insert != 0u64 && !eq_kw(kw, "ATTRIB") && !eq_kw(kw, "SEQEND") { cur.insert = 0u64 }
+    if eq_kw(kw, "INSERT") { read_attribute_owner(src, mut cur, mut doc, start_off) }
+    else if cur.insert != 0u64 && eq_kw(kw, "SEQEND") { read_attribute_end(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "SPLINE") { parse_spline(src, mut cur, mut doc, start_off) }
     else if eq_kw(kw, "HATCH") { parse_hatch(src, mut cur, mut doc, start_off, false) }
     else if eq_kw(kw, "MPOLYGON") { parse_hatch(src, mut cur, mut doc, start_off, true) }
     else if eq_kw(kw, "DIMENSION") { parse_dimension(src, mut cur, mut doc, start_off) }
@@ -3273,47 +3281,54 @@ pub fn write_dxf_extended(ext: ExtendedDxfDoc, mut out: std.bytes.Bytes) {
     while i < n {
         let h: u64 = e.attdefs.view_of().handle[i]
         w_entity_common(ext, reactors, mut out, "ATTDEF", h, e.attdefs.view_of().owner[i], e.attdefs.view_of().layer[i], e.attdefs.view_of().color_aci[i], e.attdefs.view_of().color_rgb[i], e.attdefs.view_of().line_weight[i], e.attdefs.view_of().flags[i])
+        let a = e.attdefs.view_of()
+        let index = a.embedded_index[i]
+        let multiline = ext.header.version >= .AC1032 && (a.mtext_flag[i] == 2u8 || a.mtext_flag[i] == 4u8 || index != 0u32)
         w_str(mut out, 100i64, "AcDbText")
-        w_f64(mut out, 10i64, e.attdefs.view_of().x[i])
-        w_f64(mut out, 20i64, e.attdefs.view_of().y[i])
-        w_f64(mut out, 30i64, e.attdefs.view_of().z[i])
-        w_f64(mut out, 40i64, e.attdefs.view_of().height[i])
-        w_str(mut out, 1i64, e.attdefs.view_of().default_value[i])
-        w_f64(mut out, 50i64, e.attdefs.view_of().rotation[i])
-        w_f64(mut out, 41i64, e.attdefs.view_of().width_factor[i])
-        w_f64(mut out, 51i64, e.attdefs.view_of().oblique[i])
-        w_str(mut out, 7i64, e.attdefs.view_of().style[i])
-        w_i64(mut out, 71i64, e.attdefs.view_of().text_gen_flags[i].to_i64())
-        w_i64(mut out, 72i64, e.attdefs.view_of().halign[i].to_i64())
-        w_f64(mut out, 11i64, e.attdefs.view_of().ax[i])
-        w_f64(mut out, 21i64, e.attdefs.view_of().ay[i])
-        w_f64(mut out, 31i64, e.attdefs.view_of().az[i])
+        if a.thickness[i] != 0.0 { w_f64(mut out, 39i64, a.thickness[i]) }
+        w_f64(mut out, 10i64, a.x[i])
+        w_f64(mut out, 20i64, a.y[i])
+        w_f64(mut out, 30i64, a.z[i])
+        w_f64(mut out, 40i64, a.height[i])
+        if multiline { dxf.text.write_value(mut out, single_line(ext, index, a.default_value[i]), 0i64) }
+        else { dxf.text.write_value(mut out, a.default_value[i], 0i64) }
+        w_f64(mut out, 50i64, a.rotation[i])
+        w_f64(mut out, 41i64, a.width_factor[i])
+        w_f64(mut out, 51i64, a.oblique[i])
+        w_str(mut out, 7i64, a.style[i])
+        w_i64(mut out, 71i64, a.text_gen_flags[i].to_i64())
+        w_i64(mut out, 72i64, a.halign[i].to_i64())
+        if a.halign[i] != 0i16 || a.valign[i] != 0i16 {
+            w_f64(mut out, 11i64, a.ax[i])
+            w_f64(mut out, 21i64, a.ay[i])
+            w_f64(mut out, 31i64, a.az[i])
+        }
+        w_f64(mut out, 210i64, a.nx[i])
+        w_f64(mut out, 220i64, a.ny[i])
+        w_f64(mut out, 230i64, a.nz[i])
         w_str(mut out, 100i64, "AcDbAttributeDefinition")
-        w_str(mut out, 3i64, e.attdefs.view_of().prompt[i])
-        w_str(mut out, 2i64, e.attdefs.view_of().tag[i])
-        w_i64(mut out, 70i64, e.attdefs.view_of().att_flags[i].to_i64())
-        w_i64(mut out, 73i64, e.attdefs.view_of().field_length[i].to_i64())
-        w_i64(mut out, 74i64, e.attdefs.view_of().valign[i].to_i64())
-        w_i64(mut out, 280i64, if e.attdefs.view_of().lock_position[i] { 1i64 } else { 0i64 })
-        if e.attdefs.view_of().mtext_flag[i] != 0u8 {
-            let a = e.attdefs.view_of()
-            w_i64(mut out, 71i64, a.mtext_flag[i].to_i64())
+        if ext.header.version >= .AC1024 { w_i64(mut out, 280i64, 0i64) }
+        w_str(mut out, 3i64, a.prompt[i])
+        w_str(mut out, 2i64, a.tag[i])
+        w_i64(mut out, 70i64, a.att_flags[i].to_i64())
+        w_i64(mut out, 73i64, a.field_length[i].to_i64())
+        w_i64(mut out, 74i64, a.valign[i].to_i64())
+        if ext.header.version >= .AC1021 { w_i64(mut out, 280i64, if a.lock_position[i] { 1i64 } else { 0i64 }) }
+        if multiline {
+            w_i64(mut out, 71i64, 4i64)
             w_i64(mut out, 72i64, 0i64)
             w_f64(mut out, 11i64, a.ax[i])
             w_f64(mut out, 21i64, a.ay[i])
             w_f64(mut out, 31i64, a.az[i])
-            w_str(mut out, 101i64, "Embedded Object")
-            w_f64(mut out, 10i64, a.x[i])
-            w_f64(mut out, 20i64, a.y[i])
-            w_f64(mut out, 30i64, a.z[i])
-            w_f64(mut out, 40i64, a.height[i])
-            w_f64(mut out, 41i64, 0.0)
-            w_f64(mut out, 46i64, 0.0)
-            w_i64(mut out, 71i64, 1i64)
-            w_i64(mut out, 72i64, 1i64)
-            write_chunks(mut out, 3i64, a.default_value[i])
-            w_str(mut out, 7i64, a.style[i])
-            w_f64(mut out, 50i64, a.rotation[i])
+            if index > 0u32 && index.to_u64() <= ext.attribute_text.len() {
+                write_embedded(mut out, ext.attribute_text[index.to_u64() - 1u64].mtext, a.default_value[i])
+            } else {
+                let m = model.entities.MTextRow {
+                    x: a.x[i], y: a.y[i], z: a.z[i], height: a.height[i], rotation: a.rotation[i], style: a.style[i].clone(),
+                    frame: model.entities.MTextFrame { nx: a.nx[i], ny: a.ny[i], nz: a.nz[i] },
+                }
+                write_embedded(mut out, m, a.default_value[i])
+            }
         }
         w_xdata(ext, h, mut out)
         i = i + 1u64
@@ -3326,7 +3341,8 @@ pub fn write_dxf_extended(ext: ExtendedDxfDoc, mut out: std.bytes.Bytes) {
         let parent = e.attribs.view_of().owner[i]
         let bind = ext.attribute_blocks.get_view(parent) is .Some(_)
         if bind && (i == 0u64 || e.attribs.view_of().owner[i - 1u64] != parent) {
-            if ext.attribute_blocks.get_view(parent) is .Some(block) {
+            if ext.attribute_inserts.get_view(parent) is .Some(raw) { out.push_bytes(raw.view_of()) }
+            else if ext.attribute_blocks.get_view(parent) is .Some(block) {
                 w_str(mut out, 0i64, "INSERT")
                 w_hex(mut out, 5i64, e.attribs.view_of().owner[i])
                 w_str(mut out, 100i64, "AcDbEntity")
@@ -3340,54 +3356,65 @@ pub fn write_dxf_extended(ext: ExtendedDxfDoc, mut out: std.bytes.Bytes) {
             }
         }
         w_entity_common(ext, reactors, mut out, "ATTRIB", h, e.attribs.view_of().owner[i], e.attribs.view_of().layer[i], e.attribs.view_of().color_aci[i], e.attribs.view_of().color_rgb[i], e.attribs.view_of().line_weight[i], e.attribs.view_of().flags[i])
+        let a = e.attribs.view_of()
+        let index = a.embedded_index[i]
+        let multiline = ext.header.version >= .AC1032 && (a.mtext_flag[i] == 2u8 || a.mtext_flag[i] == 4u8 || index != 0u32)
         w_str(mut out, 100i64, "AcDbText")
-        w_f64(mut out, 10i64, e.attribs.view_of().x[i])
-        w_f64(mut out, 20i64, e.attribs.view_of().y[i])
-        w_f64(mut out, 30i64, e.attribs.view_of().z[i])
-        w_f64(mut out, 40i64, e.attribs.view_of().height[i])
-        w_str(mut out, 1i64, e.attribs.view_of().value[i])
-        w_f64(mut out, 50i64, e.attribs.view_of().rotation[i])
-        w_f64(mut out, 41i64, e.attribs.view_of().width_factor[i])
-        w_f64(mut out, 51i64, e.attribs.view_of().oblique[i])
-        w_str(mut out, 7i64, e.attribs.view_of().style[i])
-        w_i64(mut out, 71i64, e.attribs.view_of().text_gen_flags[i].to_i64())
-        w_i64(mut out, 72i64, e.attribs.view_of().halign[i].to_i64())
-        w_f64(mut out, 11i64, e.attribs.view_of().ax[i])
-        w_f64(mut out, 21i64, e.attribs.view_of().ay[i])
-        w_f64(mut out, 31i64, e.attribs.view_of().az[i])
+        if a.thickness[i] != 0.0 { w_f64(mut out, 39i64, a.thickness[i]) }
+        w_f64(mut out, 10i64, a.x[i])
+        w_f64(mut out, 20i64, a.y[i])
+        w_f64(mut out, 30i64, a.z[i])
+        w_f64(mut out, 40i64, a.height[i])
+        if multiline { dxf.text.write_value(mut out, single_line(ext, index, a.value[i]), 0i64) }
+        else { dxf.text.write_value(mut out, a.value[i], 0i64) }
+        w_f64(mut out, 50i64, a.rotation[i])
+        w_f64(mut out, 41i64, a.width_factor[i])
+        w_f64(mut out, 51i64, a.oblique[i])
+        w_str(mut out, 7i64, a.style[i])
+        w_i64(mut out, 71i64, a.text_gen_flags[i].to_i64())
+        w_i64(mut out, 72i64, a.halign[i].to_i64())
+        if a.halign[i] != 0i16 || a.valign[i] != 0i16 {
+            w_f64(mut out, 11i64, a.ax[i])
+            w_f64(mut out, 21i64, a.ay[i])
+            w_f64(mut out, 31i64, a.az[i])
+        }
+        w_f64(mut out, 210i64, a.nx[i])
+        w_f64(mut out, 220i64, a.ny[i])
+        w_f64(mut out, 230i64, a.nz[i])
         w_str(mut out, 100i64, "AcDbAttribute")
-        w_str(mut out, 2i64, e.attribs.view_of().tag[i])
-        w_i64(mut out, 70i64, e.attribs.view_of().att_flags[i].to_i64())
-        w_i64(mut out, 73i64, e.attribs.view_of().field_length[i].to_i64())
-        w_i64(mut out, 74i64, e.attribs.view_of().valign[i].to_i64())
-        w_i64(mut out, 280i64, if e.attribs.view_of().lock_position[i] { 1i64 } else { 0i64 })
-        if e.attribs.view_of().mtext_flag[i] != 0u8 {
-            let a = e.attribs.view_of()
-            w_i64(mut out, 71i64, a.mtext_flag[i].to_i64())
+        if ext.header.version >= .AC1024 { w_i64(mut out, 280i64, 0i64) }
+        w_str(mut out, 2i64, a.tag[i])
+        w_i64(mut out, 70i64, a.att_flags[i].to_i64())
+        w_i64(mut out, 73i64, a.field_length[i].to_i64())
+        w_i64(mut out, 74i64, a.valign[i].to_i64())
+        if ext.header.version >= .AC1021 { w_i64(mut out, 280i64, if a.lock_position[i] { 1i64 } else { 0i64 }) }
+        if multiline {
+            w_i64(mut out, 71i64, 2i64)
             w_i64(mut out, 72i64, 0i64)
             w_f64(mut out, 11i64, a.ax[i])
             w_f64(mut out, 21i64, a.ay[i])
             w_f64(mut out, 31i64, a.az[i])
-            w_str(mut out, 101i64, "Embedded Object")
-            w_f64(mut out, 10i64, a.x[i])
-            w_f64(mut out, 20i64, a.y[i])
-            w_f64(mut out, 30i64, a.z[i])
-            w_f64(mut out, 40i64, a.height[i])
-            w_f64(mut out, 41i64, 0.0)
-            w_f64(mut out, 46i64, 0.0)
-            w_i64(mut out, 71i64, 1i64)
-            w_i64(mut out, 72i64, 1i64)
-            write_chunks(mut out, 3i64, a.value[i])
-            w_str(mut out, 7i64, a.style[i])
-            w_f64(mut out, 50i64, a.rotation[i])
+            if index > 0u32 && index.to_u64() <= ext.attribute_text.len() {
+                write_embedded(mut out, ext.attribute_text[index.to_u64() - 1u64].mtext, a.value[i])
+            } else {
+                let m = model.entities.MTextRow {
+                    x: a.x[i], y: a.y[i], z: a.z[i], height: a.height[i], rotation: a.rotation[i], style: a.style[i].clone(),
+                    frame: model.entities.MTextFrame { nx: a.nx[i], ny: a.ny[i], nz: a.nz[i] },
+                }
+                write_embedded(mut out, m, a.value[i])
+            }
         }
         w_xdata(ext, h, mut out)
         if bind && (i + 1u64 == n || e.attribs.view_of().owner[i + 1u64] != parent) {
-            w_str(mut out, 0i64, "SEQEND")
-            w_hex(mut out, 5i64, seed)
-            seed = seed + 1u64
-            w_str(mut out, 100i64, "AcDbEntity")
-            w_str(mut out, 8i64, "0")
+            if ext.attribute_ends.get_view(parent) is .Some(raw) { out.push_bytes(raw.view_of()) }
+            else {
+                w_str(mut out, 0i64, "SEQEND")
+                w_hex(mut out, 5i64, seed)
+                seed = seed + 1u64
+                w_hex(mut out, 330i64, parent)
+                w_str(mut out, 100i64, "AcDbEntity")
+                w_str(mut out, 8i64, "0")
+            }
         }
         i = i + 1u64
     }
@@ -3929,6 +3956,7 @@ pub fn recompose_annotative_layers(mut ext: ExtendedDxfDoc) -> u64 {
             oblique: old.attdefs.view_of().oblique[i], halign: old.attdefs.view_of().halign[i],
             valign: old.attdefs.view_of().valign[i], text_gen_flags: old.attdefs.view_of().text_gen_flags[i],
             att_flags: old.attdefs.view_of().att_flags[i], field_length: old.attdefs.view_of().field_length[i],
+            embedded_index: old.attdefs.view_of().embedded_index[i],
             mtext_flag: old.attdefs.view_of().mtext_flag[i], lock_position: old.attdefs.view_of().lock_position[i],
             style: old.attdefs.view_of().style[i].clone(),
             nx: old.attdefs.view_of().nx[i], ny: old.attdefs.view_of().ny[i], nz: old.attdefs.view_of().nz[i],
@@ -3953,6 +3981,7 @@ pub fn recompose_annotative_layers(mut ext: ExtendedDxfDoc) -> u64 {
             oblique: old.attribs.view_of().oblique[i], halign: old.attribs.view_of().halign[i],
             valign: old.attribs.view_of().valign[i], text_gen_flags: old.attribs.view_of().text_gen_flags[i],
             att_flags: old.attribs.view_of().att_flags[i], field_length: old.attribs.view_of().field_length[i],
+            embedded_index: old.attribs.view_of().embedded_index[i],
             mtext_flag: old.attribs.view_of().mtext_flag[i], lock_position: old.attribs.view_of().lock_position[i],
             attdef_handle: old.attribs.view_of().attdef_handle[i],
             style: old.attribs.view_of().style[i].clone(),

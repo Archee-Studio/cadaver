@@ -1,0 +1,131 @@
+namespace dxf.reader
+
+@derive(Copy)
+pub struct Attributes {
+    pub start: u64 = 0u64
+    pub end: u64 = 0u64
+    pub highest: u64 = 0u64
+    pub shift: model.types.Vec3 = model.types.Vec3 {}
+}
+
+pub fn attributes(src: [u8], d: model.doc.CadDocument, idx: u64) -> Attributes {
+    let inserts = d.inserts.view_of()
+    let begin = inserts.span_start[idx].to_u64()
+    let end = inserts.span_end[idx].to_u64()
+    if begin >= end || end > src.len() { return Attributes {} }
+    let cur = annotation_cursor(src)
+    cur.at = begin
+    cur.len = end
+    let result = Attributes { start: end, end, shift: model.types.Vec3 { x: inserts.x[idx], y: inserts.y[idx], z: inserts.z[idx] } }
+    while cur.at < end {
+        let p = next_pair(src, mut cur)
+        if !p.valid { break }
+        if p.code == 0i64 && p.pair_start != begin && result.start == end {
+            if !pair_trimmed_eq(src, p, KW_ATTRIB) { break }
+            result.start = p.pair_start
+        } else if result.start == end {
+            if p.code == 10i64 { result.shift.x = inserts.x[idx] - pair_f64(src, p) }
+            if p.code == 20i64 { result.shift.y = inserts.y[idx] - pair_f64(src, p) }
+            if p.code == 30i64 { result.shift.z = inserts.z[idx] - pair_f64(src, p) }
+        } else if p.code == 5i64 {
+            let h = pair_handle(src, p)
+            if h > result.highest { result.highest = h }
+        }
+    }
+    result
+}
+
+priv fn attached_source(src: [u8], d: model.doc.CadDocument) -> bool {
+    if d.raw_entities.len() != 0u64 { return true }
+    let i = 0u64
+    while i < d.inserts.len() {
+        let a = attributes(src, d, i)
+        if a.start < a.end { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+@derive(Copy, Eq)
+pub enum Encoding {
+    Ascii,
+    Binary,
+    BinaryR12,
+}
+
+priv fn copy_range(src: [u8], start: u64, end: u64, format: Encoding, mut out: std.bytes.Bytes) {
+    if start >= end || end > src.len() { return }
+    if format == .Ascii {
+        if is_binary_dxf(src) { dxf.binary.ascii_span(src, start, end, mut out) }
+        else { out.push_bytes(src[start..end]) }
+    } else {
+        try { dxf.binary.raw_span(src, start, end, format == .BinaryR12, mut out)? }
+        catch { dxf.binary.BinaryDxfError { .. } => return }
+    }
+}
+
+priv fn coordinate(mut out: std.bytes.Bytes, format: Encoding, code: i64, value: f64) {
+    if format == .Ascii { out.push_str("$code\n$value\n") }
+    else { dxf.binary.push_f64_pair(mut out, code, value, format == .BinaryR12) }
+}
+
+pub fn write_attributes(src: [u8], a: Attributes, format: Encoding, mut out: std.bytes.Bytes) {
+    if a.start >= a.end || a.end > src.len() { return }
+    let delta = a.shift
+    if delta.x == 0.0 && delta.y == 0.0 && delta.z == 0.0 {
+        copy_range(src, a.start, a.end, format, mut out)
+        return
+    }
+    let cur = annotation_cursor(src)
+    cur.at = a.start
+    cur.len = a.end
+    let start = a.start
+    let embedded = false
+    let aligned = false
+    let local = delta
+    let pending = 0i64
+    while cur.at < cur.len {
+        let p = next_pair(src, mut cur)
+        if !p.valid { break }
+        let c = p.code
+        let shift = if embedded { delta } else { local }
+        if pending != 0i64 && c != pending {
+            copy_range(src, start, p.pair_start, format, mut out)
+            coordinate(mut out, format, pending, shift.z)
+            start = p.pair_start
+        }
+        pending = 0i64
+        if c == 0i64 {
+            if !pair_trimmed_eq(src, p, KW_ATTRIB) { break }
+            embedded = false
+            aligned = false
+            let peek = annotation_cursor(src)
+            peek.at = cur.at
+            peek.len = cur.len
+            let normal = model.types.Vec3 { z: 1.0 }
+            while peek.at < peek.len {
+                let q = next_pair(src, mut peek)
+                if !q.valid || q.code == 0i64 || q.code == 101i64 { break }
+                if q.code == 210i64 { normal.x = pair_f64(src, q) }
+                if q.code == 220i64 { normal.y = pair_f64(src, q) }
+                if q.code == 230i64 { normal.z = pair_f64(src, q) }
+                if (q.code == 72i64 || q.code == 74i64) && pair_i64(src, q) != 0i64 { aligned = true }
+            }
+            local = model.transform.wcs_to_ocs(delta, normal)
+            continue
+        }
+        if c == 101i64 { embedded = true; continue }
+        let second = aligned && !embedded
+        let amount = if c == 10i64 || (second && c == 11i64) { shift.x }
+            else if c == 20i64 || (second && c == 21i64) { shift.y }
+            else if c == 30i64 || (second && c == 31i64) { shift.z }
+            else { 0.0 }
+        if amount != 0.0 {
+            copy_range(src, start, p.pair_start, format, mut out)
+            coordinate(mut out, format, c, pair_f64(src, p) + amount)
+            start = cur.at
+        }
+        if shift.z != 0.0 && (c == 20i64 || (second && c == 21i64)) { pending = c + 10i64 }
+    }
+    copy_range(src, start, a.end, format, mut out)
+}
