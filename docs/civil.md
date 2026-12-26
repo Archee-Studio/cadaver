@@ -16,6 +16,16 @@ For a complete R2018 drawing, use `tin_body`, `grid_body` or `alignment_body` to
 
 These writers emit surface geometry with an empty definition list. They do not reconstruct build history, style dictionaries or companion objects. Keep the original drawing to retain that information.
 
+## Grading
+
+Use `scan.grading(index)` to read the parcel and label style of an `AECC_GRADING` entity. `scan.grading_group(index)` returns either the tree of name tags and group handles or a named group with its parcel, members, creator and optional tessellation settings. The longer settings layout leaves the automatic surface and volume flags unknown.
+
+Call `dwg.aec.add_grading_groups` with the named objects, Civil root handle, group tree handle and a slice of `GroupDraft.new(handle, name)` values. An empty slice creates a tree without children. To add groups alongside survey points, write the point records first and reuse their root handle. Each nonempty draft needs existing grading handles from a single parcel in `members`. This writes the group records without solving a new grading surface.
+
+`scan.grading_criteria(index)` exposes the derived criteria IDs and references. Call `get` with a `dwg.aec.Criterion` such as `CutSlope`, `Target` or `Distance`. A missing key returns `None`. A present key can be locked and hold a default instead of a stored value.
+
+For R2018 drawings, `dwg.aec.patch_grading_criteria` accepts one `CriteriaEdit` per key. Use `Number` for elevation, relative elevation, distance or slopes, `Mode` for slope format, corner overlap or search order, and `Surface` for the target handle. A zero surface handle clears the reference. The caller supplies the handle in the destination drawing. Slope copies follow the primary value. A lock can change independently, except that a valueless default cannot be unlocked. `dwg.aec.patch_grading_group` updates the description, positive spacing and positive angle when the group carries readable tessellation settings. These edits preserve the solved geometry already stored in the file.
+
 ## Survey figures
 
 Use `scan.survey_network_name(index)`, `scan.survey_figure(index)` and `scan.survey_cache(index)` with indices into `scan.records`. A figure identifies its site by name and its display, style and parcel face by handle. The `vertices` array follows the stored traverse, including its closing repeat. If the geometry layout is unknown, the name and site can still be read. A missing `elevations` means the preview did not contain a supported box.
