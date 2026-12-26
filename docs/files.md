@@ -34,7 +34,13 @@ The CLI reads binary DXF and writes it with the `dxf-binary` conversion target. 
 
 ## Plotting and editing
 
-`Drawing.open_plot` also decodes extended records for SVG, PDF and PNG output. Table cell spacing and some dimensions are approximate. Unsupported hatch edges and large solid fills can appear as outlines. Use `plot.viewport.project` for clipped paper-space output.
+`Drawing.open_plot` also decodes extended records for SVG, PDF and PNG output. Table cell spacing and some dimensions are approximate. Unsupported hatch edges and large solid fills can appear as outlines. Use `plot.viewport.project` for a single viewport. For a full layout, select any viewport on it by zero-based index.
+
+```sh
+vellum convert plan.dxf sheet.pdf pdf --viewport 0
+```
+
+This option also accepts SVG and PNG. It plots 2D top views, clips projected geometry to each visible window and draws the paper geometry once. A missing clip boundary suppresses that window. Layouts without owner handles cannot be distinguished.
 
 `edit.region.combine` takes two simple polygon rings. It returns oriented boundaries with ring offsets. Self-crossing input is rejected. `edit.nurbs` accepts clamped knots and positive weights. XY intersections use a supplied tolerance.
 
