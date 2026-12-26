@@ -68,3 +68,11 @@ uses the cross product of that axis with the extrusion normal.
 AC1032 output records the supplied column heights for a manual dynamic layout.
 Their actual count takes precedence over a stale column count. Both frame-only
 and filled backgrounds can carry scale, color and transparency.
+
+## DWG leader conversion
+
+A DWG LEADER stores the hook direction separately from the origin and offsets. For a straight leader with text or a tolerance, the reader draws the hook when the last segment is more than 15 degrees from the horizontal axis in either direction.
+
+MULTILEADER records from R2007 through R2018 use the same geometry as DXF leaders. Vellum reads the inline annotation context, each branch and its breaks. R2007 lines inherit the common appearance. The R2018 writer builds a Standard multileader style, resolves block references and writes the text or block content with the stored placement. Block plots apply scale and rotation about the block base point.
+
+Custom style definitions, attribute substitutions inside a content block, nonstandard line types and independent annotation-scale objects can lose detail during conversion.
