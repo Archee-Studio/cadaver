@@ -46,3 +46,21 @@ blood build examples/headless-pipeline --release -o /tmp/headless-pipeline
 ```
 
 This preset generates one million entities and translates 1,024 circles distributed across the network. It fails if the open counts or spatial counts disagree, the handle lookup misses, the patch falls back to a full rewrite, the semantic diff deviates from 1,024 changes and 998,976 unchanged entities, or the internal audit reports a problem. AutoCAD 2027 for Mac counted one million entities on both files and found zero errors and zero erasures on copies.
+
+### Linux results
+
+Medians of five consecutive release runs on a four-CPU Linux x86-64 VM with Blood 0.0.24. The original file occupied 18,293,383 bytes. Each reader started with the bytes in memory. The measurements exclude disk I/O.
+
+| Operation | Median |
+| --- | ---: |
+| Write R2018 | 586.58 ms |
+| Open on one thread | 285.94 ms |
+| Open with the worker pool | 312.32 ms |
+| Build handle index | 69.96 ms |
+| Look up one handle | 7.1 µs |
+| Build spatial tree | 56.12 ms |
+| Count 63,359 hits | 48.0 µs |
+| Patch 1,024 circles | 107.25 ms |
+| Compute semantic diff | 317.01 ms |
+
+On the same input, acadrust 0.6.9 took a median 1,232.96 ms for `DwgReader::from_stream(...).read()`. Both readers returned a million entities and the ordered handle checksum `e0830e09eb414fed` before and after editing. The line and circle coordinate sums matched to six decimal places. These checks cover aggregate values. The readers materialize different amounts of drawing data.
