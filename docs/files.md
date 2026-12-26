@@ -155,3 +155,7 @@ The architecture reader uses cached drawing geometry for slabs, roofs, spaces an
 `model.geo.CoordinateSystem.georeference` builds a version 3 `model.geo.Data` record from an EPSG code, named axes, drawing units and two corresponding points. The scale gives metres per drawing unit. Unknown units use code zero and a scale of one. The definition describes the coordinates already in the drawing. It does not reproject the geometry.
 
 Use `dwg.writer_ac32.NamedObjects.geo` for DWG. The geographic payload, mesh and legacy types now live in `model.geo`. In extended DXF, `set_model_space_geodata` attaches the record to the model-space extension dictionary. A second call keeps the handle. `model_space_geodata` looks up that handle and `geodata` holds the records. Version 1 stores the datum and WKT separately. Later versions store the XML definition in continuation groups.
+
+## Mirrored annotations
+
+Line and plane mirrors keep TEXT and MTEXT readable by default. Pass `model.entities.MirrorOptions` to `edit.cad_ops.mirror_with_options` or `edit.spatial.mirror3d_with_options` to mirror glyphs as well. Set `mirror_text` from the drawing’s MIRRTEXT variable. For a measured single-line label, supply its width in drawing units as `text_width`. Otherwise the estimate uses character widths, height and width factor.
