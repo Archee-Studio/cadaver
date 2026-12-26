@@ -40,6 +40,12 @@ For table styles, `base` and `overrides` hold the modern named cell styles. Olde
 
 The creation API accepts a subset of the settings. Keep the source file when preserving custom style properties and texture trees across edits.
 
+## Table entities
+
+Use `dwg.ext_entities.read_dwg_extended_entities` to read ACAD_TABLE geometry from R2004 through R2018. R2004 and R2007 have a flat grid. R2010 and later store linked table content inside the entity. Both paths produce the [same grid as DXF](dxf.md#tables) for plotting, including merged cells and nonuniform spacing.
+
+`dwg.writer_ac32_ext.write_dwg_ac32_ext` emits an INSERT-derived table with a block record, a Standard style and the cell values. It remaps references to saved lines and blocks. DWG to DXF conversion writes a default style for each referenced table style handle in the ACAD_TABLESTYLE dictionary. Each displayed cell uses its first content item. Multiple items, live fields, custom table styles, break ranges and per-edge formatting can lose detail when converting. The writer accepts up to one million cells and 65,536 columns.
+
 ## Linked tables
 
 `decode` reads the same column, row and cell tree for `TABLECONTENT` and `TABLETEMPLATE`. A row carries its own cell count. Each cell can hold multiple values, fields or blocks. The result keeps link dimensions, block attributes, custom data, geometry, field handles and merged ranges. `StyleRef.Inherited` keeps the source type code. An explicit style indexes `styles`, and each optional content format index refers to `formats`.
