@@ -32,6 +32,18 @@ Each selection has a unique name, optional description and a `model.cogo.Query`.
 
 Read `scan.civil.groups` for stored membership, bounds, overrides, classification and serial. `dwg.cogo.group_query(scan, group)` returns a named group's query when its streams match a supported statement. Use `query.members(database)` to recalculate sorted membership. Custom expressions and group references retain their source records. `dwg.cogo.set_draw_order` takes R2018 drawing bytes and an ordered slice of group handles, top first. It changes only their serials.
 
+## Vertical profiles
+
+`scan.profiles.profiles` contains a `model.aec.profile.Chain` for each readable profile. Use `alignment`, `surface` and `style` to find its related records. A zero handle means there is no known link. Stations are horizontal distances. Grades are rise over run.
+
+Call `chain.solve()` to follow the stored links and trim tangents against parabolic, asymmetric or circular vertical curves. Each continuous run supports `elevation(station)`, `grade(station)` and `pvis()`. An intersection in the PVI list is the point where adjacent grades meet. Its `length` is the curve's horizontal span. Use `segment.sample()` for plotting. It returns two points for a tangent and 33 for a curve. `None` from the solver indicates broken links or geometry it cannot place.
+
+To write a design use `Chain.layout(handle, pvis, curves)` with increasing station and elevation pairs and one `Curve` per interior point. `None` leaves a sharp intersection. A parabola can use its horizontal length, K value, radius or a point on the curve. An asymmetric parabola takes the horizontal distances before and after the intersection. A circle can use radius, horizontal length or a point. Give each design a unique nonzero 16-byte `identifier` for its alignment anchor.
+
+For a sampled profile use `Chain.sampled(handle, surface, points, offset, whole)`. Adjacent equal stations create a step between runs. `sampled_elevation` returns the landing elevation at that station. Include the referenced surface body in the same output drawing.
+
+Give each chain a distinct `name` and call `dwg.civil_surface.add_profiles` with the named objects, a new alignment design, its name, layer ID, first free source handle and a slice of chains. The writer creates the alignment and profiles together. Reserve seven consecutive helper handles per profile starting at the supplied handle. The writer constructs standard class fields and retains stored geometry, criteria and minimum K values. Offset alignments, curb returns, site memberships, style creation and editing existing profile records are outside this operation.
+
 ## Alignments
 
 `civil.designs` keeps the original element IDs, links, anchors, station equations and design speeds of each decoded alignment. Match a design to the solved alignment by handle. `AlignmentDesign.display_station` applies the last applicable station equation. Use raw stations for `station_to_xy` and `station_offset`.
