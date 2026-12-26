@@ -1,0 +1,141 @@
+namespace dwg.writer_ac32
+
+priv struct Application {
+    index: u64
+    bytes: Vec<u8>
+    refs: Vec<(u64, u64)>
+}
+
+priv struct Applications {
+    source: u64
+    used: Map<u64, bool> = Map.new<u64, bool>()
+    entries: Vec<Application> = Vec.new<Application>()
+}
+
+priv struct AppPlan {
+    names: Vec<str> = Vec.new<str>()
+    hosts: Vec<Applications> = Vec.new<Applications>()
+    targets: Map<u64, u64> = Map.new<u64, u64>()
+}
+
+priv fn app_name(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 255u64 { return false }
+    let forbidden = std.bytes.of_str("<>/\\\":;?*|,=`")
+    let i = 0u64
+    while i < name.len() {
+        let c = name.byte(i)
+        if c < 32u8 { return false }
+        for bad in forbidden {
+            if c == bad { return false }
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn app_layers(mut p: AppPlan, mut names: dwg.eed.Names, tables: model.tables.Tables, ids: Map<u64,u64>,
+    blocks: model.blocks.Plan) fails { Error } {
+    let i = 0u64
+    let next = H_FIRST_LAYER
+    while i < tables.layers.len() {
+        if tables.layers.get_view(model.tables.LayerId { id: i.to_u32() }) is .Some(layer) {
+            names.by_layer.insert(dwg.objects_reader.ascii_upper(layer.name), next)
+            let h = layer.handle
+            if h != 0u64 {
+                if ids.contains(h) || blocks.by_handle.contains(h) || p.targets.contains(h) { fail Error { msg: "Ambiguous layer handle in extended data" } }
+                p.targets.insert(h, next)
+            }
+            next = next + 1u64
+        }
+        i = i + 1u64
+    }
+    if !names.by_layer.contains("0") { names.by_layer.insert("0", next) }
+}
+
+priv fn require_host(mut p: AppPlan, h: u64, ids: Map<u64, u64>, blocks: model.blocks.Plan) fails { Error } {
+    if h == 0u64 { fail Error { msg: "Missing extended data host" } }
+    if p.targets.contains(h) { return }
+    if ids.lookup(h) is .Some(target) {
+        if blocks.by_handle.contains(h) { fail Error { msg: "Ambiguous extended data handle" } }
+        p.targets.insert(h, target)
+    } else if !blocks.by_handle.contains(h) { fail Error { msg: "Unknown extended data handle" } }
+}
+
+priv fn prepare_apps(a: NamedObjects, tables: model.tables.Tables, ids: Map<u64,u64>, blocks: model.blocks.Plan) -> AppPlan fails { Error } {
+    let p = AppPlan {}
+    if a.xdata.len() == 0u64 { return p }
+    let names = dwg.eed.Names {}
+    names.by_app.insert("ACAD", 0u64)
+    app_layers(mut p, mut names, tables, ids, blocks)?
+    let grouped = Map.new<u64,u64>()
+    for row in a.xdata {
+        let h = row.0
+        require_host(mut p, h, ids, blocks)?
+        let index = grouped.lookup(h) ?? p.hosts.len()
+        if index == p.hosts.len() {
+            grouped.insert(h, index)
+            p.hosts.push(Applications { source: h })
+        }
+        let app = row.1
+        if !app_name(app.app_name) { fail Error { msg: "Invalid application name" } }
+        let key = dwg.objects_reader.ascii_upper(app.app_name)
+        let id = names.by_app.lookup(key) ?? (p.names.len() + 1u64)
+        if id > p.names.len() {
+            names.by_app.insert(key, id)
+            p.names.push(app.app_name.clone())
+        }
+        if p.hosts[index].used.contains(id) { fail Error { msg: "Duplicate application on extended data host" } }
+        p.hosts[index].used.insert(id, true)
+        let refs = Vec.new<(u64, u64)>()
+        let bytes = match dwg.eed.encode_refs(app.values.view_of(), names, mut refs) {
+            .Some(v) => move v, .None => fail Error { msg: "Invalid extended data layer or payload size" }
+        }
+        if bytes.len() == 0u64 { fail Error { msg: "Empty extended data payload" } }
+        for item in refs {
+            if item.1 != 0u64 { require_host(mut p, item.1, ids, blocks)? }
+        }
+        p.hosts[index].entries.push(Application { index: id, bytes: move bytes, refs: move refs })
+    }
+    p
+}
+
+priv fn resolve_host(p: AppPlan, h: u64, blocks: model.blocks.Plan, first: u64) -> u64 {
+    if h == 0u64 { return 0u64 }
+    if p.targets.lookup(h) is .Some(target) { return target }
+    first + 3u64 * (blocks.by_handle.lookup(h) ?? 0u64)
+}
+
+priv fn bind_apps(mut os: ObjectStream32, p: AppPlan, blocks: model.blocks.Plan, first: u64, app_first: u64) {
+    for host in p.hosts {
+        let target = resolve_host(p, host.source, blocks, first)
+        let w = bits.stream.BitWriter.new(.AC1032)
+        for app in host.entries {
+            let h = if app.index == 0u64 { H_APPID_ACAD } else { app_first + app.index - 1u64 }
+            w.write_bit_short(app.bytes.len().to_i16())
+            w.write_handle(REF_HARD_PTR, h)
+            let pos = 0u64
+            for item in app.refs {
+                w.write_bytes(app.bytes[pos..item.0])
+                dwg.eed.write_id(mut w, 5u8, resolve_host(p, item.1, blocks, first))
+                pos = item.0 + 9u64
+            }
+            w.write_bytes(app.bytes[pos..app.bytes.len()])
+        }
+        os.extended.insert(target, os.payloads.len())
+        os.payloads.push(move w)
+    }
+}
+
+priv fn insert_apps(move main: bits.stream.BitWriter, apps: bits.stream.BitWriter) -> bits.stream.BitWriter {
+    let size = main.bit_position()
+    let data = main.into_bytes()
+    let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+    let _ = r.read_object_type(data.view_of())
+    let _ = r.read_handle(data.view_of())
+    let split = r.bit_position()
+    let w = bits.stream.BitWriter.new(.AC1032)
+    dwg.delta.copy_bit_range(mut w, data.view_of(), 0u64, split)
+    append_stream(mut w, apps)
+    dwg.delta.copy_bit_range(mut w, data.view_of(), split, size)
+    w
+}
