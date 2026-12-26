@@ -164,3 +164,20 @@ Modern strings use UTF-16. The reader also accepts legacy Western, UTF-8 and sup
 For R2010 and newer, supply a vector of `model.xdata.AppXData` in `ObjectEdit.XData(handle, apps)` and call `dwg.delta.patch_objects`. Each update names an existing APPID. An empty value list removes that application's record. Unlisted applications retain their original bytes. The writer rejects unknown layers, duplicate updates, ambiguous repeated application records and payloads above 32,767 bytes. It divides binary data into chunks of at most 255 bytes.
 
 For a fresh R2018 drawing, add pairs of source handle and `model.xdata.AppXData` to `NamedObjects.xdata`. Use a nonzero source handle for each entity, layer or block record you address. `write_dwg_ac32_objects` registers each application once, resolves named layers and rewrites database handles to their final drawing values. A zero database handle stays zero. Unknown references, duplicate applications on a host and empty records fail before serialization. Separately supplied AEC and raster objects cannot host these records.
+
+## Civil action networks
+
+Add the native alignment, profile and intersection bodies to `NamedObjects.aec`. Use their source handles in `NamedObjects.civil_actions`. The AC1032 writer creates the drawing and model space networks under `ACAD_ASSOCNETWORK`, numbers actions in input order and links dependencies to their host entities. Equal priorities keep insertion order.
+
+| CivilAction | Handles in order |
+| --- | --- |
+| OffsetAlignment | Source alignment, offset alignment |
+| OffsetProfile | Source profile, offset alignment, offset profile |
+| LockProfiles | Intersection, main alignment, other alignment, main profile, other profile. Use zero for both profiles when absent. |
+| Intersection | Main alignment, other alignment, intersection |
+| CurbAlignment | First offset, second offset, intersection, curb alignment |
+| CurbProfile | Incoming profile, outgoing profile, curb alignment, curb profile, intersection |
+
+The writer rejects missing, repeated and wrong-class dependency targets. The actions describe relationships between the supplied bodies. Callers provide the resulting geometry, including vertical changes at a crossing.
+
+On read, follow the model space network's action handles with `DwgObjectsResult.civil_action`. It returns the action body class, references and ordered dependencies, including the previous and next handles on each host.
