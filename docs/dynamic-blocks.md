@@ -1,5 +1,17 @@
 # Dynamic block properties
 
+Run `vellum properties drawing.dwg` to list definition handles and their inserts as JSON. Handles are hexadecimal strings. Pass a definition handle for the defaults, or an insert handle for the saved values at its scale.
+
+```sh
+vellum properties drawing.dwg
+vellum properties drawing.dwg 3EC
+vellum properties drawing.dwg 51B
+```
+
+The command checks direct block pointers as well as stored representations. Unknown handles yield an error. The result includes hidden properties so a caller can inspect them before filtering on `show` and `visible`.
+
+## Library
+
 Read the object section with `dwg.objects_reader.read_dwg_objects`. Build a `dwg.dynamic.Catalog` once per object result. Its `definitions` index maps block record handles to graphs and its `instances` index maps cached representations to definition handles. Rebuild the index after changing the object graph.
 
 Call `catalog.properties(objects, definition, instance)`. A default `dwg.dynamic.Instance {}` reads the definition. For an insert provide its handle and three scale factors. When representation data supplies the definition, a zero definition handle selects it automatically. An unrelated definition yields no rows. Nonuniform scale also yields no rows. A malformed saved parameter reports its evaluation node.
