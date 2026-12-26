@@ -52,3 +52,11 @@ Each baseline names its alignment, profile and feature line by handle. Its regio
 The corridor's `codes` list is the catalog. Match a baseline feature by `code`, since different baselines can use different subsets. Each piece holds stations and world coordinates. `Feature.position_at` interpolates inside one piece and leaves gaps empty. Surface outlines use the boundary's `group` as an index into `outline_surfaces`.
 
 A main-stream body alone contains geometry in local coordinates and lacks names and object links. Use the full DWG scanner for linked sections. Corridor rebuilding and authoring are outside this reader.
+
+## Architecture
+
+`dwg.architecture.standard` installs the Standard material and style objects for a list of classes in `dwg.writer_ac32.NamedObjects`. Call it once per drawing. Reserve seven consecutive source handles starting at the supplied handle. Each wall, door or window needs its own distinct source handle. `default_layer` returns the layer ID for the class, adding the standard layer if needed.
+
+Pass a `model.aec.arch.WallRow`, `DoorRow` or `WindowRow` to the returned styles' `wall`, `door` or `window` method. Append each body to `NamedObjects.aec` and call `write_dwg_ac32_objects`. The writer registers native classes, attaches styles through the named object dictionary and includes a closed plan outline as a proxy graphic. `scan.placements` exposes the anchor, style and wall cleanup handles after remapping.
+
+Walls use a horizontal centerline. Doors and windows stand alone and use the standard swing. Rotations are degrees. The door preview adds 100 drawing units to the width and 120 to the depth measured from the door width. Window previews use a depth of 50 drawing units. A wall-hosted opening needs additional anchor records and is rejected.
