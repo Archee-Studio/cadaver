@@ -38,6 +38,12 @@ A STYLE record carries the primary and big font filenames, text generation flags
 
 The filenames describe resources referenced by the drawing. Reading a drawing does not load fonts from the filesystem.
 
+## Image references and wipeouts
+
+The extended readers keep IMAGE and WIPEOUT geometry, including pixel axes, display settings and clip boundaries. An IMAGE references an IMAGEDEF by handle. Multiple placements can share the same definition, dictionary name and source path. Each placement has its own reactor. R2018 saves rebuild these links and modern DXF exports include the image dictionary. The drawing stores a reference to an external file. Reading it never opens that file.
+
+IMAGE polygons in memory omit a repeated closing point from DXF. The DXF writer closes polygonal boundaries and updates their vertex counts. Two vertices represent opposite corners of a rectangle. DWG versions before R2010 have no clip inversion bit. Wipeouts preserve their own polygon coordinates. This path does not render image pixels or apply wipeout masks.
+
 ## Lights
 
 LIGHT records keep the lamp color separate from the entity color. Hotspot and falloff use degrees in memory and DXF. The DWG reader and writer convert these angles to and from radians.
@@ -155,3 +161,7 @@ The architecture reader uses cached drawing geometry for slabs, roofs, spaces an
 `model.geo.CoordinateSystem.georeference` builds a version 3 `model.geo.Data` record from an EPSG code, named axes, drawing units and two corresponding points. The scale gives metres per drawing unit. Unknown units use code zero and a scale of one. The definition describes the coordinates already in the drawing. It does not reproject the geometry.
 
 Use `dwg.writer_ac32.NamedObjects.geo` for DWG. The geographic payload, mesh and legacy types now live in `model.geo`. In extended DXF, `set_model_space_geodata` attaches the record to the model-space extension dictionary. A second call keeps the handle. `model_space_geodata` looks up that handle and `geodata` holds the records. Version 1 stores the datum and WKT separately. Later versions store the XML definition in continuation groups.
+
+## Mirrored annotations
+
+Line and plane mirrors keep TEXT and MTEXT readable by default. Pass `model.entities.MirrorOptions` to `edit.cad_ops.mirror_with_options` or `edit.spatial.mirror3d_with_options` to mirror glyphs as well. Set `mirror_text` from the drawing’s MIRRTEXT variable. For a measured single-line label, supply its width in drawing units as `text_width`. Otherwise the estimate uses character widths, height and width factor.

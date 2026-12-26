@@ -189,3 +189,11 @@ On read, follow the model space network's action handles with `DwgObjectsResult.
 The writer adds the intersection, shared roadway markers and intersection styles, profile lock and intersection action. Style dates are zero for deterministic output. The builder currently handles roads without profiles or offsets. A spiral before the junction, multiple crossings and parallel roads are rejected before the drawing changes.
 
 Use `DwgScan.intersection_layout` with an AEC record index to read road stations and region angles in radians. The reader also supports corridor target layouts.
+
+## DGN line styles and book colors
+
+A DGN line style imported into a DWG can store its pattern in a graph of objects. Use `decode` on the `LSDEFINITION` handle and follow its root. `Dgn` covers definitions, symbol blocks, compound offsets, stroke patterns, point symbol placements and internal hardware styles. A definition with an unrecognized field layout returns `OpaqueDefinition` with its style number, root and payload bit count.
+
+`ObjectEdit.Dgn` writes the edited record and retains its existing references and version. For opaque definitions it can change the description and style number while copying the unknown bits from the source.
+
+Add a dictionary key and a `bits.stream.CmColor` to `NamedObjects.book_colors` to create a `DBCOLOR` entry under `ACAD_COLOR`. The key is independent of the color and book names. Use `ObjectEdit.BookColor` to change the color or either name while keeping the key.
