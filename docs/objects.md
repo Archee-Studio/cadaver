@@ -117,3 +117,15 @@ A visual style keeps the property's value type and position. You can change a fa
 `ObjectEdit.DataTable` changes values and column labels in place. Keep the table name, dimensions, column types and object references unchanged. `ObjectEdit.Sun` takes the handle, settings and color. Color and book names use the drawing's text stream.
 
 `ObjectEdit.GeoData` takes a handle and the decoded location. The host block and object version stay fixed. New locations default to version 2. Versions 2 and 3 store separate horizontal and vertical units. Version 1 uses a single unit and scale for both axes and requires `legacy`. Its original north angle survives when the direction is unchanged. Edit `north_x` and `north_y` together to change direction. The optional civil record holds the reference points, angle pair and untyped trailing words. Preserve these words as unsigned integers to retain every bit.
+
+## Editing registered classes
+
+`ObjectEdit.Registered` takes a handle and the edited `Registered` value from `decode`. It supports render presets, backgrounds, paths, section and detail styles, point clouds and color ramps, sunlight studies, layer filters, partial viewing indexes, context managers and view standards. Keep the class and the original reference targets. Unavailable version fields reject the batch. For example, the sixth view standard value needs R2013 and the display name on a section style needs R2018.
+
+The sun study's `shade_plot_type` and `viewport_count` precede the row and column counts. Editing the grid leaves these two settings independent. Project storage remains read-only.
+
+## Editing model views and Map 3D records
+
+Use `ObjectEdit.Registered` for model views and their model-space sources. You can edit the view settings, model transforms, sketch geometry and block path metadata. A spline keeps independent headers for knots, weights and control points. The first value in each header must match its array length. The writer keeps the same models, sketches, section paths and reference targets.
+
+Map 3D stores table descriptors and entity records in separate objects. `ObjectDataDictionary` lets you change keys while keeping the same targets. `ObjectDataDescriptor` and `ObjectDataRecord` accept replacement payload bytes. The encoder preserves the original header, descriptor kind and trailing fields and recomputes the stored length. Use the table's declared field order when replacing values.
