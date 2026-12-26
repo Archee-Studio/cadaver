@@ -59,3 +59,13 @@ To create a rectangular table, use `dwg.writer_ac32.Content.typed` with column n
 Flag bit 0 suppresses the stored body. Unit code 12 omits the formatted display string. Reading keeps unrecognized type codes with an empty body. Creation accepts one value per cell. Use the original drawing for edits that need to preserve links, geometry or multiple contents.
 
 A separate `TABLEGEOMETRY` record exposes its cell geometry in drawing order. `BREAKDATA` exposes the dimension handle and ordered points. A zero trailing version means a static point with no subentity path. Marker records such as `ACDSSCHEMA` and `ACDSRECORD` identify the class and retain its source bytes.
+
+See [dynamic block properties](dynamic-blocks.md) for saved parameter values and lookup tables.
+
+## Registered classes
+
+`decode` returns `DataLink` for a database link. Its connected objects are bare handles. Option bit 8 indicates a separate keyed value map. The result strips that bit from `option` and exposes the map as `data_map`, including an empty map when present.
+
+A `Registered` result distinguishes point cloud definitions and color ramps, render settings and backgrounds, motion paths, section and detail styles, model views, object data records and context managers. A point count joins two raw 32-bit words. A model view keeps every model, each sketch's geometry, references and path data. A view standard uses five values in R2010 and six from R2013.
+
+External references are data only. The reader never opens a linked file, connects to a data source or executes project content. A project record exposes its declared size and inline bytes if present. An external project section remains in the source drawing. Spatial indexes remain opaque.
