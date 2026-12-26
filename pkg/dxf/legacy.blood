@@ -26,15 +26,11 @@ priv fn assign_missing(mut d: model.doc.CadDocument, mut ids: LegacyHandles, ord
     }
 }
 
-pub fn restore_r12(src: [u8], mut d: model.doc.CadDocument) {
-    if d.version != .AC1009 { return }
-    let binary = is_binary_dxf(src)
-    let cur = DxfCursor {
-        at: if binary { 22u64 } else { 0u64 },
-        len: src.len(),
-        is_binary: binary,
-        single_byte_codes: binary && src.len() >= 24u64 && src[23u64] >= 32u8,
-    }
+pub fn restore_blocks(src: [u8], mut d: model.doc.CadDocument) {
+    let legacy = d.version == .AC1009
+    if !legacy && d.inserts.len() == 0u64 && d.tables.block_records.len() <= 2u64 { return }
+    let cur = annotation_cursor(src)
+    if !legacy && d.entities_section_start != 0u32 { cur.len = d.entities_section_start.to_u64() }
     let blocks = Vec.new<LegacyBlock>()
     let ids = LegacyHandles { high: Map.new<u64, u8>() }
     let section = false
@@ -51,7 +47,10 @@ pub fn restore_r12(src: [u8], mut d: model.doc.CadDocument) {
                 let q = next_pair(src, mut cur)
                 section = q.valid && q.code == 2i64 && pair_trimmed_eq(src, q, KW_BLOCKS)
             }
-            if pair_trimmed_eq(src, p, KW_ENDSEC) { section = false }
+            if pair_trimmed_eq(src, p, KW_ENDSEC) {
+                if section && !legacy { break }
+                section = false
+            }
             header = section && pair_trimmed_eq(src, p, KW_BLOCK)
             ending = section && pair_trimmed_eq(src, p, KW_ENDBLK) && !blocks.is_empty()
             if header {
@@ -60,7 +59,7 @@ pub fn restore_r12(src: [u8], mut d: model.doc.CadDocument) {
                 blocks[blocks.len() - 1u64].end = p.pair_start
             }
         }
-        if !seed && (c == 5i64 || c == 105i64 || c == 330i64) {
+        if legacy && !seed && (c == 5i64 || c == 105i64 || c == 330i64) {
             let h = pair_handle(src, p)
             if h >= 0xFFFFFF0000000000u64 {
                 ids.high.insert(h, 1u8)
@@ -68,10 +67,12 @@ pub fn restore_r12(src: [u8], mut d: model.doc.CadDocument) {
                 ids.next = h + 1u64
             }
         }
-        seed = c == 9i64 && pair_trimmed_eq(src, p, KW_HANDSEED)
+        seed = legacy && c == 9i64 && pair_trimmed_eq(src, p, KW_HANDSEED)
         if header {
             let i = blocks.len() - 1u64
-            if c == 2i64 { blocks[i].rec.name = pair_str_trimmed(src, p) }
+            if c == 1i64 { blocks[i].rec.xref_path = pair_str_trimmed(src, p) }
+            else if c == 4i64 { blocks[i].rec.description = pair_str_trimmed(src, p) }
+            else if c == 2i64 { blocks[i].rec.name = pair_str_trimmed(src, p) }
             else if c == 5i64 { blocks[i].rec.block_entity_handle = pair_handle(src, p) }
             else if c == 330i64 { blocks[i].rec.handle = pair_handle(src, p) }
             else if c == 70i64 { blocks[i].rec.flags = pair_i64(src, p).to_u16() }
@@ -89,38 +90,53 @@ pub fn restore_r12(src: [u8], mut d: model.doc.CadDocument) {
     let index = 0u64
     while index < d.tables.block_records.len() {
         if d.tables.block_records.get_view(model.tables.BlockId { id: index.to_u32() }) is .Some(r) {
-            names.insert(model.blocks.block_key(r.name), r.handle)
+            names.insert(model.blocks.block_key(r.name), index)
         }
         index = index + 1u64
     }
     for b in move blocks {
         if b.rec.name == "" || b.end <= b.start { continue }
         while ord < n && d.entity_span_at(ord).start.to_u64() < b.start {
-            assign_missing(mut d, mut ids, ord)
+            if legacy { assign_missing(mut d, mut ids, ord) }
             ord = ord + 1u64
         }
         let first = ord
         while ord < n && d.entity_span_at(ord).start.to_u64() < b.end {
-            assign_missing(mut d, mut ids, ord)
+            if legacy { assign_missing(mut d, mut ids, ord) }
             ord = ord + 1u64
         }
         let key = model.blocks.block_key(b.rec.name)
         if key == "*MODEL_SPACE" || key == "*PAPER_SPACE" || key == "$$MODEL_SPACE" || key == "$$PAPER_SPACE" { continue }
-        let exists = names.contains(key)
-        if names.lookup(key) is .Some(h) {
-            b.rec.handle = h
+        let id = names.lookup(key)
+        if id is .Some(pos) {
+            if d.tables.block_records.get_view(model.tables.BlockId { id: pos.to_u32() }) is .Some(r) {
+                b.rec.handle = r.handle
+                b.rec.layout = r.layout
+                b.rec.units = r.units
+                b.rec.explodable = r.explodable
+                b.rec.scale_uniformly = r.scale_uniformly
+            }
         } else {
-            if b.rec.handle == 0u64 { b.rec.handle = reserve(mut ids) }
-            if b.rec.block_entity_handle == 0u64 { b.rec.block_entity_handle = reserve(mut ids) }
-            names.insert(key, b.rec.handle)
+            if legacy {
+                if b.rec.handle == 0u64 { b.rec.handle = reserve(mut ids) }
+                if b.rec.block_entity_handle == 0u64 { b.rec.block_entity_handle = reserve(mut ids) }
+            }
+            if b.rec.handle == 0u64 { continue }
+            names.insert(key, d.tables.block_records.len())
         }
         let i = first
         while i < ord {
             model.entities.bind_import_identity(mut d, i, 0u64, b.rec.handle)
             i = i + 1u64
         }
-        if !exists { let _ = d.tables.block_records.alloc(move b.rec) }
+        if id is .Some(pos) {
+            d.tables.block_records.set_at(model.tables.BlockId { id: pos.to_u32() }, move b.rec)
+        } else {
+            let _ = d.tables.block_records.alloc(move b.rec)
+        }
     }
+    model.entities.resolve_block_handles(mut d, names)
+    if !legacy { return }
     while ord < n {
         assign_missing(mut d, mut ids, ord)
         ord = ord + 1u64
