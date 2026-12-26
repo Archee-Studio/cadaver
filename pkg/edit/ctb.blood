@@ -1,0 +1,612 @@
+namespace edit.ctb
+
+@derive(Show)
+pub struct Error {
+    pub msg: str
+}
+
+const MAX_ANNOUNCED_TEXT_BYTES: u64 = 4194304u64
+const MAX_INFLATED_BYTES: u64 = 67108864u64
+const TOLERATED_SHORTFALL: u64 = 16u64
+
+@inline
+fn read_u32_le(data: [u8], pos: u64) -> u32 {
+    data[pos].to_u32()
+        | (data[pos + 1u64].to_u32() << 8u32)
+        | (data[pos + 2u64].to_u32() << 16u32)
+        | (data[pos + 3u64].to_u32() << 24u32)
+}
+
+@inline
+fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 255u32).to_u8())
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push(((v >> 16u32) & 255u32).to_u8())
+    out.push(((v >> 24u32) & 255u32).to_u8())
+}
+
+@inline
+fn bytes_starts_with(data: [u8], prefix: [u8]) -> bool {
+    let pn: u64 = prefix.len()
+    if data.len() < pn { return false }
+    let i: u64 = 0u64
+    while i < pn {
+        if data[i] != prefix[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+@inline
+fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() { return false }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+@inline
+fn to_lower_ascii(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+@inline
+fn bytes_eq_ci(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() { return false }
+    let i: u64 = 0u64
+    while i < n {
+        if to_lower_ascii(a[i]) != to_lower_ascii(b[i]) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+@inline
+fn parse_u64_strict(raw: [u8]) -> Option<u64> {
+    let n: u64 = raw.len()
+    if n == 0u64 { return .None }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        let d: u64 = (c - 48u8).to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+        i = i + 1u64
+    }
+    .Some(acc)
+}
+
+@inline
+fn parse_i32_strict(raw: [u8]) -> Option<i32> {
+    let n: u64 = raw.len()
+    if n == 0u64 { return .None }
+    let i: u64 = 0u64
+    let neg: bool = false
+    if raw[i] == 45u8 {
+        neg = true
+        i = i + 1u64
+    } else if raw[i] == 43u8 {
+        i = i + 1u64
+    }
+    if i >= n { return .None }
+    let acc: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        let d: u64 = (c - 48u8).to_u64()
+        if acc > (2147483648u64 - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+        i = i + 1u64
+    }
+    if neg {
+        if acc > 2147483648u64 { return .None }
+        return .Some(0i32.wrapping_sub(acc.to_i32()))
+    }
+    if acc > 2147483647u64 { return .None }
+    .Some(acc.to_i32())
+}
+
+@inline
+fn packed_rgb(r: u8, g: u8, b: u8) -> i64 {
+    let u: u32 = (0xC2u32 << 24u32) | (r.to_u32() << 16u32) | (g.to_u32() << 8u32) | b.to_u32()
+    u.to_i32().to_i64()
+}
+
+@inline
+fn unpack_plot_color(packed: i32) -> (bool, u8, u8, u8) {
+    if packed == -1i32 || packed == -1006632961i32 || packed == -1056964608i32 {
+        return (false, 0u8, 0u8, 0u8)
+    }
+    let u: u32 = packed.to_u32()
+    let r: u8 = ((u >> 16u32) & 255u32).to_u8()
+    let g: u8 = ((u >> 8u32) & 255u32).to_u8()
+    let b: u8 = (u & 255u32).to_u8()
+    (true, r, g, b)
+}
+
+@inline
+fn push_sanitized(mut out: std.bytes.Bytes, s: str) {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c == 13u8 || c == 10u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1u64
+    }
+}
+
+fn default_color_name(index: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    b.push_str("Color_")
+    b.push_u64(index + 1u64)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+fn parse_bool_val(raw: [u8]) -> bool {
+    let lit_true: [u8; 4] = [84u8, 82u8, 85u8, 69u8]
+    bytes_eq_ci(raw, lit_true[0..4])
+}
+
+@derive(Copy, Eq)
+enum Section {
+    Root,
+    Other,
+    PlotStyles,
+    Lineweights,
+}
+
+priv fn finalize_entry(
+    mut table: edit.audit.PlotStyleTable,
+    is_stb: bool,
+    entry_index: u64,
+    entry_name: str,
+    move entry: edit.audit.PlotStyleEntry,
+    has_color: bool,
+    color_val: i32,
+    has_mode_color: bool,
+    mode_color_val: i32,
+) {
+    if has_mode_color {
+        let (has_rgb, r, g, b) = unpack_plot_color(mode_color_val)
+        entry.has_color_override = has_rgb
+        entry.color_r = r
+        entry.color_g = g
+        entry.color_b = b
+    } else if has_color {
+        let (has_rgb, r, g, b) = unpack_plot_color(color_val)
+        entry.has_color_override = has_rgb
+        entry.color_r = r
+        entry.color_g = g
+        entry.color_b = b
+    }
+    if is_stb {
+        edit.audit.PlotStyleTable.set_named_entry(mut table, entry_name, move entry)
+    } else if entry_index < 255u64 {
+        edit.audit.PlotStyleTable.set_aci_entry(mut table, (entry_index + 1u64).to_u8(), move entry)
+    }
+}
+
+fn strip_leading_quote(raw: [u8]) -> [u8] {
+    if raw.len() > 0u64 && raw[0u64] == 34u8 {
+        return raw[1u64..raw.len()]
+    }
+    raw
+}
+
+fn parse_pia_text(text: [u8], is_stb: bool) -> edit.audit.PlotStyleTable {
+    let table: edit.audit.PlotStyleTable = if is_stb {
+        edit.audit.PlotStyleTable.new_stb("table.stb")
+    } else {
+        edit.audit.PlotStyleTable.identity_ctb("table.ctb")
+    }
+    let has_custom_lw: bool = false
+    let custom_lw: Vec<f64> = Vec.new<f64>()
+
+    let section: Section = .Root
+    let other_depth: u64 = 0u64
+    let in_entry: bool = false
+    let entry_index: u64 = 0u64
+    let entry_name: str = ""
+    let cur_entry: edit.audit.PlotStyleEntry = edit.audit.PlotStyleEntry.default()
+    let has_color: bool = false
+    let color_val: i32 = -1i32
+    let has_mode_color: bool = false
+    let mode_color_val: i32 = -1i32
+
+    let kw_plot_style_open: [u8; 11] = [112u8, 108u8, 111u8, 116u8, 95u8, 115u8, 116u8, 121u8, 108u8, 101u8, 123u8]
+    let kw_lw_table_open: [u8; 24] = [
+        99u8, 117u8, 115u8, 116u8, 111u8, 109u8, 95u8, 108u8, 105u8, 110u8, 101u8, 119u8,
+        101u8, 105u8, 103u8, 104u8, 116u8, 95u8, 116u8, 97u8, 98u8, 108u8, 101u8, 123u8,
+    ]
+    let kw_description: [u8; 11] = [100u8, 101u8, 115u8, 99u8, 114u8, 105u8, 112u8, 116u8, 105u8, 111u8, 110u8]
+    let kw_aci_avail: [u8; 19] = [
+        97u8, 99u8, 105u8, 95u8, 116u8, 97u8, 98u8, 108u8, 101u8, 95u8,
+        97u8, 118u8, 97u8, 105u8, 108u8, 97u8, 98u8, 108u8, 101u8,
+    ]
+    let kw_scale_factor: [u8; 12] = [115u8, 99u8, 97u8, 108u8, 101u8, 95u8, 102u8, 97u8, 99u8, 116u8, 111u8, 114u8]
+    let kw_apply_factor: [u8; 12] = [97u8, 112u8, 112u8, 108u8, 121u8, 95u8, 102u8, 97u8, 99u8, 116u8, 111u8, 114u8]
+    let kw_name: [u8; 4] = [110u8, 97u8, 109u8, 101u8]
+    let kw_color: [u8; 5] = [99u8, 111u8, 108u8, 111u8, 114u8]
+    let kw_mode_color: [u8; 10] = [109u8, 111u8, 100u8, 101u8, 95u8, 99u8, 111u8, 108u8, 111u8, 114u8]
+    let kw_color_policy: [u8; 12] = [99u8, 111u8, 108u8, 111u8, 114u8, 95u8, 112u8, 111u8, 108u8, 105u8, 99u8, 121u8]
+    let kw_screen: [u8; 6] = [115u8, 99u8, 114u8, 101u8, 101u8, 110u8]
+    let kw_screening: [u8; 9] = [115u8, 99u8, 114u8, 101u8, 101u8, 110u8, 105u8, 110u8, 103u8]
+    let kw_lineweight: [u8; 10] = [108u8, 105u8, 110u8, 101u8, 119u8, 101u8, 105u8, 103u8, 104u8, 116u8]
+    let kw_end_style: [u8; 9] = [101u8, 110u8, 100u8, 95u8, 115u8, 116u8, 121u8, 108u8, 101u8]
+    let kw_join_style: [u8; 10] = [106u8, 111u8, 105u8, 110u8, 95u8, 115u8, 116u8, 121u8, 108u8, 101u8]
+
+    let n: u64 = text.len()
+    let at: u64 = 0u64
+    while at < n {
+        let ls: u64 = at
+        let le: u64 = std.bytes.next_line(text, mut at)
+        let line: [u8] = model.types.trim_ascii(text[ls..le])
+        let llen: u64 = line.len()
+        if llen == 0u64 { continue }
+
+        if bytes_eq(line, kw_plot_style_open[0..11]) && section == .Root {
+            section = .PlotStyles
+            continue
+        }
+        if bytes_eq(line, kw_lw_table_open[0..24]) && section == .Root {
+            section = .Lineweights
+            continue
+        }
+        if line[llen - 1u64] == 123u8 {
+            if section == .PlotStyles && !in_entry && other_depth == 0u64 {
+                let hdr: [u8] = model.types.trim_ascii(line[0u64..(llen - 1u64)])
+                if parse_u64_strict(hdr) is .Some(idx) {
+                    in_entry = true
+                    entry_index = idx
+                    entry_name = default_color_name(idx)
+                    cur_entry = edit.audit.PlotStyleEntry.default()
+                    cur_entry.name = entry_name.clone()
+                    has_color = false
+                    color_val = -1i32
+                    has_mode_color = false
+                    mode_color_val = -1i32
+                    continue
+                }
+            }
+            if section == .Root {
+                section = .Other
+                other_depth = 1u64
+            } else {
+                other_depth = other_depth + 1u64
+            }
+            continue
+        }
+        if llen == 1u64 && line[0u64] == 125u8 {
+            if other_depth > 0u64 && section != .Other {
+                other_depth = other_depth - 1u64
+            } else if in_entry {
+                finalize_entry(
+                    mut table,
+                    table.is_stb,
+                    entry_index,
+                    entry_name,
+                    move cur_entry,
+                    has_color,
+                    color_val,
+                    has_mode_color,
+                    mode_color_val,
+                )
+                cur_entry = edit.audit.PlotStyleEntry.default()
+                in_entry = false
+                has_color = false
+                has_mode_color = false
+            } else if section == .Other {
+                if other_depth > 1u64 {
+                    other_depth = other_depth - 1u64
+                } else {
+                    other_depth = 0u64
+                    section = .Root
+                }
+            } else {
+                section = .Root
+            }
+            continue
+        }
+
+        if other_depth > 0u64 && section != .Other {
+            continue
+        }
+
+        let eq_pos: u64 = std.bytes.find_byte(line, 0u64, llen, 61u8)
+        if eq_pos >= llen { continue }
+        let key: [u8] = model.types.trim_ascii(line[0u64..eq_pos])
+        let val_raw: [u8] = model.types.trim_ascii(line[(eq_pos + 1u64)..llen])
+        let val: [u8] = strip_leading_quote(val_raw)
+
+        if in_entry {
+            if bytes_eq(key, kw_name[0..4]) {
+                let s: str = std.text.from_utf8_lossy(val)
+                entry_name = s.clone()
+                cur_entry.name = move s
+            } else if bytes_eq(key, kw_screen[0..6]) || bytes_eq(key, kw_screening[0..9]) {
+                if parse_u64_strict(val) is .Some(v) {
+                    cur_entry.screening = if v > 100u64 { 100u8 } else { v.to_u8() }
+                }
+            } else if bytes_eq(key, kw_lineweight[0..10]) {
+                if parse_u64_strict(val) is .Some(v) {
+                    if v <= 255u64 { cur_entry.lineweight = v.to_u8() }
+                }
+            } else if bytes_eq(key, kw_color[0..5]) {
+                if parse_i32_strict(val) is .Some(c) {
+                    has_color = true
+                    color_val = c
+                }
+            } else if bytes_eq(key, kw_mode_color[0..10]) {
+                if parse_i32_strict(val) is .Some(c) {
+                    has_mode_color = true
+                    mode_color_val = c
+                }
+            } else if bytes_eq(key, kw_color_policy[0..12]) {
+                if parse_u64_strict(val) is .Some(v) {
+                    if v <= 255u64 { cur_entry.color_policy = v.to_u8() }
+                }
+            } else if bytes_eq(key, kw_end_style[0..9]) {
+                if parse_u64_strict(val) is .Some(v) {
+                    if v <= 255u64 { cur_entry.end_style = v.to_u8() }
+                }
+            } else if bytes_eq(key, kw_join_style[0..10]) {
+                if parse_u64_strict(val) is .Some(v) {
+                    if v <= 255u64 { cur_entry.join_style = v.to_u8() }
+                }
+            }
+            continue
+        }
+
+        if section == .Root {
+            if bytes_eq(key, kw_description[0..11]) {
+                table.description = std.text.from_utf8_lossy(val)
+            } else if bytes_eq(key, kw_aci_avail[0..19]) {
+                if !parse_bool_val(val) {
+                    table.is_stb = true
+                }
+            } else if bytes_eq(key, kw_scale_factor[0..12]) {
+                table.scale_factor = model.types.parse_f64_ascii(val)
+            } else if bytes_eq(key, kw_apply_factor[0..12]) {
+                table.apply_factor = parse_bool_val(val)
+            }
+        } else if section == .Lineweights {
+            if parse_u64_strict(key) is .Some(idx) {
+                if idx <= 255u64 {
+                    let w: f64 = model.types.parse_f64_ascii(val)
+                    let need: u64 = idx + 1u64
+                    if custom_lw.len() < need {
+                        custom_lw.reserve(need - custom_lw.len())
+                        while custom_lw.len() < need {
+                            custom_lw.push(0.0)
+                        }
+                    }
+                    custom_lw[idx] = w
+                    has_custom_lw = true
+                }
+            }
+        }
+    }
+
+    if has_custom_lw {
+        table.lineweights = move custom_lw
+    }
+    table
+}
+
+pub fn read_ctb_bytes(data: [u8]) -> edit.audit.PlotStyleTable fails { Error } {
+    let ctb_hdr: [u8; 48] = [
+        80u8, 73u8, 65u8, 70u8, 73u8, 76u8, 69u8, 86u8, 69u8, 82u8, 83u8, 73u8,
+        79u8, 78u8, 95u8, 50u8, 46u8, 48u8, 44u8, 67u8, 84u8, 66u8, 86u8, 69u8,
+        82u8, 49u8, 44u8, 99u8, 111u8, 109u8, 112u8, 114u8, 101u8, 115u8, 115u8, 13u8,
+        10u8, 112u8, 109u8, 122u8, 108u8, 105u8, 98u8, 99u8, 111u8, 100u8, 101u8, 99u8,
+    ]
+    let stb_hdr: [u8; 48] = [
+        80u8, 73u8, 65u8, 70u8, 73u8, 76u8, 69u8, 86u8, 69u8, 82u8, 83u8, 73u8,
+        79u8, 78u8, 95u8, 50u8, 46u8, 48u8, 44u8, 83u8, 84u8, 66u8, 86u8, 69u8,
+        82u8, 49u8, 44u8, 99u8, 111u8, 109u8, 112u8, 114u8, 101u8, 115u8, 115u8, 13u8,
+        10u8, 112u8, 109u8, 122u8, 108u8, 105u8, 98u8, 99u8, 111u8, 100u8, 101u8, 99u8,
+    ]
+    let ttb_hdr: [u8; 48] = [
+        80u8, 73u8, 65u8, 70u8, 73u8, 76u8, 69u8, 86u8, 69u8, 82u8, 83u8, 73u8,
+        79u8, 78u8, 95u8, 50u8, 46u8, 48u8, 44u8, 84u8, 84u8, 66u8, 86u8, 69u8,
+        82u8, 49u8, 44u8, 99u8, 111u8, 109u8, 112u8, 114u8, 101u8, 115u8, 115u8, 13u8,
+        10u8, 112u8, 109u8, 122u8, 108u8, 105u8, 98u8, 99u8, 111u8, 100u8, 101u8, 99u8,
+    ]
+
+    if data.len() < 60u64 {
+        fail Error { msg: "CTB header is truncated" }
+    }
+    let is_ctb: bool = bytes_starts_with(data, ctb_hdr[0..48])
+    let is_stb_hdr: bool = bytes_starts_with(data, stb_hdr[0..48]) || bytes_starts_with(data, ttb_hdr[0..48])
+    if !is_ctb && !is_stb_hdr {
+        fail Error { msg: "invalid CTB/STB PIA header" }
+    }
+
+    let checksum: u32 = read_u32_le(data, 48u64)
+    let text_len: u64 = read_u32_le(data, 52u64).to_u64()
+    let comp_len: u64 = read_u32_le(data, 56u64).to_u64()
+    if text_len > MAX_ANNOUNCED_TEXT_BYTES {
+        fail Error { msg: "CTB header uncompressed size exceeds limit" }
+    }
+    if comp_len > data.len() - 60u64 {
+        fail Error { msg: "CTB compressed payload is truncated" }
+    }
+
+    let payload: [u8] = data[60u64..(60u64 + comp_len)]
+    if std.compress.deflate.adler32(payload) != checksum {
+        fail Error { msg: "CTB adler32 checksum mismatch" }
+    }
+
+    let opts: std.compress.deflate.Options = std.compress.deflate.Options {
+        max_out: MAX_INFLATED_BYTES,
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+        size_hint: text_len,
+    }
+    let decoded: Vec<u8> = try {
+        std.compress.deflate.inflate_zlib(payload, opts)?
+    } catch {
+        _ => fail Error { msg: "CTB zlib decompression failed" },
+    }
+    if decoded.len() + TOLERATED_SHORTFALL < text_len {
+        fail Error { msg: "CTB decompressed text is incomplete" }
+    }
+
+    let body_len: u64 = decoded.len()
+    while body_len > 0u64 && decoded[body_len - 1u64] == 0u8 {
+        body_len = body_len - 1u64
+    }
+
+    parse_pia_text(decoded.view_of()[0u64..body_len], is_stb_hdr)
+}
+
+fn write_entry(
+    mut out: std.bytes.Bytes,
+    style_idx: u64,
+    fallback_name: str,
+    entry: view edit.audit.PlotStyleEntry,
+) {
+    out.push_byte(32u8)
+    out.push_u64(style_idx)
+    out.push_str("{\n  name=\"")
+    if entry.name.len() > 0u64 {
+        push_sanitized(mut out, entry.name)
+    } else {
+        push_sanitized(mut out, fallback_name)
+    }
+    out.push_str("\n  localized_name=\"")
+    if entry.name.len() > 0u64 {
+        push_sanitized(mut out, entry.name)
+    } else {
+        push_sanitized(mut out, fallback_name)
+    }
+    out.push_str("\n  description=\"\n")
+    if entry.has_color_override {
+        let p: i64 = packed_rgb(entry.color_r, entry.color_g, entry.color_b)
+        out.push_str("  color=")
+        out.push_i64(p)
+        out.push_str("\n  mode_color=")
+        out.push_i64(p)
+        out.push_byte(10u8)
+    } else {
+        out.push_str("  color=-1\n")
+    }
+    out.push_str("  color_policy=")
+    out.push_u64(entry.color_policy.to_u64())
+    out.push_str("\n  physical_pen_number=0\n  virtual_pen_number=0\n  screen=")
+    out.push_u64(entry.screening.to_u64())
+    out.push_str("\n  linepattern_size=0.5\n  linetype=31\n  adaptive_linetype=TRUE\n  lineweight=")
+    out.push_u64(entry.lineweight.to_u64())
+    out.push_str("\n  fill_style=73\n  end_style=")
+    out.push_u64(entry.end_style.to_u64())
+    out.push_str("\n  join_style=")
+    out.push_u64(entry.join_style.to_u64())
+    out.push_str("\n }\n")
+}
+
+pub fn write_ctb_bytes(table: edit.audit.PlotStyleTable) -> Vec<u8> {
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    body.push_str("description=\"")
+    push_sanitized(mut body, table.description)
+    body.push_str("\naci_table_available=")
+    if table.is_stb {
+        body.push_str("FALSE\n")
+    } else {
+        body.push_str("TRUE\n")
+    }
+    body.push_str("scale_factor=")
+    model.types.push_f64_compact(mut body, table.scale_factor)
+    body.push_str("\napply_factor=")
+    if table.apply_factor {
+        body.push_str("TRUE\n")
+    } else {
+        body.push_str("FALSE\n")
+    }
+    body.push_str("custom_lineweight_display_units=0\n")
+
+    if !table.is_stb {
+        body.push_str("aci_table{\n")
+        let ai: u64 = 0u64
+        while ai < 255u64 {
+            body.push_byte(32u8)
+            body.push_u64(ai)
+            body.push_str("=\"Color_")
+            body.push_u64(ai + 1u64)
+            body.push_byte(10u8)
+            ai = ai + 1u64
+        }
+        body.push_str("}\n")
+    }
+
+    body.push_str("plot_style{\n")
+    if table.is_stb {
+        let nn: u64 = table.named_entries.len()
+        let i: u64 = 0u64
+        while i < nn {
+            write_entry(mut body, i, default_color_name(i), table.named_entries[i])
+            i = i + 1u64
+        }
+    } else {
+        let limit: u64 = if table.aci_entries.len() > 256u64 {
+            256u64
+        } else {
+            table.aci_entries.len()
+        }
+        let i: u64 = 1u64
+        while i < limit {
+            let si: u64 = i - 1u64
+            write_entry(mut body, si, default_color_name(si), table.aci_entries[i])
+            i = i + 1u64
+        }
+    }
+    body.push_str("}\ncustom_lineweight_table{\n")
+    let nl: u64 = table.lineweights.len()
+    let li: u64 = 0u64
+    while li < nl {
+        body.push_byte(32u8)
+        body.push_u64(li)
+        body.push_byte(61u8)
+        model.types.push_f64_compact(mut body, table.lineweights[li])
+        body.push_byte(10u8)
+        li = li + 1u64
+    }
+    body.push_str("}\n")
+    body.push_byte(0u8)
+
+    let body_vec: Vec<u8> = body.into_vec()
+    let compressed: Vec<u8> = std.compress.deflate.deflate_zlib(body_vec.view_of())
+    let checksum: u32 = std.compress.deflate.adler32(compressed.view_of())
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(60u64 + compressed.len())
+    let prefix: str = if table.is_stb {
+        "PIAFILEVERSION_2.0,STBVER1,compress\r\npmzlibcodec"
+    } else {
+        "PIAFILEVERSION_2.0,CTBVER1,compress\r\npmzlibcodec"
+    }
+    let pb: Vec<u8> = std.bytes.of_str(prefix)
+    let pi: u64 = 0u64
+    while pi < pb.len() {
+        out.push(pb[pi])
+        pi = pi + 1u64
+    }
+    push_u32_le(mut out, checksum)
+    push_u32_le(mut out, body_vec.len().to_u32())
+    push_u32_le(mut out, compressed.len().to_u32())
+    let ci: u64 = 0u64
+    while ci < compressed.len() {
+        out.push(compressed[ci])
+        ci = ci + 1u64
+    }
+    out
+}

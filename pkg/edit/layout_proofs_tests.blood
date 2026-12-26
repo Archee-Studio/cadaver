@@ -1,0 +1,598 @@
+namespace edit.layout.proofs
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn rects_overlap_positive(
+    ax: f64,
+    ay: f64,
+    aw: f64,
+    ah: f64,
+    bx: f64,
+    by: f64,
+    bw: f64,
+    bh: f64,
+) -> bool {
+    let eps: f64 = 0.0000001
+    let ox_lo: f64 = if ax > bx { ax } else { bx }
+    let ox_hi: f64 = if ax + aw < bx + bw { ax + aw } else { bx + bw }
+    let oy_lo: f64 = if ay > by { ay } else { by }
+    let oy_hi: f64 = if ay + ah < by + bh { ay + ah } else { by + bh }
+    (ox_hi - ox_lo) > eps && (oy_hi - oy_lo) > eps
+}
+
+priv fn check_table_layout_invariants(layout: edit.layout.TableLayout) -> bool {
+    let n: u64 = layout.cells.len()
+    let eps: f64 = 0.000001
+    let area_sum: f64 = 0.0
+    let box_min_x: f64 = layout.origin_x
+    let box_max_x: f64 = layout.origin_x + layout.total_width
+    let box_min_y: f64 = if layout.flow_direction == edit.layout.TABLE_FLOW_UP {
+        layout.origin_y
+    } else {
+        layout.origin_y - layout.total_height
+    }
+    let box_max_y: f64 = if layout.flow_direction == edit.layout.TABLE_FLOW_UP {
+        layout.origin_y + layout.total_height
+    } else {
+        layout.origin_y
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        if !layout.cells.is_merged_child[i] {
+            let xi: f64 = layout.cells.x[i]
+            let yi: f64 = layout.cells.y[i]
+            let wi: f64 = layout.cells.w[i]
+            let hi: f64 = layout.cells.h[i]
+            if wi < -eps || hi < -eps { return false }
+            if xi < box_min_x - eps || xi + wi > box_max_x + eps { return false }
+            if yi < box_min_y - eps || yi + hi > box_max_y + eps { return false }
+            area_sum = area_sum + wi * hi
+
+            let j: u64 = i + 1u64
+            while j < n {
+                if !layout.cells.is_merged_child[j] {
+                    if rects_overlap_positive(
+                        xi, yi, wi, hi,
+                        layout.cells.x[j],
+                        layout.cells.y[j],
+                        layout.cells.w[j],
+                        layout.cells.h[j],
+                    ) {
+                        return false
+                    }
+                }
+                j = j + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    approx_eq(area_sum, layout.total_width * layout.total_height, 0.0001)
+}
+
+priv fn check_xref_topo_invariants(g: edit.layout.XrefGraph) -> bool {
+    let n: u64 = g.nodes.len()
+    let en: u64 = g.edges.len()
+    let res: edit.layout.XrefTopoResult = g.topological_sort()
+    if !res.has_cycle {
+        if res.order.len() != n { return false }
+        if res.cycle_nodes.len() != 0u64 { return false }
+        let pos: Vec<i32> = Vec.with_capacity<i32>(n)
+        let i: u64 = 0u64
+        while i < n {
+            pos.push(-1i32)
+            i = i + 1u64
+        }
+        i = 0u64
+        while i < n {
+            let id: u64 = res.order[i].to_u64()
+            if id >= n || pos[id] >= 0i32 { return false }
+            pos[id] = i.to_i32()
+            i = i + 1u64
+        }
+        let e: u64 = 0u64
+        while e < en {
+            let u: u64 = g.edges.from_id[e].to_u64()
+            let v: u64 = g.edges.to_id[e].to_u64()
+            if pos[v] >= pos[u] {
+                return false
+            }
+            e = e + 1u64
+        }
+        return true
+    }
+    if res.cycle_nodes.len() == 0u64 { return false }
+    let ci: u64 = 0u64
+    while ci < res.cycle_nodes.len() {
+        if res.cycle_nodes[ci].to_u64() >= n {
+            return false
+        }
+        ci = ci + 1u64
+    }
+    true
+}
+
+priv fn check_bind_protected_symbols(xref_name: str, idx: u32) -> bool {
+    let b0: str = edit.layout.bind_xref_symbol_checked(xref_name, "0", idx)
+    let bd: str = edit.layout.bind_xref_symbol_checked(xref_name, "Defpoints", idx)
+    let bdl: str = edit.layout.bind_xref_symbol_checked(xref_name, "defpoints", idx)
+    let bw: str = edit.layout.bind_xref_symbol_checked(xref_name, "WALLS", idx)
+    let raw_w: str = edit.layout.bind_xref_symbol(xref_name, "WALLS", idx)
+    b0 == "0" && bd == "Defpoints" && bdl == "defpoints" && bw == raw_w
+}
+
+@derive(Copy, Eq, Hash)
+pub struct XrefEdgeState {
+    pub depth: u8
+    pub mask: u16
+}
+
+@derive(Copy, Eq)
+pub enum XrefEdgeAction {
+    AddEdge01,
+    AddEdge10,
+    AddEdge12,
+    AddEdge21,
+    AddEdge02,
+    AddEdge20,
+    AddSelf11,
+}
+
+@derive(Copy)
+pub struct XrefBindInvariantModel {
+    pub max_depth: u8
+}
+
+priv fn xref_action_bit(a: XrefEdgeAction) -> u16 {
+    match a {
+        .AddEdge01 => 1u16
+        .AddEdge10 => 2u16
+        .AddEdge12 => 4u16
+        .AddEdge21 => 8u16
+        .AddEdge02 => 16u16
+        .AddEdge20 => 32u16
+        .AddSelf11 => 64u16
+    }
+}
+
+priv fn build_xref_graph_from_mask(mask: u16) -> edit.layout.XrefGraph {
+    let g: edit.layout.XrefGraph = edit.layout.XrefGraph.new()
+    let n0: u32 = g.add_node("Plan", "p.dwg", edit.layout.BLOCK_FLAG_XREF, 1u64)
+    let n1: u32 = g.add_node("Grid", "g.dwg", edit.layout.BLOCK_FLAG_XREF, 2u64)
+    let n2: u32 = g.add_node("Base", "b.dwg", edit.layout.BLOCK_FLAG_XREF, 3u64)
+    if (mask & 1u16) != 0u16 { g.add_edge(n0, n1) }
+    if (mask & 2u16) != 0u16 { g.add_edge(n1, n0) }
+    if (mask & 4u16) != 0u16 { g.add_edge(n1, n2) }
+    if (mask & 8u16) != 0u16 { g.add_edge(n2, n1) }
+    if (mask & 16u16) != 0u16 { g.add_edge(n0, n2) }
+    if (mask & 32u16) != 0u16 { g.add_edge(n2, n0) }
+    if (mask & 64u16) != 0u16 { g.add_edge(n1, n1) }
+    g
+}
+
+impl verify.Model<XrefEdgeState, XrefEdgeAction> for XrefBindInvariantModel {
+    fn init(_m: XrefBindInvariantModel, mut out: Vec<XrefEdgeState>) {
+        out.push(XrefEdgeState { depth: 0u8, mask: 0u16 })
+    }
+
+    fn actions(m: XrefBindInvariantModel, s: XrefEdgeState, mut out: Vec<XrefEdgeAction>) {
+        if s.depth >= m.max_depth { return }
+        out.push(XrefEdgeAction.AddEdge01)
+        out.push(XrefEdgeAction.AddEdge10)
+        out.push(XrefEdgeAction.AddEdge12)
+        out.push(XrefEdgeAction.AddEdge21)
+        out.push(XrefEdgeAction.AddEdge02)
+        out.push(XrefEdgeAction.AddEdge20)
+        out.push(XrefEdgeAction.AddSelf11)
+    }
+
+    fn step(m: XrefBindInvariantModel, s: XrefEdgeState, a: XrefEdgeAction) -> Option<XrefEdgeState> {
+        if s.depth >= m.max_depth { return .None }
+        let next_mask: u16 = s.mask | xref_action_bit(a)
+        .Some(XrefEdgeState { depth: s.depth + 1u8, mask: next_mask })
+    }
+
+    fn check(_m: XrefBindInvariantModel, s: XrefEdgeState, mut broken: Vec<verify.FailureId>) {
+        let g: edit.layout.XrefGraph = build_xref_graph_from_mask(s.mask)
+        if !check_xref_topo_invariants(g) {
+            broken.push(verify.FailureId.invariant("xref_topo", .Custom("topological order or SCC cycle invariant violated")))
+        }
+        if !check_bind_protected_symbols("Grid", s.depth.to_u32()) {
+            broken.push(verify.FailureId.invariant("xref_bind", .Custom("protected symbol 0 or Defpoints was renamed")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct TableMergeState {
+    pub depth: u8
+    pub mask: u8
+}
+
+@derive(Copy, Eq)
+pub enum TableMergeAction {
+    MergeHeaderRow,
+    MergeLeftCol,
+    MergeBottomRight,
+    MergeOverlapCenter,
+    MergeTopLeft2x2,
+}
+
+@derive(Copy)
+pub struct TableMergeLayoutModel {
+    pub max_depth: u8
+}
+
+priv fn merge_action_bit(a: TableMergeAction) -> u8 {
+    match a {
+        .MergeHeaderRow => 1u8
+        .MergeLeftCol => 2u8
+        .MergeBottomRight => 4u8
+        .MergeOverlapCenter => 8u8
+        .MergeTopLeft2x2 => 16u8
+    }
+}
+
+priv fn build_merges_from_mask(mask: u8) -> Vec<edit.layout.TableMergeRange> {
+    let merges: Vec<edit.layout.TableMergeRange> = Vec.new<edit.layout.TableMergeRange>()
+    if (mask & 1u8) != 0u8 {
+        merges.push(edit.layout.TableMergeRange { top: 0u32, left: 0u32, bottom: 0u32, right: 2u32 })
+    }
+    if (mask & 2u8) != 0u8 {
+        merges.push(edit.layout.TableMergeRange { top: 0u32, left: 0u32, bottom: 2u32, right: 0u32 })
+    }
+    if (mask & 4u8) != 0u8 {
+        merges.push(edit.layout.TableMergeRange { top: 1u32, left: 1u32, bottom: 2u32, right: 2u32 })
+    }
+    if (mask & 8u8) != 0u8 {
+        merges.push(edit.layout.TableMergeRange { top: 0u32, left: 1u32, bottom: 1u32, right: 2u32 })
+    }
+    if (mask & 16u8) != 0u8 {
+        merges.push(edit.layout.TableMergeRange { top: 0u32, left: 0u32, bottom: 1u32, right: 1u32 })
+    }
+    merges
+}
+
+impl verify.Model<TableMergeState, TableMergeAction> for TableMergeLayoutModel {
+    fn init(_m: TableMergeLayoutModel, mut out: Vec<TableMergeState>) {
+        out.push(TableMergeState { depth: 0u8, mask: 0u8 })
+    }
+
+    fn actions(m: TableMergeLayoutModel, s: TableMergeState, mut out: Vec<TableMergeAction>) {
+        if s.depth >= m.max_depth { return }
+        out.push(TableMergeAction.MergeHeaderRow)
+        out.push(TableMergeAction.MergeLeftCol)
+        out.push(TableMergeAction.MergeBottomRight)
+        out.push(TableMergeAction.MergeOverlapCenter)
+        out.push(TableMergeAction.MergeTopLeft2x2)
+    }
+
+    fn step(m: TableMergeLayoutModel, s: TableMergeState, a: TableMergeAction) -> Option<TableMergeState> {
+        if s.depth >= m.max_depth { return .None }
+        .Some(TableMergeState { depth: s.depth + 1u8, mask: s.mask | merge_action_bit(a) })
+    }
+
+    fn check(_m: TableMergeLayoutModel, s: TableMergeState, mut broken: Vec<verify.FailureId>) {
+        let cw: [f64; 3] = [10.0, 20.0, 15.0]
+        let rh: [f64; 3] = [8.0, 12.0, 16.0]
+        let merges: Vec<edit.layout.TableMergeRange> = build_merges_from_mask(s.mask)
+        let layout_down: edit.layout.TableLayout = edit.layout.solve_table_layout(
+            0.0,
+            0.0,
+            cw[0u64..3u64],
+            rh[0u64..3u64],
+            merges.view_of(),
+            edit.layout.TABLE_FLOW_DOWN,
+        )
+        let layout_up: edit.layout.TableLayout = edit.layout.solve_table_layout(
+            5.0,
+            -3.0,
+            cw[0u64..3u64],
+            rh[0u64..3u64],
+            merges.view_of(),
+            edit.layout.TABLE_FLOW_UP,
+        )
+        if !check_table_layout_invariants(layout_down) || !check_table_layout_invariants(layout_up) {
+            broken.push(verify.FailureId.invariant("table_layout", .Custom("overlapping cells or area mismatch")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct HatchParityState {
+    pub style: u8
+    pub depth_mask: u8
+}
+
+@derive(Copy, Eq)
+pub enum HatchParityAction {
+    StyleNormal,
+    StyleOuter,
+    StyleIgnore,
+    ToggleIsland,
+    ToggleInnerCore,
+}
+
+@derive(Copy)
+pub struct HatchParityModel {
+    pub active: bool
+}
+
+priv fn push_square(mut xs: Vec<f64>, mut ys: Vec<f64>, half: f64) {
+    xs.push(0.0 - half)
+    ys.push(0.0 - half)
+    xs.push(half)
+    ys.push(0.0 - half)
+    xs.push(half)
+    ys.push(half)
+    xs.push(0.0 - half)
+    ys.push(half)
+}
+
+impl verify.Model<HatchParityState, HatchParityAction> for HatchParityModel {
+    fn init(_m: HatchParityModel, mut out: Vec<HatchParityState>) {
+        out.push(HatchParityState { style: 0u8, depth_mask: 0u8 })
+    }
+
+    fn actions(_m: HatchParityModel, _s: HatchParityState, mut out: Vec<HatchParityAction>) {
+        out.push(HatchParityAction.StyleNormal)
+        out.push(HatchParityAction.StyleOuter)
+        out.push(HatchParityAction.StyleIgnore)
+        out.push(HatchParityAction.ToggleIsland)
+        out.push(HatchParityAction.ToggleInnerCore)
+    }
+
+    fn step(_m: HatchParityModel, s: HatchParityState, a: HatchParityAction) -> Option<HatchParityState> {
+        let next: HatchParityState = match a {
+            .StyleNormal => HatchParityState { style: edit.layout.HATCH_STYLE_NORMAL, depth_mask: s.depth_mask }
+            .StyleOuter => HatchParityState { style: edit.layout.HATCH_STYLE_OUTER, depth_mask: s.depth_mask }
+            .StyleIgnore => HatchParityState { style: edit.layout.HATCH_STYLE_IGNORE, depth_mask: s.depth_mask }
+            .ToggleIsland => HatchParityState { style: s.style, depth_mask: s.depth_mask ^ 1u8 }
+            .ToggleInnerCore => HatchParityState { style: s.style, depth_mask: s.depth_mask ^ 2u8 }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: HatchParityModel, s: HatchParityState, mut broken: Vec<verify.FailureId>) {
+        let xs: Vec<f64> = Vec.new<f64>()
+        let ys: Vec<f64> = Vec.new<f64>()
+        let starts: Vec<u32> = Vec.new<u32>()
+        let lens: Vec<u32> = Vec.new<u32>()
+        let flags: Vec<u32> = Vec.new<u32>()
+
+        starts.push(0u32)
+        lens.push(4u32)
+        flags.push(edit.layout.HATCH_FLAG_OUTERMOST)
+        push_square(mut xs, mut ys, 10.0)
+
+        let has_island: bool = (s.depth_mask & 1u8) != 0u8
+        let has_core: bool = (s.depth_mask & 2u8) != 0u8
+
+        if has_island {
+            starts.push(xs.len().to_u32())
+            lens.push(4u32)
+            flags.push(0u32)
+            push_square(mut xs, mut ys, 6.0)
+        }
+        if has_core {
+            starts.push(xs.len().to_u32())
+            lens.push(4u32)
+            flags.push(0u32)
+            push_square(mut xs, mut ys, 2.0)
+        }
+
+        let ev: edit.layout.HatchEval = edit.layout.eval_hatch_loops(
+            xs.view_of(),
+            ys.view_of(),
+            starts.view_of(),
+            lens.view_of(),
+            flags.view_of(),
+            s.style,
+        )
+
+        let expected_area: f64 = if s.style == edit.layout.HATCH_STYLE_IGNORE {
+            400.0
+        } else if s.style == edit.layout.HATCH_STYLE_OUTER {
+            if has_island { 400.0 - 144.0 }
+            else if has_core { 400.0 - 16.0 }
+            else { 400.0 }
+        } else {
+            if has_island && has_core { 400.0 - 144.0 + 16.0 }
+            else if has_island { 400.0 - 144.0 }
+            else if has_core { 400.0 - 16.0 }
+            else { 400.0 }
+        }
+
+        let expected_center: bool = if s.style == edit.layout.HATCH_STYLE_IGNORE {
+            true
+        } else if s.style == edit.layout.HATCH_STYLE_OUTER {
+            !has_island && !has_core
+        } else {
+            !(has_island != has_core)
+        }
+
+        if !approx_eq(ev.net_area, expected_area, 0.0001) {
+            broken.push(verify.FailureId.invariant("hatch_parity", .Custom("net_area parity mismatch")))
+        }
+        if edit.layout.HatchEval.contains_point(ev, 0.0, 0.0) != expected_center {
+            broken.push(verify.FailureId.invariant("hatch_parity", .Custom("center contains_point parity mismatch")))
+        }
+        if !edit.layout.HatchEval.contains_point(ev, 8.0, 0.0) {
+            broken.push(verify.FailureId.invariant("hatch_parity", .Custom("outer ring point must be inside")))
+        }
+        if edit.layout.HatchEval.contains_point(ev, 12.0, 0.0) {
+            broken.push(verify.FailureId.invariant("hatch_parity", .Custom("outside point must be outside")))
+        }
+    }
+}
+
+test "verify model: XREF topo sort SCC cycle and protected symbol bind" {
+    let sp = verify.spec<XrefBindInvariantModel, XrefEdgeState, XrefEdgeAction>(
+        XrefBindInvariantModel { max_depth: 3u8 }
+    )
+    let explored = sp.try_explore(verify.ExploreOptions {
+        name: "xref_bind_invariant",
+    })
+    explored.verdict.assert_proved()
+    match explored.verdict {
+        .Proved { stats } => {
+            match stats {
+                .Graph { states, edges, depth, folded: _, sccs: _, fair: _ } => {
+                    assert states > 0u64
+                    assert edges > 0u64
+                    assert depth == 3u64
+                }
+                .Linear { calls: _, configs: _, keys: _ } => {
+                    assert false
+                }
+            }
+        }
+        _ => {
+            assert false
+        }
+    }
+}
+
+test "verify model: table merged-cell layout non-overlap and exact area" {
+    let sp = verify.spec<TableMergeLayoutModel, TableMergeState, TableMergeAction>(
+        TableMergeLayoutModel { max_depth: 3u8 }
+    )
+    let explored = sp.try_explore(verify.ExploreOptions {
+        name: "table_merge_layout",
+    })
+    explored.verdict.assert_proved()
+    match explored.verdict {
+        .Proved { stats } => {
+            match stats {
+                .Graph { states, edges, depth, folded: _, sccs: _, fair: _ } => {
+                    assert states > 0u64
+                    assert edges > 0u64
+                    assert depth == 3u64
+                }
+                .Linear { calls: _, configs: _, keys: _ } => {
+                    assert false
+                }
+            }
+        }
+        _ => {
+            assert false
+        }
+    }
+}
+
+test "verify model: hatch parity area and containment across styles" {
+    let sp = verify.spec<HatchParityModel, HatchParityState, HatchParityAction>(
+        HatchParityModel { active: true }
+    )
+    let explored = sp.try_explore(verify.ExploreOptions {
+        name: "hatch_parity",
+    })
+    explored.verdict.assert_proved()
+    match explored.verdict {
+        .Proved { stats } => {
+            match stats {
+                .Graph { states, edges, depth, folded: _, sccs: _, fair: _ } => {
+                    assert states == 12u64
+                    assert edges == 60u64
+                    assert depth >= 2u64
+                }
+                .Linear { calls: _, configs: _, keys: _ } => {
+                    assert false
+                }
+            }
+        }
+        _ => {
+            assert false
+        }
+    }
+}
+
+test "verify prop: random table merge ranges never overlap and preserve area" {
+    verify.property(verify.TrialOptions {
+        seed: 9001u64,
+        trials: 200u64,
+        name: "table_merge_layout_prop",
+    }) { mut t =>
+        let nrows: u64 = t.pick(5u64) + 1u64
+        let ncols: u64 = t.pick(5u64) + 1u64
+        let cw: Vec<f64> = Vec.with_capacity<f64>(ncols)
+        let rh: Vec<f64> = Vec.with_capacity<f64>(nrows)
+        let i: u64 = 0u64
+        while i < ncols {
+            cw.push((t.pick(20u64) + 1u64).to_f64())
+            i = i + 1u64
+        }
+        i = 0u64
+        while i < nrows {
+            rh.push((t.pick(20u64) + 1u64).to_f64())
+            i = i + 1u64
+        }
+        let n_merges: u64 = t.pick(8u64)
+        let merges: Vec<edit.layout.TableMergeRange> = Vec.with_capacity<edit.layout.TableMergeRange>(n_merges)
+        i = 0u64
+        while i < n_merges {
+            merges.push(edit.layout.TableMergeRange {
+                top: t.pick(nrows + 1u64).to_u32(),
+                left: t.pick(ncols + 1u64).to_u32(),
+                bottom: t.pick(nrows + 1u64).to_u32(),
+                right: t.pick(ncols + 1u64).to_u32(),
+            })
+            i = i + 1u64
+        }
+        let flow: u8 = if t.bool() { edit.layout.TABLE_FLOW_DOWN } else { edit.layout.TABLE_FLOW_UP }
+        let layout: edit.layout.TableLayout = edit.layout.solve_table_layout(
+            t.int_span(-20i64, 20i64).to_f64(),
+            t.int_span(-20i64, 20i64).to_f64(),
+            cw.view_of(),
+            rh.view_of(),
+            merges.view_of(),
+            flow,
+        )
+        if !check_table_layout_invariants(layout) { return false }
+        let ci: u64 = 0u64
+        while ci < layout.cells.len() {
+            if !layout.cells.is_merged_child[ci] {
+                let cx: f64 = layout.cells.x[ci] + layout.cells.w[ci] * 0.5
+                let cy: f64 = layout.cells.y[ci] + layout.cells.h[ci] * 0.5
+                match edit.layout.TableLayout.hit_test(layout, cx, cy) {
+                    .Some((r, c)) => {
+                        if r != layout.cells.row[ci] || c != layout.cells.col[ci] {
+                            return false
+                        }
+                    }
+                    .None => return false
+                }
+            }
+            ci = ci + 1u64
+        }
+        true
+    }
+}
+
+test "verify prop: random XREF graphs satisfy topo sort or SCC cycle invariant" {
+    verify.property(verify.TrialOptions {
+        seed: 9002u64,
+        trials: 200u64,
+        name: "xref_topo_and_bind_prop",
+    }) { mut t =>
+        let n: u64 = t.pick(6u64) + 1u64
+        let g: edit.layout.XrefGraph = edit.layout.XrefGraph.new()
+        let i: u64 = 0u64
+        while i < n {
+            let name: str = "X$i"
+            let _ = g.add_node(name, "xref.dwg", edit.layout.BLOCK_FLAG_XREF, i + 1u64)
+            i = i + 1u64
+        }
+        let n_edges: u64 = t.pick(12u64)
+        i = 0u64
+        while i < n_edges {
+            let u: u32 = t.pick(n).to_u32()
+            let v: u32 = t.pick(n).to_u32()
+            g.add_edge(u, v)
+            i = i + 1u64
+        }
+        check_xref_topo_invariants(g) && check_bind_protected_symbols("X0", t.pick(100u64).to_u32())
+    }
+}

@@ -1,0 +1,1343 @@
+namespace dwg.objects_reader
+
+@derive(Show)
+pub struct Error {
+    pub msg: str
+}
+
+pub struct DwgObjectsResult {
+    pub store: model.objects.ObjectsStore
+    pub named_objects_dict_handle: u64
+    pub dyn_block_eval_graphs: u64
+    pub dyn_block_vis_params: u64
+}
+
+const OBJ_DICTIONARY: i16 = 42i16
+const OBJ_GROUP: i16 = 72i16
+const OBJ_MLINESTYLE: i16 = 73i16
+const OBJ_XRECORD: i16 = 79i16
+const OBJ_LAYOUT: i16 = 82i16
+const OBJ_PROXY_OBJECT: i16 = 499i16
+
+const KIND_DICTIONARY: i16 = -100i16
+const KIND_DICTIONARYWDFLT: i16 = -101i16
+const KIND_LAYOUT: i16 = -102i16
+const KIND_GROUP: i16 = -103i16
+const KIND_XRECORD: i16 = -104i16
+const KIND_SCALE: i16 = -105i16
+const KIND_SORTENTSTABLE: i16 = -106i16
+const KIND_IMAGEDEF: i16 = -107i16
+const KIND_MLINESTYLE: i16 = -108i16
+const KIND_PLOTSETTINGS: i16 = -109i16
+const KIND_FIELD: i16 = -110i16
+const KIND_EVAL_GRAPH: i16 = -111i16
+const KIND_BLOCK_VIS_PARAM: i16 = -112i16
+const KIND_BLOCK_REP_DATA: i16 = -113i16
+const KIND_OTHER_NON_GRAPH: i16 = -114i16
+
+@inline
+fn is_r13_14(v: model.types.DxfVersion) -> bool {
+    v == .AC1012 || v == .AC1014
+}
+
+@inline
+fn is_r13_15(v: model.types.DxfVersion) -> bool {
+    v >= .AC1012 && v <= .AC1015
+}
+
+@inline
+fn is_r2000_plus(v: model.types.DxfVersion) -> bool {
+    v >= .AC1015
+}
+
+@inline
+fn is_r2004_plus(v: model.types.DxfVersion) -> bool {
+    v >= .AC1018
+}
+
+@inline
+fn is_r2007_plus(v: model.types.DxfVersion) -> bool {
+    v >= .AC1021
+}
+
+@inline
+fn is_r2010_plus(v: model.types.DxfVersion) -> bool {
+    v >= .AC1024
+}
+
+@inline
+fn is_r2013_plus(v: model.types.DxfVersion) -> bool {
+    v >= .AC1027
+}
+
+@inline
+fn is_r2018_plus(v: model.types.DxfVersion) -> bool {
+    v >= .AC1032
+}
+
+fn ascii_upper(s: str) -> str {
+    let src: Vec<u8> = std.bytes.of_str(s)
+    let n: u64 = src.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = src[i]
+        if b >= 97u8 && b <= 122u8 {
+            out.push(b - 32u8)
+        } else {
+            out.push(b)
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_slice(out) ?? s
+}
+
+fn dxf_name_to_object_kind(upper: str) -> i16 {
+    if upper == "DICTIONARY" { return KIND_DICTIONARY }
+    if upper == "ACDBDICTIONARYWDFLT" || upper == "DICTIONARYWDFLT" { return KIND_DICTIONARYWDFLT }
+    if upper == "LAYOUT" { return KIND_LAYOUT }
+    if upper == "GROUP" { return KIND_GROUP }
+    if upper == "XRECORD" { return KIND_XRECORD }
+    if upper == "SCALE" { return KIND_SCALE }
+    if upper == "SORTENTSTABLE" { return KIND_SORTENTSTABLE }
+    if upper == "IMAGEDEF" { return KIND_IMAGEDEF }
+    if upper == "MLINESTYLE" { return KIND_MLINESTYLE }
+    if upper == "PLOTSETTINGS" { return KIND_PLOTSETTINGS }
+    if upper == "FIELD" || upper == "ACDBFIELD" { return KIND_FIELD }
+    if upper == "ACAD_EVALUATION_GRAPH" || upper == "EVALUATIONGRAPH" { return KIND_EVAL_GRAPH }
+    if upper == "BLOCKVISIBILITYPARAMETER" { return KIND_BLOCK_VIS_PARAM }
+    if upper == "ACDB_BLOCKREPRESENTATION_DATA" || upper == "BLOCKREPRESENTATION" || upper == "BLOCKREPRESENTATIONDATA" {
+        return KIND_BLOCK_REP_DATA
+    }
+    0i16
+}
+
+fn sift_down_handle_idx(
+    mut order: Vec<u64>,
+    handles: dwg.sections.HandleEntry.SoA,
+    root_in: u64,
+    end: u64,
+) {
+    let root: u64 = root_in
+    while true {
+        let left: u64 = root * 2u64 + 1u64
+        if left >= end { break }
+        let swap: u64 = root
+        if handles.handle[order[swap]] < handles.handle[order[left]] {
+            swap = left
+        }
+        let right: u64 = left + 1u64
+        if right < end && handles.handle[order[swap]] < handles.handle[order[right]] {
+            swap = right
+        }
+        if swap == root { break }
+        let tmp: u64 = order[root]
+        order[root] = order[swap]
+        order[swap] = tmp
+        root = swap
+    }
+}
+
+fn handles_are_sorted(handles: dwg.sections.HandleEntry.SoA) -> bool {
+    let n: u64 = handles.len()
+    if n <= 1u64 { return true }
+    let prev: u64 = handles.handle[0u64]
+    let i: u64 = 1u64
+    while i < n {
+        let cur: u64 = handles.handle[i]
+        if cur < prev {
+            return false
+        }
+        prev = cur
+        i = i + 1u64
+    }
+    true
+}
+
+fn sort_handle_order(handles: dwg.sections.HandleEntry.SoA) -> Vec<u64> {
+    let n: u64 = handles.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i)
+        i = i + 1u64
+    }
+    if n <= 1u64 {
+        return order
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start = start - 1u64
+        sift_down_handle_idx(mut order, handles, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end = end - 1u64
+        let tmp: u64 = order[0u64]
+        order[0u64] = order[end]
+        order[end] = tmp
+        sift_down_handle_idx(mut order, handles, 0u64, end)
+    }
+    order
+}
+
+fn read_modular_unsigned(data: [u8], offset: u64, width: u64, payload_bits: u64) -> (u64, u64, bool) {
+    let value: u64 = 0u64
+    let shift: u64 = 0u64
+    let pos: u64 = offset
+    let n: u64 = data.len()
+    let mask: u64 = (1u64 << payload_bits) - 1u64
+    let cont_bit: u64 = 1u64 << payload_bits
+    while true {
+        if pos > n || n - pos < width {
+            return (0u64, 0u64, false)
+        }
+        let word: u64 = if width == 2u64 {
+            data[pos].to_u64() | (data[pos + 1u64].to_u64() << 8u64)
+        } else {
+            data[pos].to_u64()
+        }
+        let payload: u64 = word & mask
+        if shift >= 64u64 || (payload != 0u64 && ((payload << shift) >> shift) != payload) {
+            return (0u64, 0u64, false)
+        }
+        value = value | (payload << shift)
+        pos = pos + width
+        if (word & cont_bit) == 0u64 {
+            return (value, pos - offset, true)
+        }
+        shift = shift + payload_bits
+    }
+    (0u64, 0u64, false)
+}
+
+struct ObjectRecord {
+    mr: bits.stream.MergedBitCursor
+    span_start: u32
+    span_end: u32
+    ok: bool
+}
+
+fn empty_object_record(ver: model.types.DxfVersion) -> ObjectRecord {
+    let e0: bits.stream.BitCursor = bits.stream.BitCursor.empty(dwg.convert.to_bits_ver(ver))
+    ObjectRecord {
+        mr: bits.stream.MergedBitCursor.main_only(move e0, dwg.convert.to_bits_ver(ver)),
+        span_start: 0u32,
+        span_end: 0u32,
+        ok: false,
+    }
+}
+
+@inline
+fn read_object_type_prefix(data: [u8], pos: u64, size: u64, ver: model.types.DxfVersion) -> (i16, bool) {
+    let take: u64 = if size < 32u64 { size } else { 32u64 }
+    if take == 0u64 || pos > data.len() || take > data.len() - pos {
+        return (0i16, false)
+    }
+    let br: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, take, dwg.convert.to_bits_ver(ver))
+    let tc: i16 = bits.stream.BitCursor.read_object_type(mut br, data)
+    (tc, !br.has_error)
+}
+
+@inline
+fn read_object_type_at(objects: [u8], offset: u64, ver: model.types.DxfVersion) -> (i16, bool) {
+    if offset >= objects.len() {
+        return (0i16, false)
+    }
+    let ms: (u64, u64, bool) = read_modular_unsigned(objects, offset, 2u64, 15u64)
+    if !ms.2 {
+        return (0i16, false)
+    }
+    let size: u64 = ms.0
+    let pos: u64 = offset + ms.1
+    if is_r2010_plus(ver) {
+        let mc: (u64, u64, bool) = read_modular_unsigned(objects, pos, 1u64, 7u64)
+        if !mc.2 {
+            return (0i16, false)
+        }
+        pos = pos + mc.1
+    }
+    if size == 0u64 || pos >= objects.len() || size > objects.len() - pos {
+        return (0i16, false)
+    }
+    read_object_type_prefix(objects, pos, size, ver)
+}
+
+fn read_object_record_at(objects: [u8], offset: u64, ver: model.types.DxfVersion) -> ObjectRecord {
+    if offset >= objects.len() {
+        return empty_object_record(ver)
+    }
+    let ms: (u64, u64, bool) = read_modular_unsigned(objects, offset, 2u64, 15u64)
+    if !ms.2 {
+        return empty_object_record(ver)
+    }
+    let size: u64 = ms.0
+    let pos: u64 = offset + ms.1
+    let handle_bits: u64 = 0u64
+    if is_r2010_plus(ver) {
+        let mc: (u64, u64, bool) = read_modular_unsigned(objects, pos, 1u64, 7u64)
+        if !mc.2 {
+            return empty_object_record(ver)
+        }
+        handle_bits = mc.0
+        pos = pos + mc.1
+    }
+    if size == 0u64 || pos > objects.len() || size > objects.len() - pos {
+        return empty_object_record(ver)
+    }
+    let span_start: u32 = offset.to_u32()
+    let span_end: u32 = (pos + size).to_u32()
+
+    if is_r2007_plus(ver) {
+        let main_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, size, dwg.convert.to_bits_ver(ver))
+        let _tc: i16 = bits.stream.BitCursor.read_object_type(mut main_r, objects)
+        let data_start_bits: u64 = 0u64
+        let handle_start: u64 = 0u64
+        let total_data_bits: u64 = size * 8u64
+
+        if !is_r2010_plus(ver) {
+            let total_size_bits_i32: i32 = bits.stream.BitCursor.read_raw_long(mut main_r, objects)
+            if total_size_bits_i32 <= 0i32 || main_r.has_error {
+                return empty_object_record(ver)
+            }
+            data_start_bits = bits.stream.BitCursor.bit_position(main_r)
+            handle_start = total_size_bits_i32.to_u64()
+        } else {
+            data_start_bits = bits.stream.BitCursor.bit_position(main_r)
+            if main_r.has_error || handle_bits >= total_data_bits {
+                return empty_object_record(ver)
+            }
+            handle_start = total_data_bits - handle_bits
+        }
+
+        if handle_start <= data_start_bits || handle_start > total_data_bits {
+            return empty_object_record(ver)
+        }
+        let flag_position: u64 = handle_start - 1u64
+
+        let text_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, size, dwg.convert.to_bits_ver(ver))
+        let main_data_end: u64 = bits.stream.BitCursor.set_position_by_flag(mut text_r, objects, flag_position)
+        if text_r.has_error || main_data_end < data_start_bits {
+            return empty_object_record(ver)
+        }
+
+        let handle_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, size, dwg.convert.to_bits_ver(ver))
+        bits.stream.BitCursor.set_bit_position(mut handle_r, objects, handle_start)
+
+        let mr: bits.stream.MergedBitCursor = bits.stream.MergedBitCursor.three_stream(
+            move main_r,
+            move text_r,
+            move handle_r,
+            dwg.convert.to_bits_ver(ver),
+        )
+        return ObjectRecord {
+            mr: mr,
+            span_start: span_start,
+            span_end: span_end,
+            ok: true,
+        }
+    }
+
+    let handle_start_bits: u64 = 0u64
+    let total_bits: u64 = size * 8u64
+    if is_r2000_plus(ver) {
+        let temp: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, size, dwg.convert.to_bits_ver(ver))
+        let _tc: i16 = bits.stream.BitCursor.read_object_type(mut temp, objects)
+        let hsb_i32: i32 = bits.stream.BitCursor.read_raw_long(mut temp, objects)
+        if temp.has_error || hsb_i32 < 0i32 || hsb_i32.to_u64() > total_bits {
+            return empty_object_record(ver)
+        }
+        handle_start_bits = hsb_i32.to_u64()
+    }
+
+    let main_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, size, dwg.convert.to_bits_ver(ver))
+    let handle_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, size, dwg.convert.to_bits_ver(ver))
+    bits.stream.BitCursor.set_bit_position(mut handle_r, objects, handle_start_bits)
+
+    let mr: bits.stream.MergedBitCursor = bits.stream.MergedBitCursor.two_stream(
+        move main_r,
+        move handle_r,
+        dwg.convert.to_bits_ver(ver),
+    )
+    let _tc: i16 = bits.stream.MergedBitCursor.read_object_type(mut mr, objects)
+    ObjectRecord {
+        mr: mr,
+        span_start: span_start,
+        span_end: span_end,
+        ok: !mr.main.has_error,
+    }
+}
+
+@inline
+fn safe_count(raw: i32, mr: bits.stream.MergedBitCursor) -> u64 {
+    if raw <= 0i32 { return 0u64 }
+    let rem: u64 = bits.stream.BitCursor.remaining_bits(mr.main)
+        + if mr.has_handle { bits.stream.BitCursor.remaining_bits(mr.handle) } else { 0u64 }
+    let r: u64 = raw.to_u64()
+    if r > rem { rem } else { r }
+}
+
+fn skip_bytes(mut r: bits.stream.BitCursor, data: [u8], count: u64) {
+    let i: u64 = 0u64
+    let rem: u64 = bits.stream.BitCursor.remaining_bits(r) / 8u64
+    let take: u64 = if count < rem { count } else { rem }
+    if take < count {
+        r.has_error = true
+    }
+    while i < take {
+        let _b: u8 = bits.stream.BitCursor.read_byte(mut r, data)
+        i = i + 1u64
+    }
+}
+
+fn read_bytes_vec(mut r: bits.stream.BitCursor, data: [u8], count: u64) -> Vec<u8> {
+    let rem: u64 = bits.stream.BitCursor.remaining_bits(r) / 8u64
+    let take: u64 = if count < rem { count } else { rem }
+    if take < count {
+        r.has_error = true
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(take)
+    let i: u64 = 0u64
+    while i < take {
+        out.push(bits.stream.BitCursor.read_byte(mut r, data))
+        i = i + 1u64
+    }
+    out
+}
+
+fn skip_extended_data(mut mr: bits.stream.MergedBitCursor, data: [u8]) {
+    while !mr.main.has_error {
+        let sz: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        if sz < 0i16 {
+            mr.main.has_error = true
+            return
+        }
+        if sz == 0i16 {
+            return
+        }
+        let _app_h: (u8, u64) = bits.stream.BitCursor.read_handle(mut mr.main, data)
+        skip_bytes(mut mr.main, data, sz.to_u64())
+    }
+}
+
+fn read_common_data(mut mr: bits.stream.MergedBitCursor, data: [u8], ver: model.types.DxfVersion) -> u64 {
+    if is_r2000_plus(ver) && !is_r2007_plus(ver) {
+        let _size_in_bits: i32 = bits.stream.MergedBitCursor.read_raw_long(mut mr, data)
+    }
+    let handle: u64 = bits.stream.BitCursor.read_handle(mut mr.main, data).1
+    bits.stream.MergedBitCursor.set_ref_handle(mut mr, handle)
+    skip_extended_data(mut mr, data)
+    handle
+}
+
+@derive(Copy)
+struct NonEntityCommon {
+    handle: u64
+    owner_handle: u64
+}
+
+fn read_common_non_entity_data(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    ver: model.types.DxfVersion,
+) -> NonEntityCommon {
+    let handle: u64 = read_common_data(mut mr, data, ver)
+    if is_r13_14(ver) {
+        let main_size_bits: i32 = bits.stream.MergedBitCursor.read_raw_long(mut mr, data)
+        if main_size_bits >= 0i32 && mr.has_handle {
+            bits.stream.BitCursor.set_bit_position(mut mr.handle, data, main_size_bits.to_u64())
+        }
+    }
+    let owner_handle: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    let reactor_count: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+    let ri: u64 = 0u64
+    while ri < reactor_count && !mr.handle.has_error {
+        let _rh: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        ri = ri + 1u64
+    }
+    if is_r2004_plus(ver) {
+        let no_xdic: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+        if !no_xdic {
+            let _xh: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+    } else {
+        let _xh: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    }
+    if is_r2013_plus(ver) {
+        let _has_ds: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+    }
+    NonEntityCommon { handle: handle, owner_handle: owner_handle }
+}
+
+fn read_main_handle_resolved(mut mr: bits.stream.MergedBitCursor, data: [u8]) -> u64 {
+    let pair: (u8, u64) = bits.stream.BitCursor.read_handle(mut mr.main, data)
+    bits.stream.resolve_handle(pair.0, pair.1, mr.ref_handle)
+}
+
+fn read_dict_key(mut mr: bits.stream.MergedBitCursor, data: [u8], ver: model.types.DxfVersion) -> str {
+    let name: str = bits.stream.MergedBitCursor.read_variable_text(mut mr, data)
+    if is_r2007_plus(ver) {
+        return name
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(name)
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        if bytes[i] < 0x20u8 {
+            return std.text.from_utf8_slice(bytes[0u64..i]) ?? ""
+        }
+        i = i + 1u64
+    }
+    name
+}
+
+fn read_dictionary_obj(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    ver: model.types.DxfVersion,
+    common: NonEntityCommon,
+    with_default: bool,
+) -> model.objects.Dictionary {
+    let num_entries: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+    let dup_cloning: i16 = 1i16
+    let hard_owner: bool = false
+    if with_default {
+        dup_cloning = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        hard_owner = bits.stream.MergedBitCursor.read_byte(mut mr, data) != 0u8
+    } else if ver == .AC1014 {
+        hard_owner = bits.stream.MergedBitCursor.read_byte(mut mr, data) != 0u8
+    } else if is_r2000_plus(ver) {
+        dup_cloning = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        hard_owner = bits.stream.MergedBitCursor.read_byte(mut mr, data) != 0u8
+    }
+
+    let dict: model.objects.Dictionary = model.objects.Dictionary {
+        handle: common.handle,
+        owner: common.owner_handle,
+        hard_owner: hard_owner,
+        duplicate_cloning: dup_cloning,
+        entries: Vec.with_capacity<(str, u64)>(num_entries),
+    }
+
+    let i: u64 = 0u64
+    while i < num_entries && !mr.main.has_error {
+        let key: str = read_dict_key(mut mr, data, ver)
+        let target: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        if !mr.main.has_error {
+            dict.entries.push((key, target))
+        }
+        i = i + 1u64
+    }
+
+    if with_default {
+        let _default_handle: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    }
+
+    dict
+}
+
+fn read_plot_settings_data(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    ver: model.types.DxfVersion,
+    common: NonEntityCommon,
+) -> model.objects.PlotSettings {
+    let page_name: str = bits.stream.MergedBitCursor.read_variable_text(mut mr, data)
+    let printer_name: str = bits.stream.MergedBitCursor.read_variable_text(mut mr, data)
+    let plot_flags: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+
+    let margin_left: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let margin_bottom: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let margin_right: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let margin_top: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+
+    let paper_width: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let paper_height: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+
+    let paper_size: str = bits.stream.MergedBitCursor.read_variable_text(mut mr, data)
+
+    let origin_x: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let origin_y: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+
+    let paper_units: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+    let plot_rotation: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+    let plot_type: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+
+    let _wmin_x: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let _wmin_y: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let _wmax_x: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let _wmax_y: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+
+    if is_r13_15(ver) {
+        let _plot_view_name: str = bits.stream.MergedBitCursor.read_variable_text(mut mr, data)
+    }
+
+    let scale_numerator: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let scale_denominator: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let style_sheet: str = bits.stream.MergedBitCursor.read_variable_text(mut mr, data)
+    let scale_type: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+    let _scale_factor: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let _paper_image_x: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let _paper_image_y: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+
+    let shade_plot_mode: i16 = 0i16
+    let shade_plot_resolution: i16 = 0i16
+    let shade_plot_dpi: i16 = 0i16
+    if is_r2004_plus(ver) {
+        shade_plot_mode = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        shade_plot_resolution = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        shade_plot_dpi = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        let _plot_view_handle: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    }
+    if is_r2007_plus(ver) {
+        let _visual_style_handle: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    }
+
+    model.objects.PlotSettings {
+        handle: common.handle,
+        owner: common.owner_handle,
+        page_name: page_name,
+        printer_name: printer_name,
+        paper_size: paper_size,
+        style_sheet: style_sheet,
+        paper_width: paper_width,
+        paper_height: paper_height,
+        margin_left: margin_left,
+        margin_bottom: margin_bottom,
+        margin_right: margin_right,
+        margin_top: margin_top,
+        origin_x: origin_x,
+        origin_y: origin_y,
+        paper_units: paper_units,
+        plot_rotation: plot_rotation,
+        plot_type: plot_type,
+        plot_flags: plot_flags,
+        scale_type: scale_type,
+        scale_numerator: scale_numerator,
+        scale_denominator: scale_denominator,
+        shade_plot_mode: shade_plot_mode,
+        shade_plot_resolution: shade_plot_resolution,
+        shade_plot_dpi: shade_plot_dpi,
+    }
+}
+
+fn read_layout_obj(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    ver: model.types.DxfVersion,
+    common: NonEntityCommon,
+) -> model.objects.Layout {
+    let ps: model.objects.PlotSettings = read_plot_settings_data(mut mr, data, ver, common)
+
+    let name: str = bits.stream.MergedBitCursor.read_variable_text(mut mr, data)
+    let tab_order: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+    let layout_flags: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+
+    let insbase: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+
+    let min_limits: model.types.Vec2 = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+    let max_limits: model.types.Vec2 = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+
+    let _ucs_origin: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+    let _x_axis: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+    let _y_axis: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+    let _elevation: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let _ucs_ortho_type: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+    let min_extents: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+    let max_extents: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+
+    let viewport_count: u64 = if is_r2004_plus(ver) {
+        safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+    } else {
+        0u64
+    }
+
+    let block_record_handle: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    let viewport_handle: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    let _base_ucs_handle: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    let _named_ucs_handle: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+
+    if is_r2004_plus(ver) {
+        let vi: u64 = 0u64
+        while vi < viewport_count && !mr.handle.has_error {
+            let _vp_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+            vi = vi + 1u64
+        }
+    }
+
+    model.objects.Layout {
+        handle: common.handle,
+        owner: common.owner_handle,
+        name: name,
+        tab_order: tab_order,
+        block_record_handle: block_record_handle,
+        viewport_handle: viewport_handle,
+        paper_size: ps.paper_size,
+        min_limits: min_limits,
+        max_limits: max_limits,
+        min_extents: min_extents,
+        max_extents: max_extents,
+        insbase: insbase,
+        plot_flags: layout_flags,
+    }
+}
+
+fn read_group_obj(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    common: NonEntityCommon,
+) -> model.objects.Group {
+    let description: str = bits.stream.MergedBitCursor.read_variable_text(mut mr, data)
+    let unnamed: bool = bits.stream.MergedBitCursor.read_bit_short(mut mr, data) != 0i16
+    let selectable: bool = bits.stream.MergedBitCursor.read_bit_short(mut mr, data) != 0i16
+
+    let num_entities: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+    let entity_handles: Vec<u64> = Vec.with_capacity<u64>(num_entities)
+    let i: u64 = 0u64
+    while i < num_entities && !mr.handle.has_error {
+        entity_handles.push(bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data))
+        i = i + 1u64
+    }
+
+    model.objects.Group {
+        handle: common.handle,
+        owner: common.owner_handle,
+        name: "",
+        description: description,
+        selectable: selectable,
+        unnamed: unnamed,
+        entity_handles: entity_handles,
+    }
+}
+
+@inline
+fn raw_u16_le(raw: [u8], pos: u64) -> u16 {
+    raw[pos].to_u16() | (raw[pos + 1u64].to_u16() << 8u16)
+}
+
+@inline
+fn raw_u32_le(raw: [u8], pos: u64) -> u32 {
+    raw[pos].to_u32()
+        | (raw[pos + 1u64].to_u32() << 8u32)
+        | (raw[pos + 2u64].to_u32() << 16u32)
+        | (raw[pos + 3u64].to_u32() << 24u32)
+}
+
+@inline
+fn raw_u64_le(raw: [u8], pos: u64) -> u64 {
+    let lo: u64 = raw_u32_le(raw, pos).to_u64()
+    let hi: u64 = raw_u32_le(raw, pos + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+@inline
+fn raw_f64_le(raw: [u8], pos: u64) -> f64 {
+    std.f64.from_bits(raw_u64_le(raw, pos))
+}
+
+fn push_utf8_cp(mut out: Vec<u8>, cp: u32) {
+    if cp == 0u32 { return }
+    if cp < 0x80u32 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push(0xEFu8)
+        out.push(0xBFu8)
+        out.push(0xBDu8)
+    }
+}
+
+fn decode_utf16le_slice(raw: [u8], pos: u64, count: u64) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(count * 2u64)
+    let i: u64 = 0u64
+    while i < count {
+        let u: u32 = raw_u16_le(raw, pos + i * 2u64).to_u32()
+        if u >= 0xD800u32 && u <= 0xDBFFu32 && i + 1u64 < count {
+            let u2: u32 = raw_u16_le(raw, pos + (i + 1u64) * 2u64).to_u32()
+            if u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                let cp: u32 = 0x10000u32 + ((u - 0xD800u32) << 10u32) + (u2 - 0xDC00u32)
+                push_utf8_cp(mut out, cp)
+                i = i + 2u64
+                continue
+            }
+        }
+        if u >= 0xD800u32 && u <= 0xDFFFu32 {
+            push_utf8_cp(mut out, 0xFFFDu32)
+        } else {
+            push_utf8_cp(mut out, u)
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_slice(out) ?? ""
+}
+
+fn decode_latin1_slice(raw: [u8], pos: u64, count: u64) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let b: u8 = raw[pos + i]
+        if b != 0u8 {
+            push_utf8_cp(mut out, b.to_u32())
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_slice(out) ?? ""
+}
+
+const XREC_UNKNOWN: u8 = 0u8
+const XREC_STRING: u8 = 1u8
+const XREC_POINT3D: u8 = 2u8
+const XREC_DOUBLE: u8 = 3u8
+const XREC_BYTE: u8 = 4u8
+const XREC_INT16: u8 = 5u8
+const XREC_INT32: u8 = 6u8
+const XREC_INT64: u8 = 7u8
+const XREC_HANDLE: u8 = 8u8
+const XREC_OBJECT_ID: u8 = 9u8
+const XREC_BOOL: u8 = 10u8
+const XREC_CHUNK: u8 = 11u8
+
+fn xrecord_value_type(code: i32) -> u8 {
+    if code < 0i32 { return XREC_HANDLE }
+    if code >= 480i32 && code <= 481i32 { return XREC_HANDLE }
+    if code >= 330i32 && code <= 369i32 { return XREC_OBJECT_ID }
+    if (code >= 390i32 && code <= 399i32) || code == 1005i32 { return XREC_HANDLE }
+    if (code >= 0i32 && code <= 9i32)
+        || (code >= 100i32 && code <= 102i32)
+        || code == 105i32
+        || (code >= 300i32 && code <= 309i32)
+        || (code >= 320i32 && code <= 329i32)
+        || (code >= 410i32 && code <= 419i32)
+        || (code >= 430i32 && code <= 439i32)
+        || (code >= 470i32 && code <= 479i32)
+        || code == 999i32
+        || (code >= 1000i32 && code <= 1003i32)
+    {
+        return XREC_STRING
+    }
+    if (code >= 10i32 && code <= 37i32)
+        || (code >= 110i32 && code <= 139i32)
+        || (code >= 210i32 && code <= 269i32)
+        || (code >= 1010i32 && code <= 1039i32)
+        || (code >= 1043i32 && code <= 1069i32)
+    {
+        return XREC_POINT3D
+    }
+    if (code >= 38i32 && code <= 59i32)
+        || (code >= 140i32 && code <= 149i32)
+        || (code >= 460i32 && code <= 469i32)
+        || (code >= 1040i32 && code <= 1042i32)
+    {
+        return XREC_DOUBLE
+    }
+    if code >= 280i32 && code <= 289i32 { return XREC_BYTE }
+    if (code >= 60i32 && code <= 79i32)
+        || (code >= 170i32 && code <= 179i32)
+        || (code >= 270i32 && code <= 279i32)
+        || (code >= 370i32 && code <= 389i32)
+        || (code >= 400i32 && code <= 409i32)
+        || code == 1070i32
+    {
+        return XREC_INT16
+    }
+    if (code >= 80i32 && code <= 99i32)
+        || (code >= 420i32 && code <= 429i32)
+        || (code >= 440i32 && code <= 459i32)
+        || code == 1071i32
+    {
+        return XREC_INT32
+    }
+    if code >= 150i32 && code <= 169i32 { return XREC_INT64 }
+    if code >= 290i32 && code <= 299i32 { return XREC_BOOL }
+    if (code >= 310i32 && code <= 319i32) || code == 1004i32 { return XREC_CHUNK }
+    XREC_UNKNOWN
+}
+
+fn decode_xrecord_entries(raw: [u8], unicode: bool) -> Vec<(i32, model.objects.XRecordVal)> {
+    let entries: Vec<(i32, model.objects.XRecordVal)> = Vec.new<(i32, model.objects.XRecordVal)>()
+    let pos: u64 = 0u64
+    let n: u64 = raw.len()
+    while pos + 2u64 <= n {
+        let code: i32 = raw_u16_le(raw, pos).to_i16().to_i32()
+        pos = pos + 2u64
+        let vtype: u8 = xrecord_value_type(code)
+        if vtype == XREC_HANDLE || vtype == XREC_OBJECT_ID {
+            if n - pos < 8u64 { break }
+            let h: u64 = raw_u64_le(raw, pos)
+            pos = pos + 8u64
+            entries.push((code, .Handle(h)))
+        } else if vtype == XREC_STRING {
+            if n - pos < 2u64 { break }
+            let slen: u64 = raw_u16_le(raw, pos).to_u64()
+            pos = pos + 2u64
+            if unicode {
+                let blen: u64 = slen * 2u64
+                if n - pos < blen { break }
+                let text: str = decode_utf16le_slice(raw, pos, slen)
+                pos = pos + blen
+                entries.push((code, .Str(text)))
+            } else {
+                if n - pos < 1u64 + slen { break }
+                pos = pos + 1u64
+                let text: str = decode_latin1_slice(raw, pos, slen)
+                pos = pos + slen
+                entries.push((code, .Str(text)))
+            }
+        } else if vtype == XREC_POINT3D {
+            if n - pos < 24u64 { break }
+            let x: f64 = raw_f64_le(raw, pos)
+            let y: f64 = raw_f64_le(raw, pos + 8u64)
+            let z: f64 = raw_f64_le(raw, pos + 16u64)
+            pos = pos + 24u64
+            entries.push((code, .Point3D(x, y, z)))
+        } else if vtype == XREC_DOUBLE {
+            if n - pos < 8u64 { break }
+            let v: f64 = raw_f64_le(raw, pos)
+            pos = pos + 8u64
+            entries.push((code, .Double(v)))
+        } else if vtype == XREC_INT64 {
+            if n - pos < 8u64 { break }
+            let v: i64 = raw_u64_le(raw, pos).to_i64()
+            pos = pos + 8u64
+            entries.push((code, .I64(v)))
+        } else if vtype == XREC_INT16 {
+            if n - pos < 2u64 { break }
+            let v: i16 = raw_u16_le(raw, pos).to_i16()
+            pos = pos + 2u64
+            entries.push((code, .I16(v)))
+        } else if vtype == XREC_INT32 {
+            if n - pos < 4u64 { break }
+            let v: i32 = raw_u32_le(raw, pos).to_i32()
+            pos = pos + 4u64
+            entries.push((code, .I32(v)))
+        } else if vtype == XREC_BYTE {
+            if n - pos < 1u64 { break }
+            let v: u8 = raw[pos]
+            pos = pos + 1u64
+            entries.push((code, .Byte(v)))
+        } else if vtype == XREC_BOOL {
+            if n - pos < 1u64 { break }
+            let v: bool = raw[pos] != 0u8
+            pos = pos + 1u64
+            entries.push((code, .Bool(v)))
+        } else if vtype == XREC_CHUNK {
+            if n - pos < 1u64 { break }
+            let clen: u64 = raw[pos].to_u64()
+            pos = pos + 1u64
+            if n - pos < clen { break }
+            let chunk: Vec<u8> = Vec.with_capacity<u8>(clen)
+            let ci: u64 = 0u64
+            while ci < clen {
+                chunk.push(raw[pos + ci])
+                ci = ci + 1u64
+            }
+            pos = pos + clen
+            entries.push((code, .Chunk(chunk)))
+        } else {
+            break
+        }
+    }
+    entries
+}
+
+fn read_xrecord_obj(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    ver: model.types.DxfVersion,
+    common: NonEntityCommon,
+) -> model.objects.XRecord {
+    let declared_size: i32 = bits.stream.MergedBitCursor.read_bit_long(mut mr, data)
+    let rem_bytes: u64 = bits.stream.BitCursor.remaining_bits(mr.main) / 8u64
+    let data_size: u64 = if declared_size <= 0i32 {
+        0u64
+    } else {
+        let ds: u64 = declared_size.to_u64()
+        if ds < rem_bytes { ds } else { rem_bytes }
+    }
+    let raw_data: Vec<u8> = read_bytes_vec(mut mr.main, data, data_size)
+    let cloning_flags: i16 = if is_r2000_plus(ver) {
+        bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+    } else {
+        0i16
+    }
+
+    let entries: Vec<(i32, model.objects.XRecordVal)> = decode_xrecord_entries(
+        raw_data.view_of(),
+        is_r2007_plus(ver),
+    )
+
+    let obj_refs: Vec<u64> = Vec.new<u64>()
+    if mr.has_handle {
+        while bits.stream.BitCursor.remaining_bits(mr.handle) >= 8u64 && !mr.handle.has_error {
+            let h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+            if h == 0u64 { break }
+            obj_refs.push(h)
+        }
+    }
+
+    let ri: u64 = 0u64
+    let nrefs: u64 = obj_refs.len()
+    let ei: u64 = 0u64
+    let nent: u64 = entries.len()
+    while ei < nent && ri < nrefs {
+        let (code, _) = entries[ei]
+        if code >= 330i32 && code <= 369i32 {
+            entries[ei] = (code, .Handle(obj_refs[ri]))
+            ri = ri + 1u64
+        }
+        ei = ei + 1u64
+    }
+
+    model.objects.XRecord {
+        handle: common.handle,
+        owner: common.owner_handle,
+        cloning_flags: cloning_flags,
+        entries: entries,
+    }
+}
+
+fn read_scale_obj(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    common: NonEntityCommon,
+) -> model.objects.Scale {
+    let _unknown_bs: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+    let name: str = bits.stream.MergedBitCursor.read_variable_text(mut mr, data)
+    let paper_units: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let drawing_units: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let is_unit_scale: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+    model.objects.Scale {
+        handle: common.handle,
+        owner: common.owner_handle,
+        name: name,
+        paper_units: paper_units,
+        drawing_units: drawing_units,
+        is_unit_scale: is_unit_scale,
+    }
+}
+
+fn read_sortentstable_obj(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    common: NonEntityCommon,
+) -> model.objects.SortEntsTable {
+    let num_entries: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+    let sort_handles: Vec<u64> = Vec.with_capacity<u64>(num_entries)
+    let i: u64 = 0u64
+    while i < num_entries && !mr.main.has_error {
+        sort_handles.push(read_main_handle_resolved(mut mr, data))
+        i = i + 1u64
+    }
+    let block_owner_handle: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    let entries: Vec<(u64, u64)> = Vec.with_capacity<(u64, u64)>(num_entries)
+    let k: u64 = 0u64
+    let ns: u64 = sort_handles.len()
+    while k < ns && !mr.handle.has_error {
+        let ent_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        entries.push((sort_handles[k], ent_h))
+        k = k + 1u64
+    }
+    model.objects.SortEntsTable {
+        handle: common.handle,
+        owner: common.owner_handle,
+        block_owner_handle: block_owner_handle,
+        entries: entries,
+    }
+}
+
+fn read_imagedef_obj(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    common: NonEntityCommon,
+) -> model.objects.ImageDef {
+    let class_version: i32 = bits.stream.MergedBitCursor.read_bit_long(mut mr, data)
+    let size_px: model.types.Vec2 = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+    let file_name: str = bits.stream.MergedBitCursor.read_variable_text(mut mr, data)
+    let is_loaded: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+    let resolution_unit: i32 = bits.stream.MergedBitCursor.read_byte(mut mr, data).to_i32()
+    let pixel_size: model.types.Vec2 = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+    let pw: u32 = if size_px.x > 0.0 { size_px.x.to_u32() } else { 0u32 }
+    let ph: u32 = if size_px.y > 0.0 { size_px.y.to_u32() } else { 0u32 }
+    model.objects.ImageDef {
+        handle: common.handle,
+        owner: common.owner_handle,
+        file_name: file_name,
+        is_loaded: is_loaded,
+        pixel_width: pw,
+        pixel_height: ph,
+        pixel_size_x: pixel_size.x,
+        pixel_size_y: pixel_size.y,
+        resolution_unit: resolution_unit,
+        class_version: class_version,
+    }
+}
+
+fn read_mlinestyle_obj(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    ver: model.types.DxfVersion,
+    common: NonEntityCommon,
+) -> model.objects.MLineStyle {
+    let name: str = bits.stream.MergedBitCursor.read_variable_text(mut mr, data)
+    let description: str = bits.stream.MergedBitCursor.read_variable_text(mut mr, data)
+    let flags: i32 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data).to_i32()
+    let fill_color: bits.stream.CmColor = bits.stream.MergedBitCursor.read_cm_color(mut mr, data)
+    let start_angle: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let end_angle: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let num_elements: u64 = bits.stream.MergedBitCursor.read_byte(mut mr, data).to_u64()
+    let elements: Vec<model.objects.MLineStyleElement> = Vec.with_capacity<model.objects.MLineStyleElement>(num_elements)
+    let i: u64 = 0u64
+    while i < num_elements && !mr.main.has_error {
+        let offset: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        let color: bits.stream.CmColor = bits.stream.MergedBitCursor.read_cm_color(mut mr, data)
+        if is_r2018_plus(ver) {
+            let _lt_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        } else {
+            let _lt_idx: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        }
+        elements.push(model.objects.MLineStyleElement {
+            offset: offset,
+            color_aci: color.index,
+            linetype: "BYLAYER",
+        })
+        i = i + 1u64
+    }
+    model.objects.MLineStyle {
+        handle: common.handle,
+        owner: common.owner_handle,
+        name: name,
+        description: description,
+        flags: flags,
+        fill_color_aci: fill_color.index,
+        start_angle: start_angle,
+        end_angle: end_angle,
+        elements: elements,
+    }
+}
+
+fn read_field_obj(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    common: NonEntityCommon,
+) -> model.objects.FieldObject {
+    let evaluator_id: str = bits.stream.MergedBitCursor.read_variable_text(mut mr, data)
+    let code: str = bits.stream.MergedBitCursor.read_variable_text(mut mr, data)
+    let num_childs: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+    let num_objects: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+    let child_fields: Vec<u64> = Vec.with_capacity<u64>(num_childs)
+    let ci: u64 = 0u64
+    while ci < num_childs && !mr.handle.has_error {
+        child_fields.push(bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data))
+        ci = ci + 1u64
+    }
+    let referenced_objects: Vec<u64> = Vec.with_capacity<u64>(num_objects)
+    let oi: u64 = 0u64
+    while oi < num_objects && !mr.handle.has_error {
+        referenced_objects.push(bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data))
+        oi = oi + 1u64
+    }
+    model.objects.FieldObject {
+        handle: common.handle,
+        owner: common.owner_handle,
+        evaluator_id: evaluator_id,
+        code: code,
+        format: "",
+        value_string: "",
+        state: 0i32,
+        evaluation_status: 0i32,
+        child_fields: child_fields,
+        referenced_objects: referenced_objects,
+    }
+}
+
+pub fn read_dwg_objects(data: [u8]) -> DwgObjectsResult fails { Error } {
+    let ver: model.types.DxfVersion = dwg.headers.detect_version(data)
+    if ver == .Unknown || ver == .AC1009 {
+        fail Error { msg: "Unsupported DWG version for non-graphical objects reader" }
+    }
+
+    let sec: dwg.headers.DwgSections = try {
+        dwg.headers.extract_sections(data)?
+    } catch {
+        dwg.headers.DwgHeaderError { msg } => {
+            fail Error { msg: msg }
+        }
+    }
+
+    let classes: Vec<dwg.sections.DwgClass> = dwg.sections.read_classes_section(
+        sec.classes.view_of(),
+        sec.version,
+        sec.maintenance_version,
+    )
+    let handles: dwg.sections.HandleEntry.SoA = dwg.sections.read_handles_section(
+        sec.handles.view_of(),
+    )
+    let hdr: dwg.sections.DwgHeaderResult = dwg.sections.read_header_section(
+        sec.header.view_of(),
+        sec.version,
+        sec.maintenance_version,
+    )
+
+    let class_kind_map: Map<i16, i16> = Map.new<i16, i16>()
+    let class_name_map: Map<i16, str> = Map.new<i16, str>()
+    let ci: u64 = 0u64
+    let nc: u64 = classes.len()
+    while ci < nc {
+        let cls: dwg.sections.DwgClass = classes[ci]
+        if cls.class_number >= 500i16 {
+            let upper: str = ascii_upper(cls.dxf_name)
+            let mapped: i16 = dxf_name_to_object_kind(upper)
+            if mapped != 0i16 {
+                class_kind_map.insert(cls.class_number, mapped)
+                class_name_map.insert(cls.class_number, upper)
+            } else if cls.item_class_id == OBJ_PROXY_OBJECT {
+                class_kind_map.insert(cls.class_number, KIND_OTHER_NON_GRAPH)
+                class_name_map.insert(cls.class_number, upper)
+            }
+        }
+        ci = ci + 1u64
+    }
+
+    let store: model.objects.ObjectsStore = model.objects.ObjectsStore.new()
+    let dyn_block_eval_graphs: u64 = 0u64
+    let dyn_block_vis_params: u64 = 0u64
+
+    let objects: [u8] = sec.objects.view_of()
+    let nh: u64 = handles.len()
+    let sorted: bool = handles_are_sorted(handles)
+    let order: Vec<u64> = if sorted { Vec.new<u64>() } else { sort_handle_order(handles) }
+
+    let i: u64 = 0u64
+    while i < nh {
+        let idx: u64 = if sorted { i } else { order[i] }
+        let off: u64 = handles.offset[idx]
+        let tc_pair: (i16, bool) = read_object_type_at(objects, off, sec.version)
+        if !tc_pair.1 {
+            i = i + 1u64
+            continue
+        }
+        let raw_tc: i16 = tc_pair.0
+        let kind: i16 = if raw_tc == OBJ_DICTIONARY {
+            KIND_DICTIONARY
+        } else if raw_tc == OBJ_GROUP {
+            KIND_GROUP
+        } else if raw_tc == OBJ_MLINESTYLE {
+            KIND_MLINESTYLE
+        } else if raw_tc == OBJ_XRECORD {
+            KIND_XRECORD
+        } else if raw_tc == OBJ_LAYOUT {
+            KIND_LAYOUT
+        } else if raw_tc >= 500i16 {
+            match class_kind_map.lookup(raw_tc) {
+                .Some(k) => k
+                .None => 0i16
+            }
+        } else {
+            0i16
+        }
+        if kind == 0i16 {
+            i = i + 1u64
+            continue
+        }
+
+        let rec: ObjectRecord = read_object_record_at(objects, off, sec.version)
+        if !rec.ok {
+            i = i + 1u64
+            continue
+        }
+        let common: NonEntityCommon = read_common_non_entity_data(mut rec.mr, objects, sec.version)
+
+        if kind == KIND_DICTIONARY {
+            let d: model.objects.Dictionary = read_dictionary_obj(mut rec.mr, objects, sec.version, common, false)
+            let _id: model.objects.DictionaryId = model.objects.ObjectsStore.insert_dictionary(mut store, move d)
+        } else if kind == KIND_DICTIONARYWDFLT {
+            let d: model.objects.Dictionary = read_dictionary_obj(mut rec.mr, objects, sec.version, common, true)
+            let _id: model.objects.DictionaryId = model.objects.ObjectsStore.insert_dictionary(mut store, move d)
+        } else if kind == KIND_LAYOUT {
+            let l: model.objects.Layout = read_layout_obj(mut rec.mr, objects, sec.version, common)
+            let _id: model.objects.LayoutId = model.objects.ObjectsStore.insert_layout(mut store, move l)
+        } else if kind == KIND_GROUP {
+            let g: model.objects.Group = read_group_obj(mut rec.mr, objects, common)
+            let _id: model.objects.GroupId = model.objects.ObjectsStore.insert_group(mut store, move g)
+        } else if kind == KIND_XRECORD {
+            let x: model.objects.XRecord = read_xrecord_obj(mut rec.mr, objects, sec.version, common)
+            let _id: model.objects.XRecordId = model.objects.ObjectsStore.insert_xrecord(mut store, move x)
+        } else if kind == KIND_SCALE {
+            let s: model.objects.Scale = read_scale_obj(mut rec.mr, objects, common)
+            let _id: model.objects.ScaleId = model.objects.ObjectsStore.insert_scale(mut store, move s)
+        } else if kind == KIND_SORTENTSTABLE {
+            let st: model.objects.SortEntsTable = read_sortentstable_obj(mut rec.mr, objects, common)
+            let _id: model.objects.SortEntsTableId = model.objects.ObjectsStore.insert_sortentstable(mut store, move st)
+        } else if kind == KIND_IMAGEDEF {
+            let im: model.objects.ImageDef = read_imagedef_obj(mut rec.mr, objects, common)
+            let _id: model.objects.ImageDefId = model.objects.ObjectsStore.insert_imagedef(mut store, move im)
+        } else if kind == KIND_MLINESTYLE {
+            let ml: model.objects.MLineStyle = read_mlinestyle_obj(mut rec.mr, objects, sec.version, common)
+            let _id: model.objects.MLineStyleId = model.objects.ObjectsStore.insert_mlinestyle(mut store, move ml)
+        } else if kind == KIND_PLOTSETTINGS {
+            let ps: model.objects.PlotSettings = read_plot_settings_data(mut rec.mr, objects, sec.version, common)
+            let _id: model.objects.PlotSettingsId = model.objects.ObjectsStore.insert_plot_settings(mut store, move ps)
+        } else if kind == KIND_FIELD {
+            let f: model.objects.FieldObject = read_field_obj(mut rec.mr, objects, common)
+            let _id: model.objects.FieldObjectId = model.objects.ObjectsStore.insert_field(mut store, move f)
+        } else if kind == KIND_EVAL_GRAPH {
+            dyn_block_eval_graphs = dyn_block_eval_graphs + 1u64
+            let unk: model.objects.UnknownObject = model.objects.UnknownObject {
+                handle: common.handle,
+                owner: common.owner_handle,
+                type_name: "ACAD_EVALUATION_GRAPH",
+                span: model.types.Span { start: rec.span_start, end: rec.span_end },
+            }
+            let _id: model.objects.UnknownObjectId = model.objects.ObjectsStore.insert_unknown(mut store, move unk)
+        } else if kind == KIND_BLOCK_VIS_PARAM {
+            dyn_block_vis_params = dyn_block_vis_params + 1u64
+            let unk: model.objects.UnknownObject = model.objects.UnknownObject {
+                handle: common.handle,
+                owner: common.owner_handle,
+                type_name: "BLOCKVISIBILITYPARAMETER",
+                span: model.types.Span { start: rec.span_start, end: rec.span_end },
+            }
+            let _id: model.objects.UnknownObjectId = model.objects.ObjectsStore.insert_unknown(mut store, move unk)
+        } else if kind == KIND_BLOCK_REP_DATA {
+            let unk: model.objects.UnknownObject = model.objects.UnknownObject {
+                handle: common.handle,
+                owner: common.owner_handle,
+                type_name: "ACDB_BLOCKREPRESENTATION_DATA",
+                span: model.types.Span { start: rec.span_start, end: rec.span_end },
+            }
+            let _id: model.objects.UnknownObjectId = model.objects.ObjectsStore.insert_unknown(mut store, move unk)
+        } else if kind == KIND_OTHER_NON_GRAPH {
+            let tname: str = match class_name_map.lookup(raw_tc) {
+                .Some(nm) => nm
+                .None => "UNKNOWN"
+            }
+            let unk: model.objects.UnknownObject = model.objects.UnknownObject {
+                handle: common.handle,
+                owner: common.owner_handle,
+                type_name: tname,
+                span: model.types.Span { start: rec.span_start, end: rec.span_end },
+            }
+            let _id: model.objects.UnknownObjectId = model.objects.ObjectsStore.insert_unknown(mut store, move unk)
+        }
+
+        i = i + 1u64
+    }
+
+    DwgObjectsResult {
+        store: store,
+        named_objects_dict_handle: hdr.named_objects_dict_handle,
+        dyn_block_eval_graphs: dyn_block_eval_graphs,
+        dyn_block_vis_params: dyn_block_vis_params,
+    }
+}

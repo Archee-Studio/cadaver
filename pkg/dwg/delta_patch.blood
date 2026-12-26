@@ -1,0 +1,1804 @@
+namespace dwg.delta
+
+@derive(Show)
+pub struct Error {
+    pub msg: str
+}
+
+@derive(Copy)
+pub struct PatchOp {
+    pub handle: u64
+    pub dx: f64
+    pub dy: f64
+    pub dz: f64
+}
+
+const AC18_INNER_HEADER_OFFSET: u64 = 0x80u64
+const AC18_INNER_HEADER_LEN: u64 = 0x6Cu64
+const AC18_FILE_HEADER_SIZE: u64 = 0x100u64
+const AC18_SYSTEM_HEADER_LEN: u64 = 20u64
+const AC18_DATA_HEADER_LEN: u64 = 32u64
+const AC18_MAX_SYSTEM_PAGE: u64 = 67108864u64
+const AC18_MAX_DATA_PAGE_COMP: u64 = 10000000u64
+const DEFAULT_PAGE_SIZE: u64 = 0x7400u64
+
+const PAGE_TYPE_DATA_SECTION: i32 = 0x4163043Bu32.to_i32()
+const PAGE_TYPE_SECTION_MAP: i32 = 0x4163003Bu32.to_i32()
+const PAGE_TYPE_SECTION_PAGE_MAP: i32 = 0x41630E3Bu32.to_i32()
+
+const OBJ_ARC: i16 = 17i16
+const OBJ_CIRCLE: i16 = 18i16
+const OBJ_LINE: i16 = 19i16
+const OBJ_POINT: i16 = 27i16
+
+const SEC_HANDLES: str = "AcDb:Handles"
+const SEC_OBJECTS: str = "AcDb:AcDbObjects"
+const SEC_PREVIEW: str = "AcDb:Preview"
+const SEC_SUMMARY_INFO: str = "AcDb:SummaryInfo"
+const SEC_APP_INFO: str = "AcDb:AppInfo"
+
+@inline
+fn is_r2004_plus(v: model.types.DxfVersion) -> bool {
+    v >= .AC1018
+}
+
+@inline
+fn is_r2007_plus(v: model.types.DxfVersion) -> bool {
+    v >= .AC1021
+}
+
+@inline
+fn is_r2010_plus(v: model.types.DxfVersion) -> bool {
+    v >= .AC1024
+}
+
+@inline
+fn is_r2013_plus(v: model.types.DxfVersion) -> bool {
+    v >= .AC1027
+}
+
+@inline
+fn read_u16_le(data: [u8], pos: u64) -> u16 {
+    data[pos].to_u16() | (data[pos + 1u64].to_u16() << 8u16)
+}
+
+@inline
+fn read_u32_le(data: [u8], pos: u64) -> u32 {
+    data[pos].to_u32()
+        | (data[pos + 1u64].to_u32() << 8u32)
+        | (data[pos + 2u64].to_u32() << 16u32)
+        | (data[pos + 3u64].to_u32() << 24u32)
+}
+
+@inline
+fn read_i32_le(data: [u8], pos: u64) -> i32 {
+    read_u32_le(data, pos).to_i32()
+}
+
+@inline
+fn read_u64_le(data: [u8], pos: u64) -> u64 {
+    let lo: u64 = read_u32_le(data, pos).to_u64()
+    let hi: u64 = read_u32_le(data, pos + 4u64).to_u64()
+    lo | (hi << 32u64)
+}
+
+@inline
+fn read_i64_le(data: [u8], pos: u64) -> i64 {
+    read_u64_le(data, pos).to_i64()
+}
+
+fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push((v & 0xFFu16).to_u8())
+}
+
+fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+fn push_i32_le(mut out: Vec<u8>, v: i32) {
+    push_u32_le(mut out, v.to_u32())
+}
+
+fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        out.push(((v >> (i * 8u64)) & 0xFFu64).to_u8())
+        i = i + 1u64
+    }
+}
+
+fn push_i64_le(mut out: Vec<u8>, v: i64) {
+    push_u64_le(mut out, v.to_u64())
+}
+
+fn write_u32_le_at(mut buf: Vec<u8>, pos: u64, v: u32) {
+    buf[pos] = (v & 0xFFu32).to_u8()
+    buf[pos + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    buf[pos + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    buf[pos + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+fn write_u64_le_at(mut buf: Vec<u8>, pos: u64, v: u64) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        buf[pos + i] = ((v >> (i * 8u64)) & 0xFFu64).to_u8()
+        i = i + 1u64
+    }
+}
+
+fn clone_range(data: [u8], start: u64, len: u64) -> Vec<u8> {
+    if len == 0u64 || start >= data.len() {
+        return Vec.new<u8>()
+    }
+    let avail: u64 = data.len() - start
+    let take: u64 = if len < avail { len } else { avail }
+    let out: Vec<u8> = Vec.with_capacity<u8>(take)
+    let i: u64 = 0u64
+    while i < take {
+        out.push(data[start + i])
+        i = i + 1u64
+    }
+    out
+}
+
+fn append_slice(mut dst: Vec<u8>, src: [u8]) {
+    let n: u64 = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        dst.push(src[i])
+        i = i + 1u64
+    }
+}
+
+fn append_range(mut dst: Vec<u8>, src: [u8], start: u64, end: u64) {
+    let i: u64 = start
+    while i < end {
+        dst.push(src[i])
+        i = i + 1u64
+    }
+}
+
+fn append_zeros(mut dst: Vec<u8>, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        dst.push(0u8)
+        i = i + 1u64
+    }
+}
+
+fn zero_vec(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    append_zeros(mut out, len)
+    out
+}
+
+@overflow(wrap)
+fn magic_sequence() -> Vec<u8> {
+    let seq: Vec<u8> = Vec.with_capacity<u8>(256u64)
+    let seed: u32 = 1u32
+    let i: u64 = 0u64
+    while i < 256u64 {
+        seed = seed.wrapping_mul(0x343FDu32).wrapping_add(0x269EC3u32)
+        seq.push(((seed >> 16u32) & 0xFFu32).to_u8())
+        i = i + 1u64
+    }
+    seq
+}
+
+fn apply_magic_sequence(mut buf: Vec<u8>, magic: [u8]) {
+    let i: u64 = 0u64
+    let n: u64 = buf.len()
+    while i < n {
+        buf[i] = buf[i] ^ magic[i % 256u64]
+        i = i + 1u64
+    }
+}
+
+@overflow(wrap)
+fn apply_page_mask(mut buf: Vec<u8>, stream_pos: u64) {
+    let mask_val: u32 = 0x4164536Bu32 ^ stream_pos.to_u32()
+    let m0: u8 = (mask_val & 0xFFu32).to_u8()
+    let m1: u8 = ((mask_val >> 8u32) & 0xFFu32).to_u8()
+    let m2: u8 = ((mask_val >> 16u32) & 0xFFu32).to_u8()
+    let m3: u8 = ((mask_val >> 24u32) & 0xFFu32).to_u8()
+    let i: u64 = 0u64
+    let n: u64 = buf.len()
+    while i + 4u64 <= n {
+        buf[i] = buf[i] ^ m0
+        buf[i + 1u64] = buf[i + 1u64] ^ m1
+        buf[i + 2u64] = buf[i + 2u64] ^ m2
+        buf[i + 3u64] = buf[i + 3u64] ^ m3
+        i = i + 4u64
+    }
+}
+
+@overflow(wrap)
+fn adler32_checksum(seed: u32, data: [u8]) -> u32 {
+    let sum1: u32 = seed & 0xFFFFu32
+    let sum2: u32 = seed >> 16u32
+    let n: u64 = data.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let end: u64 = pos + 5552u64
+        if end > n { end = n }
+        while pos < end {
+            sum1 = sum1 + data[pos].to_u32()
+            sum2 = sum2 + sum1
+            pos = pos + 1u64
+        }
+        sum1 = sum1 % 0xFFF1u32
+        sum2 = sum2 % 0xFFF1u32
+    }
+    (sum2 << 16u32) | sum1
+}
+
+fn compression_padding(len: u64) -> u64 {
+    0x1Fu64 - ((len + 0x1Fu64) % 0x20u64)
+}
+
+fn check_ac18_inner_magic(inner: [u8]) -> bool {
+    if inner.len() < 12u64 { return false }
+    inner[0u64] == 65u8
+        && inner[1u64] == 99u8
+        && inner[2u64] == 70u8
+        && inner[3u64] == 115u8
+        && inner[4u64] == 115u8
+        && inner[5u64] == 70u8
+        && inner[6u64] == 99u8
+        && inner[7u64] == 65u8
+        && inner[8u64] == 74u8
+        && inner[9u64] == 77u8
+        && inner[10u64] == 66u8
+        && inner[11u64] == 0u8
+}
+
+fn decode_cstr_64(data: [u8], pos: u64) -> str {
+    let end: u64 = 0u64
+    while end < 64u64 && data[pos + end] != 0u8 {
+        end = end + 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    std.text.from_utf8_slice(data[pos..pos + end]) ?? ""
+}
+
+fn read_ac18_system_page(data: [u8], page_offset: u64) -> Vec<u8> fails { Error } {
+    if page_offset > data.len() || data.len() - page_offset < AC18_SYSTEM_HEADER_LEN {
+        fail Error { msg: "AC18 system page header out of bounds" }
+    }
+    let decomp_i32: i32 = read_i32_le(data, page_offset + 4u64)
+    let comp_i32: i32 = read_i32_le(data, page_offset + 8u64)
+    let compression: i32 = read_i32_le(data, page_offset + 12u64)
+    if comp_i32 <= 0i32 || comp_i32.to_u64() > AC18_MAX_DATA_PAGE_COMP {
+        fail Error { msg: "AC18 system page invalid compressed size" }
+    }
+    if decomp_i32 <= 0i32 || decomp_i32.to_u64() > AC18_MAX_SYSTEM_PAGE {
+        fail Error { msg: "AC18 system page invalid decompressed size" }
+    }
+    let comp_size: u64 = comp_i32.to_u64()
+    let decomp_size: u64 = decomp_i32.to_u64()
+    let payload_start: u64 = page_offset + AC18_SYSTEM_HEADER_LEN
+    if payload_start > data.len() || data.len() - payload_start < comp_size {
+        fail Error { msg: "AC18 system page payload out of bounds" }
+    }
+    if compression == 2i32 {
+        bits.lz.decompress_ac18(data[payload_start..payload_start + comp_size], decomp_size)
+    } else {
+        clone_range(data, payload_start, comp_size)
+    }
+}
+
+struct RawPage {
+    page_number: i32
+    offset: u64
+    comp_size: u64
+    page_size: u64
+    file_offset: u64
+    page_type: i32
+    section_id: i32
+    checksum: u32
+    oda: u32
+    has_override: bool
+    override_payload: Vec<u8>
+}
+
+struct RawSection {
+    name: str
+    name_bytes: Vec<u8>
+    data_size: u64
+    max_decomp_size: u64
+    encoding: i32
+    compressed_code: i32
+    section_id: i32
+    encrypted: i32
+    pages: Vec<RawPage>
+}
+
+@derive(Copy)
+struct PackedPage {
+    page_number: i32
+    size: u64
+    seeker: u64
+}
+
+fn read_page_raw_header(data: [u8], file_offset: u64) -> (i32, i32, u64, u64, u64, u32, u32) fails { Error } {
+    if file_offset > data.len() || data.len() - file_offset < AC18_DATA_HEADER_LEN {
+        fail Error { msg: "AC18 data page header out of bounds" }
+    }
+    let hdr: Vec<u8> = clone_range(data, file_offset, AC18_DATA_HEADER_LEN)
+    apply_page_mask(mut hdr, file_offset)
+    let page_type: i32 = read_i32_le(hdr, 0x00u64)
+    let section_id: i32 = read_i32_le(hdr, 0x04u64)
+    let comp_i32: i32 = read_i32_le(hdr, 0x08u64)
+    let page_sz_i32: i32 = read_i32_le(hdr, 0x0Cu64)
+    let data_off_i64: i64 = read_i64_le(hdr, 0x10u64)
+    let checksum: u32 = read_u32_le(hdr, 0x18u64)
+    let oda: u32 = read_u32_le(hdr, 0x1Cu64)
+    if comp_i32 <= 0i32 || comp_i32.to_u64() > AC18_MAX_DATA_PAGE_COMP {
+        fail Error { msg: "AC18 data page invalid compressed size" }
+    }
+    if page_sz_i32 <= 0i32 || data_off_i64 < 0i64 {
+        fail Error { msg: "AC18 data page invalid size or offset" }
+    }
+    (page_type, section_id, comp_i32.to_u64(), page_sz_i32.to_u64(), data_off_i64.to_u64(), checksum, oda)
+}
+
+fn decompress_one_page(data: [u8], p: RawPage, max_decomp_size: u64, is_compressed: bool) -> Vec<u8> fails { Error } {
+    if p.has_override {
+        return clone_range(p.override_payload, 0u64, p.override_payload.len())
+    }
+    let payload_start: u64 = p.file_offset + AC18_DATA_HEADER_LEN
+    if payload_start > data.len() || data.len() - payload_start < p.comp_size {
+        fail Error { msg: "AC18 data page payload out of bounds" }
+    }
+    if is_compressed {
+        bits.lz.decompress_ac18(data[payload_start..payload_start + p.comp_size], max_decomp_size)
+    } else {
+        clone_range(data, payload_start, p.comp_size)
+    }
+}
+
+fn extract_section_bytes(data: [u8], sec: RawSection) -> Vec<u8> fails { Error } {
+    if sec.encrypted != 0i32 {
+        fail Error { msg: "Encrypted AC18 section is not supported" }
+    }
+    if sec.data_size == 0u64 {
+        return Vec.new<u8>()
+    }
+    let is_comp: bool = sec.compressed_code == 2i32
+    let out: Vec<u8> = zero_vec(sec.data_size)
+    let pi: u64 = 0u64
+    let np: u64 = sec.pages.len()
+    while pi < np {
+        let p: RawPage = sec.pages[pi]
+        pi = pi + 1u64
+        let pd: Vec<u8> = decompress_one_page(data, p, sec.max_decomp_size, is_comp)?
+        if p.offset < sec.data_size {
+            let rem: u64 = sec.data_size - p.offset
+            let copy_len: u64 = if pd.len() < rem { pd.len() } else { rem }
+            let j: u64 = 0u64
+            while j < copy_len {
+                out[p.offset + j] = pd[j]
+                j = j + 1u64
+            }
+        }
+    }
+    out
+}
+
+fn read_modular_unsigned(data: [u8], offset: u64, width: u64, payload_bits: u64) -> (u64, u64, bool) {
+    let value: u64 = 0u64
+    let shift: u64 = 0u64
+    let pos: u64 = offset
+    let n: u64 = data.len()
+    let mask: u64 = (1u64 << payload_bits) - 1u64
+    let cont_bit: u64 = 1u64 << payload_bits
+    while true {
+        if pos > n || n - pos < width {
+            return (0u64, 0u64, false)
+        }
+        let word: u64 = if width == 2u64 {
+            data[pos].to_u64() | (data[pos + 1u64].to_u64() << 8u64)
+        } else {
+            data[pos].to_u64()
+        }
+        let payload: u64 = word & mask
+        if shift >= 64u64 || (payload != 0u64 && ((payload << shift) >> shift) != payload) {
+            return (0u64, 0u64, false)
+        }
+        value = value | (payload << shift)
+        pos = pos + width
+        if (word & cont_bit) == 0u64 {
+            return (value, pos - offset, true)
+        }
+        shift = shift + payload_bits
+    }
+    (0u64, 0u64, false)
+}
+
+fn push_modular_short(mut dst: Vec<u8>, val: u64) {
+    if val < 0x8000u64 {
+        push_u16_le(mut dst, val.to_u16())
+    } else {
+        dst.push((val & 0xFFu64).to_u8())
+        dst.push((((val >> 8u64) & 0x7Fu64) | 0x80u64).to_u8())
+        dst.push(((val >> 15u64) & 0xFFu64).to_u8())
+        dst.push(((val >> 23u64) & 0xFFu64).to_u8())
+    }
+}
+
+fn push_modular_char_unsigned(mut dst: Vec<u8>, val_in: u64) {
+    let val: u64 = val_in
+    while val >= 0x80u64 {
+        dst.push(((val & 0x7Fu64) | 0x80u64).to_u8())
+        val = val >> 7u64
+    }
+    dst.push(val.to_u8())
+}
+
+fn encode_mc_unsigned(val_in: u64, mut out: Vec<u8>) {
+    let val: u64 = val_in
+    while val >= 0x80u64 {
+        out.push(((val & 0x7Fu64) | 0x80u64).to_u8())
+        val = val >> 7u64
+    }
+    out.push(val.to_u8())
+}
+
+@overflow(wrap)
+fn encode_smc_signed(val: i64, mut out: Vec<u8>) {
+    if val < 0i64 {
+        let v: u64 = 0u64.wrapping_sub(val.to_u64())
+        while v >= 64u64 {
+            out.push(((v & 0x7Fu64) | 0x80u64).to_u8())
+            v = v >> 7u64
+        }
+        out.push((v | 0x40u64).to_u8())
+    } else {
+        let v: u64 = val.to_u64()
+        while v >= 64u64 {
+            out.push(((v & 0x7Fu64) | 0x80u64).to_u8())
+            v = v >> 7u64
+        }
+        out.push(v.to_u8())
+    }
+}
+
+fn finalize_handle_chunk(mut output: Vec<u8>, chunk_start: u64) {
+    let chunk_len: u16 = (output.len() - chunk_start).to_u16()
+    output[chunk_start] = ((chunk_len >> 8u16) & 0xFFu16).to_u8()
+    output[chunk_start + 1u64] = (chunk_len & 0xFFu16).to_u8()
+    let crc: u16 = bits.crc.crc16(bits.crc.CRC16_SEED, output[chunk_start..output.len()])
+    push_u16_be(mut output, crc)
+}
+
+fn sift_down_handle_idx(
+    mut order: Vec<u64>,
+    handles: dwg.sections.HandleEntry.SoA,
+    root_in: u64,
+    end: u64,
+) {
+    let root: u64 = root_in
+    while true {
+        let left: u64 = root * 2u64 + 1u64
+        if left >= end { break }
+        let swap: u64 = root
+        if handles.handle[order[swap]] < handles.handle[order[left]] {
+            swap = left
+        }
+        let right: u64 = left + 1u64
+        if right < end && handles.handle[order[swap]] < handles.handle[order[right]] {
+            swap = right
+        }
+        if swap == root { break }
+        let tmp: u64 = order[root]
+        order[root] = order[swap]
+        order[swap] = tmp
+        root = swap
+    }
+}
+
+fn sort_handle_order(handles: dwg.sections.HandleEntry.SoA) -> Vec<u64> {
+    let n: u64 = handles.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i)
+        i = i + 1u64
+    }
+    if n <= 1u64 {
+        return order
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start = start - 1u64
+        sift_down_handle_idx(mut order, handles, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end = end - 1u64
+        let tmp: u64 = order[0u64]
+        order[0u64] = order[end]
+        order[end] = tmp
+        sift_down_handle_idx(mut order, handles, 0u64, end)
+    }
+    order
+}
+
+fn handles_are_sorted(handles: dwg.sections.HandleEntry.SoA) -> bool {
+    let n: u64 = handles.len()
+    if n <= 1u64 { return true }
+    let prev: u64 = handles.handle[0u64]
+    let i: u64 = 1u64
+    while i < n {
+        let cur: u64 = handles.handle[i]
+        if cur < prev {
+            return false
+        }
+        prev = cur
+        i = i + 1u64
+    }
+    true
+}
+
+fn bsearch_handle_direct(handles: dwg.sections.HandleEntry.SoA, target: u64) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = handles.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let h: u64 = handles.handle[mid]
+        if h == target {
+            return .Some(mid)
+        } else if h < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+fn bsearch_handle_ordered(handles: dwg.sections.HandleEntry.SoA, order: [u64], target: u64) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = order.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let idx: u64 = order[mid]
+        let h: u64 = handles.handle[idx]
+        if h == target {
+            return .Some(idx)
+        } else if h < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+fn encode_handles_arrays(
+    handle_ids: [u64],
+    handle_offsets: [u64],
+    order: [u64],
+    sorted: bool,
+) -> Vec<u8> {
+    let n: u64 = handle_ids.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n * 4u64 + 64u64)
+    let prev_h: u64 = 0u64
+    let prev_o: i64 = 0i64
+    let chunk_start: u64 = 0u64
+    out.push(0u8)
+    out.push(0u8)
+
+    let hbuf: Vec<u8> = Vec.with_capacity<u8>(10u64)
+    let obuf: Vec<u8> = Vec.with_capacity<u8>(10u64)
+    let i: u64 = 0u64
+    while i < n {
+        let idx: u64 = if sorted { i } else { order[i] }
+        let h: u64 = handle_ids[idx]
+        let o: i64 = handle_offsets[idx].to_i64()
+        hbuf.clear()
+        obuf.clear()
+        encode_mc_unsigned(h - prev_h, mut hbuf)
+        encode_smc_signed(o - prev_o, mut obuf)
+        if (out.len() - chunk_start) + hbuf.len() + obuf.len() > 2032u64 {
+            finalize_handle_chunk(mut out, chunk_start)
+            chunk_start = out.len()
+            out.push(0u8)
+            out.push(0u8)
+            hbuf.clear()
+            obuf.clear()
+            encode_mc_unsigned(h, mut hbuf)
+            encode_smc_signed(o, mut obuf)
+        }
+        append_slice(mut out, hbuf)
+        append_slice(mut out, obuf)
+        prev_h = h
+        prev_o = o
+        i = i + 1u64
+    }
+    finalize_handle_chunk(mut out, chunk_start)
+
+    let term_start: u64 = out.len()
+    out.push(0u8)
+    out.push(0u8)
+    finalize_handle_chunk(mut out, term_start)
+    out
+}
+
+fn copy_bit_range(mut w: bits.stream.BitWriter, src: [u8], start_bit: u64, end_bit: u64) {
+    let pos: u64 = start_bit
+    while pos < end_bit && (pos & 7u64) != 0u64 {
+        let b: bool = ((src[pos >> 3u64] >> (7u8 - (pos & 7u64).to_u8())) & 1u8) != 0u8
+        bits.stream.BitWriter.write_bit(mut w, b)
+        pos = pos + 1u64
+    }
+    while pos + 8u64 <= end_bit {
+        bits.stream.BitWriter.write_byte(mut w, src[pos >> 3u64])
+        pos = pos + 8u64
+    }
+    while pos < end_bit {
+        let b: bool = ((src[pos >> 3u64] >> (7u8 - (pos & 7u64).to_u8())) & 1u8) != 0u8
+        bits.stream.BitWriter.write_bit(mut w, b)
+        pos = pos + 1u64
+    }
+}
+
+fn patch_bit(mut buf: Vec<u8>, bit_pos: u64, val: bool) {
+    let byte_idx: u64 = bit_pos >> 3u64
+    let shift: u8 = 7u8 - (bit_pos & 7u64).to_u8()
+    let mask: u8 = 1u8 << shift
+    if val {
+        buf[byte_idx] = buf[byte_idx] | mask
+    } else {
+        buf[byte_idx] = buf[byte_idx] & (mask ^ 0xFFu8)
+    }
+}
+
+fn patch_raw_i32_at_bit(mut buf: Vec<u8>, bit_pos: u64, val: i32) {
+    let u: u32 = val.to_u32()
+    let byte_i: u64 = 0u64
+    while byte_i < 4u64 {
+        let b: u8 = ((u >> (byte_i.to_u32() * 8u32)) & 0xFFu32).to_u8()
+        let bit_j: u64 = 0u64
+        while bit_j < 8u64 {
+            let bit_val: bool = ((b >> (7u8 - bit_j.to_u8())) & 1u8) != 0u8
+            patch_bit(mut buf, bit_pos + byte_i * 8u64 + bit_j, bit_val)
+            bit_j = bit_j + 1u64
+        }
+        byte_i = byte_i + 1u64
+    }
+}
+
+fn skip_bytes_cursor(mut r: bits.stream.BitCursor, data: [u8], count: u64) {
+    let i: u64 = 0u64
+    let rem: u64 = bits.stream.BitCursor.remaining_bits(r) / 8u64
+    let take: u64 = if count < rem { count } else { rem }
+    if take < count {
+        r.has_error = true
+    }
+    while i < take {
+        let _b: u8 = bits.stream.BitCursor.read_byte(mut r, data)
+        i = i + 1u64
+    }
+}
+
+fn safe_count(raw: i32, mr: bits.stream.MergedBitCursor) -> u64 {
+    if raw <= 0i32 { return 0u64 }
+    let rem: u64 = bits.stream.BitCursor.remaining_bits(mr.main)
+        + if mr.has_handle { bits.stream.BitCursor.remaining_bits(mr.handle) } else { 0u64 }
+    let r: u64 = raw.to_u64()
+    if r > rem { rem } else { r }
+}
+
+fn skip_extended_data(mut mr: bits.stream.MergedBitCursor, data: [u8]) {
+    while !mr.main.has_error {
+        let sz: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        if sz < 0i16 {
+            mr.main.has_error = true
+            return
+        }
+        if sz == 0i16 {
+            return
+        }
+        let _app_h: (u8, u64) = bits.stream.BitCursor.read_handle(mut mr.main, data)
+        skip_bytes_cursor(mut mr.main, data, sz.to_u64())
+    }
+}
+
+fn skip_enc_color_compat(mut mr: bits.stream.MergedBitCursor, data: [u8]) -> bool {
+    let raw_word: i16 = bits.stream.BitCursor.read_bit_short(mut mr.main, data)
+    if !is_r2004_plus(dwg.convert.from_bits_ver(mr.version)) {
+        return false
+    }
+    let word: u16 = raw_word.to_u16()
+    let has_book: bool = (word & 0x4000u16) != 0u16
+    let has_rgb: bool = (word & 0x8000u16) != 0u16 && !has_book
+    if has_rgb {
+        let _packed: i32 = bits.stream.BitCursor.read_bit_long(mut mr.main, data)
+    }
+    let names: u16 = bits.stream.en_color_names(word)
+    if names != 0u16 {
+        let skip_legacy_name: bool = mr.has_text && mr.text.is_empty
+        if (names & bits.stream.EN_COLOR_NAME) != 0u16 {
+            if skip_legacy_name {
+                let nlen: i16 = bits.stream.BitCursor.read_bit_short(mut mr.main, data)
+                if nlen > 0i16 { skip_bytes_cursor(mut mr.main, data, nlen.to_u64()) }
+            } else {
+                let _cn: str = bits.stream.MergedBitCursor.read_variable_text(mut mr, data)
+            }
+        }
+        if (names & bits.stream.EN_BOOK_NAME) != 0u16 {
+            if skip_legacy_name {
+                let blen: i16 = bits.stream.BitCursor.read_bit_short(mut mr.main, data)
+                if blen > 0i16 { skip_bytes_cursor(mut mr.main, data, blen.to_u64()) }
+            } else {
+                let _bn: str = bits.stream.MergedBitCursor.read_variable_text(mut mr, data)
+            }
+        }
+    }
+    if (word & 0x2000u16) != 0u16 {
+        let _tr: i32 = bits.stream.BitCursor.read_bit_long(mut mr.main, data)
+    }
+    has_book
+}
+
+fn skip_common_entity_header(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    ver: model.types.DxfVersion,
+) {
+    if !is_r2007_plus(ver) {
+        let _size_in_bits: i32 = bits.stream.MergedBitCursor.read_raw_long(mut mr, data)
+    }
+    let handle: u64 = bits.stream.BitCursor.read_handle(mut mr.main, data).1
+    bits.stream.MergedBitCursor.set_ref_handle(mut mr, handle)
+    skip_extended_data(mut mr, data)
+
+    let has_graphic: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+    if has_graphic {
+        let gsize_i64: i64 = if is_r2010_plus(ver) {
+            bits.stream.MergedBitCursor.read_bit_long_long(mut mr, data)
+        } else {
+            bits.stream.MergedBitCursor.read_raw_long(mut mr, data).to_i64()
+        }
+        if gsize_i64 > 0i64 {
+            let rem_bytes: u64 = bits.stream.BitCursor.remaining_bits(mr.main) / 8u64
+            let gsize: u64 = gsize_i64.to_u64()
+            if gsize <= rem_bytes {
+                skip_bytes_cursor(mut mr.main, data, gsize)
+            } else {
+                mr.main.has_error = true
+            }
+        }
+    }
+
+    let entity_mode: u8 = bits.stream.BitCursor.read_2bits(mut mr.main, data)
+    if entity_mode == 0u8 {
+        let _owner_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    }
+    let reactor_count: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+    let ri: u64 = 0u64
+    while ri < reactor_count && !mr.handle.has_error {
+        let _rh: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        ri = ri + 1u64
+    }
+    let no_xdic: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+    if !no_xdic {
+        let _xh: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    }
+    if is_r2013_plus(ver) {
+        let _has_ds: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+    }
+    let has_book: bool = skip_enc_color_compat(mut mr, data)
+    if has_book {
+        let _cb_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    }
+    let _lt_scale: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let _layer_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    let lt_flags: u8 = bits.stream.BitCursor.read_2bits(mut mr.main, data)
+    if lt_flags == 3u8 {
+        let _lt_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    }
+    if is_r2007_plus(ver) {
+        let mat_flags: u8 = bits.stream.BitCursor.read_2bits(mut mr.main, data)
+        if mat_flags == 3u8 {
+            let _mat_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+        let _shadow_flags: u8 = bits.stream.MergedBitCursor.read_byte(mut mr, data)
+    }
+    let ps_flags: u8 = bits.stream.BitCursor.read_2bits(mut mr.main, data)
+    if ps_flags == 3u8 {
+        let _ps_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    }
+    if is_r2010_plus(ver) {
+        if bits.stream.MergedBitCursor.read_bit(mut mr, data) {
+            let _fvs: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+        if bits.stream.MergedBitCursor.read_bit(mut mr, data) {
+            let _facvs: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+        if bits.stream.MergedBitCursor.read_bit(mut mr, data) {
+            let _evs: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+    }
+    let _inv: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+    let _lw: u8 = bits.stream.MergedBitCursor.read_byte(mut mr, data)
+}
+
+fn read_dd_with_code(mut r: bits.stream.BitCursor, data: [u8], def: f64) -> (u8, f64) {
+    let code: u8 = bits.stream.BitCursor.read_2bits(mut r, data)
+    if code == 0u8 {
+        return (0u8, def)
+    }
+    if code == 3u8 {
+        return (3u8, bits.stream.BitCursor.read_raw_double(mut r, data))
+    }
+    let def_bits: u64 = std.f64.to_bits(def)
+    if code == 1u8 {
+        let lo: u64 = bits.stream.BitCursor.read_raw_ulong(mut r, data).to_u64()
+        (1u8, std.f64.from_bits((def_bits & 0xFFFFFFFF00000000u64) | lo))
+    } else {
+        let b4: u64 = bits.stream.BitCursor.read_byte(mut r, data).to_u64()
+        let b5: u64 = bits.stream.BitCursor.read_byte(mut r, data).to_u64()
+        let b0: u64 = bits.stream.BitCursor.read_byte(mut r, data).to_u64()
+        let b1: u64 = bits.stream.BitCursor.read_byte(mut r, data).to_u64()
+        let b2: u64 = bits.stream.BitCursor.read_byte(mut r, data).to_u64()
+        let b3: u64 = bits.stream.BitCursor.read_byte(mut r, data).to_u64()
+        let patched: u64 = (def_bits & 0xFFFF000000000000u64)
+            | (b5 << 40u64)
+            | (b4 << 32u64)
+            | (b3 << 24u64)
+            | (b2 << 16u64)
+            | (b1 << 8u64)
+            | b0
+        (2u8, std.f64.from_bits(patched))
+    }
+}
+
+fn write_dd_preserving(mut w: bits.stream.BitWriter, val: f64, def: f64, orig_code: u8) {
+    if orig_code == 3u8 {
+        bits.stream.BitWriter.write_2bits(mut w, 3u8)
+        bits.stream.BitWriter.write_raw_double(mut w, val)
+        return
+    }
+    if orig_code == 0u8 && val == def {
+        bits.stream.BitWriter.write_2bits(mut w, 0u8)
+        return
+    }
+    bits.stream.BitWriter.write_default_double(mut w, val, def)
+}
+
+fn patch_object_record(
+    raw_rec: [u8],
+    ver: model.types.DxfVersion,
+    op: PatchOp,
+) -> Vec<u8> fails { Error } {
+    let ms: (u64, u64, bool) = read_modular_unsigned(raw_rec, 0u64, 2u64, 15u64)
+    if !ms.2 {
+        fail Error { msg: "Invalid MS size prefix in object record" }
+    }
+    let size: u64 = ms.0
+    let pos: u64 = ms.1
+    let handle_bits: u64 = 0u64
+    if is_r2010_plus(ver) {
+        let mc: (u64, u64, bool) = read_modular_unsigned(raw_rec, pos, 1u64, 7u64)
+        if !mc.2 {
+            fail Error { msg: "Invalid MC handle_bits prefix in object record" }
+        }
+        handle_bits = mc.0
+        pos = pos + mc.1
+    }
+    if size == 0u64 || pos > raw_rec.len() || size > raw_rec.len() - pos {
+        fail Error { msg: "Object record payload out of bounds" }
+    }
+
+    let payload: [u8] = raw_rec[pos..pos + size]
+    let total_data_bits: u64 = size * 8u64
+    let is_r10: bool = is_r2010_plus(ver)
+
+    let main_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(0u64, size, dwg.convert.to_bits_ver(ver))
+    let type_code: i16 = bits.stream.BitCursor.read_object_type(mut main_r, payload)
+    if main_r.has_error {
+        fail Error { msg: "Failed to read object type code" }
+    }
+    let ot_end_bit: u64 = bits.stream.BitCursor.bit_position(main_r)
+
+    if type_code != OBJ_LINE && type_code != OBJ_CIRCLE && type_code != OBJ_ARC && type_code != OBJ_POINT {
+        fail Error { msg: "Unsupported entity type code for delta translate" }
+    }
+
+    let handle_start: u64 = 0u64
+    let main_end_bit: u64 = 0u64
+    let mr: bits.stream.MergedBitCursor = if is_r10 {
+        if handle_bits >= total_data_bits {
+            fail Error { msg: "Invalid handle_bits length in AC24+ record" }
+        }
+        handle_start = total_data_bits - handle_bits
+        if handle_start <= ot_end_bit {
+            fail Error { msg: "Invalid handle_start in AC24+ record" }
+        }
+        let flag_pos: u64 = handle_start - 1u64
+        let text_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(0u64, size, dwg.convert.to_bits_ver(ver))
+        main_end_bit = bits.stream.BitCursor.set_position_by_flag(mut text_r, payload, flag_pos)
+        if text_r.has_error || main_end_bit < ot_end_bit {
+            fail Error { msg: "Invalid text stream flag in AC24+ record" }
+        }
+        let handle_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(0u64, size, dwg.convert.to_bits_ver(ver))
+        bits.stream.BitCursor.set_bit_position(mut handle_r, payload, handle_start)
+        bits.stream.MergedBitCursor.three_stream(move main_r, move text_r, move handle_r, dwg.convert.to_bits_ver(ver))
+    } else {
+        let temp: bits.stream.BitCursor = bits.stream.BitCursor.slice(0u64, size, dwg.convert.to_bits_ver(ver))
+        let _tc: i16 = bits.stream.BitCursor.read_object_type(mut temp, payload)
+        let hsb_i32: i32 = bits.stream.BitCursor.read_raw_long(mut temp, payload)
+        if temp.has_error || hsb_i32 < 0i32 || hsb_i32.to_u64() > total_data_bits {
+            fail Error { msg: "Invalid handle_start_bits in AC18 record" }
+        }
+        handle_start = hsb_i32.to_u64()
+        main_end_bit = handle_start
+        let handle_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(0u64, size, dwg.convert.to_bits_ver(ver))
+        bits.stream.BitCursor.set_bit_position(mut handle_r, payload, handle_start)
+        bits.stream.MergedBitCursor.two_stream(move main_r, move handle_r, dwg.convert.to_bits_ver(ver))
+    }
+
+    skip_common_entity_header(mut mr, payload, ver)
+    if mr.main.has_error {
+        fail Error { msg: "Failed to parse common entity header" }
+    }
+
+    let coord_start_bit: u64 = bits.stream.BitCursor.bit_position(mr.main)
+    let w: bits.stream.BitWriter = bits.stream.BitWriter.new(dwg.convert.to_bits_ver(ver))
+    copy_bit_range(mut w, payload, 0u64, coord_start_bit)
+
+    if type_code == OBJ_LINE {
+        let z_is_zero: bool = bits.stream.BitCursor.read_bit(mut mr.main, payload)
+        let x1: f64 = bits.stream.BitCursor.read_raw_double(mut mr.main, payload)
+        let x2_pair: (u8, f64) = read_dd_with_code(mut mr.main, payload, x1)
+        let y1: f64 = bits.stream.BitCursor.read_raw_double(mut mr.main, payload)
+        let y2_pair: (u8, f64) = read_dd_with_code(mut mr.main, payload, y1)
+        let z1: f64 = 0.0
+        let z2: f64 = 0.0
+        let z2_code: u8 = 0u8
+        if !z_is_zero {
+            z1 = bits.stream.BitCursor.read_raw_double(mut mr.main, payload)
+            let z2_pair: (u8, f64) = read_dd_with_code(mut mr.main, payload, z1)
+            z2_code = z2_pair.0
+            z2 = z2_pair.1
+        }
+        let nx1: f64 = x1 + op.dx
+        let nx2: f64 = x2_pair.1 + op.dx
+        let ny1: f64 = y1 + op.dy
+        let ny2: f64 = y2_pair.1 + op.dy
+        let nz1: f64 = z1 + op.dz
+        let nz2: f64 = z2 + op.dz
+        let new_z_is_zero: bool = z_is_zero && op.dz == 0.0 && nz1 == 0.0 && nz2 == 0.0
+        bits.stream.BitWriter.write_bit(mut w, new_z_is_zero)
+        bits.stream.BitWriter.write_raw_double(mut w, nx1)
+        write_dd_preserving(mut w, nx2, nx1, x2_pair.0)
+        bits.stream.BitWriter.write_raw_double(mut w, ny1)
+        write_dd_preserving(mut w, ny2, ny1, y2_pair.0)
+        if !new_z_is_zero {
+            bits.stream.BitWriter.write_raw_double(mut w, nz1)
+            if !z_is_zero {
+                write_dd_preserving(mut w, nz2, nz1, z2_code)
+            } else {
+                bits.stream.BitWriter.write_default_double(mut w, nz2, nz1)
+            }
+        }
+    } else {
+        let p: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.BitCursor.read_3bit_double(mut mr.main, payload))
+        bits.stream.BitWriter.write_3bit_double(
+            mut w,
+            bits.version.Pt3 { x: p.x + op.dx, y: p.y + op.dy, z: p.z + op.dz },
+        )
+    }
+
+    if mr.main.has_error {
+        fail Error { msg: "Failed to decode entity coordinates" }
+    }
+    let coord_end_bit: u64 = bits.stream.BitCursor.bit_position(mr.main)
+    if coord_end_bit > main_end_bit {
+        fail Error { msg: "Entity coordinates extended past main stream boundary" }
+    }
+
+    let new_handle_bits: u64 = handle_bits
+    let new_payload: Vec<u8> = if is_r10 {
+        copy_bit_range(mut w, payload, coord_end_bit, main_end_bit)
+        copy_bit_range(mut w, payload, main_end_bit, total_data_bits)
+        let cur_bits: u64 = bits.stream.BitWriter.bit_position(w)
+        let rem: u64 = cur_bits % 8u64
+        let pad: u64 = if rem == 0u64 { 0u64 } else { 8u64 - rem }
+        let pi: u64 = 0u64
+        while pi < pad {
+            bits.stream.BitWriter.write_bit(mut w, true)
+            pi = pi + 1u64
+        }
+        new_handle_bits = handle_bits + pad
+        bits.stream.BitWriter.into_bytes(move w)
+    } else {
+        copy_bit_range(mut w, payload, coord_end_bit, handle_start)
+        let new_handle_start: u64 = bits.stream.BitWriter.bit_position(w)
+        copy_bit_range(mut w, payload, handle_start, total_data_bits)
+        let bytes: Vec<u8> = bits.stream.BitWriter.into_bytes(move w)
+        if new_handle_start != handle_start {
+            patch_raw_i32_at_bit(mut bytes, ot_end_bit, new_handle_start.to_i32())
+        }
+        bytes
+    }
+
+    let out: Vec<u8> = Vec.with_capacity<u8>(new_payload.len() + 10u64)
+    push_modular_short(mut out, new_payload.len())
+    if is_r10 {
+        push_modular_char_unsigned(mut out, new_handle_bits)
+    }
+    append_slice(mut out, new_payload)
+    let crc: u16 = bits.crc.crc16(bits.crc.CRC16_SEED, out)
+    push_u16_le(mut out, crc)
+    out
+}
+
+fn read_record_span(objects: [u8], offset: u64, ver: model.types.DxfVersion) -> (u64, u64) fails { Error } {
+    if offset >= objects.len() {
+        fail Error { msg: "Object offset out of bounds" }
+    }
+    let ms: (u64, u64, bool) = read_modular_unsigned(objects, offset, 2u64, 15u64)
+    if !ms.2 {
+        fail Error { msg: "Invalid MS prefix at object offset" }
+    }
+    let pos: u64 = offset + ms.1
+    if is_r2010_plus(ver) {
+        let mc: (u64, u64, bool) = read_modular_unsigned(objects, pos, 1u64, 7u64)
+        if !mc.2 {
+            fail Error { msg: "Invalid MC prefix at object offset" }
+        }
+        pos = pos + mc.1
+    }
+    let end: u64 = pos + ms.0 + 2u64
+    if end > objects.len() {
+        fail Error { msg: "Object record extends past AcDb:AcDbObjects" }
+    }
+    (offset, end)
+}
+
+fn read_record_span_from_pages(
+    data: [u8],
+    sec: RawSection,
+    offset: u64,
+    ver: model.types.DxfVersion,
+    mut cache_idx: Vec<u64>,
+    mut cache_buf: Vec<Vec<u8>>,
+) -> (Vec<u8>, u64) fails { Error } {
+    let ps: u64 = sec.max_decomp_size
+    if ps == 0u64 || offset >= sec.data_size {
+        fail Error { msg: "Object offset out of bounds in paged section" }
+    }
+    let p0: u64 = offset / ps
+    let in_p0: u64 = offset % ps
+    let b0: Vec<u8> = get_cached_page(data, sec, p0, mut cache_idx, mut cache_buf)?
+    let need_prefix: u64 = if is_r2010_plus(ver) { 12u64 } else { 4u64 }
+    let hdr_bytes: Vec<u8> = Vec.with_capacity<u8>(need_prefix)
+    let avail0: u64 = if in_p0 < b0.len() { b0.len() - in_p0 } else { 0u64 }
+    let take_p: u64 = if need_prefix < avail0 { need_prefix } else { avail0 }
+    append_range(mut hdr_bytes, b0, in_p0, in_p0 + take_p)
+    if hdr_bytes.len() < need_prefix && p0 + 1u64 < sec.pages.len() {
+        let b1: Vec<u8> = get_cached_page(data, sec, p0 + 1u64, mut cache_idx, mut cache_buf)?
+        let rem: u64 = need_prefix - hdr_bytes.len()
+        let take1: u64 = if rem < b1.len() { rem } else { b1.len() }
+        append_range(mut hdr_bytes, b1, 0u64, take1)
+    }
+
+    let ms: (u64, u64, bool) = read_modular_unsigned(hdr_bytes, 0u64, 2u64, 15u64)
+    if !ms.2 {
+        fail Error { msg: "Invalid MS prefix at paged object offset" }
+    }
+    let pos: u64 = ms.1
+    if is_r2010_plus(ver) {
+        let mc: (u64, u64, bool) = read_modular_unsigned(hdr_bytes, pos, 1u64, 7u64)
+        if !mc.2 {
+            fail Error { msg: "Invalid MC prefix at paged object offset" }
+        }
+        pos = pos + mc.1
+    }
+    let total_len: u64 = pos + ms.0 + 2u64
+    if offset + total_len > sec.data_size {
+        fail Error { msg: "Object record extends past paged section" }
+    }
+
+    let rec: Vec<u8> = Vec.with_capacity<u8>(total_len)
+    let cur: u64 = offset
+    let rem_total: u64 = total_len
+    while rem_total > 0u64 {
+        let pi: u64 = cur / ps
+        let in_p: u64 = cur % ps
+        let bp: Vec<u8> = get_cached_page(data, sec, pi, mut cache_idx, mut cache_buf)?
+        if in_p >= bp.len() {
+            fail Error { msg: "Unexpected end of decompressed page" }
+        }
+        let avail: u64 = bp.len() - in_p
+        let take: u64 = if rem_total < avail { rem_total } else { avail }
+        append_range(mut rec, bp, in_p, in_p + take)
+        cur = cur + take
+        rem_total = rem_total - take
+    }
+    (rec, total_len)
+}
+
+fn find_cached_slot(cache_idx: [u64], page_idx: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < cache_idx.len() {
+        if cache_idx[i] == page_idx {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn get_cached_page(
+    data: [u8],
+    sec: RawSection,
+    page_idx: u64,
+    mut cache_idx: Vec<u64>,
+    mut cache_buf: Vec<Vec<u8>>,
+) -> Vec<u8> fails { Error } {
+    if find_cached_slot(cache_idx, page_idx) is .Some(slot) {
+        return clone_range(cache_buf[slot], 0u64, cache_buf[slot].len())
+    }
+    if page_idx >= sec.pages.len() {
+        fail Error { msg: "Section page index out of bounds" }
+    }
+    let is_comp: bool = sec.compressed_code == 2i32
+    let buf: Vec<u8> = decompress_one_page(data, sec.pages[page_idx], sec.max_decomp_size, is_comp)?
+    cache_idx.push(page_idx)
+    cache_buf.push(clone_range(buf, 0u64, buf.len()))
+    buf
+}
+
+fn write_bytes_to_cached_pages(
+    data: [u8],
+    sec: RawSection,
+    offset: u64,
+    new_bytes: [u8],
+    mut cache_idx: Vec<u64>,
+    mut cache_buf: Vec<Vec<u8>>,
+) fails { Error } {
+    let ps: u64 = sec.max_decomp_size
+    let cur: u64 = offset
+    let src_pos: u64 = 0u64
+    let rem: u64 = new_bytes.len()
+    while rem > 0u64 {
+        let pi: u64 = cur / ps
+        let in_p: u64 = cur % ps
+        let slot: u64 = match find_cached_slot(cache_idx, pi) {
+            .Some(s) => s
+            .None => {
+                let is_comp: bool = sec.compressed_code == 2i32
+                let b: Vec<u8> = decompress_one_page(data, sec.pages[pi], sec.max_decomp_size, is_comp)?
+                cache_idx.push(pi)
+                cache_buf.push(b)
+                cache_idx.len() - 1u64
+            }
+        }
+        let avail: u64 = cache_buf[slot].len() - in_p
+        let take: u64 = if rem < avail { rem } else { avail }
+        let k: u64 = 0u64
+        while k < take {
+            cache_buf[slot][in_p + k] = new_bytes[src_pos + k]
+            k = k + 1u64
+        }
+        cur = cur + take
+        src_pos = src_pos + take
+        rem = rem - take
+    }
+}
+
+fn build_data_page_header(
+    page_type: i32,
+    section_id: i32,
+    comp_size: u64,
+    page_size: u64,
+    offset: u64,
+    checksum: u32,
+    oda: u32,
+) -> Vec<u8> {
+    let hdr: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    push_i32_le(mut hdr, page_type)
+    push_i32_le(mut hdr, section_id)
+    push_i32_le(mut hdr, comp_size.to_i32())
+    push_i32_le(mut hdr, page_size.to_i32())
+    push_i64_le(mut hdr, offset.to_i64())
+    push_u32_le(mut hdr, checksum)
+    push_u32_le(mut hdr, oda)
+    hdr
+}
+
+fn build_system_page_header(
+    map_type: i32,
+    decomp_size: u64,
+    comp_size: u64,
+    compression: i32,
+    checksum: u32,
+) -> Vec<u8> {
+    let h: Vec<u8> = Vec.with_capacity<u8>(20u64)
+    push_i32_le(mut h, map_type)
+    push_i32_le(mut h, decomp_size.to_i32())
+    push_i32_le(mut h, comp_size.to_i32())
+    push_i32_le(mut h, compression)
+    push_u32_le(mut h, checksum)
+    h
+}
+
+fn align_magic(mut buf: Vec<u8>, magic: [u8]) {
+    let rem: u64 = buf.len() % 0x20u64
+    if rem > 0u64 {
+        let pad: u64 = 0x20u64 - rem
+        append_range(mut buf, magic, 0u64, pad)
+    }
+}
+
+fn rebuild_section_pages(
+    sec_id: i32,
+    raw: [u8],
+    max_decomp_size: u64,
+) -> Vec<RawPage> {
+    let pages: Vec<RawPage> = Vec.new<RawPage>()
+    let total_len: u64 = raw.len()
+    let pos: u64 = 0u64
+    let page_sz: u64 = if max_decomp_size > 0u64 { max_decomp_size } else { DEFAULT_PAGE_SIZE }
+    while pos < total_len {
+        let take: u64 = total_len - pos
+        if take > page_sz { take = page_sz }
+        let padded: Vec<u8> = Vec.with_capacity<u8>(page_sz)
+        append_range(mut padded, raw, pos, pos + take)
+        if take < page_sz {
+            append_zeros(mut padded, page_sz - take)
+        }
+        pages.push(RawPage {
+            page_number: 0i32,
+            offset: pos,
+            comp_size: 0u64,
+            page_size: 0u64,
+            file_offset: 0u64,
+            page_type: PAGE_TYPE_DATA_SECTION,
+            section_id: sec_id,
+            checksum: 0u32,
+            oda: 0u32,
+            has_override: true,
+            override_payload: padded,
+        })
+        pos = pos + page_sz
+    }
+    pages
+}
+
+fn build_inner_header_from_orig(
+    orig_inner: [u8],
+    last_page_id: i32,
+    last_section_addr: u64,
+    second_header_addr: u64,
+    section_amount: u32,
+    section_page_map_id: u32,
+    page_map_addr: u64,
+    section_map_id: u32,
+    array_size: u32,
+    magic: [u8],
+) -> Vec<u8> {
+    let b: Vec<u8> = clone_range(orig_inner, 0u64, AC18_INNER_HEADER_LEN)
+    write_u32_le_at(mut b, 0x28u64, last_page_id.to_u32())
+    write_u64_le_at(mut b, 0x2Cu64, last_section_addr)
+    write_u64_le_at(mut b, 0x34u64, second_header_addr)
+    write_u32_le_at(mut b, 0x3Cu64, 0u32)
+    write_u32_le_at(mut b, 0x40u64, section_amount)
+    write_u32_le_at(mut b, 0x50u64, section_page_map_id)
+    let rel_pm: u64 = if page_map_addr >= AC18_FILE_HEADER_SIZE {
+        page_map_addr - AC18_FILE_HEADER_SIZE
+    } else {
+        0u64
+    }
+    write_u64_le_at(mut b, 0x54u64, rel_pm)
+    write_u32_le_at(mut b, 0x5Cu64, section_map_id)
+    write_u32_le_at(mut b, 0x60u64, array_size)
+    write_u32_le_at(mut b, 0x68u64, 0u32)
+    let crc: u32 = bits.crc.crc32(0u32, b)
+    write_u32_le_at(mut b, 0x68u64, crc)
+    apply_magic_sequence(mut b, magic)
+    b
+}
+
+fn repack_ac18(
+    orig_data: [u8],
+    orig_inner: [u8],
+    mut sections: Vec<RawSection>,
+    sm_hdr_words: [i32],
+    magic: [u8],
+) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(orig_data.len() + 256u64)
+    append_zeros(mut out, AC18_FILE_HEADER_SIZE)
+
+    let all_pages: Vec<PackedPage> = Vec.new<PackedPage>()
+    let next_page_num: i32 = 1i32
+
+    let preview_addr: u32 = 0u32
+    let summary_addr: u32 = 0u32
+    let app_info_addr: u32 = 0u32
+    let has_preview: bool = false
+    let has_summary: bool = false
+    let has_app_info: bool = false
+
+    let si: u64 = 0u64
+    let nsec: u64 = sections.len()
+    while si < nsec {
+        let is_comp: bool = sections[si].compressed_code == 2i32
+        let pi: u64 = 0u64
+        let np: u64 = sections[si].pages.len()
+        while pi < np {
+            let p: RawPage = sections[si].pages[pi]
+            align_magic(mut out, magic)
+            let page_pos: u64 = out.len()
+            let pnum: i32 = next_page_num
+            next_page_num = next_page_num + 1i32
+
+            if pi == 0u64 {
+                if sections[si].name == SEC_PREVIEW {
+                    preview_addr = (page_pos + AC18_DATA_HEADER_LEN).to_u32()
+                    has_preview = true
+                } else if sections[si].name == SEC_SUMMARY_INFO {
+                    summary_addr = (page_pos + AC18_DATA_HEADER_LEN).to_u32()
+                    has_summary = true
+                } else if sections[si].name == SEC_APP_INFO {
+                    app_info_addr = (page_pos + AC18_DATA_HEADER_LEN).to_u32()
+                    has_app_info = true
+                }
+            }
+
+            let actual_comp: u64 = 0u64
+            if p.has_override {
+                let encoded: Vec<u8> = if is_comp {
+                    bits.lz.compress_ac18(p.override_payload)
+                } else {
+                    clone_range(p.override_payload, 0u64, p.override_payload.len())
+                }
+                actual_comp = encoded.len()
+                let oda: u32 = adler32_checksum(0u32, encoded)
+                let pad: u64 = compression_padding(encoded.len())
+                let page_sz: u64 = AC18_DATA_HEADER_LEN + encoded.len() + pad
+                let h0: Vec<u8> = build_data_page_header(p.page_type, p.section_id, encoded.len(), page_sz, p.offset, 0u32, oda)
+                let csum: u32 = adler32_checksum(oda, h0)
+                let hdr: Vec<u8> = build_data_page_header(p.page_type, p.section_id, encoded.len(), page_sz, p.offset, csum, oda)
+                apply_page_mask(mut hdr, page_pos)
+                append_slice(mut out, hdr)
+                append_slice(mut out, encoded)
+                if is_comp && pad > 0u64 {
+                    append_range(mut out, magic, 0u64, pad)
+                }
+            } else {
+                let pay_start: u64 = p.file_offset + AC18_DATA_HEADER_LEN
+                let tail_bytes: u64 = if p.page_size >= AC18_DATA_HEADER_LEN {
+                    p.page_size - AC18_DATA_HEADER_LEN
+                } else {
+                    p.comp_size
+                }
+                if pay_start > orig_data.len() || orig_data.len() - pay_start < tail_bytes {
+                    fail Error { msg: "Untouched page payload out of bounds" }
+                }
+                actual_comp = p.comp_size
+                let hdr: Vec<u8> = build_data_page_header(p.page_type, p.section_id, p.comp_size, p.page_size, p.offset, p.checksum, p.oda)
+                apply_page_mask(mut hdr, page_pos)
+                append_slice(mut out, hdr)
+                append_range(mut out, orig_data, pay_start, pay_start + tail_bytes)
+            }
+
+            let actual_size: u64 = out.len() - page_pos
+            sections[si].pages[pi].page_number = pnum
+            sections[si].pages[pi].comp_size = actual_comp
+            sections[si].pages[pi].page_size = actual_size
+            sections[si].pages[pi].file_offset = page_pos
+            all_pages.push(PackedPage { page_number: pnum, size: actual_size, seeker: page_pos })
+            pi = pi + 1u64
+        }
+        si = si + 1u64
+    }
+
+    let array_size: u32 = (all_pages.len() + 2u64).to_u32()
+    let section_map_id: u32 = array_size - 1u32
+    let section_page_map_id: u32 = array_size
+
+    let sm: Vec<u8> = Vec.with_capacity<u8>(1024u64)
+    push_i32_le(mut sm, nsec.to_i32())
+    push_i32_le(mut sm, sm_hdr_words[0u64])
+    push_i32_le(mut sm, sm_hdr_words[1u64])
+    push_i32_le(mut sm, sm_hdr_words[2u64])
+    push_i32_le(mut sm, nsec.to_i32())
+
+    si = 0u64
+    while si < nsec {
+        let d: RawSection = sections[si]
+        push_u64_le(mut sm, d.data_size)
+        push_i32_le(mut sm, d.pages.len().to_i32())
+        push_i32_le(mut sm, d.max_decomp_size.to_i32())
+        push_i32_le(mut sm, d.encoding)
+        push_i32_le(mut sm, d.compressed_code)
+        push_i32_le(mut sm, d.section_id)
+        push_i32_le(mut sm, d.encrypted)
+        append_slice(mut sm, d.name_bytes)
+        let pi: u64 = 0u64
+        while pi < d.pages.len() {
+            let p: RawPage = d.pages[pi]
+            push_i32_le(mut sm, p.page_number)
+            push_i32_le(mut sm, p.comp_size.to_i32())
+            push_u64_le(mut sm, p.offset)
+            pi = pi + 1u64
+        }
+        si = si + 1u64
+    }
+
+    align_magic(mut out, magic)
+    let sm_seeker: u64 = out.len()
+    let sm_comp: Vec<u8> = bits.lz.compress_ac18(sm)
+    let sm_h0: Vec<u8> = build_system_page_header(PAGE_TYPE_SECTION_MAP, sm.len(), sm_comp.len(), 2i32, 0u32)
+    let sm_csum: u32 = adler32_checksum(0u32, sm_h0)
+    sm_csum = adler32_checksum(sm_csum, sm_comp)
+    let sm_hdr: Vec<u8> = build_system_page_header(PAGE_TYPE_SECTION_MAP, sm.len(), sm_comp.len(), 2i32, sm_csum)
+    append_slice(mut out, sm_hdr)
+    append_slice(mut out, sm_comp)
+    let sm_pad: u64 = compression_padding(out.len() - sm_seeker)
+    if sm_pad > 0u64 {
+        append_range(mut out, magic, 0u64, sm_pad)
+    }
+    let sm_total: u64 = out.len() - sm_seeker
+    all_pages.push(PackedPage { page_number: section_map_id.to_i32(), size: sm_total, seeker: sm_seeker })
+
+    align_magic(mut out, magic)
+    let pm_seeker: u64 = out.len()
+    let counter: u64 = (all_pages.len() + 1u64) * 8u64
+    let pm_size: u64 = counter + compression_padding(counter)
+    all_pages.push(PackedPage { page_number: section_page_map_id.to_i32(), size: pm_size, seeker: pm_seeker })
+
+    let pm: Vec<u8> = Vec.with_capacity<u8>(counter)
+    let ai: u64 = 0u64
+    while ai < all_pages.len() {
+        push_i32_le(mut pm, all_pages[ai].page_number)
+        push_i32_le(mut pm, all_pages[ai].size.to_i32())
+        ai = ai + 1u64
+    }
+    let pm_comp: Vec<u8> = bits.lz.compress_ac18(pm)
+    let pm_h0: Vec<u8> = build_system_page_header(PAGE_TYPE_SECTION_PAGE_MAP, pm.len(), pm_comp.len(), 2i32, 0u32)
+    let pm_csum: u32 = adler32_checksum(0u32, pm_h0)
+    pm_csum = adler32_checksum(pm_csum, pm_comp)
+    let pm_hdr: Vec<u8> = build_system_page_header(PAGE_TYPE_SECTION_PAGE_MAP, pm.len(), pm_comp.len(), 2i32, pm_csum)
+    append_slice(mut out, pm_hdr)
+    append_slice(mut out, pm_comp)
+
+    let second_hdr_addr: u64 = out.len()
+    let last_section_addr: u64 = if pm_seeker + pm_size >= AC18_FILE_HEADER_SIZE {
+        pm_seeker + pm_size - AC18_FILE_HEADER_SIZE
+    } else {
+        0u64
+    }
+    let inner_enc: Vec<u8> = build_inner_header_from_orig(
+        orig_inner,
+        section_page_map_id.to_i32(),
+        last_section_addr,
+        second_hdr_addr,
+        all_pages.len().to_u32(),
+        section_page_map_id,
+        pm_seeker,
+        section_map_id,
+        array_size,
+        magic,
+    )
+    append_slice(mut out, inner_enc)
+
+    let i: u64 = 0u64
+    while i < AC18_FILE_HEADER_SIZE {
+        out[i] = orig_data[i]
+        i = i + 1u64
+    }
+    if has_preview {
+        write_u32_le_at(mut out, 0x0Du64, preview_addr)
+    }
+    if has_summary {
+        write_u32_le_at(mut out, 0x20u64, summary_addr)
+    }
+    if has_app_info {
+        write_u32_le_at(mut out, 0x2Cu64, app_info_addr)
+    }
+    i = 0u64
+    while i < AC18_INNER_HEADER_LEN {
+        out[AC18_INNER_HEADER_OFFSET + i] = inner_enc[i]
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn patch_dwg_translate(data: [u8], ops: [PatchOp]) -> Vec<u8> fails { Error } {
+    let ver: model.types.DxfVersion = dwg.headers.detect_version(data)
+    if ver != .AC1018 && ver != .AC1024 && ver != .AC1027 && ver != .AC1032 {
+        fail Error { msg: "patch_dwg_translate supports AC1018/AC1024/AC1027/AC1032 only" }
+    }
+    if ops.len() == 0u64 {
+        return clone_range(data, 0u64, data.len())
+    }
+    if data.len() < AC18_INNER_HEADER_OFFSET + AC18_INNER_HEADER_LEN {
+        fail Error { msg: "DWG file truncated before inner header" }
+    }
+
+    let magic: Vec<u8> = magic_sequence()
+    let orig_inner: Vec<u8> = clone_range(data, AC18_INNER_HEADER_OFFSET, AC18_INNER_HEADER_LEN)
+    apply_magic_sequence(mut orig_inner, magic)
+    if !check_ac18_inner_magic(orig_inner) {
+        fail Error { msg: "Invalid AC18 inner file header magic" }
+    }
+
+    let page_map_addr: u64 = read_u64_le(orig_inner, 0x54u64).wrapping_add(AC18_FILE_HEADER_SIZE)
+    let section_map_id: i32 = read_u32_le(orig_inner, 0x5Cu64).to_i32()
+    let pm_bytes: Vec<u8> = read_ac18_system_page(data, page_map_addr)?
+
+    let page_offsets: Map<i32, u64> = Map.new<i32, u64>()
+    let cur_offset: u64 = AC18_FILE_HEADER_SIZE
+    let pos: u64 = 0u64
+    let pm_len: u64 = pm_bytes.len()
+    while pos + 8u64 <= pm_len {
+        let pnum: i32 = read_i32_le(pm_bytes, pos)
+        let psz: i32 = read_i32_le(pm_bytes, pos + 4u64)
+        pos = pos + 8u64
+        if psz <= 0i32 {
+            continue
+        }
+        if pnum > 0i32 {
+            page_offsets.insert(pnum, cur_offset)
+        }
+        cur_offset = cur_offset + psz.to_u64()
+    }
+
+    let sm_offset: u64 = match page_offsets.lookup(section_map_id) {
+        .Some(off) => off
+        .None => fail Error { msg: "Section map page ID not found in page map" }
+    }
+    let sm_bytes: Vec<u8> = read_ac18_system_page(data, sm_offset)?
+    if sm_bytes.len() < 20u64 {
+        fail Error { msg: "Section map truncated" }
+    }
+    let num_desc_i32: i32 = read_i32_le(sm_bytes, 0u64)
+    if num_desc_i32 < 0i32 {
+        fail Error { msg: "Section map has negative descriptor count" }
+    }
+    let sm_hdr_words: Vec<i32> = Vec.with_capacity<i32>(3u64)
+    sm_hdr_words.push(read_i32_le(sm_bytes, 4u64))
+    sm_hdr_words.push(read_i32_le(sm_bytes, 8u64))
+    sm_hdr_words.push(read_i32_le(sm_bytes, 12u64))
+
+    let sections: Vec<RawSection> = Vec.with_capacity<RawSection>(num_desc_i32.to_u64())
+    let objects_sec_idx: i64 = -1i64
+    let handles_sec_idx: i64 = -1i64
+
+    let sp: u64 = 20u64
+    let sm_len: u64 = sm_bytes.len()
+    let di: u64 = 0u64
+    while di < num_desc_i32.to_u64() && sp + 96u64 <= sm_len {
+        let data_size: u64 = read_u64_le(sm_bytes, sp)
+        let page_count_i32: i32 = read_i32_le(sm_bytes, sp + 8u64)
+        let max_decomp_i32: i32 = read_i32_le(sm_bytes, sp + 12u64)
+        let encoding: i32 = read_i32_le(sm_bytes, sp + 16u64)
+        let compressed_code: i32 = read_i32_le(sm_bytes, sp + 20u64)
+        let sec_id: i32 = read_i32_le(sm_bytes, sp + 24u64)
+        let encrypted: i32 = read_i32_le(sm_bytes, sp + 28u64)
+        let name_bytes: Vec<u8> = clone_range(sm_bytes, sp + 32u64, 64u64)
+        let name: str = decode_cstr_64(sm_bytes, sp + 32u64)
+        sp = sp + 96u64
+
+        let page_count: u64 = if page_count_i32 > 0i32 { page_count_i32.to_u64() } else { 0u64 }
+        let pages: Vec<RawPage> = Vec.with_capacity<RawPage>(page_count)
+        let pj: u64 = 0u64
+        while pj < page_count && sp + 16u64 <= sm_len {
+            let pnum: i32 = read_i32_le(sm_bytes, sp)
+            let _sm_comp: i32 = read_i32_le(sm_bytes, sp + 4u64)
+            let poff: u64 = read_u64_le(sm_bytes, sp + 8u64)
+            sp = sp + 16u64
+
+            let file_off: u64 = match page_offsets.lookup(pnum) {
+                .Some(off) => off
+                .None => fail Error { msg: "Data page not found in page map" }
+            }
+            let h: (i32, i32, u64, u64, u64, u32, u32) = read_page_raw_header(data, file_off)?
+            pages.push(RawPage {
+                page_number: pnum,
+                offset: poff,
+                comp_size: h.2,
+                page_size: h.3,
+                file_offset: file_off,
+                page_type: h.0,
+                section_id: h.1,
+                checksum: h.5,
+                oda: h.6,
+                has_override: false,
+                override_payload: Vec.new<u8>(),
+            })
+            pj = pj + 1u64
+        }
+
+        if name == SEC_OBJECTS {
+            objects_sec_idx = sections.len().to_i64()
+        } else if name == SEC_HANDLES {
+            handles_sec_idx = sections.len().to_i64()
+        }
+        sections.push(RawSection {
+            name: name,
+            name_bytes: name_bytes,
+            data_size: data_size,
+            max_decomp_size: if max_decomp_i32 > 0i32 { max_decomp_i32.to_u64() } else { DEFAULT_PAGE_SIZE },
+            encoding: encoding,
+            compressed_code: compressed_code,
+            section_id: sec_id,
+            encrypted: encrypted,
+            pages: pages,
+        })
+        di = di + 1u64
+    }
+
+    if objects_sec_idx < 0i64 || handles_sec_idx < 0i64 {
+        fail Error { msg: "Missing AcDb:AcDbObjects or AcDb:Handles section" }
+    }
+    let oi: u64 = objects_sec_idx.to_u64()
+    let hi: u64 = handles_sec_idx.to_u64()
+    if sections[oi].encrypted != 0i32 || sections[hi].encrypted != 0i32 {
+        fail Error { msg: "Encrypted objects or handles section is not supported" }
+    }
+
+    let handles_raw: Vec<u8> = extract_section_bytes(data, sections[hi])?
+    let handles: dwg.sections.HandleEntry.SoA = dwg.sections.read_handles_section(handles_raw)
+    let is_sorted: bool = handles_are_sorted(handles)
+    let order: Vec<u64> = if is_sorted {
+        Vec.new<u64>()
+    } else {
+        sort_handle_order(handles)
+    }
+
+    let cache_idx: Vec<u64> = Vec.new<u64>()
+    let cache_buf: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let size_changed: bool = false
+    let pending_ops_idx: Vec<u64> = Vec.new<u64>()
+    let pending_recs: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+
+    let k: u64 = 0u64
+    while k < ops.len() {
+        let op: PatchOp = ops[k]
+        let entry_opt: Option<u64> = if is_sorted {
+            bsearch_handle_direct(handles, op.handle)
+        } else {
+            bsearch_handle_ordered(handles, order, op.handle)
+        }
+        let entry_idx: u64 = match entry_opt {
+            .Some(idx) => idx
+            .None => fail Error { msg: "Handle not found in AcDb:Handles" }
+        }
+        let obj_off: u64 = handles.offset[entry_idx]
+        let rec_pair: (Vec<u8>, u64) = read_record_span_from_pages(
+            data,
+            sections[oi],
+            obj_off,
+            ver,
+            mut cache_idx,
+            mut cache_buf,
+        )?
+        let patched: Vec<u8> = patch_object_record(rec_pair.0, ver, op)?
+        if patched.len() == rec_pair.1 && !size_changed {
+            write_bytes_to_cached_pages(
+                data,
+                sections[oi],
+                obj_off,
+                patched,
+                mut cache_idx,
+                mut cache_buf,
+            )?
+        } else {
+            size_changed = true
+            pending_ops_idx.push(k)
+            pending_recs.push(patched)
+        }
+        k = k + 1u64
+    }
+
+    if !size_changed {
+        let ci: u64 = 0u64
+        while ci < cache_idx.len() {
+            let pidx: u64 = cache_idx[ci]
+            sections[oi].pages[pidx].has_override = true
+            sections[oi].pages[pidx].override_payload = clone_range(cache_buf[ci], 0u64, cache_buf[ci].len())
+            ci = ci + 1u64
+        }
+    } else {
+        let objects: Vec<u8> = extract_section_bytes(data, sections[oi])?
+        let ci: u64 = 0u64
+        while ci < cache_idx.len() {
+            let pidx: u64 = cache_idx[ci]
+            let p_off: u64 = sections[oi].pages[pidx].offset
+            let pbuf: [u8] = cache_buf[ci]
+            let rem: u64 = if p_off < objects.len() { objects.len() - p_off } else { 0u64 }
+            let take: u64 = if pbuf.len() < rem { pbuf.len() } else { rem }
+            let j: u64 = 0u64
+            while j < take {
+                objects[p_off + j] = pbuf[j]
+                j = j + 1u64
+            }
+            ci = ci + 1u64
+        }
+
+        let nh: u64 = handles.len()
+        let h_ids: Vec<u64> = Vec.with_capacity<u64>(nh)
+        let h_offs: Vec<u64> = Vec.with_capacity<u64>(nh)
+        let hi_copy: u64 = 0u64
+        while hi_copy < nh {
+            h_ids.push(handles.handle[hi_copy])
+            h_offs.push(handles.offset[hi_copy])
+            hi_copy = hi_copy + 1u64
+        }
+
+        let pk: u64 = 0u64
+        while pk < pending_ops_idx.len() {
+            let op_i: u64 = pending_ops_idx[pk]
+            let op: PatchOp = ops[op_i]
+            let entry_opt: Option<u64> = if is_sorted {
+                bsearch_handle_direct(handles, op.handle)
+            } else {
+                bsearch_handle_ordered(handles, order, op.handle)
+            }
+            let entry_idx: u64 = match entry_opt {
+                .Some(idx) => idx
+                .None => fail Error { msg: "Handle not found during splice" }
+            }
+            let old_off: u64 = h_offs[entry_idx]
+            let span: (u64, u64) = read_record_span(objects, old_off, ver)?
+            let new_rec: [u8] = pending_recs[pk]
+            let old_len: u64 = span.1 - span.0
+            let new_len: u64 = new_rec.len()
+            let delta: i64 = new_len.to_i64() - old_len.to_i64()
+
+            let rebuilt: Vec<u8> = Vec.with_capacity<u8>((objects.len().to_i64() + delta).to_u64())
+            append_range(mut rebuilt, objects, 0u64, span.0)
+            append_slice(mut rebuilt, new_rec)
+            append_range(mut rebuilt, objects, span.1, objects.len())
+            objects = rebuilt
+
+            if delta != 0i64 {
+                let hj: u64 = 0u64
+                while hj < nh {
+                    if h_offs[hj] > old_off {
+                        h_offs[hj] = (h_offs[hj].to_i64() + delta).to_u64()
+                    }
+                    hj = hj + 1u64
+                }
+            }
+            pk = pk + 1u64
+        }
+
+        let obj_pages: Vec<RawPage> = rebuild_section_pages(
+            sections[oi].section_id,
+            objects,
+            sections[oi].max_decomp_size,
+        )
+        sections[oi].data_size = objects.len()
+        sections[oi].pages = obj_pages
+
+        let new_handles_raw: Vec<u8> = encode_handles_arrays(h_ids, h_offs, order, is_sorted)
+        let h_pages: Vec<RawPage> = rebuild_section_pages(
+            sections[hi].section_id,
+            new_handles_raw,
+            sections[hi].max_decomp_size,
+        )
+        sections[hi].data_size = new_handles_raw.len()
+        sections[hi].pages = h_pages
+    }
+
+    repack_ac18(data, orig_inner, mut sections, sm_hdr_words, magic)?
+}

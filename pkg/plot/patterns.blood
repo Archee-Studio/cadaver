@@ -1,0 +1,763 @@
+namespace plot.patterns
+
+const DEG_TO_RAD: f64 = 0.017453292519943295
+const MAX_SCANLINES: i64 = 100000i64
+const MAX_LINETYPE_SEGS: u64 = 100000u64
+
+@derive(Copy)
+pub struct Pt2D {
+    x: f64,
+    y: f64,
+}
+
+@derive(Copy)
+pub struct Seg2D {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+}
+
+pub struct Loop2D {
+    points: Vec<Pt2D>,
+}
+
+pub struct HatchLineDef {
+    angle_deg: f64,
+    origin_x: f64,
+    origin_y: f64,
+    delta_x: f64,
+    delta_y: f64,
+    dashes: Vec<f64>,
+}
+
+pub struct HatchPattern {
+    name: str,
+    description: str,
+    lines: Vec<HatchLineDef>,
+}
+
+fn is_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn to_upper_ascii(b: u8) -> u8 {
+    if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+}
+
+fn eq_ascii_icase(a: str, b: str) -> bool {
+    let na: u64 = a.len()
+    if na != b.len() { return false }
+    let i: u64 = 0u64
+    while i < na {
+        if to_upper_ascii(a.byte(i)) != to_upper_ascii(b.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn rem_euclid(a: f64, b: f64) -> f64 {
+    let r: f64 = a - std.f64.floor(a / b) * b
+    if r >= b {
+        r - b
+    } else if r < 0.0 {
+        r + b
+    } else {
+        r
+    }
+}
+
+fn slice_str(s: str, start: u64, end: u64) -> str {
+    let n: u64 = s.len()
+    let lo: u64 = if start < n { start } else { n }
+    let hi: u64 = if end < n { end } else { n }
+    if hi <= lo { return "" }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hi - lo)
+    let i: u64 = lo
+    while i < hi {
+        buf.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+    buf.to_str() ?? ""
+}
+
+fn trim_bounds(s: str, start: u64, end: u64) -> (u64, u64) {
+    let lo: u64 = start
+    let hi: u64 = end
+    while lo < hi && is_ws(s.byte(lo)) {
+        lo = lo + 1u64
+    }
+    while hi > lo && is_ws(s.byte(hi - 1u64)) {
+        hi = hi - 1u64
+    }
+    (lo, hi)
+}
+
+fn parse_f64_slice(s: str, start: u64, end: u64) -> Option<f64> {
+    let (lo, hi): (u64, u64) = trim_bounds(s, start, end)
+    if lo >= hi { return .None }
+    let i: u64 = lo
+    let neg: bool = false
+    let b0: u8 = s.byte(i)
+    if b0 == 45u8 {
+        neg = true
+        i = i + 1u64
+    } else if b0 == 43u8 {
+        i = i + 1u64
+    }
+    let val: f64 = 0.0
+    let digits: u64 = 0u64
+    while i < hi && is_digit(s.byte(i)) {
+        val = val * 10.0 + (s.byte(i) - 48u8).to_f64()
+        digits = digits + 1u64
+        i = i + 1u64
+    }
+    if i < hi && s.byte(i) == 46u8 {
+        i = i + 1u64
+        let frac: f64 = 0.1
+        while i < hi && is_digit(s.byte(i)) {
+            val = val + (s.byte(i) - 48u8).to_f64() * frac
+            frac = frac * 0.1
+            digits = digits + 1u64
+            i = i + 1u64
+        }
+    }
+    if digits == 0u64 { return .None }
+    if i < hi && (s.byte(i) == 101u8 || s.byte(i) == 69u8) {
+        i = i + 1u64
+        let exp_neg: bool = false
+        if i < hi && s.byte(i) == 45u8 {
+            exp_neg = true
+            i = i + 1u64
+        } else if i < hi && s.byte(i) == 43u8 {
+            i = i + 1u64
+        }
+        let exp_val: i32 = 0i32
+        let exp_digits: u64 = 0u64
+        while i < hi && is_digit(s.byte(i)) {
+            if exp_val < 300i32 {
+                exp_val = exp_val * 10i32 + (s.byte(i) - 48u8).to_i32()
+            }
+            exp_digits = exp_digits + 1u64
+            i = i + 1u64
+        }
+        if exp_digits == 0u64 { return .None }
+        let k: i32 = 0i32
+        while k < exp_val {
+            if exp_neg {
+                val = val * 0.1
+            } else {
+                val = val * 10.0
+            }
+            k = k + 1i32
+        }
+    }
+    if i != hi { return .None }
+    let res: f64 = if neg { 0.0 - val } else { val }
+    if !std.f64.is_finite(res) { return .None }
+    .Some(res)
+}
+
+fn parse_pat_line(pat: str, start: u64, end: u64) -> Option<HatchLineDef> {
+    let vals: Vec<f64> = Vec.new<f64>()
+    let i: u64 = start
+    let field_start: u64 = start
+    while i <= end {
+        if i == end || pat.byte(i) == 44u8 {
+            let (lo, hi): (u64, u64) = trim_bounds(pat, field_start, i)
+            if lo < hi {
+                match parse_f64_slice(pat, lo, hi) {
+                    .Some(v) => { vals.push(v) }
+                    .None => { return .None }
+                }
+            }
+            field_start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if vals.len() < 5u64 { return .None }
+    let dashes: Vec<f64> = Vec.new<f64>()
+    let k: u64 = 5u64
+    while k < vals.len() {
+        dashes.push(vals[k])
+        k = k + 1u64
+    }
+    .Some(HatchLineDef {
+        angle_deg: vals[0u64],
+        origin_x: vals[1u64],
+        origin_y: vals[2u64],
+        delta_x: vals[3u64],
+        delta_y: vals[4u64],
+        dashes: dashes,
+    })
+}
+
+pub fn parse_pat_definition(pat: str) -> HatchPattern {
+    let name: str = ""
+    let description: str = ""
+    let lines: Vec<HatchLineDef> = Vec.new<HatchLineDef>()
+    let n: u64 = pat.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let line_end: u64 = pos
+        while line_end < n && pat.byte(line_end) != 10u8 {
+            line_end = line_end + 1u64
+        }
+        let (lo, hi): (u64, u64) = trim_bounds(pat, pos, line_end)
+        if lo < hi {
+            let first: u8 = pat.byte(lo)
+            if first == 59u8 {
+            } else if first == 42u8 {
+                let comma: u64 = lo + 1u64
+                while comma < hi && pat.byte(comma) != 44u8 {
+                    comma = comma + 1u64
+                }
+                let (nlo, nhi): (u64, u64) = trim_bounds(pat, lo + 1u64, comma)
+                name = slice_str(pat, nlo, nhi)
+                if comma < hi {
+                    let (dlo, dhi): (u64, u64) = trim_bounds(pat, comma + 1u64, hi)
+                    description = slice_str(pat, dlo, dhi)
+                }
+            } else {
+                match parse_pat_line(pat, lo, hi) {
+                    .Some(def) => { lines.push(def) }
+                    .None => {}
+                }
+            }
+        }
+        pos = line_end + 1u64
+    }
+    HatchPattern {
+        name: name,
+        description: description,
+        lines: lines,
+    }
+}
+
+fn line_solid(angle: f64, ox: f64, oy: f64, dx: f64, dy: f64) -> HatchLineDef {
+    HatchLineDef {
+        angle_deg: angle,
+        origin_x: ox,
+        origin_y: oy,
+        delta_x: dx,
+        delta_y: dy,
+        dashes: Vec.new<f64>(),
+    }
+}
+
+fn line_dashed(angle: f64, ox: f64, oy: f64, dx: f64, dy: f64, d0: f64, d1: f64) -> HatchLineDef {
+    let dashes: Vec<f64> = Vec.with_capacity<f64>(2u64)
+    dashes.push(d0)
+    dashes.push(d1)
+    HatchLineDef {
+        angle_deg: angle,
+        origin_x: ox,
+        origin_y: oy,
+        delta_x: dx,
+        delta_y: dy,
+        dashes: dashes,
+    }
+}
+
+pub fn builtin_pattern(name: str) -> Option<HatchPattern> {
+    if eq_ascii_icase(name, "ANSI31") {
+        let lines: Vec<HatchLineDef> = Vec.new<HatchLineDef>()
+        lines.push(line_solid(45.0, 0.0, 0.0, 0.0, 3.175))
+        return .Some(HatchPattern { name: "ANSI31", description: "ANSI Iron, Brick, Stone masonry", lines: lines })
+    }
+    if eq_ascii_icase(name, "ANSI32") {
+        let lines: Vec<HatchLineDef> = Vec.new<HatchLineDef>()
+        lines.push(line_solid(45.0, 0.0, 0.0, 0.0, 9.525))
+        lines.push(line_solid(45.0, 4.490128, 0.0, 0.0, 9.525))
+        return .Some(HatchPattern { name: "ANSI32", description: "ANSI Steel", lines: lines })
+    }
+    if eq_ascii_icase(name, "ANSI37") {
+        let lines: Vec<HatchLineDef> = Vec.new<HatchLineDef>()
+        lines.push(line_solid(45.0, 0.0, 0.0, 0.0, 3.175))
+        lines.push(line_solid(135.0, 0.0, 0.0, 0.0, 3.175))
+        return .Some(HatchPattern { name: "ANSI37", description: "ANSI Lead, Zinc, Magnesium", lines: lines })
+    }
+    if eq_ascii_icase(name, "ANSI38") {
+        let lines: Vec<HatchLineDef> = Vec.new<HatchLineDef>()
+        lines.push(line_solid(45.0, 0.0, 0.0, 0.0, 3.175))
+        lines.push(line_dashed(135.0, 0.0, 0.0, 0.0, 6.35, 3.175, -1.5875))
+        return .Some(HatchPattern { name: "ANSI38", description: "ANSI Aluminum", lines: lines })
+    }
+    if eq_ascii_icase(name, "NET") {
+        let lines: Vec<HatchLineDef> = Vec.new<HatchLineDef>()
+        lines.push(line_solid(0.0, 0.0, 0.0, 0.0, 3.175))
+        lines.push(line_solid(90.0, 0.0, 0.0, 0.0, 3.175))
+        return .Some(HatchPattern { name: "NET", description: "Horizontal and vertical grid", lines: lines })
+    }
+    if eq_ascii_icase(name, "CROSS") {
+        let lines: Vec<HatchLineDef> = Vec.new<HatchLineDef>()
+        lines.push(line_dashed(0.0, 0.0, 0.0, 6.35, 6.35, 3.175, -3.175))
+        lines.push(line_dashed(90.0, 1.5875, -1.5875, 6.35, 6.35, 3.175, -3.175))
+        return .Some(HatchPattern { name: "CROSS", description: "A series of crosses", lines: lines })
+    }
+    if eq_ascii_icase(name, "HEX") {
+        let lines: Vec<HatchLineDef> = Vec.new<HatchLineDef>()
+        lines.push(line_dashed(0.0, 0.0, 0.0, 4.7625, 2.7496306, 3.175, -6.35))
+        lines.push(line_dashed(120.0, 0.0, 0.0, 4.7625, 2.7496306, 3.175, -6.35))
+        lines.push(line_dashed(60.0, 3.175, 0.0, 4.7625, 2.7496306, 3.175, -6.35))
+        return .Some(HatchPattern { name: "HEX", description: "Hexagons", lines: lines })
+    }
+    if eq_ascii_icase(name, "BRICK") {
+        let lines: Vec<HatchLineDef> = Vec.new<HatchLineDef>()
+        lines.push(line_solid(0.0, 0.0, 0.0, 0.0, 6.35))
+        lines.push(line_dashed(90.0, 0.0, 0.0, 6.35, 6.35, 6.35, -6.35))
+        return .Some(HatchPattern { name: "BRICK", description: "Brick or masonry-type surface", lines: lines })
+    }
+    if eq_ascii_icase(name, "AR-B816") {
+        let lines: Vec<HatchLineDef> = Vec.new<HatchLineDef>()
+        lines.push(line_solid(0.0, 0.0, 0.0, 0.0, 8.0))
+        lines.push(line_dashed(90.0, 0.0, 0.0, 8.0, 8.0, 8.0, -8.0))
+        return .Some(HatchPattern { name: "AR-B816", description: "8x16 Block elevation stretcher bond", lines: lines })
+    }
+    if eq_ascii_icase(name, "DOTS") {
+        let lines: Vec<HatchLineDef> = Vec.new<HatchLineDef>()
+        lines.push(line_dashed(0.0, 0.0, 0.0, 1.5875, 1.5875, 0.0, -1.5875))
+        return .Some(HatchPattern { name: "DOTS", description: "A series of dots", lines: lines })
+    }
+    if eq_ascii_icase(name, "DASH") {
+        let lines: Vec<HatchLineDef> = Vec.new<HatchLineDef>()
+        lines.push(line_dashed(0.0, 0.0, 0.0, 3.175, 3.175, 3.175, -3.175))
+        return .Some(HatchPattern { name: "DASH", description: "Dashed lines", lines: lines })
+    }
+    if eq_ascii_icase(name, "HONEY") {
+        let lines: Vec<HatchLineDef> = Vec.new<HatchLineDef>()
+        lines.push(line_dashed(0.0, 0.0, 0.0, 4.7625, 2.7496306, 3.175, -6.35))
+        lines.push(line_dashed(120.0, 0.0, 0.0, 4.7625, 2.7496306, 3.175, -6.35))
+        lines.push(line_dashed(60.0, 0.0, -2.7496306, 4.7625, 2.7496306, 3.175, -6.35))
+        return .Some(HatchPattern { name: "HONEY", description: "Honeycomb pattern", lines: lines })
+    }
+    .None
+}
+
+fn sort_f64_asc(mut vals: Vec<f64>) {
+    let n: u64 = vals.len()
+    if n < 2u64 { return }
+    let i: u64 = 1u64
+    while i < n {
+        let key: f64 = vals[i]
+        let j: u64 = i
+        while j > 0u64 && vals[j - 1u64] > key {
+            vals[j] = vals[j - 1u64]
+            j = j - 1u64
+        }
+        vals[j] = key
+        i = i + 1u64
+    }
+}
+
+fn emit_local_seg(
+    ox: f64,
+    oy: f64,
+    cos_t: f64,
+    sin_t: f64,
+    u0: f64,
+    u1: f64,
+    v_line: f64,
+    mut out: Vec<Seg2D>,
+    max_segments: u64,
+) {
+    if out.len() >= max_segments { return }
+    let wx0: f64 = ox + u0 * cos_t - v_line * sin_t
+    let wy0: f64 = oy + u0 * sin_t + v_line * cos_t
+    let wx1: f64 = ox + u1 * cos_t - v_line * sin_t
+    let wy1: f64 = oy + u1 * sin_t + v_line * cos_t
+    out.push(Seg2D { x0: wx0, y0: wy0, x1: wx1, y1: wy1 })
+}
+
+fn emit_dashed_span(
+    ox: f64,
+    oy: f64,
+    cos_t: f64,
+    sin_t: f64,
+    u0: f64,
+    u1: f64,
+    v_line: f64,
+    phase_offset: f64,
+    dashes: [f64],
+    scale: f64,
+    mut out: Vec<Seg2D>,
+    max_segments: u64,
+) {
+    let dn: u64 = dashes.len()
+    if dn == 0u64 {
+        emit_local_seg(ox, oy, cos_t, sin_t, u0, u1, v_line, mut out, max_segments)
+        return
+    }
+    let period: f64 = 0.0
+    let di: u64 = 0u64
+    while di < dn {
+        period = period + std.f64.abs(dashes[di]) * scale
+        di = di + 1u64
+    }
+    if period <= 0.000000000001 || !std.f64.is_finite(period) {
+        emit_local_seg(ox, oy, cos_t, sin_t, u0, u1, v_line, mut out, max_segments)
+        return
+    }
+    let offset_in_period: f64 = rem_euclid(u0 - phase_offset, period)
+    let cursor: f64 = u0 - offset_in_period
+    let safety: u64 = 0u64
+    while cursor <= u1 + 0.000000001 && out.len() < max_segments && safety < 200000u64 {
+        let j: u64 = 0u64
+        while j < dn && out.len() < max_segments {
+            if cursor > u1 + 0.000000001 {
+                return
+            }
+            let d: f64 = dashes[j] * scale
+            let span: f64 = std.f64.abs(d)
+            if d > 0.0 {
+                let from: f64 = if cursor > u0 { cursor } else { u0 }
+                let to: f64 = if cursor + span < u1 { cursor + span } else { u1 }
+                if to - from > 0.000000001 {
+                    emit_local_seg(ox, oy, cos_t, sin_t, from, to, v_line, mut out, max_segments)
+                }
+            } else if d == 0.0 {
+                if cursor >= u0 - 0.000000001 && cursor <= u1 + 0.000000001 {
+                    let at: f64 = if cursor < u0 { u0 } else if cursor > u1 { u1 } else { cursor }
+                    emit_local_seg(ox, oy, cos_t, sin_t, at, at, v_line, mut out, max_segments)
+                }
+            }
+            cursor = cursor + span
+            j = j + 1u64
+            safety = safety + 1u64
+        }
+    }
+}
+
+pub fn generate_hatch_segments(
+    pattern: HatchPattern,
+    scale: f64,
+    angle_deg: f64,
+    loops: Vec<Loop2D>,
+    max_segments: u64,
+) -> Vec<Seg2D> {
+    let out: Vec<Seg2D> = Vec.new<Seg2D>()
+    if max_segments == 0u64 || loops.len() == 0u64 || pattern.lines.len() == 0u64 {
+        return out
+    }
+    if !std.f64.is_finite(scale) || scale <= 0.000000000001 || !std.f64.is_finite(angle_deg) {
+        return out
+    }
+
+    let (sin_r, cos_r): (f64, f64) = std.f64.sin_cos(angle_deg * DEG_TO_RAD)
+    let hits: Vec<f64> = Vec.with_capacity<f64>(32u64)
+
+    let fi: u64 = 0u64
+    while fi < pattern.lines.len() && out.len() < max_segments {
+        let def: HatchLineDef = pattern.lines[fi]
+        let raw_dy: f64 = def.delta_y * scale
+        let dy_step: f64 = std.f64.abs(raw_dy)
+        if !std.f64.is_finite(dy_step) || dy_step <= 0.000000000001 {
+            fi = fi + 1u64
+            continue
+        }
+        let dx_step: f64 = if raw_dy < 0.0 {
+            0.0 - def.delta_x * scale
+        } else {
+            def.delta_x * scale
+        }
+
+        let ox: f64 = (def.origin_x * cos_r - def.origin_y * sin_r) * scale
+        let oy: f64 = (def.origin_x * sin_r + def.origin_y * cos_r) * scale
+        let theta: f64 = (def.angle_deg + angle_deg) * DEG_TO_RAD
+        let (sin_t, cos_t): (f64, f64) = std.f64.sin_cos(theta)
+
+        let loop_us: Vec<f64> = Vec.new<f64>()
+        let loop_vs: Vec<f64> = Vec.new<f64>()
+        let loop_starts: Vec<u64> = Vec.new<u64>()
+        let loop_lens: Vec<u64> = Vec.new<u64>()
+        let min_v: f64 = 0.0
+        let max_v: f64 = 0.0
+        let have_v: bool = false
+
+        let li: u64 = 0u64
+        while li < loops.len() {
+            let pts: [Pt2D] = loops[li].points
+            let pn: u64 = pts.len()
+            if pn >= 3u64 {
+                loop_starts.push(loop_us.len())
+                loop_lens.push(pn)
+                let pi: u64 = 0u64
+                while pi < pn {
+                    let rx: f64 = pts[pi].x - ox
+                    let ry: f64 = pts[pi].y - oy
+                    let u: f64 = rx * cos_t + ry * sin_t
+                    let v: f64 = (0.0 - rx) * sin_t + ry * cos_t
+                    loop_us.push(u)
+                    loop_vs.push(v)
+                    if !have_v {
+                        min_v = v
+                        max_v = v
+                        have_v = true
+                    } else {
+                        if v < min_v { min_v = v }
+                        if v > max_v { max_v = v }
+                    }
+                    pi = pi + 1u64
+                }
+            }
+            li = li + 1u64
+        }
+
+        if !have_v {
+            fi = fi + 1u64
+            continue
+        }
+
+        let k_start: i64 = std.f64.ceil(min_v / dy_step).to_i64()
+        let k_end: i64 = std.f64.floor(max_v / dy_step).to_i64()
+        if k_end - k_start > MAX_SCANLINES {
+            k_end = k_start + MAX_SCANLINES
+        }
+
+        let k: i64 = k_start
+        while k <= k_end && out.len() < max_segments {
+            let v_line: f64 = k.to_f64() * dy_step
+            hits.clear()
+            let r_idx: u64 = 0u64
+            while r_idx < loop_starts.len() {
+                let start: u64 = loop_starts[r_idx]
+                let rlen: u64 = loop_lens[r_idx]
+                let ei: u64 = 0u64
+                while ei < rlen {
+                    let ej: u64 = if ei + 1u64 < rlen { ei + 1u64 } else { 0u64 }
+                    let vi: f64 = loop_vs[start + ei]
+                    let vj: f64 = loop_vs[start + ej]
+                    if (vi > v_line) != (vj > v_line) {
+                        let t: f64 = (v_line - vi) / (vj - vi)
+                        let ui: f64 = loop_us[start + ei]
+                        let uj: f64 = loop_us[start + ej]
+                        hits.push(ui + t * (uj - ui))
+                    }
+                    ei = ei + 1u64
+                }
+                r_idx = r_idx + 1u64
+            }
+
+            sort_f64_asc(mut hits)
+            let phase_offset: f64 = k.to_f64() * dx_step
+            let hi: u64 = 0u64
+            while hi + 1u64 < hits.len() && out.len() < max_segments {
+                let u0: f64 = hits[hi]
+                let u1: f64 = hits[hi + 1u64]
+                if u1 - u0 > 0.000000001 {
+                    if def.dashes.len() == 0u64 {
+                        emit_local_seg(ox, oy, cos_t, sin_t, u0, u1, v_line, mut out, max_segments)
+                    } else {
+                        emit_dashed_span(
+                            ox,
+                            oy,
+                            cos_t,
+                            sin_t,
+                            u0,
+                            u1,
+                            v_line,
+                            phase_offset,
+                            def.dashes,
+                            scale,
+                            mut out,
+                            max_segments,
+                        )
+                    }
+                }
+                hi = hi + 2u64
+            }
+            k = k + 1i64
+        }
+        fi = fi + 1u64
+    }
+    out
+}
+
+pub fn builtin_linetype(name: str) -> Option<Vec<f64>> {
+    if eq_ascii_icase(name, "CONTINUOUS") {
+        return .Some(Vec.new<f64>())
+    }
+    if eq_ascii_icase(name, "DASHED") {
+        let v: Vec<f64> = Vec.with_capacity<f64>(2u64)
+        v.push(12.7)
+        v.push(-6.35)
+        return .Some(v)
+    }
+    if eq_ascii_icase(name, "DASHED2") {
+        let v: Vec<f64> = Vec.with_capacity<f64>(2u64)
+        v.push(6.35)
+        v.push(-3.175)
+        return .Some(v)
+    }
+    if eq_ascii_icase(name, "CENTER") {
+        let v: Vec<f64> = Vec.with_capacity<f64>(4u64)
+        v.push(31.75)
+        v.push(-6.35)
+        v.push(6.35)
+        v.push(-6.35)
+        return .Some(v)
+    }
+    if eq_ascii_icase(name, "HIDDEN") {
+        let v: Vec<f64> = Vec.with_capacity<f64>(2u64)
+        v.push(6.35)
+        v.push(-3.175)
+        return .Some(v)
+    }
+    if eq_ascii_icase(name, "PHANTOM") {
+        let v: Vec<f64> = Vec.with_capacity<f64>(6u64)
+        v.push(31.75)
+        v.push(-6.35)
+        v.push(6.35)
+        v.push(-6.35)
+        v.push(6.35)
+        v.push(-6.35)
+        return .Some(v)
+    }
+    if eq_ascii_icase(name, "DASHDOT") {
+        let v: Vec<f64> = Vec.with_capacity<f64>(4u64)
+        v.push(12.7)
+        v.push(-6.35)
+        v.push(0.0)
+        v.push(-6.35)
+        return .Some(v)
+    }
+    if eq_ascii_icase(name, "BORDER") {
+        let v: Vec<f64> = Vec.with_capacity<f64>(6u64)
+        v.push(12.7)
+        v.push(-6.35)
+        v.push(12.7)
+        v.push(-6.35)
+        v.push(0.0)
+        v.push(-6.35)
+        return .Some(v)
+    }
+    if eq_ascii_icase(name, "DIVIDE") {
+        let v: Vec<f64> = Vec.with_capacity<f64>(6u64)
+        v.push(12.7)
+        v.push(-6.35)
+        v.push(0.0)
+        v.push(-6.35)
+        v.push(0.0)
+        v.push(-6.35)
+        return .Some(v)
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn linetype_period(dashes: [f64], scale: f64) -> f64 {
+    if !std.f64.is_finite(scale) || scale <= 0.0 {
+        return 0.0
+    }
+    let total: f64 = 0.0
+    let i: u64 = 0u64
+    let n: u64 = dashes.len()
+    while i < n {
+        total = total + std.f64.abs(dashes[i]) * scale
+        i = i + 1u64
+    }
+    total
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn polyline_length(pts: [f64], closed: bool) -> f64 {
+    let n: u64 = pts.len() / 2u64
+    if n < 2u64 { return 0.0 }
+    let edge_count: u64 = if closed && n >= 3u64 { n } else { n - 1u64 }
+    let total: f64 = 0.0
+    let i: u64 = 0u64
+    while i < edge_count {
+        let j: u64 = if i + 1u64 < n { i + 1u64 } else { 0u64 }
+        let dx: f64 = pts[j * 2u64] - pts[i * 2u64]
+        let dy: f64 = pts[j * 2u64 + 1u64] - pts[i * 2u64 + 1u64]
+        total = total + std.f64.sqrt(dx * dx + dy * dy)
+        i = i + 1u64
+    }
+    total
+}
+
+pub fn tessellate_linetype_polyline(
+    pts: [f64],
+    dashes: [f64],
+    scale: f64,
+    closed: bool,
+) -> Vec<Seg2D> {
+    let out: Vec<Seg2D> = Vec.new<Seg2D>()
+    let n: u64 = pts.len() / 2u64
+    if n < 2u64 { return out }
+    let edge_count: u64 = if closed && n >= 3u64 { n } else { n - 1u64 }
+    let dn: u64 = dashes.len()
+    let period: f64 = linetype_period(dashes, scale)
+
+    if dn == 0u64 || period <= 0.000000000001 || !std.f64.is_finite(period) {
+        let i: u64 = 0u64
+        while i < edge_count && out.len() < MAX_LINETYPE_SEGS {
+            let j: u64 = if i + 1u64 < n { i + 1u64 } else { 0u64 }
+            out.push(Seg2D {
+                x0: pts[i * 2u64],
+                y0: pts[i * 2u64 + 1u64],
+                x1: pts[j * 2u64],
+                y1: pts[j * 2u64 + 1u64],
+            })
+            i = i + 1u64
+        }
+        return out
+    }
+
+    let elem_idx: u64 = 0u64
+    let elem_rem: f64 = std.f64.abs(dashes[0u64]) * scale
+
+    let ei: u64 = 0u64
+    while ei < edge_count && out.len() < MAX_LINETYPE_SEGS {
+        let ej: u64 = if ei + 1u64 < n { ei + 1u64 } else { 0u64 }
+        let x0: f64 = pts[ei * 2u64]
+        let y0: f64 = pts[ei * 2u64 + 1u64]
+        let x1: f64 = pts[ej * 2u64]
+        let y1: f64 = pts[ej * 2u64 + 1u64]
+        let dx: f64 = x1 - x0
+        let dy: f64 = y1 - y0
+        let seg_len: f64 = std.f64.sqrt(dx * dx + dy * dy)
+        if seg_len <= 0.000000000001 || !std.f64.is_finite(seg_len) {
+            ei = ei + 1u64
+            continue
+        }
+        let ux: f64 = dx / seg_len
+        let uy: f64 = dy / seg_len
+        let local_pos: f64 = 0.0
+
+        while local_pos < seg_len - 0.000000000001 && out.len() < MAX_LINETYPE_SEGS {
+            let d: f64 = dashes[elem_idx] * scale
+            if d == 0.0 {
+                let px: f64 = x0 + ux * local_pos
+                let py: f64 = y0 + uy * local_pos
+                out.push(Seg2D { x0: px, y0: py, x1: px, y1: py })
+                elem_idx = (elem_idx + 1u64) % dn
+                elem_rem = std.f64.abs(dashes[elem_idx]) * scale
+            } else {
+                let left: f64 = seg_len - local_pos
+                let step: f64 = if elem_rem < left { elem_rem } else { left }
+                if d > 0.0 && step > 0.000000001 {
+                    let sx0: f64 = x0 + ux * local_pos
+                    let sy0: f64 = y0 + uy * local_pos
+                    let sx1: f64 = x0 + ux * (local_pos + step)
+                    let sy1: f64 = y0 + uy * (local_pos + step)
+                    out.push(Seg2D { x0: sx0, y0: sy0, x1: sx1, y1: sy1 })
+                }
+                local_pos = local_pos + step
+                elem_rem = elem_rem - step
+                if elem_rem <= 0.000000000001 {
+                    elem_idx = (elem_idx + 1u64) % dn
+                    elem_rem = std.f64.abs(dashes[elem_idx]) * scale
+                }
+            }
+        }
+        ei = ei + 1u64
+    }
+    out
+}
