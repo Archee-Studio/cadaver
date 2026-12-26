@@ -39,3 +39,23 @@ Visual properties keep the DWG order and each operation flag. R2004 and R2007 st
 For table styles, `base` and `overrides` hold the modern named cell styles. Older drawings have `legacy_rows` in data, title and header order. An extension dictionary can also hold a `cell_map`, a starting table and row formats. Each cell style keeps its content format, margins, border masks and line type handles.
 
 The creation API accepts a subset of the settings. Keep the source file when preserving custom style properties and texture trees across edits.
+
+## Linked tables
+
+`decode` reads the same column, row and cell tree for `TABLECONTENT` and `TABLETEMPLATE`. A row carries its own cell count. Each cell can hold multiple values, fields or blocks. The result keeps link dimensions, block attributes, custom data, geometry, field handles and merged ranges. `StyleRef.Inherited` keeps the source type code. An explicit style indexes `styles`, and each optional content format index refers to `formats`.
+
+To create a rectangular table, use `dwg.writer_ac32.Content.typed` with column names and a flat list of `dwg.objects_reader.CellValue` in row order. Select the zero-based table style in `style_index`. A text-only table can still use `cells` directly. The two input sources are exclusive. Ranges use zero-based inclusive bounds and must be disjoint. Tables can have up to one million cells and 65,536 columns.
+
+| Type code | Value body |
+| --- | --- |
+| 0 or 1 | Integer |
+| 2 | Real |
+| 4 or 512 | Text |
+| 8 | Date bytes |
+| 16 or 32 | 2D or 3D point |
+| 64 | Entity handle |
+| 128 or 256 | Empty |
+
+Flag bit 0 suppresses the stored body. Unit code 12 omits the formatted display string. Reading keeps unrecognized type codes with an empty body. Creation accepts one value per cell. Use the original drawing for edits that need to preserve links, geometry or multiple contents.
+
+A separate `TABLEGEOMETRY` record exposes its cell geometry in drawing order. `BREAKDATA` exposes the dimension handle and ordered points. A zero trailing version means a static point with no subentity path. Marker records such as `ACDSSCHEMA` and `ACDSRECORD` identify the class and retain its source bytes.
