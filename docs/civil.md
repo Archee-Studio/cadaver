@@ -34,9 +34,14 @@ Use `style.get(key)` and `style.set(key, value)` for existing fields. Setting a 
 | Slope pattern | 10030401 | Reference |
 | Enable slope range | 03030403 | Byte, 0 or 1 |
 | Minimum and maximum slope | 02030404 and 02030405 | Positive rise over run |
+| Profile view exaggeration | 02016001 | Positive number |
+| Right to left | 03019001 | Byte, 0 or 1 |
+| Profile view title | 1801600A | UTF-16 text |
+| Profile view title offset | 09016003 | Three-component vector |
+| Minor and major surface contours | 0201460C and 02014621 | Positive numbers |
 | Last modifier and time | 04001010 and 1600101F | Text and FILETIME stamp |
 
-Pass the edited style and its source R2018 drawing to `dwg.aec.patch_display_style(data, style)`. Keep the keys, component order, view assignments and marker presence unchanged. The caller supplies handles in the source drawing. Metadata changes only when set explicitly. Unknown field payloads and the remaining class data pass through unchanged. The writer reads the replacement back and checks the entire style before patching the drawing.
+Pass the edited style and its source R2018 drawing to `dwg.aec.patch_display_style(data, style)`. Keep the keys, component order, view assignments and marker presence unchanged. The caller supplies handles in the source drawing. Metadata changes only when set explicitly. An unrecognized field type prevents decoding. Unchanged payloads and the remaining class data pass through unchanged. The writer reads the replacement back and checks the entire style before patching the drawing.
 
 ## Grading
 
@@ -113,6 +118,16 @@ To write a design use `Chain.layout(handle, pvis, curves)` with increasing stati
 For a sampled profile use `Chain.sampled(handle, surface, points, offset, whole)`. Adjacent equal stations create a step between runs. `sampled_elevation` returns the landing elevation at that station. Include the referenced surface body in the same output drawing.
 
 Give each chain a distinct `name` and call `dwg.civil_surface.add_profiles` with the named objects, a new alignment design, its name, layer ID, first free source handle and a slice of chains. The writer creates the alignment and profiles together. Reserve seven consecutive helper handles per profile starting at the supplied handle. The writer constructs standard class fields and retains stored geometry, criteria and minimum K values. Offset alignments, curb returns, site memberships, style creation and editing existing profile records are outside this operation.
+
+### Profile views
+
+Use `dwg.civil_surface.add_profile_views` with the arguments of `add_profiles`, followed by a slice of sampling groups and a slice of `model.aec.profile.ViewDraft` values. Supply a handle, unique name, origin and lower and upper station and elevation pairs. All views draw the supplied profiles in order. `user_stations` and `user_elevations` mark the supplied ranges as manual. Clearing them records the supplied values as automatic. This operation does not compute the limits.
+
+For bands, append `BandDraft.new(kind)` values to the view. Put lower bands before upper bands. The writer accepts up to 15 bands. Each can name a style, data source and two profiles. A zero profile handle selects the first profile. The writer builds the band rows and graph data. Separate label groups, default style collections and pipe graphics are outside this operation.
+
+Read the resulting frames from `scan.profiles.views`. For a profile view, `line` identifies the alignment and `items` and `styles` pair profile handles with their display styles. Each row in `bands` includes placement, label switches, intervals and source handles. Views with extra network references retain frame geometry only.
+
+Editing a profile view style's vertical exaggeration through `patch_display_style` updates linked views whose scale still matches the previous value. Explicit overrides keep their scales. If any profile view cannot be checked, the entire scale change fails.
 
 ## Alignments
 
