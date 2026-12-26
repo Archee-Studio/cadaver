@@ -1,5 +1,7 @@
 # Benchmarks
 
+[Linux Rust → Blood results and raw samples](../bench/README.md) cover the million-entity DWG and DXF.
+
 Measured on 100,000-entity stress drawings (10-iteration median) on Apple Silicon. Both `Vellum` (Blood, `--opt 3 --lto thin`) and `acadrust` (Rust, `--release`) run on the same drawings with matching handles, entity counts, and bounding boxes.
 
 ## Results
