@@ -32,9 +32,11 @@ The CLI requires a recognizable drawing header. Text DXF can start with a UTF-8 
 
 The CLI reads binary DXF and writes it with the `dxf-binary` conversion target. Extended entity serialization covers the fields in the model. Complex leader contexts, table styles, mesh property overrides and multiline formatting can contain additional data.
 
-## Subdivision meshes
+## Meshes
 
 DXF and R2010 through R2018 DWG carry the control points, ordered face loops, indexed edges and crease weights of a MESH. Each face starts with a count followed by zero-based vertex indices. The readers discard faces with invalid indices and stop at a truncated loop. The R2018 writer preserves the subdivision level and crease blending flag. Plots trace the control faces, including concave outlines, without subdividing the surface.
+
+A POLYLINE can also hold a polyface mesh or a rectangular polygon mesh. The polyface indices start at one. A negative index hides the edge from that vertex to the next, and a zero fourth index ends a triangle. A polygon mesh uses row-major order and closes its rows and columns independently. The R2018 writer keeps the grid dimensions and smoothing settings alongside the owned vertices, face records and SEQEND. Plots show the control grid.
 
 ## Annotation scales
 
