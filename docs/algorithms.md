@@ -77,4 +77,12 @@ a direct scan. A 5,007-vertex solid with a rectangular hole has filled area
 
 A child transform subtracts the block base point before scaling. Column and row spacing apply before rotation and the change of coordinate system. The caller supplies the outer transform. A copy stops after eight million visits or before overflowing a handle. Arrays above one million cells are skipped. Inspect `expansion_limit_hit`, `depth_limit_hit` and `cycle_detected` before using a partial result.
 
-With expected constant-time map operations and bounded names, the index costs O(B + N) time and space for B definitions and N input entities. Traversal adds O(V + P) time for V expanded member visits and P copied payload elements, and O(D) stack space for depth D. V can exceed N when references repeat. The [Linux benchmark](../bench/nested/README.md) includes indexing. The copy operation flattens base geometry. Circular entities under nonuniform scales still use a scalar radius approximation.
+With expected constant-time map operations and bounded names, the index costs O(B + N) time and space for B definitions and N input entities. Traversal adds O(V + P) time for V expanded member visits and P copied payload elements, and O(D) stack space for depth D. V can exceed N when references repeat. The [Linux benchmark](../bench/nested/README.md) includes indexing. The copy operation flattens base geometry.
+
+## Conics under affine transforms
+
+A circle or arc stays circular when its two transformed unit axes are orthogonal and have equal lengths within a relative tolerance of 1e-10. Otherwise the copy uses an ellipse. The transformed major and minor vectors form a two-column matrix. A rotation through half the angle of the symmetric Gram matrix diagonalizes it. This gives the new axes, their ratio and the parameter shift for partial arcs. The cross product fixes the orientation under reflection. A degenerate transform falls back to the transformed major axis and normal.
+
+Ellipse centers and axes use world coordinates. Text and binary DXF, DWG and JSON retain the normal. The plotter projects both axes into the drawing plane. R12 exports a 3D polyline when either axis has a vertical component.
+
+A comparison with acadrust checked 1,024 transforms and 12,288 scalar values. The maximum absolute difference was below 3e-14. The regression tests also sample a reflected arc at 65 points, including the endpoints.
