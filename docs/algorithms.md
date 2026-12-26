@@ -86,3 +86,11 @@ A circle or arc stays circular when its two transformed unit axes are orthogonal
 Ellipse centers and axes use world coordinates. Text and binary DXF, DWG and JSON retain the normal. The plotter projects both axes into the drawing plane. R12 exports a 3D polyline when either axis has a vertical component.
 
 A comparison with acadrust checked 1,024 transforms and 12,288 scalar values. The maximum absolute difference was below 3e-14. The regression tests also sample a reflected arc at 65 points, including the endpoints.
+
+## Exploding an insert
+
+Build `edit.doc_ops.Explosion` once for a drawing. Call `insert` with the unchanged source drawing and a zero-based INSERT row index. The returned drawing holds detached parts. Their owner is the original insert’s owner. Repeated calls on the same index allocate disjoint handles above the input seed and indexed handles. Rebuild the index if the input changes.
+
+Explosion applies the block base point, resolves layer zero and ByBlock colors and lineweights, and copies one level of geometry. Nested references that can still be expressed as inserts keep their links to the source definitions. Those definitions stay in the source drawing. A nested shear needs a new anonymous definition, so the result includes its member geometry and block record. A nonuniform transform splits bulged polylines before transforming the arcs. The operation leaves the original insert in place.
+
+The operation returns no result for missing, external, array or protected root definitions, unsupported members and unrepresentable nested arrays. It does not clone extension dictionaries. For a flattened copy with repeated rows or columns use `ncopy_block_entities`.
