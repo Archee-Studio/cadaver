@@ -16,6 +16,16 @@ For a complete R2018 drawing, use `tin_body`, `grid_body` or `alignment_body` to
 
 These writers emit surface geometry with an empty definition list. They do not reconstruct build history, style dictionaries or companion objects. Keep the original drawing to retain that information.
 
+## Survey figures
+
+Use `scan.survey_network_name(index)`, `scan.survey_figure(index)` and `scan.survey_cache(index)` with indices into `scan.records`. A figure identifies its site by name and its display, style and parcel face by handle. The `vertices` array follows the stored traverse, including its closing repeat. If the geometry layout is unknown, the name and site can still be read. A missing `elevations` means the preview did not contain a supported box.
+
+A figure with `flat` set uses the compact 2D traverse format. Its curve cache can still carry elevations and circular arcs. Match the cache handle to `figure.display` and check that `cache.figure` points back to the figure. The cache edge carries the node positions, bulges and flags. Cache layer handles belong to the source drawing.
+
+Call `dwg.aec.patch_survey(data, handle, edits)` with one `FigureEdit` per changed vertex. Each index starts at zero in traverse order and excludes the closing repeat. Set `xy`, `elevation` or both. This updates straight closed R2018 figures and their caches together. Elevation-only edits keep the existing traverse bytes. Moving a vertex synchronizes the traverse, including its closing point. Both operations rebuild the preview box and preserve the linked display layers. Curved figures, 3D traverse layouts and conflicting node orders are rejected.
+
+To write a new pair, start with a flat figure from the target survey database. Keep its database context and assign the new handle, display handle, site name, figure name, parcel face and figure style. Pass `figure.bodies(nodes, layers)` the cache vertices without the closing repeat and the destination display layer IDs. Append both returned bodies to `NamedObjects.aec`. Supply the associated parcel and survey style records in the same drawing. The writer does not create an external survey database or derive a style from the traverse.
+
 ## Survey points
 
 An `AECC_COGO_POINT` entity stores its point number. The `AECC_POINT_NODE` database stores the position and descriptions. The scanner joins those records by number, so `scan.civil.cogo_points` supplies coordinates and entity handles in database order. A missing entity has handle zero. `scan.civil.database` also retains point styles, built-in description IDs, description formats, rotations and scales, marker flags, label offsets, text overrides and property columns. Offsets are absolute positions when the pinned flag 0x0800 is set.

@@ -1,0 +1,185 @@
+namespace dwg.aec
+
+pub struct SurveyFigure {
+    pub handle: u64
+    pub name: str
+    pub site: str
+    pub display: u64 = 0u64
+    pub style: u64 = 0u64
+    pub face: u64 = 0u64
+    pub flat: bool = false
+    pub vertices: Vec<model.types.Vec3>
+    pub elevations: Option<(f64, f64)> = .None
+    context: Vec<u8>
+}
+
+pub struct SurveyCache {
+    pub figure: u64
+    pub edge: model.civil_network.SiteEdge
+    pub layers: Vec<u64>
+}
+
+const SURVEY_TAIL: str = "0001011111000000100"
+
+priv fn survey_xyz(cursor: bits.stream.BitCursor, data: [u8], described: bool) -> Option<Vec<model.types.Vec3>> {
+    let r = cursor
+    let fixed = if described { r.bit_position() + 594u64 } else { 6167u64 }
+    if r.end_bit <= fixed || (r.end_bit - fixed) % 198u64 != 0u64 { return .None }
+    let n = (r.end_bit - fixed) / 198u64
+    let start = fixed - 27u64
+    if n > 255u64 || start < r.bit_position() { return .None }
+    r.set_bit_position(data, start)
+    if r.read_byte(data).to_u64() != n { return .None }
+    let _ = r.read_2bits(data)
+    let points = Vec.with_capacity<model.types.Vec3>(n)
+    while points.len() < n {
+        let x = r.read_raw_double(data)
+        let _ = r.read_2bits(data)
+        let y = r.read_raw_double(data)
+        let _ = r.read_2bits(data)
+        let z = r.read_raw_double(data)
+        let _ = r.read_2bits(data)
+        if r.has_error || !pt3_finite(x, y, z) { return .None }
+        points.push(model.types.Vec3 { x, y, z })
+    }
+    .Some(move points)
+}
+
+priv fn survey_number(mut r: bits.stream.BitCursor, data: [u8]) -> f64 {
+    let code = r.read_2bits(data)
+    if code == 0u8 { return r.read_raw_double(data) }
+    if code == 1u8 { return 1.0 }
+    if code == 3u8 { r.has_error = true }
+    0.0
+}
+
+priv fn survey_xy(cursor: bits.stream.BitCursor, data: [u8]) -> Option<Vec<model.types.Vec3>> {
+    let r = cursor
+    if r.remaining_bits() < 529u64 { return .None }
+    r.set_bit_position(data, r.bit_position() + 501u64)
+    let count = r.read_bit_long(data)
+    if count < 1i32 || count > 100000i32 || count.to_u64() * 6u64 + SURVEY_TAIL.len() > r.remaining_bits() { return .None }
+    let points = Vec.with_capacity<model.types.Vec3>(count.to_u64())
+    while points.len() < count.to_u64() {
+        let x = survey_number(mut r, data)
+        let y = survey_number(mut r, data)
+        let z = survey_number(mut r, data)
+        if r.has_error || !pt3_finite(x, y, z) { return .None }
+        points.push(model.types.Vec3 { x, y, z })
+    }
+    if r.remaining_bits() != SURVEY_TAIL.len() { return .None }
+    let i = 0u64
+    while i < SURVEY_TAIL.len() {
+        if r.read_bit(data) != (SURVEY_TAIL.byte(i) == 49u8) { return .None }
+        i = i + 1u64
+    }
+    if r.has_error { return .None }
+    .Some(move points)
+}
+
+priv fn survey_heights(g: Graphics) -> Option<(f64, f64)> {
+    let rings = 0u64
+    let connectors = 0u64
+    let low = 0.0
+    let high = 0.0
+    for item in g.profiles {
+        let i = item.0
+        let a = g.points[i]
+        let b = g.points[i + 1u64]
+        if item.1 == 2u64 {
+            if a.x != b.x || a.y != b.y || a.z == b.z { return .None }
+            connectors = connectors + 1u64
+        } else if item.1 == 5u64 {
+            let c = g.points[i + 2u64]
+            let d = g.points[i + 3u64]
+            let e = g.points[i + 4u64]
+            if a.x != e.x || a.y != e.y || a.z != e.z || a.z != b.z || a.z != c.z || a.z != d.z { return .None }
+            if (a.x == b.x && a.y == b.y) || (b.x == c.x && b.y == c.y) { return .None }
+            if !(a.y == b.y && b.x == c.x && c.y == d.y && d.x == a.x)
+                && !(a.x == b.x && b.y == c.y && c.x == d.x && d.y == a.y) { return .None }
+            if rings == 0u64 || a.z < low { low = a.z }
+            if rings == 0u64 || a.z > high { high = a.z }
+            rings = rings + 1u64
+        } else { return .None }
+    }
+    if (rings == 1u64 && connectors == 0u64) || (rings == 2u64 && connectors == 4u64) { return .Some((low, high)) }
+    .None
+}
+
+priv fn survey_record(scan: DwgScan, index: u64, class: str, mut preview: bits.stream.BitCursor) -> Option<bits.stream.MergedBitCursor> {
+    if index >= scan.records.len() || scan.version < .AC1021 { return .None }
+    let row = scan.records[index]
+    if row.dxf_name != class { return .None }
+    let data = scan.object_bytes.view_of()
+    let rec = read_object_record_at(data, row.span_start.to_u64(), scan.version)
+    if !rec.ok || rec.type_code != row.class_number || rec.span_end != row.span_end { return .None }
+    let h = if row.is_object { dwg.objects_reader.common_handle(mut rec.mr, data, scan.version) }
+        else { skip_common_entity_data(mut rec.mr, data, scan.version, mut preview) }
+    if h != row.handle || rec.mr.main.has_error || rec.mr.handle.has_error { return .None }
+    .Some(rec.mr)
+}
+
+pub fn DwgScan.survey_network_name(scan: DwgScan, index: u64) -> Option<str> {
+    let preview = bits.stream.BitCursor.empty(.AC1032)
+    let r = survey_record(scan, index, "AECC_SVNETWORK", mut preview) ?? return .None
+    let values = Vec.new<str>()
+    if !texts(mut r.text, scan.object_bytes.view_of(), mut values) || values.len() < 3u64 || values[2u64] == "" { return .None }
+    .Some(values[2u64].clone())
+}
+
+pub fn DwgScan.survey_figure(scan: DwgScan, index: u64) -> Option<SurveyFigure> {
+    let preview = bits.stream.BitCursor.empty(.AC1032)
+    let r = survey_record(scan, index, "AECC_SVFIGURE", mut preview) ?? return .None
+    let data = scan.object_bytes.view_of()
+    let values = Vec.new<str>()
+    if !texts(mut r.text, data, mut values) || values.len() < 5u64 { return .None }
+    let item = if values.len() == 6u64 && values[3u64] == "" { 4u64 } else { 3u64 }
+    if values[item] == "" { return .None }
+    let figure = SurveyFigure {
+        handle: scan.records[index].handle, name: values[item].clone(), site: values[item + 1u64].clone(),
+        vertices: Vec.new<model.types.Vec3>(), context: Vec.new<u8>(),
+    }
+    let refs = [0u64; 7]
+    let j = 0u64
+    while j < refs.len() && r.handle.remaining_bits() >= 8u64 {
+        let (kind, value) = r.read_handle(data)
+        if r.handle.has_error { break }
+        if kind == 5u8 { refs[j] = value }
+        j = j + 1u64
+    }
+    if refs[1u64] == refs[2u64] { figure.display = refs[1u64] }
+    figure.style = refs[4u64]
+    figure.face = refs[6u64]
+    if survey_xyz(r.main, data, false) is .Some(points) { figure.vertices = move points }
+    else if survey_xyz(r.main, data, true) is .Some(points) { figure.vertices = move points }
+    else if survey_xy(r.main, data) is .Some(points) {
+        figure.flat = true
+        figure.vertices = move points
+        let w = bits.stream.BitWriter.new(.AC1032)
+        let start = r.main.bit_position() + 216u64
+        dwg.delta.copy_bit_range(mut w, data[r.main.base..r.main.end_byte], start, start + 220u64)
+        figure.context = w.into_bytes()
+    }
+    if preview.end_bit != 0u64 {
+        if read_graphics(preview, data) is .Some(g) { figure.elevations = survey_heights(g) }
+    }
+    .Some(move figure)
+}
+
+pub fn DwgScan.survey_cache(scan: DwgScan, index: u64) -> Option<SurveyCache> {
+    let preview = bits.stream.BitCursor.empty(.AC1032)
+    let r = survey_record(scan, index, "AECC_FEATURE_STYLE", mut preview) ?? return .None
+    let data = scan.object_bytes.view_of()
+    let graph = dwg.civil_network.read_topology(r.main, data, scan.records[index].handle, 0u64) ?? return .None
+    if graph.edges.len() != 1u64 { return .None }
+    let figure = r.read_handle_resolved(data)
+    if figure == 0u64 || r.handle.has_error { return .None }
+    let layers = Vec.new<u64>()
+    while r.handle.remaining_bits() >= 8u64 {
+        let (kind, target) = r.read_handle(data)
+        if r.handle.has_error { return .None }
+        if kind == 5u8 { layers.push(target) } else { layers.clear() }
+    }
+    let edge = graph.edges.pop() ?? return .None
+    .Some(move SurveyCache { figure, edge: move edge, layers: move layers })
+}
