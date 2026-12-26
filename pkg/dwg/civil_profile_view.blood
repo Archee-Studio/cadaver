@@ -1,0 +1,84 @@
+namespace dwg.profile
+
+fn read_profile_view(mut r: bits.stream.MergedBitCursor, data: [u8], handle: u64, mut spans: FrameSpans) -> Option<model.aec.profile.Frame> {
+    let v = frame(mut r.main, data, handle, false, mut spans) ?? return .None
+    if !r.has_text || !r.has_handle || r.handle.remaining_bits() < (10u64 + 6u64 * v.bands.len() + 3u64 * spans.items) * 8u64 { return .None }
+    let _ = r.read_variable_text(data)
+    let _ = r.read_variable_text(data)
+    v.name = r.read_variable_text(data)
+    if r.text.has_error { return .None }
+    let i = 0u64
+    while i < v.bands.len() {
+        v.bands[i].labels = r.read_handle_resolved(data)
+        i = i + 1u64
+    }
+    let _ = r.read_handle_resolved(data)
+    let _ = r.read_handle_resolved(data)
+    v.style = r.read_handle_resolved(data)
+    v.line = r.read_handle_resolved(data)
+    while v.items.len() < spans.items {
+        v.items.push(r.read_handle_resolved(data))
+        v.styles.push(r.read_handle_resolved(data))
+        let _ = r.read_handle_resolved(data)
+    }
+    i = 0u64
+    while i < v.bands.len() {
+        v.bands[i].style = r.read_handle_resolved(data)
+        v.bands[i].source = r.read_handle_resolved(data)
+        if r.read_handle_resolved(data) != v.line { return .None }
+        v.bands[i].first = r.read_handle_resolved(data)
+        v.bands[i].second = r.read_handle_resolved(data)
+        i = i + 1u64
+    }
+    for code in [5u8, 5u8, 5u8, 5u8, 4u8, 5u8] {
+        let h = r.read_handle(data)
+        if h.0 != code || h.1 != 0u64 { return .None }
+    }
+    if r.handle.has_error || r.handle.remaining_bits() >= 8u64 { return .None }
+    .Some(move v)
+}
+
+priv fn rescale_view(scan: dwg.aec.DwgScan, row: dwg.aec.DwgRecord, style: u64, old: f64, scale: f64) -> Option<Vec<u8>> {
+    let data = scan.object_bytes.view_of()
+    let rec = dwg.aec.read_object_record_at(data, row.span_start.to_u64(), .AC1032)
+    if !rec.ok || rec.type_code != row.class_number || rec.span_end != row.span_end { return .None }
+    let refs = rec.mr.handle.bit_position()
+    let preview = bits.stream.BitCursor.empty(.AC1032)
+    if dwg.aec.skip_common_entity_data(mut rec.mr, data, .AC1032, mut preview) != row.handle { return .None }
+    let spans = FrameSpans {}
+    let v = read_profile_view(mut rec.mr, data, row.handle, mut spans) ?? return .None
+    if v.style != style || v.vertical_scale != old { return .Some(Vec.new<u8>()) }
+    let raw = data[rec.mr.main.base..row.span_end.to_u64()]
+    let w = bits.stream.BitWriter.new(.AC1032)
+    dwg.delta.copy_bit_range(mut w, raw, 0u64, spans.scale)
+    w.write_bit_double(scale)
+    dwg.delta.copy_bit_range(mut w, raw, rec.mr.main.bit_position(), refs)
+    let start = w.bit_position()
+    dwg.delta.copy_bit_range(mut w, raw, refs, rec.mr.handle.bit_position())
+    let out = dwg.delta.wrap_body(move w.into_bytes(), start)
+    let after = out.view_of()
+    let check = dwg.aec.read_object_record_at(after, 0u64, .AC1032)
+    if !check.ok || dwg.aec.skip_common_entity_data(mut check.mr, after, .AC1032, mut preview) != row.handle { return .None }
+    let view = read_profile_view(mut check.mr, after, row.handle, mut spans) ?? return .None
+    v.vertical_scale = scale
+    if view != v { return .None }
+    .Some(move out)
+}
+
+fn update_exaggeration(data: [u8], scan: dwg.aec.DwgScan, handle: u64, old: f64, scale: f64, move record: Vec<u8>) -> Vec<u8> fails { dwg.aec.Error } {
+    let ops = Vec.new<dwg.delta.PatchOp>()
+    let records = Vec.new<Vec<u8>>()
+    ops.push(move dwg.delta.PatchOp { handle })
+    records.push(move record)
+    for row in scan.records {
+        if row.dxf_name == "AECC_PROFILE_VIEW" {
+            let view = rescale_view(scan, row, handle, old, scale) ?? fail dwg.aec.Error { msg: "Unsupported profile view layout" }
+            if view.len() > 0u64 {
+                ops.push(move dwg.delta.PatchOp { handle: row.handle })
+                records.push(move view)
+            }
+        }
+    }
+    try { dwg.delta.patch_records(data, ops.view_of(), records.view_of())? }
+    catch { dwg.delta.Error { msg: m } => fail dwg.aec.Error { msg: m } }
+}
