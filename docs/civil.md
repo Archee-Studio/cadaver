@@ -78,3 +78,11 @@ Pass `dwg.aec.patch_architecture` the source bytes and a list of handle and `dwg
 | `Member(length)` | Both stored lengths and all corners in a rectangular structural member's preview |
 
 `patch_continuous_wall` accepts a chain from `scan.arch.continuous_walls()`, the new XY vertices, width and height. It applies one wall edit per handle in the same pass. The existing elevation stays fixed. A compact numeric field can grow to a full double. The writer updates offsets and checksums while preserving the remaining object payload. These edits do not regenerate dependent objects or drawing-wide extents.
+
+### Property sets
+
+`scan.properties` holds native property definitions and sets. A definition names each property by a stable index. The set carries a host handle, a definition handle and the stored values. Integer, real, text, boolean and auto-increment properties use kind numbers 0 through 4 respectively. Auto-increment values are stored integers. The caller assigns the next number.
+
+Build a `model.aec.properties.Store` with `Definition.new(handle, name, class)` entries in `definitions`. Use `add` and `remove` to update a definition and all its sets together. `attach` copies defaults to a new set. `update` validates all target sets and the value type before applying a change. `detach` removes a set. Object classes use their C++ names, for example `AecDbWall`.
+
+Call `dwg.architecture.properties` once with the named objects, the store and a free source handle for the Standard format. R2018 writing supports AEC entities and styles in the same drawing. It creates the definition and format dictionaries and attaches sets through each host's extension dictionary. Automatic definitions can be read when they use scalar defaults. Authoring requires manual scalar properties. Formula, list and classified records remain available as raw spans.
