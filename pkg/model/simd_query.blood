@@ -1,0 +1,576 @@
+namespace model.simd_query
+
+@inline
+fn min_u64(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+@inline
+fn is_wide_cjk(cp: u32) -> bool {
+    (cp >= 0x1100u32 && cp <= 0x115Fu32)
+        || (cp >= 0x2E80u32 && cp <= 0xA4CFu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7A3u32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0xFE30u32 && cp <= 0xFE4Fu32)
+        || (cp >= 0xFF00u32 && cp <= 0xFF60u32)
+        || (cp >= 0xFFE0u32 && cp <= 0xFFE6u32)
+}
+
+@inline
+fn estimated_text_width_in_heights(s: str) -> f64 {
+    let n: u64 = s.len()
+    let hi: u8 = 0u8
+    let k: u64 = 0u64
+    while k < n {
+        hi = hi | s.byte(k)
+        k = k + 1u64
+    }
+    if (hi & 0x80u8) == 0u8 {
+        return n.to_f64() * 0.6
+    }
+    let i: u64 = 0u64
+    let acc: f64 = 0.0
+    while i < n {
+        let b0: u32 = s.byte(i).to_u32()
+        if b0 < 0x80u32 {
+            acc = acc + 0.6
+            i = i + 1u64
+        } else if (b0 & 0xE0u32) == 0xC0u32 && i + 1u64 < n {
+            let b1: u32 = s.byte(i + 1u64).to_u32()
+            let cp: u32 = ((b0 & 0x1Fu32) << 6u32) | (b1 & 0x3Fu32)
+            acc = acc + if is_wide_cjk(cp) { 1.0 } else { 0.6 }
+            i = i + 2u64
+        } else if (b0 & 0xF0u32) == 0xE0u32 && i + 2u64 < n {
+            let b1: u32 = s.byte(i + 1u64).to_u32()
+            let b2: u32 = s.byte(i + 2u64).to_u32()
+            let cp: u32 = ((b0 & 0x0Fu32) << 12u32) | ((b1 & 0x3Fu32) << 6u32) | (b2 & 0x3Fu32)
+            acc = acc + if is_wide_cjk(cp) { 1.0 } else { 0.6 }
+            i = i + 3u64
+        } else if (b0 & 0xF8u32) == 0xF0u32 && i + 3u64 < n {
+            acc = acc + 0.6
+            i = i + 4u64
+        } else {
+            acc = acc + 0.6
+            i = i + 1u64
+        }
+    }
+    acc
+}
+
+@inline
+fn count_layer_eq_simd(layers: [u32], target: u32) -> u64 {
+    let n: u64 = layers.len()
+    let i: u64 = 0u64
+    let tv: simd<u32, 4> = std.simd.u32x4.splat(target)
+    let one: simd<u32, 4> = std.simd.u32x4.splat(1u32)
+    let zero: simd<u32, 4> = std.simd.u32x4.splat(0u32)
+    let acc0: simd<u32, 4> = zero
+    let acc1: simd<u32, 4> = zero
+    let acc2: simd<u32, 4> = zero
+    let acc3: simd<u32, 4> = zero
+
+    while i + 16u64 <= n {
+        let m0: simd<bool, 4> = std.simd.u32x4.load_slice(layers, i) == tv
+        let m1: simd<bool, 4> = std.simd.u32x4.load_slice(layers, i + 4u64) == tv
+        let m2: simd<bool, 4> = std.simd.u32x4.load_slice(layers, i + 8u64) == tv
+        let m3: simd<bool, 4> = std.simd.u32x4.load_slice(layers, i + 12u64) == tv
+        acc0 = std.simd.u32x4.wrapping_add(acc0, std.simd.u32x4.select(m0, one, zero))
+        acc1 = std.simd.u32x4.wrapping_add(acc1, std.simd.u32x4.select(m1, one, zero))
+        acc2 = std.simd.u32x4.wrapping_add(acc2, std.simd.u32x4.select(m2, one, zero))
+        acc3 = std.simd.u32x4.wrapping_add(acc3, std.simd.u32x4.select(m3, one, zero))
+        i = i + 16u64
+    }
+
+    if i + 8u64 <= n {
+        let tv8: simd<u32, 8> = std.simd.u32x8.splat(target)
+        let v8: simd<u32, 8> = std.simd.u32x8.load_slice(layers, i)
+        let m8: u32 = std.simd.boolx8.bitmask(v8 == tv8)
+        let tail8: u64 = std.u32.popcount(m8).to_u64()
+        i = i + 8u64
+        let total: u64 = std.simd.u32x4.reduce_add(
+            std.simd.u32x4.wrapping_add(
+                std.simd.u32x4.wrapping_add(acc0, acc1),
+                std.simd.u32x4.wrapping_add(acc2, acc3),
+            )
+        ).to_u64() + tail8
+        if i + 4u64 <= n {
+            let v4: simd<u32, 4> = std.simd.u32x4.load_slice(layers, i)
+            total = total + std.simd.u32x4.reduce_add(std.simd.u32x4.select(v4 == tv, one, zero)).to_u64()
+            i = i + 4u64
+        }
+        while i < n {
+            if layers[i] == target {
+                total = total + 1u64
+            }
+            i = i + 1u64
+        }
+        return total
+    }
+
+    let total: u64 = std.simd.u32x4.reduce_add(
+        std.simd.u32x4.wrapping_add(
+            std.simd.u32x4.wrapping_add(acc0, acc1),
+            std.simd.u32x4.wrapping_add(acc2, acc3),
+        )
+    ).to_u64()
+
+    if i + 4u64 <= n {
+        let v4: simd<u32, 4> = std.simd.u32x4.load_slice(layers, i)
+        total = total + std.simd.u32x4.reduce_add(std.simd.u32x4.select(v4 == tv, one, zero)).to_u64()
+        i = i + 4u64
+    }
+
+    while i < n {
+        if layers[i] == target {
+            total = total + 1u64
+        }
+        i = i + 1u64
+    }
+    total
+}
+
+@inline
+fn count_points_in_box_simd(
+    xs: [f64],
+    ys: [f64],
+    zs: [f64],
+    q: model.types.BBox3,
+) -> u64 {
+    let n: u64 = min_u64(xs.len(), min_u64(ys.len(), zs.len()))
+    let min_x4: simd<f64, 4> = std.simd.f64x4.splat(q.min_x)
+    let max_x4: simd<f64, 4> = std.simd.f64x4.splat(q.max_x)
+    let min_y4: simd<f64, 4> = std.simd.f64x4.splat(q.min_y)
+    let max_y4: simd<f64, 4> = std.simd.f64x4.splat(q.max_y)
+    let min_z4: simd<f64, 4> = std.simd.f64x4.splat(q.min_z)
+    let max_z4: simd<f64, 4> = std.simd.f64x4.splat(q.max_z)
+    let one4: simd<u32, 4> = std.simd.u32x4.splat(1u32)
+    let zero4: simd<u32, 4> = std.simd.u32x4.splat(0u32)
+    let acc4: simd<u32, 4> = zero4
+    let i: u64 = 0u64
+
+    while i + 4u64 <= n {
+        let vx: simd<f64, 4> = std.simd.f64x4.load_slice(xs, i)
+        let vy: simd<f64, 4> = std.simd.f64x4.load_slice(ys, i)
+        let vz: simd<f64, 4> = std.simd.f64x4.load_slice(zs, i)
+        let m: simd<bool, 4> = (vx <= max_x4) & (vx >= min_x4)
+            & (vy <= max_y4) & (vy >= min_y4)
+            & (vz <= max_z4) & (vz >= min_z4)
+        acc4 = std.simd.u32x4.wrapping_add(acc4, std.simd.u32x4.select(m, one4, zero4))
+        i = i + 4u64
+    }
+
+    let hits: u64 = std.simd.u32x4.reduce_add(acc4).to_u64()
+
+    if i + 2u64 <= n {
+        let min_x2: simd<f64, 2> = std.simd.f64x2.splat(q.min_x)
+        let max_x2: simd<f64, 2> = std.simd.f64x2.splat(q.max_x)
+        let min_y2: simd<f64, 2> = std.simd.f64x2.splat(q.min_y)
+        let max_y2: simd<f64, 2> = std.simd.f64x2.splat(q.max_y)
+        let min_z2: simd<f64, 2> = std.simd.f64x2.splat(q.min_z)
+        let max_z2: simd<f64, 2> = std.simd.f64x2.splat(q.max_z)
+        let vx2: simd<f64, 2> = std.simd.f64x2.load_slice(xs, i)
+        let vy2: simd<f64, 2> = std.simd.f64x2.load_slice(ys, i)
+        let vz2: simd<f64, 2> = std.simd.f64x2.load_slice(zs, i)
+        let m2: simd<bool, 2> = (vx2 <= max_x2) & (vx2 >= min_x2)
+            & (vy2 <= max_y2) & (vy2 >= min_y2)
+            & (vz2 <= max_z2) & (vz2 >= min_z2)
+        hits = hits + std.u32.popcount(std.simd.boolx2.bitmask(m2)).to_u64()
+        i = i + 2u64
+    }
+
+    while i < n {
+        let x: f64 = xs[i]
+        let y: f64 = ys[i]
+        let z: f64 = zs[i]
+        if x <= q.max_x && x >= q.min_x && y <= q.max_y && y >= q.min_y && z <= q.max_z && z >= q.min_z {
+            hits = hits + 1u64
+        }
+        i = i + 1u64
+    }
+    hits
+}
+
+@inline
+fn count_circles_in_box_simd(
+    cxs: [f64],
+    cys: [f64],
+    czs: [f64],
+    rs: [f64],
+    q: model.types.BBox3,
+) -> u64 {
+    let n: u64 = min_u64(min_u64(cxs.len(), cys.len()), min_u64(czs.len(), rs.len()))
+    let min_x4: simd<f64, 4> = std.simd.f64x4.splat(q.min_x)
+    let max_x4: simd<f64, 4> = std.simd.f64x4.splat(q.max_x)
+    let min_y4: simd<f64, 4> = std.simd.f64x4.splat(q.min_y)
+    let max_y4: simd<f64, 4> = std.simd.f64x4.splat(q.max_y)
+    let min_z4: simd<f64, 4> = std.simd.f64x4.splat(q.min_z)
+    let max_z4: simd<f64, 4> = std.simd.f64x4.splat(q.max_z)
+    let one4: simd<u32, 4> = std.simd.u32x4.splat(1u32)
+    let zero4: simd<u32, 4> = std.simd.u32x4.splat(0u32)
+    let acc4: simd<u32, 4> = zero4
+    let i: u64 = 0u64
+
+    while i + 4u64 <= n {
+        let cx: simd<f64, 4> = std.simd.f64x4.load_slice(cxs, i)
+        let r: simd<f64, 4> = std.simd.f64x4.load_slice(rs, i)
+        let cy: simd<f64, 4> = std.simd.f64x4.load_slice(cys, i)
+        let cz: simd<f64, 4> = std.simd.f64x4.load_slice(czs, i)
+        let m: simd<bool, 4> = ((cx - r) <= max_x4) & ((cx + r) >= min_x4)
+            & ((cy - r) <= max_y4) & ((cy + r) >= min_y4)
+            & (cz <= max_z4) & (cz >= min_z4)
+        acc4 = std.simd.u32x4.wrapping_add(acc4, std.simd.u32x4.select(m, one4, zero4))
+        i = i + 4u64
+    }
+
+    let hits: u64 = std.simd.u32x4.reduce_add(acc4).to_u64()
+
+    if i + 2u64 <= n {
+        let min_x2: simd<f64, 2> = std.simd.f64x2.splat(q.min_x)
+        let max_x2: simd<f64, 2> = std.simd.f64x2.splat(q.max_x)
+        let min_y2: simd<f64, 2> = std.simd.f64x2.splat(q.min_y)
+        let max_y2: simd<f64, 2> = std.simd.f64x2.splat(q.max_y)
+        let min_z2: simd<f64, 2> = std.simd.f64x2.splat(q.min_z)
+        let max_z2: simd<f64, 2> = std.simd.f64x2.splat(q.max_z)
+        let cx2: simd<f64, 2> = std.simd.f64x2.load_slice(cxs, i)
+        let cy2: simd<f64, 2> = std.simd.f64x2.load_slice(cys, i)
+        let cz2: simd<f64, 2> = std.simd.f64x2.load_slice(czs, i)
+        let r2: simd<f64, 2> = std.simd.f64x2.load_slice(rs, i)
+        let m2: simd<bool, 2> = ((cx2 - r2) <= max_x2) & ((cx2 + r2) >= min_x2)
+            & ((cy2 - r2) <= max_y2) & ((cy2 + r2) >= min_y2)
+            & (cz2 <= max_z2) & (cz2 >= min_z2)
+        hits = hits + std.u32.popcount(std.simd.boolx2.bitmask(m2)).to_u64()
+        i = i + 2u64
+    }
+
+    while i < n {
+        let cx: f64 = cxs[i]
+        let cy: f64 = cys[i]
+        let cz: f64 = czs[i]
+        let r: f64 = rs[i]
+        if (cx - r) <= q.max_x && (cx + r) >= q.min_x
+            && (cy - r) <= q.max_y && (cy + r) >= q.min_y
+            && cz <= q.max_z && cz >= q.min_z {
+            hits = hits + 1u64
+        }
+        i = i + 1u64
+    }
+    hits
+}
+
+@inline
+fn count_lines_in_box_simd(
+    x1s: [f64],
+    y1s: [f64],
+    z1s: [f64],
+    x2s: [f64],
+    y2s: [f64],
+    z2s: [f64],
+    q: model.types.BBox3,
+) -> u64 {
+    let n: u64 = min_u64(
+        min_u64(min_u64(x1s.len(), x2s.len()), min_u64(y1s.len(), y2s.len())),
+        min_u64(z1s.len(), z2s.len()),
+    )
+    let min_x4: simd<f64, 4> = std.simd.f64x4.splat(q.min_x)
+    let max_x4: simd<f64, 4> = std.simd.f64x4.splat(q.max_x)
+    let min_y4: simd<f64, 4> = std.simd.f64x4.splat(q.min_y)
+    let max_y4: simd<f64, 4> = std.simd.f64x4.splat(q.max_y)
+    let min_z4: simd<f64, 4> = std.simd.f64x4.splat(q.min_z)
+    let max_z4: simd<f64, 4> = std.simd.f64x4.splat(q.max_z)
+    let one4: simd<u32, 4> = std.simd.u32x4.splat(1u32)
+    let zero4: simd<u32, 4> = std.simd.u32x4.splat(0u32)
+    let acc4: simd<u32, 4> = zero4
+    let i: u64 = 0u64
+
+    while i + 4u64 <= n {
+        let vx1: simd<f64, 4> = std.simd.f64x4.load_slice(x1s, i)
+        let vx2: simd<f64, 4> = std.simd.f64x4.load_slice(x2s, i)
+        let lx0: simd<f64, 4> = std.simd.f64x4.select(vx1 < vx2, vx1, vx2)
+        let lx1: simd<f64, 4> = std.simd.f64x4.select(vx1 > vx2, vx1, vx2)
+        let mx: simd<bool, 4> = (lx0 <= max_x4) & (lx1 >= min_x4)
+        if std.simd.boolx4.any(mx) {
+            let vy1: simd<f64, 4> = std.simd.f64x4.load_slice(y1s, i)
+            let vy2: simd<f64, 4> = std.simd.f64x4.load_slice(y2s, i)
+            let ly0: simd<f64, 4> = std.simd.f64x4.select(vy1 < vy2, vy1, vy2)
+            let ly1: simd<f64, 4> = std.simd.f64x4.select(vy1 > vy2, vy1, vy2)
+            let mxy: simd<bool, 4> = mx & (ly0 <= max_y4) & (ly1 >= min_y4)
+            if std.simd.boolx4.any(mxy) {
+                let vz1: simd<f64, 4> = std.simd.f64x4.load_slice(z1s, i)
+                let vz2: simd<f64, 4> = std.simd.f64x4.load_slice(z2s, i)
+                let lz0: simd<f64, 4> = std.simd.f64x4.select(vz1 < vz2, vz1, vz2)
+                let lz1: simd<f64, 4> = std.simd.f64x4.select(vz1 > vz2, vz1, vz2)
+                let m: simd<bool, 4> = mxy & (lz0 <= max_z4) & (lz1 >= min_z4)
+                acc4 = std.simd.u32x4.wrapping_add(acc4, std.simd.u32x4.select(m, one4, zero4))
+            }
+        }
+        i = i + 4u64
+    }
+
+    let hits: u64 = std.simd.u32x4.reduce_add(acc4).to_u64()
+
+    if i + 2u64 <= n {
+        let min_x2: simd<f64, 2> = std.simd.f64x2.splat(q.min_x)
+        let max_x2: simd<f64, 2> = std.simd.f64x2.splat(q.max_x)
+        let min_y2: simd<f64, 2> = std.simd.f64x2.splat(q.min_y)
+        let max_y2: simd<f64, 2> = std.simd.f64x2.splat(q.max_y)
+        let min_z2: simd<f64, 2> = std.simd.f64x2.splat(q.min_z)
+        let max_z2: simd<f64, 2> = std.simd.f64x2.splat(q.max_z)
+        let vx1: simd<f64, 2> = std.simd.f64x2.load_slice(x1s, i)
+        let vx2: simd<f64, 2> = std.simd.f64x2.load_slice(x2s, i)
+        let lx0: simd<f64, 2> = std.simd.f64x2.select(vx1 < vx2, vx1, vx2)
+        let lx1: simd<f64, 2> = std.simd.f64x2.select(vx1 > vx2, vx1, vx2)
+        let mx: simd<bool, 2> = (lx0 <= max_x2) & (lx1 >= min_x2)
+        let vy1: simd<f64, 2> = std.simd.f64x2.load_slice(y1s, i)
+        let vy2: simd<f64, 2> = std.simd.f64x2.load_slice(y2s, i)
+        let ly0: simd<f64, 2> = std.simd.f64x2.select(vy1 < vy2, vy1, vy2)
+        let ly1: simd<f64, 2> = std.simd.f64x2.select(vy1 > vy2, vy1, vy2)
+        let my: simd<bool, 2> = (ly0 <= max_y2) & (ly1 >= min_y2)
+        let vz1: simd<f64, 2> = std.simd.f64x2.load_slice(z1s, i)
+        let vz2: simd<f64, 2> = std.simd.f64x2.load_slice(z2s, i)
+        let lz0: simd<f64, 2> = std.simd.f64x2.select(vz1 < vz2, vz1, vz2)
+        let lz1: simd<f64, 2> = std.simd.f64x2.select(vz1 > vz2, vz1, vz2)
+        let mz: simd<bool, 2> = (lz0 <= max_z2) & (lz1 >= min_z2)
+        hits = hits + std.u32.popcount(std.simd.boolx2.bitmask(mx & my & mz)).to_u64()
+        i = i + 2u64
+    }
+
+    while i < n {
+        let x1: f64 = x1s[i]
+        let x2: f64 = x2s[i]
+        let lx0: f64 = if x1 < x2 { x1 } else { x2 }
+        let lx1: f64 = if x1 > x2 { x1 } else { x2 }
+        if lx0 <= q.max_x && lx1 >= q.min_x {
+            let y1: f64 = y1s[i]
+            let y2: f64 = y2s[i]
+            let ly0: f64 = if y1 < y2 { y1 } else { y2 }
+            let ly1: f64 = if y1 > y2 { y1 } else { y2 }
+            if ly0 <= q.max_y && ly1 >= q.min_y {
+                let z1: f64 = z1s[i]
+                let z2: f64 = z2s[i]
+                let lz0: f64 = if z1 < z2 { z1 } else { z2 }
+                let lz1: f64 = if z1 > z2 { z1 } else { z2 }
+                if lz0 <= q.max_z && lz1 >= q.min_z {
+                    hits = hits + 1u64
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    hits
+}
+
+@inline
+fn count_lwpolys_in_box_simd(
+    min_xs: [f64],
+    min_ys: [f64],
+    max_xs: [f64],
+    max_ys: [f64],
+    elevs: [f64],
+    vlens: [u32],
+    q: model.types.BBox3,
+) -> u64 {
+    let n: u64 = min_u64(
+        min_u64(min_u64(min_xs.len(), max_xs.len()), min_u64(min_ys.len(), max_ys.len())),
+        min_u64(elevs.len(), vlens.len()),
+    )
+    let min_x4: simd<f64, 4> = std.simd.f64x4.splat(q.min_x)
+    let max_x4: simd<f64, 4> = std.simd.f64x4.splat(q.max_x)
+    let min_y4: simd<f64, 4> = std.simd.f64x4.splat(q.min_y)
+    let max_y4: simd<f64, 4> = std.simd.f64x4.splat(q.max_y)
+    let min_z4: simd<f64, 4> = std.simd.f64x4.splat(q.min_z)
+    let max_z4: simd<f64, 4> = std.simd.f64x4.splat(q.max_z)
+    let zero_u4: simd<u32, 4> = std.simd.u32x4.splat(0u32)
+    let one4: simd<u32, 4> = std.simd.u32x4.splat(1u32)
+    let acc4: simd<u32, 4> = zero_u4
+    let i: u64 = 0u64
+
+    while i + 4u64 <= n {
+        let vl: simd<u32, 4> = std.simd.u32x4.load_slice(vlens, i)
+        let x0: simd<f64, 4> = std.simd.f64x4.load_slice(min_xs, i)
+        let x1: simd<f64, 4> = std.simd.f64x4.load_slice(max_xs, i)
+        let y0: simd<f64, 4> = std.simd.f64x4.load_slice(min_ys, i)
+        let y1: simd<f64, 4> = std.simd.f64x4.load_slice(max_ys, i)
+        let z: simd<f64, 4> = std.simd.f64x4.load_slice(elevs, i)
+        let m: simd<bool, 4> = (vl > zero_u4)
+            & (x0 <= max_x4) & (x1 >= min_x4)
+            & (y0 <= max_y4) & (y1 >= min_y4)
+            & (z <= max_z4) & (z >= min_z4)
+        acc4 = std.simd.u32x4.wrapping_add(acc4, std.simd.u32x4.select(m, one4, zero_u4))
+        i = i + 4u64
+    }
+
+    let hits: u64 = std.simd.u32x4.reduce_add(acc4).to_u64()
+
+    while i < n {
+        if vlens[i] > 0u32 {
+            let z: f64 = elevs[i]
+            if min_xs[i] <= q.max_x && max_xs[i] >= q.min_x
+                && min_ys[i] <= q.max_y && max_ys[i] >= q.min_y
+                && z <= q.max_z && z >= q.min_z {
+                hits = hits + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    hits
+}
+
+@inline
+fn text_hit_at(
+    tx: f64,
+    ty: f64,
+    h: f64,
+    wf: f64,
+    val: str,
+    q: model.types.BBox3,
+) -> bool {
+    if h >= 0.0 {
+        if ty + h < q.min_y {
+            return false
+        }
+        if wf >= 0.0 {
+            let max_w: f64 = val.len().to_f64() * h * wf
+            if tx + max_w < q.min_x {
+                return false
+            }
+        }
+    }
+    let w: f64 = estimated_text_width_in_heights(val) * h * wf
+    let tx0: f64 = if w >= 0.0 { tx } else { tx + w }
+    let tx1: f64 = if w >= 0.0 { tx + w } else { tx }
+    let ty0: f64 = if h >= 0.0 { ty } else { ty + h }
+    let ty1: f64 = if h >= 0.0 { ty + h } else { ty }
+    tx0 <= q.max_x && tx1 >= q.min_x && ty0 <= q.max_y && ty1 >= q.min_y
+}
+
+@inline
+fn count_texts_in_box_simd(
+    texts: model.entities.TextRow.SoA,
+    q: model.types.BBox3,
+) -> u64 {
+    let xs: [f64] = texts.x.view_of()
+    let ys: [f64] = texts.y.view_of()
+    let zs: [f64] = texts.z.view_of()
+    let n: u64 = min_u64(xs.len(), min_u64(ys.len(), zs.len()))
+    let max_x4: simd<f64, 4> = std.simd.f64x4.splat(q.max_x)
+    let max_y4: simd<f64, 4> = std.simd.f64x4.splat(q.max_y)
+    let min_z4: simd<f64, 4> = std.simd.f64x4.splat(q.min_z)
+    let max_z4: simd<f64, 4> = std.simd.f64x4.splat(q.max_z)
+    let i: u64 = 0u64
+    let hits: u64 = 0u64
+
+    while i + 4u64 <= n {
+        let vx: simd<f64, 4> = std.simd.f64x4.load_slice(xs, i)
+        let vy: simd<f64, 4> = std.simd.f64x4.load_slice(ys, i)
+        let vz: simd<f64, 4> = std.simd.f64x4.load_slice(zs, i)
+        let m: u32 = std.simd.boolx4.bitmask(
+            (vz <= max_z4) & (vz >= min_z4) & (vx <= max_x4) & (vy <= max_y4)
+        )
+        if m != 0u32 {
+            let bit: u32 = 0u32
+            while bit < 4u32 {
+                if ((m >> bit) & 1u32) != 0u32 {
+                    let idx: u64 = i + bit.to_u64()
+                    if text_hit_at(
+                        xs[idx],
+                        ys[idx],
+                        texts.height[idx],
+                        texts.width_factor[idx],
+                        texts.value[idx],
+                        q,
+                    ) {
+                        hits = hits + 1u64
+                    }
+                }
+                bit = bit + 1u32
+            }
+        }
+        i = i + 4u64
+    }
+
+    while i < n {
+        let x: f64 = xs[i]
+        let y: f64 = ys[i]
+        let z: f64 = zs[i]
+        if z <= q.max_z && z >= q.min_z && x <= q.max_x && y <= q.max_y {
+            if text_hit_at(x, y, texts.height[i], texts.width_factor[i], texts.value[i], q) {
+                hits = hits + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    hits
+}
+
+pub fn query_bbox_and_layer_simd(
+    d: model.doc.CadDocument,
+    q: model.types.BBox3,
+    target_layer_id: u32,
+    has_layer: bool,
+) -> (u64, u64) {
+    let in_box: u64 = count_lines_in_box_simd(
+        d.lines.x1.view_of(),
+        d.lines.y1.view_of(),
+        d.lines.z1.view_of(),
+        d.lines.x2.view_of(),
+        d.lines.y2.view_of(),
+        d.lines.z2.view_of(),
+        q,
+    )
+    in_box = in_box + count_circles_in_box_simd(
+        d.circles.cx.view_of(),
+        d.circles.cy.view_of(),
+        d.circles.cz.view_of(),
+        d.circles.radius.view_of(),
+        q,
+    )
+    in_box = in_box + count_circles_in_box_simd(
+        d.arcs.cx.view_of(),
+        d.arcs.cy.view_of(),
+        d.arcs.cz.view_of(),
+        d.arcs.radius.view_of(),
+        q,
+    )
+    in_box = in_box + count_points_in_box_simd(
+        d.points.x.view_of(),
+        d.points.y.view_of(),
+        d.points.z.view_of(),
+        q,
+    )
+    in_box = in_box + count_lwpolys_in_box_simd(
+        d.lwpolylines.min_x.view_of(),
+        d.lwpolylines.min_y.view_of(),
+        d.lwpolylines.max_x.view_of(),
+        d.lwpolylines.max_y.view_of(),
+        d.lwpolylines.elevation.view_of(),
+        d.lwpolylines.vert_len.view_of(),
+        q,
+    )
+    in_box = in_box + count_texts_in_box_simd(d.texts, q)
+    in_box = in_box + count_points_in_box_simd(
+        d.mtexts.x.view_of(),
+        d.mtexts.y.view_of(),
+        d.mtexts.z.view_of(),
+        q,
+    )
+    in_box = in_box + count_points_in_box_simd(
+        d.inserts.x.view_of(),
+        d.inserts.y.view_of(),
+        d.inserts.z.view_of(),
+        q,
+    )
+
+    let on_layer: u64 = 0u64
+    if has_layer {
+        on_layer = on_layer + count_layer_eq_simd(d.lines.layer.view_of(), target_layer_id)
+        on_layer = on_layer + count_layer_eq_simd(d.circles.layer.view_of(), target_layer_id)
+        on_layer = on_layer + count_layer_eq_simd(d.arcs.layer.view_of(), target_layer_id)
+        on_layer = on_layer + count_layer_eq_simd(d.points.layer.view_of(), target_layer_id)
+        on_layer = on_layer + count_layer_eq_simd(d.lwpolylines.layer.view_of(), target_layer_id)
+        on_layer = on_layer + count_layer_eq_simd(d.texts.layer.view_of(), target_layer_id)
+        on_layer = on_layer + count_layer_eq_simd(d.mtexts.layer.view_of(), target_layer_id)
+        on_layer = on_layer + count_layer_eq_simd(d.inserts.layer.view_of(), target_layer_id)
+    }
+
+    (in_box, on_layer)
+}

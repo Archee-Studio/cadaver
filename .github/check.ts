@@ -1,11 +1,13 @@
 import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 const root = join(import.meta.dir, "..");
 const read = (path: string) => readFileSync(join(root, path), "utf8");
 const allowed = new Set([
   ".gitattributes", ".github", ".gitignore", "AGENTS.md", "LICENSE", "README.md", "SECURITY.md",
-  "THIRD_PARTY_NOTICES.md", "VERSION", "app", "docs", "drawings", "examples", "justfile", "pkg", "records", "workspace.blood",
+  "THIRD_PARTY_NOTICES.md", "VERSION", "app", "docs", "drawings", "examples", "justfile",
+  "package.lock", "pkg", "records", "workspace.blood",
 ]);
 const problems: string[] = [];
 
@@ -28,8 +30,44 @@ for (const path of files.filter((name) => name.endsWith(".md"))) {
   }
 }
 
+for (const path of files.filter((name) => name.endsWith(".blood"))) {
+  const lines = read(path).split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    let inStr = false;
+    let esc = false;
+    for (let j = 0; j < line.length; j++) {
+      const ch = line[j];
+      if (inStr) {
+        if (esc) { esc = false; continue; }
+        if (ch === "\\") { esc = true; continue; }
+        if (ch === '"') inStr = false;
+      } else {
+        if (ch === '"') { inStr = true; continue; }
+        if (ch === "/" && line[j + 1] === "/") {
+          problems.push(`${path}:${i + 1} has a comment; put explanations in docs/`);
+          break;
+        }
+      }
+    }
+  }
+}
+
 if (problems.length > 0) {
   console.error(problems.join("\n"));
   process.exit(1);
 }
+
+const bloodCandidates = [
+  Bun.which("blood"),
+  join(homedir(), ".blood", "bin", process.platform === "win32" ? "blood.exe" : "blood"),
+].filter((p): p is string => Boolean(p) && existsSync(p!));
+const bloodBin = bloodCandidates[0];
+if (bloodBin) {
+  for (const args of [["check"], ["lint"], ["test", "--release"]]) {
+    const res = Bun.spawnSync([bloodBin, ...args], { cwd: root, stdout: "inherit", stderr: "inherit" });
+    if (res.exitCode !== 0) process.exit(res.exitCode);
+  }
+}
+
 console.log(`ok ${version}, ${files.length} files`);

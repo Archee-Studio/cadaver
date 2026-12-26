@@ -19,7 +19,8 @@ This is the layout. The code is not here yet. The documents describe what we dec
 | `pkg/plot` | the drawing as it prints |
 | `records` | one table for each kind of record, which the readers and writers follow |
 | `drawings` | real drawings to test against, each with its origin and licence |
-| `examples/launch-tower` | the drawing that tests all of Vellum |
+| `examples/headless-pipeline` | 100k-entity headless open, query, binary delta patch, diff, and plot showcase |
+| `examples/entity-atlas` | full CAD entity gallery matching acadrust's entity atlas |
 | `docs` | how each part works |
 
 ## Read before you change

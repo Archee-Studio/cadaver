@@ -1,0 +1,732 @@
+namespace dwg.sections
+
+fn approx_eq(a: f64, b: f64) -> bool {
+    let d: f64 = a - b
+    let ad: f64 = if d < 0.0 { 0.0 - d } else { d }
+    ad < 0.0000001
+}
+
+fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+fn push_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+    out.push((v & 0xFFu16).to_u8())
+}
+
+fn wrap_section(
+    start_sentinel: [u8; 16],
+    end_sentinel: [u8; 16],
+    ver: model.types.DxfVersion,
+    maintenance_ver: u8,
+    payload: [u8],
+) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(payload.len() + 42u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out.push(start_sentinel[i])
+        i = i + 1u64
+    }
+    push_u32_le(mut out, payload.len().to_u32())
+    if has_section_extra_rl(ver, maintenance_ver) {
+        push_u32_le(mut out, 0u32)
+    }
+    i = 0u64
+    while i < payload.len() {
+        out.push(payload[i])
+        i = i + 1u64
+    }
+    let crc: u16 = bits.crc.crc16(bits.crc.CRC16_SEED, out[16..out.len()])
+    out.push((crc & 0xFFu16).to_u8())
+    out.push(((crc >> 8u16) & 0xFFu16).to_u8())
+    i = 0u64
+    while i < 16u64 {
+        out.push(end_sentinel[i])
+        i = i + 1u64
+    }
+    out
+}
+
+fn merge_three_stream(
+    move main: bits.stream.BitWriter,
+    move text: bits.stream.BitWriter,
+    move handle: bits.stream.BitWriter,
+) -> Vec<u8> {
+    let main_bits: u64 = bits.stream.BitWriter.bit_position(main)
+    let text_bits: u64 = bits.stream.BitWriter.bit_position(text)
+    bits.stream.BitWriter.write_spear_shift(mut main)
+
+    let total_bits: u64 = main_bits + text_bits + 1u64
+    if text_bits > 0u64 {
+        total_bits = total_bits + 16u64
+        if text_bits >= 0x8000u64 {
+            total_bits = total_bits + 16u64
+            if text_bits >= 0x40000000u64 {
+                total_bits = total_bits + 16u64
+            }
+        }
+    }
+
+    bits.stream.BitWriter.set_bit_position(mut main, 0u64)
+    bits.stream.BitWriter.write_raw_long(mut main, total_bits.to_i32())
+    bits.stream.BitWriter.set_bit_position(mut main, main_bits)
+
+    if text_bits > 0u64 {
+        let tbytes: Vec<u8> = bits.stream.BitWriter.into_bytes(move text)
+        bits.stream.BitWriter.write_bytes(mut main, tbytes)
+        bits.stream.BitWriter.write_spear_shift(mut main)
+        bits.stream.BitWriter.set_bit_position(mut main, main_bits + text_bits)
+        bits.stream.BitWriter.set_position_by_flag(mut main, text_bits)
+        bits.stream.BitWriter.write_bit(mut main, true)
+    } else {
+        bits.stream.BitWriter.write_bit(mut main, false)
+    }
+
+    let hbytes: Vec<u8> = bits.stream.BitWriter.into_bytes(move handle)
+    bits.stream.BitWriter.write_bytes(mut main, hbytes)
+    bits.stream.BitWriter.write_spear_shift_ones(mut main)
+    bits.stream.BitWriter.into_bytes(move main)
+}
+
+fn push_chunk(mut out: Vec<u8>, pairs: [u8]) {
+    let size: u16 = (2u64 + pairs.len()).to_u16()
+    push_u16_be(mut out, size)
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        out.push(pairs[i])
+        i = i + 1u64
+    }
+    push_u16_be(mut out, 0x1234u16)
+}
+
+test "handles section multi-chunk MC/SMC deltas, negative offsets, and SoA lookup" {
+    let section: Vec<u8> = Vec.new<u8>()
+
+    let c1: Vec<u8> = Vec.new<u8>()
+    c1.push(0x05u8); c1.push(0xE4u8); c1.push(0x00u8)
+    c1.push(0x03u8); c1.push(0x54u8)
+    c1.push(0xC8u8); c1.push(0x01u8); c1.push(0x32u8)
+    push_chunk(mut section, c1)
+
+    let c2: Vec<u8> = Vec.new<u8>()
+    c2.push(0x80u8); c2.push(0x04u8); c2.push(0xE8u8); c2.push(0x07u8)
+    c2.push(0x01u8); c2.push(0x64u8)
+    push_chunk(mut section, c2)
+
+    push_u16_be(mut section, 2u16)
+    push_u16_be(mut section, 0u16)
+    section.push(0xFFu8); section.push(0xFFu8)
+
+    let entries: HandleEntry.SoA = read_handles_section(section)
+    assert entries.len() == 5u64
+    assert find_handle_offset(entries, 5u64) == .Some(100u64)
+    assert find_handle_offset(entries, 8u64) == .Some(80u64)
+    assert find_handle_offset(entries, 208u64) == .Some(130u64)
+    assert find_handle_offset(entries, 512u64) == .Some(1000u64)
+    assert find_handle_offset(entries, 513u64) == .Some(964u64)
+    assert find_handle_offset(entries, 999u64) == .None
+}
+
+test "handles section SMC negative magnitude and i64::MIN edge case" {
+    let min_bytes: [u8; 10] = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x41u8]
+    let smc: (i64, u64, bool) = read_smc_slice(min_bytes, 0u64)
+    assert smc.2
+    assert smc.1 == 10u64
+    assert smc.0 == -9223372036854775807i64 - 1i64
+
+    let pos_overflow: [u8; 10] = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x01u8]
+    assert !read_smc_slice(pos_overflow, 0u64).2
+}
+
+test "classes section AC1015 roundtrip and bad sentinel guard" {
+    let w: bits.stream.BitWriter = bits.stream.BitWriter.new(dwg.convert.to_bits_ver(.AC1015))
+
+    bits.stream.BitWriter.write_bit_short(mut w, 500i16)
+    bits.stream.BitWriter.write_bit_short(mut w, 0x0001i16)
+    bits.stream.BitWriter.write_variable_text(mut w, "ObjectDBX Classes")
+    bits.stream.BitWriter.write_variable_text(mut w, "AcDbDictionaryWithDefault")
+    bits.stream.BitWriter.write_variable_text(mut w, "ACDBDICTIONARYWDFLT")
+    bits.stream.BitWriter.write_bit(mut w, false)
+    bits.stream.BitWriter.write_bit_short(mut w, 0x01F3i16)
+
+    bits.stream.BitWriter.write_bit_short(mut w, 501i16)
+    bits.stream.BitWriter.write_bit_short(mut w, 0x0004i16)
+    bits.stream.BitWriter.write_variable_text(mut w, "CustomApp")
+    bits.stream.BitWriter.write_variable_text(mut w, "MyCustomEntity")
+    bits.stream.BitWriter.write_variable_text(mut w, "MYCUSTOMENTITY")
+    bits.stream.BitWriter.write_bit(mut w, true)
+    bits.stream.BitWriter.write_bit_short(mut w, 0x01F2i16)
+
+    let payload: Vec<u8> = bits.stream.BitWriter.into_bytes(move w)
+    let raw: Vec<u8> = wrap_section(CLASSES_START_SENTINEL, CLASSES_END_SENTINEL, .AC1015, 0u8, payload)
+    let classes: Vec<DwgClass> = read_classes_section(raw, .AC1015, 0u8)
+    assert classes.len() == 2u64
+    assert classes[0u64].class_number == 500i16
+    assert classes[0u64].proxy_flags == 1i16
+    assert classes[0u64].app_name == "ObjectDBX Classes"
+    assert classes[0u64].cpp_name == "AcDbDictionaryWithDefault"
+    assert classes[0u64].dxf_name == "ACDBDICTIONARYWDFLT"
+    assert !classes[0u64].was_zombie
+    assert classes[0u64].item_class_id == 0x01F3i16
+    assert classes[0u64].instance_count == 0i32
+
+    assert classes[1u64].class_number == 501i16
+    assert classes[1u64].proxy_flags == 4i16
+    assert classes[1u64].app_name == "CustomApp"
+    assert classes[1u64].cpp_name == "MyCustomEntity"
+    assert classes[1u64].dxf_name == "MYCUSTOMENTITY"
+    assert classes[1u64].was_zombie
+    assert classes[1u64].item_class_id == 0x01F2i16
+
+    let bad: Vec<u8> = copy_slice(raw)
+    bad[0u64] = bad[0u64] ^ 0xFFu8
+    assert read_classes_section(bad, .AC1015, 0u8).len() == 0u64
+}
+
+test "classes section AC1018 and AC1032 three-stream roundtrip" {
+    let w18: bits.stream.BitWriter = bits.stream.BitWriter.new(dwg.convert.to_bits_ver(.AC1018))
+    bits.stream.BitWriter.write_bit_short(mut w18, 501i16)
+    bits.stream.BitWriter.write_byte(mut w18, 0u8)
+    bits.stream.BitWriter.write_byte(mut w18, 0u8)
+    bits.stream.BitWriter.write_bit(mut w18, true)
+
+    bits.stream.BitWriter.write_bit_short(mut w18, 500i16)
+    bits.stream.BitWriter.write_bit_short(mut w18, 0x0000i16)
+    bits.stream.BitWriter.write_variable_text(mut w18, "ObjectDBX Classes")
+    bits.stream.BitWriter.write_variable_text(mut w18, "AcDbPlaceHolder")
+    bits.stream.BitWriter.write_variable_text(mut w18, "ACDBPLACEHOLDER")
+    bits.stream.BitWriter.write_bit(mut w18, false)
+    bits.stream.BitWriter.write_bit_short(mut w18, 0x01F3i16)
+    bits.stream.BitWriter.write_bit_long(mut w18, 7i32)
+    bits.stream.BitWriter.write_bit_long(mut w18, 0i32)
+    bits.stream.BitWriter.write_bit_long(mut w18, 0i32)
+    bits.stream.BitWriter.write_bit_long(mut w18, 0i32)
+    bits.stream.BitWriter.write_bit_long(mut w18, 0i32)
+
+    let p18: Vec<u8> = bits.stream.BitWriter.into_bytes(move w18)
+    let raw18: Vec<u8> = wrap_section(CLASSES_START_SENTINEL, CLASSES_END_SENTINEL, .AC1018, 0u8, p18)
+    let c18: Vec<DwgClass> = read_classes_section(raw18, .AC1018, 0u8)
+    assert c18.len() == 1u64
+    assert c18[0u64].class_number == 500i16
+    assert c18[0u64].dxf_name == "ACDBPLACEHOLDER"
+    assert c18[0u64].cpp_name == "AcDbPlaceHolder"
+    assert c18[0u64].instance_count == 7i32
+
+    let main: bits.stream.BitWriter = bits.stream.BitWriter.new(dwg.convert.to_bits_ver(.AC1032))
+    let text: bits.stream.BitWriter = bits.stream.BitWriter.new(dwg.convert.to_bits_ver(.AC1032))
+    let handle: bits.stream.BitWriter = bits.stream.BitWriter.new(dwg.convert.to_bits_ver(.AC1032))
+
+    bits.stream.BitWriter.write_raw_long(mut main, 0i32)
+    bits.stream.BitWriter.write_bit_short(mut main, 502i16)
+    bits.stream.BitWriter.write_byte(mut main, 0u8)
+    bits.stream.BitWriter.write_byte(mut main, 0u8)
+    bits.stream.BitWriter.write_bit(mut main, true)
+
+    bits.stream.BitWriter.write_bit_short(mut main, 500i16)
+    bits.stream.BitWriter.write_bit_short(mut main, 0x0080i16)
+    bits.stream.BitWriter.write_variable_text(mut text, "ObjectDBX Classes")
+    bits.stream.BitWriter.write_variable_text(mut text, "AcDbLayout")
+    bits.stream.BitWriter.write_variable_text(mut text, "LAYOUT")
+    bits.stream.BitWriter.write_bit(mut main, false)
+    bits.stream.BitWriter.write_bit_short(mut main, 0x01F3i16)
+    bits.stream.BitWriter.write_bit_long(mut main, 42i32)
+    bits.stream.BitWriter.write_bit_long(mut main, 32i32)
+    bits.stream.BitWriter.write_bit_long(mut main, 4i32)
+    bits.stream.BitWriter.write_bit_long(mut main, 0i32)
+    bits.stream.BitWriter.write_bit_long(mut main, 0i32)
+
+    let p32: Vec<u8> = merge_three_stream(move main, move text, move handle)
+    let raw32: Vec<u8> = wrap_section(CLASSES_START_SENTINEL, CLASSES_END_SENTINEL, .AC1032, 6u8, p32)
+    let c32: Vec<DwgClass> = read_classes_section(raw32, .AC1032, 6u8)
+    assert c32.len() == 1u64
+    assert c32[0u64].class_number == 500i16
+    assert c32[0u64].proxy_flags == 0x0080i16
+    assert c32[0u64].app_name == "ObjectDBX Classes"
+    assert c32[0u64].cpp_name == "AcDbLayout"
+    assert c32[0u64].dxf_name == "LAYOUT"
+    assert c32[0u64].item_class_id == 0x01F3i16
+    assert c32[0u64].instance_count == 42i32
+}
+
+fn build_synthetic_header(ver: model.types.DxfVersion, maintenance_ver: u8) -> Vec<u8> {
+    let three: bool = r2007_plus(ver)
+    let main: bits.stream.BitWriter = bits.stream.BitWriter.new(dwg.convert.to_bits_ver(ver))
+    let text: bits.stream.BitWriter = bits.stream.BitWriter.new(dwg.convert.to_bits_ver(ver))
+    let handle: bits.stream.BitWriter = bits.stream.BitWriter.new(dwg.convert.to_bits_ver(ver))
+
+    if three {
+        bits.stream.BitWriter.write_raw_long(mut main, 0i32)
+    }
+
+    if r2013_plus(ver) {
+        bits.stream.BitWriter.write_bit_long_long(mut main, 0i64)
+    }
+
+    bits.stream.BitWriter.write_bit_double(mut main, 412148564080.0)
+    bits.stream.BitWriter.write_bit_double(mut main, 1.0)
+    bits.stream.BitWriter.write_bit_double(mut main, 1.0)
+    bits.stream.BitWriter.write_bit_double(mut main, 1.0)
+
+    if three {
+        bits.stream.BitWriter.write_variable_text(mut text, "m")
+        bits.stream.BitWriter.write_variable_text(mut text, "")
+        bits.stream.BitWriter.write_variable_text(mut text, "")
+        bits.stream.BitWriter.write_variable_text(mut text, "")
+    } else {
+        bits.stream.BitWriter.write_variable_text(mut main, "m")
+        bits.stream.BitWriter.write_variable_text(mut main, "")
+        bits.stream.BitWriter.write_variable_text(mut main, "")
+        bits.stream.BitWriter.write_variable_text(mut main, "")
+    }
+
+    bits.stream.BitWriter.write_bit_long(mut main, 24i32)
+    bits.stream.BitWriter.write_bit_long(mut main, 0i32)
+    if r13_14_only(ver) {
+        bits.stream.BitWriter.write_bit_short(mut main, 0i16)
+    }
+    if ver < .AC1018 {
+        if three {
+            bits.stream.BitWriter.write_handle(mut handle, 0x05u8, 0u64)
+        } else {
+            bits.stream.BitWriter.write_handle(mut main, 0x05u8, 0u64)
+        }
+    }
+
+    bits.stream.BitWriter.write_bit(mut main, true)
+    bits.stream.BitWriter.write_bit(mut main, false)
+    if r13_14_only(ver) { bits.stream.BitWriter.write_bit(mut main, false) }
+    bits.stream.BitWriter.write_bit(mut main, false)
+    bits.stream.BitWriter.write_bit(mut main, true)
+    bits.stream.BitWriter.write_bit(mut main, true)
+    bits.stream.BitWriter.write_bit(mut main, false)
+    bits.stream.BitWriter.write_bit(mut main, false)
+    bits.stream.BitWriter.write_bit(mut main, true)
+    bits.stream.BitWriter.write_bit(mut main, false)
+    if r13_14_only(ver) { bits.stream.BitWriter.write_bit(mut main, false) }
+    if r2004_plus(ver) { bits.stream.BitWriter.write_bit(mut main, false) }
+    bits.stream.BitWriter.write_bit(mut main, true)
+    bits.stream.BitWriter.write_bit(mut main, false)
+    bits.stream.BitWriter.write_bit(mut main, false)
+    bits.stream.BitWriter.write_bit(mut main, false)
+    if r13_14_only(ver) {
+        bits.stream.BitWriter.write_bit(mut main, false)
+        bits.stream.BitWriter.write_bit(mut main, false)
+    }
+    bits.stream.BitWriter.write_bit(mut main, true)
+    bits.stream.BitWriter.write_bit(mut main, true)
+    if r13_14_only(ver) { bits.stream.BitWriter.write_bit(mut main, false) }
+    bits.stream.BitWriter.write_bit(mut main, true)
+    bits.stream.BitWriter.write_bit(mut main, false)
+    bits.stream.BitWriter.write_bit(mut main, true)
+    if r13_14_only(ver) { bits.stream.BitWriter.write_bit(mut main, false) }
+    bits.stream.BitWriter.write_bit(mut main, false)
+    bits.stream.BitWriter.write_bit(mut main, false)
+    bits.stream.BitWriter.write_bit_short(mut main, 1i16)
+    if r13_14_only(ver) { bits.stream.BitWriter.write_bit_short(mut main, 2i16) }
+
+    bits.stream.BitWriter.write_bit_short(mut main, 3020i16)
+    bits.stream.BitWriter.write_bit_short(mut main, 3i16)
+    bits.stream.BitWriter.write_bit_short(mut main, 5i16)
+    bits.stream.BitWriter.write_bit_short(mut main, 1i16)
+    bits.stream.BitWriter.write_bit_short(mut main, 2i16)
+    if r13_14_only(ver) { bits.stream.BitWriter.write_bit_short(mut main, 0i16) }
+    bits.stream.BitWriter.write_bit_short(mut main, 1i16)
+    if r13_14_only(ver) { bits.stream.BitWriter.write_bit_short(mut main, 1i16) }
+    bits.stream.BitWriter.write_bit_short(mut main, 34i16)
+    if r13_14_only(ver) { bits.stream.BitWriter.write_bit_short(mut main, 1i16) }
+    if r2004_plus(ver) {
+        bits.stream.BitWriter.write_bit_long(mut main, 0i32)
+        bits.stream.BitWriter.write_bit_long(mut main, 0i32)
+        bits.stream.BitWriter.write_bit_long(mut main, 0i32)
+    }
+    let i: u64 = 0u64
+    while i < 19u64 { bits.stream.BitWriter.write_bit_short(mut main, 0i16); i = i + 1u64 }
+
+    bits.stream.BitWriter.write_bit_double(mut main, 2.5)
+    bits.stream.BitWriter.write_bit_double(mut main, 3.75)
+    bits.stream.BitWriter.write_bit_double(mut main, 0.0)
+    bits.stream.BitWriter.write_bit_double(mut main, 0.1)
+    bits.stream.BitWriter.write_bit_double(mut main, 0.0)
+    bits.stream.BitWriter.write_bit_double(mut main, 0.0)
+    bits.stream.BitWriter.write_bit_double(mut main, 0.0)
+    bits.stream.BitWriter.write_bit_double(mut main, 0.5)
+    i = 0u64
+    while i < 12u64 { bits.stream.BitWriter.write_bit_double(mut main, 0.0); i = i + 1u64 }
+    bits.stream.BitWriter.write_bit_double(mut main, 1.25)
+
+    if three {
+        bits.stream.BitWriter.write_variable_text(mut text, ".")
+    } else {
+        bits.stream.BitWriter.write_variable_text(mut main, ".")
+    }
+
+    bits.stream.BitWriter.write_bit_long(mut main, 2459000i32)
+    bits.stream.BitWriter.write_bit_long(mut main, 43200000i32)
+    bits.stream.BitWriter.write_bit_long(mut main, 2459001i32)
+    bits.stream.BitWriter.write_bit_long(mut main, 21600000i32)
+    if r2004_plus(ver) {
+        bits.stream.BitWriter.write_bit_long(mut main, 0i32)
+        bits.stream.BitWriter.write_bit_long(mut main, 0i32)
+        bits.stream.BitWriter.write_bit_long(mut main, 0i32)
+    }
+    i = 0u64
+    while i < 4u64 { bits.stream.BitWriter.write_bit_long(mut main, 0i32); i = i + 1u64 }
+
+    bits.stream.BitWriter.write_cm_color(mut main, bits.stream.CmColor.from_index(256i16))
+
+    bits.stream.BitWriter.write_handle(mut main, 0x00u8, 0x1A2Bu64)
+
+    let hc: u64 = if r2007_plus(ver) { 6u64 } else { 5u64 }
+    i = 0u64
+    while i < hc {
+        if three { bits.stream.BitWriter.write_handle(mut handle, 0x05u8, 0x10u64 + i) }
+        else { bits.stream.BitWriter.write_handle(mut main, 0x05u8, 0x10u64 + i) }
+        i = i + 1u64
+    }
+    if r2000_plus(ver) { bits.stream.BitWriter.write_bit_double(mut main, 0.0) }
+
+    bits.stream.BitWriter.write_3bit_double(mut main, bits.version.Pt3.zero())
+    bits.stream.BitWriter.write_3bit_double(mut main, bits.version.Pt3 { x: -1.0, y: -2.0, z: 0.0 })
+    bits.stream.BitWriter.write_3bit_double(mut main, bits.version.Pt3 { x: 11.0, y: 8.5, z: 0.0 })
+    bits.stream.BitWriter.write_2raw_double(mut main, bits.version.Pt2 { x: 0.0, y: 0.0 })
+    bits.stream.BitWriter.write_2raw_double(mut main, bits.version.Pt2 { x: 12.0, y: 9.0 })
+    bits.stream.BitWriter.write_bit_double(mut main, 0.0)
+    bits.stream.BitWriter.write_3bit_double(mut main, bits.version.Pt3.zero())
+    bits.stream.BitWriter.write_3bit_double(mut main, bits.version.Pt3 { x: 1.0, y: 0.0, z: 0.0 })
+    bits.stream.BitWriter.write_3bit_double(mut main, bits.version.Pt3 { x: 0.0, y: 1.0, z: 0.0 })
+    if three { bits.stream.BitWriter.write_handle(mut handle, 0x05u8, 0u64) }
+    else { bits.stream.BitWriter.write_handle(mut main, 0x05u8, 0u64) }
+    if r2000_plus(ver) {
+        if three {
+            bits.stream.BitWriter.write_handle(mut handle, 0x05u8, 0u64)
+            bits.stream.BitWriter.write_handle(mut handle, 0x05u8, 0u64)
+        } else {
+            bits.stream.BitWriter.write_handle(mut main, 0x05u8, 0u64)
+            bits.stream.BitWriter.write_bit_short(mut main, 0i16)
+            bits.stream.BitWriter.write_handle(mut main, 0x05u8, 0u64)
+        }
+        if three { bits.stream.BitWriter.write_bit_short(mut main, 0i16) }
+        i = 0u64
+        while i < 6u64 { bits.stream.BitWriter.write_3bit_double(mut main, bits.version.Pt3.zero()); i = i + 1u64 }
+    }
+
+    bits.stream.BitWriter.write_3bit_double(mut main, bits.version.Pt3 { x: 1.0, y: 2.0, z: 3.0 })
+    bits.stream.BitWriter.write_3bit_double(mut main, bits.version.Pt3 { x: -10.0, y: -20.0, z: 0.0 })
+    bits.stream.BitWriter.write_3bit_double(mut main, bits.version.Pt3 { x: 100.0, y: 200.0, z: 50.0 })
+    bits.stream.BitWriter.write_2raw_double(mut main, bits.version.Pt2 { x: 0.0, y: 0.0 })
+    bits.stream.BitWriter.write_2raw_double(mut main, bits.version.Pt2 { x: 420.0, y: 297.0 })
+    bits.stream.BitWriter.write_bit_double(mut main, 0.0)
+    bits.stream.BitWriter.write_3bit_double(mut main, bits.version.Pt3.zero())
+    bits.stream.BitWriter.write_3bit_double(mut main, bits.version.Pt3 { x: 1.0, y: 0.0, z: 0.0 })
+    bits.stream.BitWriter.write_3bit_double(mut main, bits.version.Pt3 { x: 0.0, y: 1.0, z: 0.0 })
+    if three { bits.stream.BitWriter.write_handle(mut handle, 0x05u8, 0u64) }
+    else { bits.stream.BitWriter.write_handle(mut main, 0x05u8, 0u64) }
+    if r2000_plus(ver) {
+        if three {
+            bits.stream.BitWriter.write_handle(mut handle, 0x05u8, 0u64)
+            bits.stream.BitWriter.write_handle(mut handle, 0x05u8, 0u64)
+        } else {
+            bits.stream.BitWriter.write_handle(mut main, 0x05u8, 0u64)
+            bits.stream.BitWriter.write_bit_short(mut main, 0i16)
+            bits.stream.BitWriter.write_handle(mut main, 0x05u8, 0u64)
+        }
+        if three { bits.stream.BitWriter.write_bit_short(mut main, 0i16) }
+        i = 0u64
+        while i < 6u64 { bits.stream.BitWriter.write_3bit_double(mut main, bits.version.Pt3.zero()); i = i + 1u64 }
+        if three {
+            bits.stream.BitWriter.write_variable_text(mut text, "")
+            bits.stream.BitWriter.write_variable_text(mut text, "")
+        } else {
+            bits.stream.BitWriter.write_variable_text(mut main, "")
+            bits.stream.BitWriter.write_variable_text(mut main, "")
+        }
+    }
+
+    if r13_14_only(ver) {
+        i = 0u64
+        while i < 11u64 { bits.stream.BitWriter.write_bit(mut main, false); i = i + 1u64 }
+        bits.stream.BitWriter.write_byte(mut main, 0u8)
+        bits.stream.BitWriter.write_byte(mut main, 0u8)
+        bits.stream.BitWriter.write_bit(mut main, false)
+        bits.stream.BitWriter.write_bit(mut main, false)
+        i = 0u64
+        while i < 3u64 { bits.stream.BitWriter.write_byte(mut main, 0u8); i = i + 1u64 }
+        bits.stream.BitWriter.write_bit(mut main, false)
+        i = 0u64
+        while i < 4u64 { bits.stream.BitWriter.write_byte(mut main, 0u8); i = i + 1u64 }
+        i = 0u64
+        while i < 6u64 { bits.stream.BitWriter.write_bit_short(mut main, 0i16); i = i + 1u64 }
+        bits.stream.BitWriter.write_handle(mut main, 0x05u8, 0u64)
+    }
+
+    bits.stream.BitWriter.write_bit_double(mut main, 10.0)
+    i = 0u64
+    while i < 8u64 { bits.stream.BitWriter.write_bit_double(mut main, 0.0); i = i + 1u64 }
+    if r2007_plus(ver) {
+        bits.stream.BitWriter.write_bit_double(mut main, 1.0)
+        bits.stream.BitWriter.write_bit_double(mut main, 0.0)
+        bits.stream.BitWriter.write_bit_short(mut main, 0i16)
+        bits.stream.BitWriter.write_cm_color(mut main, bits.stream.CmColor.by_block())
+    }
+    if r2000_plus(ver) {
+        i = 0u64
+        while i < 6u64 { bits.stream.BitWriter.write_bit(mut main, false); i = i + 1u64 }
+        i = 0u64
+        while i < 3u64 { bits.stream.BitWriter.write_bit_short(mut main, 0i16); i = i + 1u64 }
+    }
+    if r2007_plus(ver) { bits.stream.BitWriter.write_bit_short(mut main, 0i16) }
+    i = 0u64
+    while i < 8u64 { bits.stream.BitWriter.write_bit_double(mut main, 0.0); i = i + 1u64 }
+    if r13_14_only(ver) {
+        i = 0u64
+        while i < 5u64 { bits.stream.BitWriter.write_variable_text(mut main, ""); i = i + 1u64 }
+    }
+    if r2000_plus(ver) {
+        bits.stream.BitWriter.write_bit_double(mut main, 0.0)
+        bits.stream.BitWriter.write_bit(mut main, false)
+        bits.stream.BitWriter.write_bit_short(mut main, 0i16)
+        i = 0u64
+        while i < 4u64 { bits.stream.BitWriter.write_bit(mut main, false); i = i + 1u64 }
+    }
+    i = 0u64
+    while i < 3u64 {
+        bits.stream.BitWriter.write_cm_color(mut main, bits.stream.CmColor.by_block())
+        i = i + 1u64
+    }
+    if r2000_plus(ver) {
+        i = 0u64
+        while i < 11u64 { bits.stream.BitWriter.write_bit_short(mut main, 0i16); i = i + 1u64 }
+        bits.stream.BitWriter.write_bit(mut main, false)
+        bits.stream.BitWriter.write_bit(mut main, false)
+        i = 0u64
+        while i < 4u64 { bits.stream.BitWriter.write_bit_short(mut main, 0i16); i = i + 1u64 }
+        bits.stream.BitWriter.write_bit(mut main, false)
+        bits.stream.BitWriter.write_bit_short(mut main, 0i16)
+    }
+    if r2007_plus(ver) { bits.stream.BitWriter.write_bit(mut main, false) }
+    if r2010_plus(ver) {
+        bits.stream.BitWriter.write_bit(mut main, false)
+        bits.stream.BitWriter.write_bit_double(mut main, 100.0)
+        bits.stream.BitWriter.write_variable_text(mut text, "m")
+        bits.stream.BitWriter.write_bit_double(mut main, 100.0)
+        bits.stream.BitWriter.write_variable_text(mut text, "m")
+    }
+    if r2000_plus(ver) {
+        i = 0u64
+        while i < 5u64 {
+            if three { bits.stream.BitWriter.write_handle(mut handle, 0x05u8, 0u64) }
+            else { bits.stream.BitWriter.write_handle(mut main, 0x05u8, 0u64) }
+            i = i + 1u64
+        }
+    }
+    if r2007_plus(ver) {
+        i = 0u64
+        while i < 3u64 { bits.stream.BitWriter.write_handle(mut handle, 0x05u8, 0u64); i = i + 1u64 }
+    }
+    if r2000_plus(ver) {
+        bits.stream.BitWriter.write_bit_short(mut main, -1i16)
+        bits.stream.BitWriter.write_bit_short(mut main, -1i16)
+    }
+
+    i = 0u64
+    while i < 9u64 {
+        let hv: u64 = 0x101u64 + i
+        if three { bits.stream.BitWriter.write_handle(mut handle, 0x03u8, hv) }
+        else { bits.stream.BitWriter.write_handle(mut main, 0x03u8, hv) }
+        i = i + 1u64
+    }
+    if r13_15_only(ver) {
+        bits.stream.BitWriter.write_handle(mut main, 0x03u8, 0x10Au64)
+    }
+
+    if three {
+        bits.stream.BitWriter.write_handle(mut handle, 0x03u8, 0x201u64)
+        bits.stream.BitWriter.write_handle(mut handle, 0x03u8, 0x202u64)
+        bits.stream.BitWriter.write_handle(mut handle, 0x03u8, 0x203u64)
+    } else {
+        bits.stream.BitWriter.write_handle(mut main, 0x03u8, 0x201u64)
+        bits.stream.BitWriter.write_handle(mut main, 0x03u8, 0x202u64)
+        bits.stream.BitWriter.write_handle(mut main, 0x03u8, 0x203u64)
+    }
+
+    if r2000_plus(ver) {
+        bits.stream.BitWriter.write_bit_short(mut main, 1i16)
+        bits.stream.BitWriter.write_bit_short(mut main, 70i16)
+        if three {
+            bits.stream.BitWriter.write_variable_text(mut text, "")
+            bits.stream.BitWriter.write_variable_text(mut text, "")
+            i = 0u64
+            while i < 3u64 { bits.stream.BitWriter.write_handle(mut handle, 0x03u8, 0u64); i = i + 1u64 }
+        } else {
+            bits.stream.BitWriter.write_variable_text(mut main, "")
+            bits.stream.BitWriter.write_variable_text(mut main, "")
+            i = 0u64
+            while i < 3u64 { bits.stream.BitWriter.write_handle(mut main, 0x03u8, 0u64); i = i + 1u64 }
+        }
+    }
+    if r2004_plus(ver) {
+        if three {
+            bits.stream.BitWriter.write_handle(mut handle, 0x03u8, 0u64)
+            bits.stream.BitWriter.write_handle(mut handle, 0x03u8, 0u64)
+        } else {
+            bits.stream.BitWriter.write_handle(mut main, 0x03u8, 0u64)
+            bits.stream.BitWriter.write_handle(mut main, 0x03u8, 0u64)
+        }
+    }
+    if r2007_plus(ver) {
+        bits.stream.BitWriter.write_handle(mut handle, 0x03u8, 0u64)
+        if r2013_plus(ver) { bits.stream.BitWriter.write_handle(mut handle, 0x03u8, 0u64) }
+    }
+    if r2000_plus(ver) {
+        bits.stream.BitWriter.write_bit_long(mut main, 5i32)
+        bits.stream.BitWriter.write_bit_short(mut main, 4i16)
+        bits.stream.BitWriter.write_bit_short(mut main, 1i16)
+        if three {
+            bits.stream.BitWriter.write_variable_text(mut text, "{FP-GUID-1234}")
+            bits.stream.BitWriter.write_variable_text(mut text, "{VR-GUID-5678}")
+        } else {
+            bits.stream.BitWriter.write_variable_text(mut main, "{FP-GUID-1234}")
+            bits.stream.BitWriter.write_variable_text(mut main, "{VR-GUID-5678}")
+        }
+    }
+    if r2004_plus(ver) {
+        i = 0u64
+        while i < 6u64 { bits.stream.BitWriter.write_byte(mut main, 0u8); i = i + 1u64 }
+        bits.stream.BitWriter.write_bit_short(mut main, 0i16)
+        bits.stream.BitWriter.write_bit_short(mut main, 0i16)
+        bits.stream.BitWriter.write_byte(mut main, 0u8)
+        bits.stream.BitWriter.write_byte(mut main, 0u8)
+        if three { bits.stream.BitWriter.write_variable_text(mut text, "") }
+        else { bits.stream.BitWriter.write_variable_text(mut main, "") }
+    }
+
+    if three {
+        bits.stream.BitWriter.write_handle(mut handle, 0x05u8, 0x301u64)
+        bits.stream.BitWriter.write_handle(mut handle, 0x05u8, 0x302u64)
+        bits.stream.BitWriter.write_handle(mut handle, 0x05u8, 0x303u64)
+        bits.stream.BitWriter.write_handle(mut handle, 0x05u8, 0x304u64)
+        bits.stream.BitWriter.write_handle(mut handle, 0x05u8, 0x305u64)
+    } else {
+        bits.stream.BitWriter.write_handle(mut main, 0x05u8, 0x301u64)
+        bits.stream.BitWriter.write_handle(mut main, 0x05u8, 0x302u64)
+        bits.stream.BitWriter.write_handle(mut main, 0x05u8, 0x303u64)
+        bits.stream.BitWriter.write_handle(mut main, 0x05u8, 0x304u64)
+        bits.stream.BitWriter.write_handle(mut main, 0x05u8, 0x305u64)
+    }
+
+    if r2007_plus(ver) {
+        bits.stream.BitWriter.write_bit(mut main, false)
+        bits.stream.BitWriter.write_bit_long(mut main, 0i32)
+        bits.stream.BitWriter.write_bit_long(mut main, 0i32)
+        i = 0u64
+        while i < 6u64 { bits.stream.BitWriter.write_bit_double(mut main, 0.0); i = i + 1u64 }
+        bits.stream.BitWriter.write_byte(mut main, 0u8)
+        bits.stream.BitWriter.write_byte(mut main, 0u8)
+        i = 0u64
+        while i < 6u64 { bits.stream.BitWriter.write_bit_double(mut main, 0.0); i = i + 1u64 }
+        bits.stream.BitWriter.write_bit_short(mut main, 0i16)
+        bits.stream.BitWriter.write_byte(mut main, 0u8)
+        i = 0u64
+        while i < 3u64 { bits.stream.BitWriter.write_bit_double(mut main, 0.0); i = i + 1u64 }
+        bits.stream.BitWriter.write_bit_long(mut main, 0i32)
+        i = 0u64
+        while i < 4u64 { bits.stream.BitWriter.write_byte(mut main, 0u8); i = i + 1u64 }
+        bits.stream.BitWriter.write_bit(mut main, false)
+        bits.stream.BitWriter.write_cm_color(mut main, bits.stream.CmColor.from_index(1i16))
+        bits.stream.BitWriter.write_handle(mut handle, 0x05u8, 0u64)
+        bits.stream.BitWriter.write_handle(mut handle, 0x05u8, 0u64)
+        bits.stream.BitWriter.write_handle(mut handle, 0x05u8, 0u64)
+        bits.stream.BitWriter.write_byte(mut main, 0u8)
+        bits.stream.BitWriter.write_bit_double(mut main, 0.0)
+    }
+
+    if ver >= .AC1014 {
+        i = 0u64
+        while i < 4u64 { bits.stream.BitWriter.write_bit_short(mut main, 0i16); i = i + 1u64 }
+        if r2004_plus(ver) {
+            bits.stream.BitWriter.write_bit_long(mut main, 0i32)
+            bits.stream.BitWriter.write_bit_long(mut main, 0i32)
+            bits.stream.BitWriter.write_bit(mut main, false)
+        }
+    }
+
+    let payload: Vec<u8> = if three {
+        merge_three_stream(move main, move text, move handle)
+    } else {
+        bits.stream.BitWriter.into_bytes(move main)
+    }
+    wrap_section(HEADER_START_SENTINEL, HEADER_END_SENTINEL, ver, maintenance_ver, payload)
+}
+
+fn verify_header_common(res: DwgHeaderResult) {
+    assert res.vars.orthomode == 1i16
+    assert res.vars.regenmode == 1i16
+    assert res.vars.fillmode == 0i16
+    assert res.vars.mirrtext == 1i16
+    assert res.vars.lunits == 3i16
+    assert res.vars.luprec == 5i16
+    assert res.vars.aunits == 1i16
+    assert res.vars.auprec == 2i16
+    assert res.vars.pdmode == 34i16
+    assert approx_eq(res.vars.ltscale, 2.5)
+    assert approx_eq(res.vars.textsize, 3.75)
+    assert approx_eq(res.vars.pdsize, 0.5)
+    assert approx_eq(res.vars.celtscale, 1.25)
+    assert approx_eq(res.vars.tdcreate, 2459000.5)
+    assert approx_eq(res.vars.tdupdate, 2459001.25)
+    assert res.vars.cecolor == 256i16
+    assert res.handseed == 0x1A2Bu64
+    assert res.vars.handseed == 0x1A2Bu64
+    assert approx_eq(res.vars.insbase.x, 1.0)
+    assert approx_eq(res.vars.insbase.y, 2.0)
+    assert approx_eq(res.vars.insbase.z, 3.0)
+    assert approx_eq(res.vars.extmin.x, -10.0)
+    assert approx_eq(res.vars.extmax.z, 50.0)
+    assert approx_eq(res.vars.limmax.x, 420.0)
+    assert approx_eq(res.vars.limmax.y, 297.0)
+    assert approx_eq(res.vars.dimscale, 10.0)
+
+    assert res.block_control_handle == 0x101u64
+    assert res.layer_control_handle == 0x102u64
+    assert res.style_control_handle == 0x103u64
+    assert res.ltype_control_handle == 0x104u64
+    assert res.view_control_handle == 0x105u64
+    assert res.ucs_control_handle == 0x106u64
+    assert res.vport_control_handle == 0x107u64
+    assert res.appid_control_handle == 0x108u64
+    assert res.dimstyle_control_handle == 0x109u64
+    assert res.named_objects_dict_handle == 0x203u64
+    assert res.paper_space_block_handle == 0x301u64
+    assert res.model_space_block_handle == 0x302u64
+}
+
+test "header section AC1014, AC1015, and AC1032 three-stream roundtrip" {
+    let raw14: Vec<u8> = build_synthetic_header(.AC1014, 0u8)
+    let r14: DwgHeaderResult = read_header_section(raw14, .AC1014, 0u8)
+    verify_header_common(r14)
+
+    let raw15: Vec<u8> = build_synthetic_header(.AC1015, 0u8)
+    let r15: DwgHeaderResult = read_header_section(raw15, .AC1015, 0u8)
+    verify_header_common(r15)
+    assert r15.vars.celweight == 18i16
+    assert r15.vars.insunits == 4i16
+    assert r15.vars.fingerprintguid == "{FP-GUID-1234}"
+    assert r15.vars.versionguid == "{VR-GUID-5678}"
+
+    let raw32: Vec<u8> = build_synthetic_header(.AC1032, 6u8)
+    let r32: DwgHeaderResult = read_header_section(raw32, .AC1032, 6u8)
+    verify_header_common(r32)
+    assert r32.vars.celweight == 18i16
+    assert r32.vars.insunits == 4i16
+    assert r32.vars.fingerprintguid == "{FP-GUID-1234}"
+    assert r32.vars.versionguid == "{VR-GUID-5678}"
+
+    let bad: Vec<u8> = copy_slice(raw15)
+    bad[0u64] = bad[0u64] ^ 0xFFu8
+    let rb: DwgHeaderResult = read_header_section(bad, .AC1015, 0u8)
+    assert rb.handseed == 0u64
+}

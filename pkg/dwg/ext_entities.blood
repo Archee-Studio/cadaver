@@ -1,0 +1,2423 @@
+namespace dwg.ext_entities
+
+@derive(Show)
+pub struct Error {
+    pub msg: str
+}
+
+const DEG_PER_RAD: f64 = 57.2957795130823208768
+
+const OBJ_ATTRIB: i16 = 2i16
+const OBJ_ATTDEF: i16 = 3i16
+const OBJ_VERTEX_2D: i16 = 10i16
+const OBJ_VERTEX_3D: i16 = 11i16
+const OBJ_POLYLINE_2D: i16 = 15i16
+const OBJ_POLYLINE_3D: i16 = 16i16
+const OBJ_DIMENSION_ORDINATE: i16 = 20i16
+const OBJ_DIMENSION_LINEAR: i16 = 21i16
+const OBJ_DIMENSION_ALIGNED: i16 = 22i16
+const OBJ_DIMENSION_ANG_3PT: i16 = 23i16
+const OBJ_DIMENSION_ANG_2LN: i16 = 24i16
+const OBJ_DIMENSION_RADIUS: i16 = 25i16
+const OBJ_DIMENSION_DIAMETER: i16 = 26i16
+const OBJ_VIEWPORT: i16 = 34i16
+const OBJ_SPLINE: i16 = 36i16
+const OBJ_REGION: i16 = 37i16
+const OBJ_3DSOLID: i16 = 38i16
+const OBJ_BODY: i16 = 39i16
+const OBJ_LEADER: i16 = 45i16
+const OBJ_LAYER: i16 = 51i16
+const OBJ_STYLE: i16 = 53i16
+const OBJ_DIMSTYLE: i16 = 69i16
+const OBJ_HATCH: i16 = 78i16
+const OBJ_MPOLYGON: i16 = -28i16
+
+const DWG_LINEWEIGHT_TABLE: [i16; 24] = [
+    0i16, 5i16, 9i16, 13i16, 15i16, 18i16, 20i16, 25i16,
+    30i16, 35i16, 40i16, 50i16, 53i16, 60i16, 70i16, 80i16,
+    90i16, 100i16, 106i16, 120i16, 140i16, 158i16, 200i16, 211i16,
+]
+
+@inline
+fn lineweight_from_index(idx: u8) -> i16 {
+    if idx == 28u8 || idx == 29u8 {
+        -1i16
+    } else if idx == 30u8 {
+        -2i16
+    } else if idx == 31u8 {
+        -3i16
+    } else if idx.to_u64() < 24u64 {
+        DWG_LINEWEIGHT_TABLE[idx.to_u64()]
+    } else {
+        -3i16
+    }
+}
+
+@inline
+fn is_r13_14(v: model.types.DxfVersion) -> bool {
+    v == .AC1012 || v == .AC1014
+}
+
+@inline
+fn is_r2000_plus(v: model.types.DxfVersion) -> bool {
+    v >= .AC1015
+}
+
+@inline
+fn is_r2004_plus(v: model.types.DxfVersion) -> bool {
+    v >= .AC1018
+}
+
+@inline
+fn is_r2007_plus(v: model.types.DxfVersion) -> bool {
+    v >= .AC1021
+}
+
+@inline
+fn is_r2010_plus(v: model.types.DxfVersion) -> bool {
+    v >= .AC1024
+}
+
+@inline
+fn is_r2013_plus(v: model.types.DxfVersion) -> bool {
+    v >= .AC1027
+}
+
+@inline
+fn is_r2018_plus(v: model.types.DxfVersion) -> bool {
+    v >= .AC1032
+}
+
+fn ascii_upper(s: str) -> str {
+    let src: Vec<u8> = std.bytes.of_str(s)
+    let n: u64 = src.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = src[i]
+        if b >= 97u8 && b <= 122u8 {
+            out.push(b - 32u8)
+        } else {
+            out.push(b)
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_slice(out) ?? s
+}
+
+fn dxf_name_to_ext_type(upper: str) -> i16 {
+    if upper == "HATCH" { return OBJ_HATCH }
+    if upper == "MPOLYGON" { return OBJ_MPOLYGON }
+    0i16
+}
+
+fn read_modular_unsigned(data: [u8], offset: u64, width: u64, payload_bits: u64) -> (u64, u64, bool) {
+    let value: u64 = 0u64
+    let shift: u64 = 0u64
+    let pos: u64 = offset
+    let n: u64 = data.len()
+    let mask: u64 = (1u64 << payload_bits) - 1u64
+    let cont_bit: u64 = 1u64 << payload_bits
+    while true {
+        if pos > n || n - pos < width {
+            return (0u64, 0u64, false)
+        }
+        let word: u64 = if width == 2u64 {
+            data[pos].to_u64() | (data[pos + 1u64].to_u64() << 8u64)
+        } else {
+            data[pos].to_u64()
+        }
+        let payload: u64 = word & mask
+        if shift >= 64u64 || (payload != 0u64 && ((payload << shift) >> shift) != payload) {
+            return (0u64, 0u64, false)
+        }
+        value = value | (payload << shift)
+        pos = pos + width
+        if (word & cont_bit) == 0u64 {
+            return (value, pos - offset, true)
+        }
+        shift = shift + payload_bits
+    }
+    (0u64, 0u64, false)
+}
+
+fn read_object_type_prefix(data: [u8], pos: u64, size: u64, ver: model.types.DxfVersion) -> (i16, bool) {
+    let take: u64 = if size < 32u64 { size } else { 32u64 }
+    if take == 0u64 || pos > data.len() || take > data.len() - pos {
+        return (0i16, false)
+    }
+    let br: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, take, dwg.convert.to_bits_ver(ver))
+    let tc: i16 = bits.stream.BitCursor.read_object_type(mut br, data)
+    (tc, !br.has_error)
+}
+
+fn read_object_type_at(objects: [u8], offset: u64, ver: model.types.DxfVersion) -> (i16, bool) {
+    if offset >= objects.len() {
+        return (0i16, false)
+    }
+    let ms: (u64, u64, bool) = read_modular_unsigned(objects, offset, 2u64, 15u64)
+    if !ms.2 {
+        return (0i16, false)
+    }
+    let size: u64 = ms.0
+    let pos: u64 = offset + ms.1
+    if is_r2010_plus(ver) {
+        let mc: (u64, u64, bool) = read_modular_unsigned(objects, pos, 1u64, 7u64)
+        if !mc.2 {
+            return (0i16, false)
+        }
+        pos = pos + mc.1
+    }
+    if size == 0u64 || pos >= objects.len() || size > objects.len() - pos {
+        return (0i16, false)
+    }
+    read_object_type_prefix(objects, pos, size, ver)
+}
+
+struct ObjectRecord {
+    type_code: i16
+    mr: bits.stream.MergedBitCursor
+    span_start: u32
+    span_end: u32
+    ok: bool
+}
+
+fn empty_object_record(ver: model.types.DxfVersion) -> ObjectRecord {
+    let e0: bits.stream.BitCursor = bits.stream.BitCursor.empty(dwg.convert.to_bits_ver(ver))
+    ObjectRecord {
+        type_code: 0i16,
+        mr: bits.stream.MergedBitCursor.main_only(move e0, dwg.convert.to_bits_ver(ver)),
+        span_start: 0u32,
+        span_end: 0u32,
+        ok: false,
+    }
+}
+
+fn read_object_record_at(objects: [u8], offset: u64, ver: model.types.DxfVersion) -> ObjectRecord {
+    if offset >= objects.len() {
+        return empty_object_record(ver)
+    }
+    let ms: (u64, u64, bool) = read_modular_unsigned(objects, offset, 2u64, 15u64)
+    if !ms.2 {
+        return empty_object_record(ver)
+    }
+    let size: u64 = ms.0
+    let pos: u64 = offset + ms.1
+    let handle_bits: u64 = 0u64
+    if is_r2010_plus(ver) {
+        let mc: (u64, u64, bool) = read_modular_unsigned(objects, pos, 1u64, 7u64)
+        if !mc.2 {
+            return empty_object_record(ver)
+        }
+        handle_bits = mc.0
+        pos = pos + mc.1
+    }
+    if size == 0u64 || pos > objects.len() || size > objects.len() - pos {
+        return empty_object_record(ver)
+    }
+    let span_start: u32 = offset.to_u32()
+    let span_end: u32 = (pos + size).to_u32()
+
+    if is_r2007_plus(ver) {
+        let main_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, size, dwg.convert.to_bits_ver(ver))
+        let type_code: i16 = bits.stream.BitCursor.read_object_type(mut main_r, objects)
+        let data_start_bits: u64 = 0u64
+        let handle_start: u64 = 0u64
+        let total_data_bits: u64 = size * 8u64
+
+        if !is_r2010_plus(ver) {
+            let total_size_bits_i32: i32 = bits.stream.BitCursor.read_raw_long(mut main_r, objects)
+            if total_size_bits_i32 <= 0i32 || main_r.has_error {
+                return empty_object_record(ver)
+            }
+            data_start_bits = bits.stream.BitCursor.bit_position(main_r)
+            handle_start = total_size_bits_i32.to_u64()
+        } else {
+            data_start_bits = bits.stream.BitCursor.bit_position(main_r)
+            if main_r.has_error || handle_bits >= total_data_bits {
+                return empty_object_record(ver)
+            }
+            handle_start = total_data_bits - handle_bits
+        }
+
+        if handle_start <= data_start_bits || handle_start > total_data_bits {
+            return empty_object_record(ver)
+        }
+        let flag_position: u64 = handle_start - 1u64
+
+        let text_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, size, dwg.convert.to_bits_ver(ver))
+        let main_data_end: u64 = bits.stream.BitCursor.set_position_by_flag(mut text_r, objects, flag_position)
+        if text_r.has_error || main_data_end < data_start_bits {
+            return empty_object_record(ver)
+        }
+        bits.stream.BitCursor.set_end_bit(mut main_r, main_data_end)
+
+        let handle_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, size, dwg.convert.to_bits_ver(ver))
+        bits.stream.BitCursor.set_bit_position(mut handle_r, objects, handle_start)
+
+        let mr: bits.stream.MergedBitCursor = bits.stream.MergedBitCursor.three_stream(
+            move main_r,
+            move text_r,
+            move handle_r,
+            dwg.convert.to_bits_ver(ver),
+        )
+        return ObjectRecord {
+            type_code: type_code,
+            mr: mr,
+            span_start: span_start,
+            span_end: span_end,
+            ok: true,
+        }
+    }
+
+    let handle_start_bits: u64 = 0u64
+    let total_bits: u64 = size * 8u64
+    if is_r2000_plus(ver) {
+        let temp: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, size, dwg.convert.to_bits_ver(ver))
+        let _tc: i16 = bits.stream.BitCursor.read_object_type(mut temp, objects)
+        let hsb_i32: i32 = bits.stream.BitCursor.read_raw_long(mut temp, objects)
+        if temp.has_error || hsb_i32 < 0i32 || hsb_i32.to_u64() > total_bits {
+            return empty_object_record(ver)
+        }
+        handle_start_bits = hsb_i32.to_u64()
+    }
+
+    let main_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, size, dwg.convert.to_bits_ver(ver))
+    if is_r2000_plus(ver) {
+        bits.stream.BitCursor.set_end_bit(mut main_r, handle_start_bits)
+    }
+    let handle_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, size, dwg.convert.to_bits_ver(ver))
+    bits.stream.BitCursor.set_bit_position(mut handle_r, objects, handle_start_bits)
+
+    let mr: bits.stream.MergedBitCursor = if is_r2000_plus(ver) {
+        bits.stream.MergedBitCursor.two_stream(move main_r, move handle_r, dwg.convert.to_bits_ver(ver))
+    } else {
+        bits.stream.MergedBitCursor.two_stream(move main_r, move handle_r, dwg.convert.to_bits_ver(ver))
+    }
+    let type_code: i16 = bits.stream.MergedBitCursor.read_object_type(mut mr, objects)
+    ObjectRecord {
+        type_code: type_code,
+        mr: mr,
+        span_start: span_start,
+        span_end: span_end,
+        ok: !mr.main.has_error,
+    }
+}
+
+@inline
+fn safe_count(raw: i32, mr: bits.stream.MergedBitCursor) -> u64 {
+    if raw <= 0i32 { return 0u64 }
+    let rem: u64 = bits.stream.BitCursor.remaining_bits(mr.main)
+        + if mr.has_handle { bits.stream.BitCursor.remaining_bits(mr.handle) } else { 0u64 }
+    let r: u64 = raw.to_u64()
+    if r > rem { rem } else { r }
+}
+
+fn skip_bytes(mut r: bits.stream.BitCursor, data: [u8], count: u64) {
+    let i: u64 = 0u64
+    let rem: u64 = bits.stream.BitCursor.remaining_bits(r) / 8u64
+    let take: u64 = if count < rem { count } else { rem }
+    if take < count {
+        r.has_error = true
+    }
+    while i < take {
+        let _b: u8 = bits.stream.BitCursor.read_byte(mut r, data)
+        i = i + 1u64
+    }
+}
+
+fn skip_extended_data(mut mr: bits.stream.MergedBitCursor, data: [u8]) {
+    while !mr.main.has_error {
+        let sz: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        if sz < 0i16 {
+            mr.main.has_error = true
+            return
+        }
+        if sz == 0i16 {
+            return
+        }
+        let _app_h: (u8, u64) = bits.stream.BitCursor.read_handle(mut mr.main, data)
+        skip_bytes(mut mr.main, data, sz.to_u64())
+    }
+}
+
+fn read_common_data(mut mr: bits.stream.MergedBitCursor, data: [u8], ver: model.types.DxfVersion) -> u64 {
+    if is_r2000_plus(ver) && !is_r2007_plus(ver) {
+        let _size_in_bits: i32 = bits.stream.MergedBitCursor.read_raw_long(mut mr, data)
+    }
+    let handle: u64 = bits.stream.BitCursor.read_handle(mut mr.main, data).1
+    bits.stream.MergedBitCursor.set_ref_handle(mut mr, handle)
+    skip_extended_data(mut mr, data)
+    handle
+}
+
+struct NonEntityCommon {
+    handle: u64
+    owner_handle: u64
+}
+
+fn read_common_non_entity_data(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    ver: model.types.DxfVersion,
+) -> NonEntityCommon {
+    let handle: u64 = read_common_data(mut mr, data, ver)
+    if is_r13_14(ver) {
+        let main_size_bits: i32 = bits.stream.MergedBitCursor.read_raw_long(mut mr, data)
+        if main_size_bits >= 0i32 && mr.has_handle {
+            bits.stream.BitCursor.set_bit_position(mut mr.handle, data, main_size_bits.to_u64())
+        }
+    }
+    let owner_handle: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    let reactor_count: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+    let ri: u64 = 0u64
+    while ri < reactor_count && !mr.handle.has_error {
+        let _rh: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        ri = ri + 1u64
+    }
+    if is_r2004_plus(ver) {
+        let no_xdic: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+        if !no_xdic {
+            let _xh: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+    } else {
+        let _xh: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    }
+    if is_r2013_plus(ver) {
+        let _has_ds: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+    }
+    NonEntityCommon { handle: handle, owner_handle: owner_handle }
+}
+
+fn read_enc_color_compat(mut mr: bits.stream.MergedBitCursor, data: [u8]) -> bits.stream.EncColor {
+    let raw_word: i16 = bits.stream.BitCursor.read_bit_short(mut mr.main, data)
+    if !is_r2004_plus(dwg.convert.from_bits_ver(mr.version)) {
+        return bits.stream.EncColor {
+            word: 0u16,
+            color: bits.stream.CmColor.from_index(raw_word),
+            has_transparency: false,
+            transparency: 0u32,
+            has_book: false,
+        }
+    }
+    let word: u16 = raw_word.to_u16()
+    let has_book: bool = (word & 0x4000u16) != 0u16
+    let has_rgb: bool = (word & 0x8000u16) != 0u16 && !has_book
+    let color: bits.stream.CmColor = if has_rgb {
+        let packed: u32 = bits.stream.BitCursor.read_bit_long(mut mr.main, data).to_u32()
+        let hi: u32 = packed >> 24u32
+        if hi == 0xC0u32 {
+            bits.stream.CmColor.by_layer()
+        } else if hi == 0xC1u32 {
+            bits.stream.CmColor.by_block()
+        } else if hi == 0xC8u32 {
+            bits.stream.CmColor.none()
+        } else if hi == 0xC3u32 {
+            bits.stream.CmColor.from_index((packed & 0xFFu32).to_i16())
+        } else {
+            bits.stream.CmColor {
+                index: 7i16,
+                rgb: packed,
+                has_rgb: true,
+            }
+        }
+    } else if has_book {
+        let mask: u16 = bits.stream.en_color_names(word) ^ 0xFFFFu16
+        bits.stream.CmColor.from_index((word & 0x1FFFu16 & mask).to_i16())
+    } else {
+        bits.stream.CmColor.from_index((word & 0x1FFFu16).to_i16())
+    }
+    let names: u16 = bits.stream.en_color_names(word)
+    if names != 0u16 {
+        let skip_legacy_name: bool = mr.has_text && mr.text.is_empty
+        if (names & bits.stream.EN_COLOR_NAME) != 0u16 {
+            if skip_legacy_name {
+                let nlen: i16 = bits.stream.BitCursor.read_bit_short(mut mr.main, data)
+                if nlen > 0i16 { skip_bytes(mut mr.main, data, nlen.to_u64()) }
+            } else {
+                let _cn: str = bits.stream.MergedBitCursor.read_variable_text(mut mr, data)
+            }
+        }
+        if (names & bits.stream.EN_BOOK_NAME) != 0u16 {
+            if skip_legacy_name {
+                let blen: i16 = bits.stream.BitCursor.read_bit_short(mut mr.main, data)
+                if blen > 0i16 { skip_bytes(mut mr.main, data, blen.to_u64()) }
+            } else {
+                let _bn: str = bits.stream.MergedBitCursor.read_variable_text(mut mr, data)
+            }
+        }
+    }
+    let has_tr: bool = (word & 0x2000u16) != 0u16
+    let tr: u32 = if has_tr {
+        bits.stream.BitCursor.read_bit_long(mut mr.main, data).to_u32()
+    } else {
+        0u32
+    }
+    bits.stream.EncColor {
+        word: word,
+        color: color,
+        has_transparency: has_tr,
+        transparency: tr,
+        has_book: has_book,
+    }
+}
+
+struct EntityCommon {
+    handle: u64
+    owner_handle: u64
+    entity_mode: u8
+    layer_handle: u64
+    color_aci: i16
+    color_rgb: i32
+    line_weight: i16
+    flags: u16
+    has_ds_data: bool
+}
+
+fn read_common_entity_data(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    ver: model.types.DxfVersion,
+) -> EntityCommon {
+    let handle: u64 = read_common_data(mut mr, data, ver)
+
+    let has_graphic: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+    if has_graphic {
+        let gsize_i64: i64 = if is_r2010_plus(ver) {
+            bits.stream.MergedBitCursor.read_bit_long_long(mut mr, data)
+        } else {
+            bits.stream.MergedBitCursor.read_raw_long(mut mr, data).to_i64()
+        }
+        if gsize_i64 > 0i64 {
+            let rem_bytes: u64 = bits.stream.BitCursor.remaining_bits(mr.main) / 8u64
+            let gsize: u64 = gsize_i64.to_u64()
+            if gsize <= rem_bytes {
+                skip_bytes(mut mr.main, data, gsize)
+            } else {
+                mr.main.has_error = true
+            }
+        }
+    }
+
+    if is_r13_14(ver) {
+        let main_size_bits: i32 = bits.stream.MergedBitCursor.read_raw_long(mut mr, data)
+        if main_size_bits >= 0i32 && mr.has_handle {
+            bits.stream.BitCursor.set_bit_position(mut mr.handle, data, main_size_bits.to_u64())
+        }
+    }
+
+    let entity_mode: u8 = bits.stream.BitCursor.read_2bits(mut mr.main, data)
+    let owner_handle: u64 = if entity_mode == 0u8 {
+        bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    } else {
+        0u64
+    }
+
+    let reactor_count: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+    let ri: u64 = 0u64
+    while ri < reactor_count && !mr.handle.has_error {
+        let _rh: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        ri = ri + 1u64
+    }
+
+    if is_r2004_plus(ver) {
+        let no_xdic: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+        if !no_xdic {
+            let _xh: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+    } else {
+        let _xh: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    }
+
+    let has_ds_data: bool = if is_r2013_plus(ver) {
+        bits.stream.MergedBitCursor.read_bit(mut mr, data)
+    } else {
+        false
+    }
+
+    let layer_handle: u64 = 0u64
+    if is_r13_14(ver) {
+        layer_handle = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        let is_bylayer_lt: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+        if !is_bylayer_lt {
+            let _lt_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+    }
+
+    if !is_r2004_plus(ver) {
+        let nolinks: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+        if !nolinks {
+            let _prev_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+            let _next_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+    }
+
+    let enc: bits.stream.EncColor = if is_r2000_plus(ver) {
+        read_enc_color_compat(mut mr, data)
+    } else {
+        let cm: bits.stream.CmColor = bits.stream.MergedBitCursor.read_cm_color(mut mr, data)
+        bits.stream.EncColor { word: 0u16, color: cm }
+    }
+    if is_r2004_plus(ver) && enc.has_book {
+        let _cb_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    }
+
+    let _lt_scale: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+
+    let color_aci: i16 = if enc.color.is_by_layer {
+        256i16
+    } else if enc.color.is_by_block {
+        0i16
+    } else if enc.color.is_none {
+        257i16
+    } else {
+        enc.color.index
+    }
+    let color_rgb: i32 = if enc.color.has_rgb {
+        (enc.color.rgb & 0x00FFFFFFu32).to_i32()
+    } else {
+        -1i32
+    }
+
+    if is_r13_14(ver) {
+        let inv: bool = (bits.stream.MergedBitCursor.read_bit_short(mut mr, data) & 1i16) != 0i16
+        let flags: u16 = if entity_mode == 1u8 { 1u16 } else { 0u16 }
+        if inv { flags = flags | 2u16 }
+        return EntityCommon {
+            handle: handle,
+            owner_handle: owner_handle,
+            entity_mode: entity_mode,
+            layer_handle: layer_handle,
+            color_aci: color_aci,
+            color_rgb: color_rgb,
+            line_weight: -1i16,
+            flags: flags,
+            has_ds_data: has_ds_data,
+        }
+    }
+
+    if is_r2000_plus(ver) {
+        layer_handle = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    }
+
+    let lt_flags: u8 = bits.stream.BitCursor.read_2bits(mut mr.main, data)
+    if lt_flags == 3u8 {
+        let _lt_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    }
+
+    if is_r2007_plus(ver) {
+        let mat_flags: u8 = bits.stream.BitCursor.read_2bits(mut mr.main, data)
+        if mat_flags == 3u8 {
+            let _mat_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+        let _shadow_flags: u8 = bits.stream.MergedBitCursor.read_byte(mut mr, data)
+    }
+
+    if is_r2000_plus(ver) {
+        let ps_flags: u8 = bits.stream.BitCursor.read_2bits(mut mr.main, data)
+        if ps_flags == 3u8 {
+            let _ps_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+    }
+
+    if is_r2010_plus(ver) {
+        if bits.stream.MergedBitCursor.read_bit(mut mr, data) {
+            let _fvs: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+        if bits.stream.MergedBitCursor.read_bit(mut mr, data) {
+            let _facvs: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+        if bits.stream.MergedBitCursor.read_bit(mut mr, data) {
+            let _evs: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+    }
+
+    let inv: bool = (bits.stream.MergedBitCursor.read_bit_short(mut mr, data) & 1i16) != 0i16
+    let line_weight: i16 = if is_r2000_plus(ver) {
+        lineweight_from_index(bits.stream.MergedBitCursor.read_byte(mut mr, data))
+    } else {
+        -1i16
+    }
+
+    let flags: u16 = if entity_mode == 1u8 { 1u16 } else { 0u16 }
+    if inv { flags = flags | 2u16 }
+    EntityCommon {
+        handle: handle,
+        owner_handle: owner_handle,
+        entity_mode: entity_mode,
+        layer_handle: layer_handle,
+        color_aci: color_aci,
+        color_rgb: color_rgb,
+        line_weight: line_weight,
+        flags: flags,
+        has_ds_data: has_ds_data,
+    }
+}
+
+fn sift_down_handle_idx(
+    mut order: Vec<u64>,
+    handles: dwg.sections.HandleEntry.SoA,
+    root_in: u64,
+    end: u64,
+) {
+    let root: u64 = root_in
+    while true {
+        let left: u64 = root * 2u64 + 1u64
+        if left >= end { break }
+        let swap: u64 = root
+        if handles.handle[order[swap]] < handles.handle[order[left]] {
+            swap = left
+        }
+        let right: u64 = left + 1u64
+        if right < end && handles.handle[order[swap]] < handles.handle[order[right]] {
+            swap = right
+        }
+        if swap == root { break }
+        let tmp: u64 = order[root]
+        order[root] = order[swap]
+        order[swap] = tmp
+        root = swap
+    }
+}
+
+fn handles_are_sorted(handles: dwg.sections.HandleEntry.SoA) -> bool {
+    let n: u64 = handles.len()
+    if n <= 1u64 { return true }
+    let prev: u64 = handles.handle[0u64]
+    let i: u64 = 1u64
+    while i < n {
+        let cur: u64 = handles.handle[i]
+        if cur < prev {
+            return false
+        }
+        prev = cur
+        i = i + 1u64
+    }
+    true
+}
+
+fn sort_handle_order(handles: dwg.sections.HandleEntry.SoA) -> Vec<u64> {
+    let n: u64 = handles.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        order.push(i)
+        i = i + 1u64
+    }
+    if n <= 1u64 {
+        return order
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start = start - 1u64
+        sift_down_handle_idx(mut order, handles, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end = end - 1u64
+        let tmp: u64 = order[0u64]
+        order[0u64] = order[end]
+        order[end] = tmp
+        sift_down_handle_idx(mut order, handles, 0u64, end)
+    }
+    order
+}
+
+@inline
+fn resolve_layer_id(layer_map: Map<u64, u32>, handle: u64) -> u32 {
+    if handle == 0u64 { return 0u32 }
+    match layer_map.lookup(handle) {
+        .Some(id) => id
+        .None => 0u32
+    }
+}
+
+@inline
+fn resolve_name(name_map: Map<u64, str>, handle: u64) -> str {
+    if handle == 0u64 { return "STANDARD" }
+    match name_map.lookup(handle) {
+        .Some(name) => name
+        .None => "STANDARD"
+    }
+}
+
+@inline
+fn read_2bit_double_cursor(mut r: bits.stream.BitCursor, data: [u8]) -> model.types.Vec2 {
+    let x: f64 = bits.stream.BitCursor.read_bit_double(mut r, data)
+    let y: f64 = bits.stream.BitCursor.read_bit_double(mut r, data)
+    model.types.Vec2 { x: x, y: y }
+}
+
+fn read_bytes_cursor(mut r: bits.stream.BitCursor, data: [u8], count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(count)
+    let i: u64 = 0u64
+    while i < count && !r.has_error {
+        out.push(bits.stream.BitCursor.read_byte(mut r, data))
+        i = i + 1u64
+    }
+    out
+}
+
+fn read_text_fields(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    ver: model.types.DxfVersion,
+    mut text_buf: Vec<u8>,
+) -> (f64, f64, f64, f64, f64, model.types.Vec3, f64, f64, f64, f64, f64, str, i16, i16, i16) {
+    if is_r13_14(ver) {
+        let elev: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        let ix: f64 = bits.stream.MergedBitCursor.read_raw_double(mut mr, data)
+        let iy: f64 = bits.stream.MergedBitCursor.read_raw_double(mut mr, data)
+        let ax: f64 = bits.stream.MergedBitCursor.read_raw_double(mut mr, data)
+        let ay: f64 = bits.stream.MergedBitCursor.read_raw_double(mut mr, data)
+        let norm: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        let thick: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        let oblique: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        let rot: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        let height: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        let wf: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        let value: str = bits.stream.MergedBitCursor.read_variable_text_into(mut mr, data, mut text_buf)
+        let gen: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        let halign: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        let valign: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        (ix, iy, elev, ax, ay, norm, thick, oblique, rot, height, wf, value, gen, halign, valign)
+    } else {
+        let df: u8 = bits.stream.MergedBitCursor.read_byte(mut mr, data)
+        let elev: f64 = if (df & 0x01u8) == 0u8 { bits.stream.MergedBitCursor.read_raw_double(mut mr, data) } else { 0.0 }
+        let ix: f64 = bits.stream.MergedBitCursor.read_raw_double(mut mr, data)
+        let iy: f64 = bits.stream.MergedBitCursor.read_raw_double(mut mr, data)
+        let ax: f64 = 0.0
+        let ay: f64 = 0.0
+        if (df & 0x02u8) == 0u8 {
+            ax = bits.stream.MergedBitCursor.read_default_double(mut mr, data, ix)
+            ay = bits.stream.MergedBitCursor.read_default_double(mut mr, data, iy)
+        }
+        let norm: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_bit_extrusion(mut mr, data))
+        let thick: f64 = bits.stream.MergedBitCursor.read_bit_thickness(mut mr, data)
+        let oblique: f64 = if (df & 0x04u8) == 0u8 { bits.stream.MergedBitCursor.read_raw_double(mut mr, data) } else { 0.0 }
+        let rot: f64 = if (df & 0x08u8) == 0u8 { bits.stream.MergedBitCursor.read_raw_double(mut mr, data) } else { 0.0 }
+        let height: f64 = bits.stream.MergedBitCursor.read_raw_double(mut mr, data)
+        let wf: f64 = if (df & 0x10u8) == 0u8 { bits.stream.MergedBitCursor.read_raw_double(mut mr, data) } else { 1.0 }
+        let value: str = bits.stream.MergedBitCursor.read_variable_text_into(mut mr, data, mut text_buf)
+        let gen: i16 = if (df & 0x20u8) == 0u8 { bits.stream.MergedBitCursor.read_bit_short(mut mr, data) } else { 0i16 }
+        let halign: i16 = if (df & 0x40u8) == 0u8 { bits.stream.MergedBitCursor.read_bit_short(mut mr, data) } else { 0i16 }
+        let valign: i16 = if (df & 0x80u8) == 0u8 { bits.stream.MergedBitCursor.read_bit_short(mut mr, data) } else { 0i16 }
+        (ix, iy, elev, ax, ay, norm, thick, oblique, rot, height, wf, value, gen, halign, valign)
+    }
+}
+
+fn read_embedded_mtext_value(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    ver: model.types.DxfVersion,
+    mut text_buf: Vec<u8>,
+) -> str {
+    let _ins: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+    let _norm: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+    let _xdir: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+    let _rect_w: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    if is_r2007_plus(ver) {
+        let _rect_h: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    }
+    let _height: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let _att: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+    let _dd: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+    let _ext_h: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let _ext_w: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let value: str = bits.stream.MergedBitCursor.read_variable_text_into(mut mr, data, mut text_buf)
+    let _style_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    if is_r2000_plus(ver) {
+        let _lss: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        let _lsf: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        let _ub: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+    }
+    if is_r2004_plus(ver) {
+        let bg_flags: i32 = bits.stream.MergedBitCursor.read_bit_long(mut mr, data)
+        if (bg_flags & 0x01i32) != 0i32 {
+            let _bg_scale: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+            let _bg_clr: bits.stream.CmColor = bits.stream.MergedBitCursor.read_cm_color(mut mr, data)
+            let _bg_tr: i32 = bits.stream.MergedBitCursor.read_bit_long(mut mr, data)
+        }
+    }
+    if is_r2018_plus(ver) {
+        let is_not_annot: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+        if is_not_annot {
+            let _vbs: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+            let _df: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+            let _apph: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+            let _att2: i32 = bits.stream.MergedBitCursor.read_bit_long(mut mr, data)
+            let _xa: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+            let _ip: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+            let _rw: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+            let _rh: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+            let _ew: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+            let _eh: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+            let col_type: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+            if col_type != 0i16 {
+                let col_cnt: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+                let _cw: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+                let _cg: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+                let auto_h: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+                let _fr: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+                if !auto_h && col_type == 2i16 {
+                    let ci: u64 = 0u64
+                    while ci < col_cnt && !mr.main.has_error {
+                        let _ch: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+                        ci = ci + 1u64
+                    }
+                }
+            }
+        }
+    }
+    value
+}
+
+fn decode_spline(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    ver: model.types.DxfVersion,
+    ec: EntityCommon,
+    layer_id: u32,
+    span_start: u32,
+    span_end: u32,
+    mut ext: model.entities_ext.ExtendedEntities,
+) {
+    let flags1: i32 = 0i32
+    let knot_param: i32 = 0i32
+    let scenario: i32 = bits.stream.MergedBitCursor.read_bit_long(mut mr, data)
+    if is_r2013_plus(ver) {
+        flags1 = bits.stream.MergedBitCursor.read_bit_long(mut mr, data)
+        knot_param = bits.stream.MergedBitCursor.read_bit_long(mut mr, data)
+        scenario = if knot_param == 15i32 || (flags1 & 8i32) == 0i32 { 1i32 } else { 2i32 }
+    }
+    let degree: i32 = bits.stream.MergedBitCursor.read_bit_long(mut mr, data)
+
+    let rational: bool = false
+    let closed: bool = (flags1 & 4i32) != 0i32
+    let periodic: bool = false
+    let knot_tol: f64 = 0.0
+    let ctrl_tol: f64 = 0.0
+    let fit_tol: f64 = 0.0
+    let begin_t: model.types.Vec3 = model.types.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let end_t: model.types.Vec3 = model.types.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+
+    let knot_start: u32 = ext.spline_knots.len().to_u32()
+    let ctrl_start: u32 = ext.spline_ctrls.len().to_u32()
+    let fit_start: u32 = ext.spline_fits.len().to_u32()
+
+    if scenario == 1i32 {
+        rational = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+        closed = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+        periodic = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+        knot_tol = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        ctrl_tol = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        let num_knots: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+        let num_ctrl: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+        let has_weights: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+        let i: u64 = 0u64
+        while i < num_knots && !mr.main.has_error {
+            ext.spline_knots.push(bits.stream.MergedBitCursor.read_bit_double(mut mr, data))
+            i = i + 1u64
+        }
+        i = 0u64
+        while i < num_ctrl && !mr.main.has_error {
+            let pt: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+            let w: f64 = if has_weights {
+                bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+            } else {
+                1.0
+            }
+            ext.spline_ctrls.push(move model.entities_ext.SplineCtrlRow {
+                x: pt.x, y: pt.y, z: pt.z, w: w,
+            })
+            i = i + 1u64
+        }
+    } else {
+        fit_tol = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        begin_t = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        end_t = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        let num_fit: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+        let first_fit: model.types.Vec3 = model.types.Vec3.zero()
+        let last_fit: model.types.Vec3 = model.types.Vec3.zero()
+        let i: u64 = 0u64
+        while i < num_fit && !mr.main.has_error {
+            let pt: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+            if i == 0u64 {
+                first_fit = pt
+            }
+            last_fit = pt
+            ext.spline_fits.push(move model.entities_ext.Point3Row {
+                x: pt.x, y: pt.y, z: pt.z,
+            })
+            i = i + 1u64
+        }
+        let nfit: u64 = ext.spline_fits.len() - fit_start.to_u64()
+        if !closed && nfit >= 3u64 {
+            if first_fit.x == last_fit.x
+                && first_fit.y == last_fit.y
+                && first_fit.z == last_fit.z
+            {
+                closed = true
+            }
+        }
+    }
+
+    let sflags: u16 = 0u16
+    if closed { sflags = sflags | model.entities_ext.SPLINE_FLAG_CLOSED }
+    if periodic { sflags = sflags | model.entities_ext.SPLINE_FLAG_PERIODIC }
+    if rational { sflags = sflags | model.entities_ext.SPLINE_FLAG_RATIONAL }
+
+    let knot_len: u32 = (ext.spline_knots.len() - knot_start.to_u64()).to_u32()
+    let ctrl_len: u32 = (ext.spline_ctrls.len() - ctrl_start.to_u64()).to_u32()
+    let fit_len: u32 = (ext.spline_fits.len() - fit_start.to_u64()).to_u32()
+
+    ext.splines.push(move model.entities_ext.SplineRow {
+        handle: ec.handle,
+        owner: ec.owner_handle,
+        layer: layer_id,
+        color_aci: ec.color_aci,
+        color_rgb: ec.color_rgb,
+        line_weight: ec.line_weight,
+        flags: ec.flags,
+        degree: degree,
+        spline_flags: sflags,
+        knot_param: knot_param,
+        knot_tol: knot_tol,
+        ctrl_tol: ctrl_tol,
+        fit_tol: fit_tol,
+        nx: 0.0,
+        ny: 0.0,
+        nz: 1.0,
+        begin_tx: begin_t.x,
+        begin_ty: begin_t.y,
+        begin_tz: begin_t.z,
+        end_tx: end_t.x,
+        end_ty: end_t.y,
+        end_tz: end_t.z,
+        knot_start: knot_start,
+        knot_len: knot_len,
+        ctrl_start: ctrl_start,
+        ctrl_len: ctrl_len,
+        fit_start: fit_start,
+        fit_len: fit_len,
+        span_start: span_start,
+        span_end: span_end,
+    })
+}
+
+fn decode_dimension(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    ver: model.types.DxfVersion,
+    resolved_tc: i16,
+    ec: EntityCommon,
+    layer_id: u32,
+    dimstyle_map: Map<u64, str>,
+    span_start: u32,
+    span_end: u32,
+    mut text_buf: Vec<u8>,
+    mut ext: model.entities_ext.ExtendedEntities,
+) {
+    let version_byte: u8 = if is_r2010_plus(ver) {
+        bits.stream.MergedBitCursor.read_byte(mut mr, data)
+    } else {
+        0u8
+    }
+    let normal: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+    let text_mid: model.types.Vec2 = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+    let text_mid_z: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let flags_byte: u8 = bits.stream.MergedBitCursor.read_byte(mut mr, data)
+    let user_text: str = bits.stream.MergedBitCursor.read_variable_text_into(mut mr, data, mut text_buf)
+    let text_rot: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let horiz_dir: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let _ins_scale: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+    let _ins_rot: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+
+    let attachment: i16 = 0i16
+    let _lspace_style: i16 = 1i16
+    let lspace_factor: f64 = 1.0
+    let act_measurement: f64 = 0.0
+    if is_r2000_plus(ver) {
+        attachment = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        _lspace_style = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        lspace_factor = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        act_measurement = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    }
+
+    if is_r2007_plus(ver) {
+        let _u: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+        let _f1: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+        let _f2: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+    }
+
+    let ins_pt: model.types.Vec2 = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+    let dimstyle_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    let _block_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    let style_name: str = resolve_name(dimstyle_map, dimstyle_h)
+
+    let dim_type: u8 = model.entities_ext.DIM_LINEAR
+    let d1: model.types.Vec3 = model.types.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let d2: model.types.Vec3 = model.types.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let d3: model.types.Vec3 = model.types.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let d4: model.types.Vec3 = model.types.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let d5: model.types.Vec3 = model.types.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let rotation: f64 = 0.0
+    let oblique: f64 = 0.0
+    let leader_len: f64 = 0.0
+
+    if resolved_tc == OBJ_DIMENSION_LINEAR {
+        dim_type = model.entities_ext.DIM_LINEAR
+        d2 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        d3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        d1 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        oblique = bits.stream.MergedBitCursor.read_bit_double(mut mr, data) * DEG_PER_RAD
+        rotation = bits.stream.MergedBitCursor.read_bit_double(mut mr, data) * DEG_PER_RAD
+    } else if resolved_tc == OBJ_DIMENSION_ALIGNED {
+        dim_type = model.entities_ext.DIM_ALIGNED
+        d2 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        d3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        d1 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        oblique = bits.stream.MergedBitCursor.read_bit_double(mut mr, data) * DEG_PER_RAD
+    } else if resolved_tc == OBJ_DIMENSION_RADIUS {
+        dim_type = model.entities_ext.DIM_RADIUS
+        d2 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        d1 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        leader_len = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    } else if resolved_tc == OBJ_DIMENSION_DIAMETER {
+        dim_type = model.entities_ext.DIM_DIAMETER
+        d2 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        d1 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        leader_len = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    } else if resolved_tc == OBJ_DIMENSION_ANG_2LN {
+        dim_type = model.entities_ext.DIM_ANGULAR_2LN
+        let arc2: model.types.Vec2 = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+        d5 = model.types.Vec3 { x: arc2.x, y: arc2.y, z: 0.0 }
+        d2 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        d3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        d4 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        d1 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+    } else if resolved_tc == OBJ_DIMENSION_ANG_3PT {
+        dim_type = model.entities_ext.DIM_ANGULAR_3PT
+        d1 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        d2 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        d3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        d4 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+    } else if resolved_tc == OBJ_DIMENSION_ORDINATE {
+        dim_type = model.entities_ext.DIM_ORDINATE
+        d1 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        d2 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        d3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        let _is_x: bool = bits.stream.MergedBitCursor.read_byte(mut mr, data) == 1u8
+    }
+
+    ext.dimensions.push(move model.entities_ext.DimensionRow {
+        handle: ec.handle,
+        owner: ec.owner_handle,
+        layer: layer_id,
+        color_aci: ec.color_aci,
+        color_rgb: ec.color_rgb,
+        line_weight: ec.line_weight,
+        flags: ec.flags,
+        dim_type: dim_type,
+        attachment: attachment.to_u8(),
+        version: version_byte,
+        dim_flags: flags_byte,
+        d1x: d1.x, d1y: d1.y, d1z: d1.z,
+        d2x: d2.x, d2y: d2.y, d2z: d2.z,
+        d3x: d3.x, d3y: d3.y, d3z: d3.z,
+        d4x: d4.x, d4y: d4.y, d4z: d4.z,
+        d5x: d5.x, d5y: d5.y, d5z: d5.z,
+        text_x: text_mid.x, text_y: text_mid.y, text_z: text_mid_z,
+        ins_x: ins_pt.x, ins_y: ins_pt.y, ins_z: 0.0,
+        nx: normal.x, ny: normal.y, nz: normal.z,
+        rotation: rotation,
+        oblique: oblique,
+        text_rotation: text_rot * DEG_PER_RAD,
+        horiz_dir: horiz_dir * DEG_PER_RAD,
+        actual_measurement: act_measurement,
+        leader_length: leader_len,
+        line_spacing_factor: lspace_factor,
+        text_override: user_text,
+        style_name: style_name,
+        block_name: "",
+        span_start: span_start,
+        span_end: span_end,
+    })
+}
+
+fn decode_hatch(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    ver: model.types.DxfVersion,
+    is_mpolygon: bool,
+    ec: EntityCommon,
+    layer_id: u32,
+    span_start: u32,
+    span_end: u32,
+    mut text_buf: Vec<u8>,
+    mut ext: model.entities_ext.ExtendedEntities,
+) {
+    if is_mpolygon {
+        let _mp_ver: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+    }
+    if is_r2004_plus(ver) {
+        let _is_grad: i32 = bits.stream.MergedBitCursor.read_bit_long(mut mr, data)
+        let _grad_res: i32 = bits.stream.MergedBitCursor.read_bit_long(mut mr, data)
+        let _grad_ang: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        let _grad_sh: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        let _grad_sc: i32 = bits.stream.MergedBitCursor.read_bit_long(mut mr, data)
+        let _grad_tint: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        let num_colors: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+        let ci: u64 = 0u64
+        while ci < num_colors && !mr.main.has_error {
+            let _val: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+            let _col: bits.stream.CmColor = bits.stream.MergedBitCursor.read_cm_color(mut mr, data)
+            ci = ci + 1u64
+        }
+        let _grad_name: str = bits.stream.MergedBitCursor.read_variable_text_into(mut mr, data, mut text_buf)
+    }
+
+    let elevation: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let normal: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+    let pattern_name: str = bits.stream.MergedBitCursor.read_variable_text_into(mut mr, data, mut text_buf)
+    let is_solid: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+    let is_associative: bool = !is_mpolygon && bits.stream.MergedBitCursor.read_bit(mut mr, data)
+
+    let num_paths: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+    let path_start: u32 = ext.hatch_paths.len().to_u32()
+    let pending_paths: Vec<model.entities_ext.HatchPathRow> = Vec.with_capacity<model.entities_ext.HatchPathRow>(num_paths)
+    let handle_counts: Vec<u64> = Vec.with_capacity<u64>(num_paths)
+    let has_derived: bool = false
+
+    let pi: u64 = 0u64
+    while pi < num_paths && !mr.main.has_error {
+        let pflags: u32 = 2u32
+        let edge_start: u32 = ext.hatch_edges.len().to_u32()
+        let bnd_count: u64 = 0u64
+
+        if is_mpolygon {
+            let _lf: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+            let has_bulge: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+            let nverts: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+            let cstart: u32 = ext.hatch_ctrls.len().to_u32()
+            let vi: u64 = 0u64
+            while vi < nverts && !mr.main.has_error {
+                let pt: model.types.Vec2 = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+                let bulge: f64 = if has_bulge {
+                    bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+                } else {
+                    0.0
+                }
+                ext.hatch_ctrls.push(move model.entities_ext.SplineCtrlRow {
+                    x: pt.x, y: pt.y, z: 0.0, w: bulge,
+                })
+                vi = vi + 1u64
+            }
+            ext.hatch_edges.push(move model.entities_ext.HatchEdgeRow {
+                edge_type: model.entities_ext.HATCH_EDGE_POLYLINE,
+                ccw: true,
+                ctrl_start: cstart,
+                ctrl_len: (ext.hatch_ctrls.len() - cstart.to_u64()).to_u32(),
+            })
+        } else {
+            pflags = bits.stream.MergedBitCursor.read_bit_long(mut mr, data).to_u32()
+            if (pflags & 4u32) != 0u32 {
+                has_derived = true
+            }
+            if (pflags & 2u32) == 0u32 {
+                let num_edges: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+                let ei: u64 = 0u64
+                while ei < num_edges && !mr.main.has_error {
+                    let et: u8 = bits.stream.MergedBitCursor.read_byte(mut mr, data)
+                    if et == 1u8 {
+                        let s: model.types.Vec2 = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+                        let e: model.types.Vec2 = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+                        ext.hatch_edges.push(move model.entities_ext.HatchEdgeRow {
+                            edge_type: model.entities_ext.HATCH_EDGE_LINE,
+                            x1: s.x, y1: s.y, x2: e.x, y2: e.y,
+                        })
+                    } else if et == 2u8 {
+                        let c: model.types.Vec2 = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+                        let rad: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+                        let sa: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+                        let ea: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+                        let ccw: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+                        ext.hatch_edges.push(move model.entities_ext.HatchEdgeRow {
+                            edge_type: model.entities_ext.HATCH_EDGE_ARC,
+                            ccw: ccw,
+                            cx: c.x, cy: c.y,
+                            radius: rad,
+                            start_angle: sa, end_angle: ea,
+                        })
+                    } else if et == 3u8 {
+                        let c: model.types.Vec2 = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+                        let maj: model.types.Vec2 = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+                        let ratio: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+                        let sa: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+                        let ea: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+                        let ccw: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+                        ext.hatch_edges.push(move model.entities_ext.HatchEdgeRow {
+                            edge_type: model.entities_ext.HATCH_EDGE_ELLIPSE,
+                            ccw: ccw,
+                            cx: c.x, cy: c.y,
+                            mx: maj.x, my: maj.y,
+                            ratio: ratio,
+                            start_angle: sa, end_angle: ea,
+                        })
+                    } else if et == 4u8 {
+                        let deg: i32 = bits.stream.MergedBitCursor.read_bit_long(mut mr, data)
+                        let rat: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+                        let _per: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+                        let nk: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+                        let nc: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+                        let ks: u32 = ext.hatch_knots.len().to_u32()
+                        let cs: u32 = ext.hatch_ctrls.len().to_u32()
+                        let fs: u32 = ext.hatch_pts.len().to_u32()
+                        let ki: u64 = 0u64
+                        while ki < nk && !mr.main.has_error {
+                            ext.hatch_knots.push(bits.stream.MergedBitCursor.read_bit_double(mut mr, data))
+                            ki = ki + 1u64
+                        }
+                        let ci: u64 = 0u64
+                        while ci < nc && !mr.main.has_error {
+                            let pt: model.types.Vec2 = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+                            let w: f64 = if rat {
+                                bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+                            } else {
+                                1.0
+                            }
+                            ext.hatch_ctrls.push(move model.entities_ext.SplineCtrlRow {
+                                x: pt.x, y: pt.y, z: 0.0, w: w,
+                            })
+                            ci = ci + 1u64
+                        }
+                        if is_r2010_plus(ver) {
+                            let nf: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+                            if nf > 0u64 {
+                                let fi: u64 = 0u64
+                                while fi < nf && !mr.main.has_error {
+                                    let fpt: model.types.Vec2 = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+                                    ext.hatch_pts.push(move model.entities_ext.Point2Row { x: fpt.x, y: fpt.y })
+                                    fi = fi + 1u64
+                                }
+                                let _st: model.types.Vec2 = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+                                let _et: model.types.Vec2 = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+                            }
+                        }
+                        ext.hatch_edges.push(move model.entities_ext.HatchEdgeRow {
+                            edge_type: model.entities_ext.HATCH_EDGE_SPLINE,
+                            degree: deg,
+                            knot_start: ks,
+                            knot_len: (ext.hatch_knots.len() - ks.to_u64()).to_u32(),
+                            ctrl_start: cs,
+                            ctrl_len: (ext.hatch_ctrls.len() - cs.to_u64()).to_u32(),
+                            fit_start: fs,
+                            fit_len: (ext.hatch_pts.len() - fs.to_u64()).to_u32(),
+                        })
+                    }
+                    ei = ei + 1u64
+                }
+            } else {
+                let has_bulge: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+                let closed: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+                let nverts: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+                let cstart: u32 = ext.hatch_ctrls.len().to_u32()
+                let vi: u64 = 0u64
+                while vi < nverts && !mr.main.has_error {
+                    let pt: model.types.Vec2 = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+                    let bulge: f64 = if has_bulge {
+                        bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+                    } else {
+                        0.0
+                    }
+                    ext.hatch_ctrls.push(move model.entities_ext.SplineCtrlRow {
+                        x: pt.x, y: pt.y, z: 0.0, w: bulge,
+                    })
+                    vi = vi + 1u64
+                }
+                ext.hatch_edges.push(move model.entities_ext.HatchEdgeRow {
+                    edge_type: model.entities_ext.HATCH_EDGE_POLYLINE,
+                    ccw: closed,
+                    ctrl_start: cstart,
+                    ctrl_len: (ext.hatch_ctrls.len() - cstart.to_u64()).to_u32(),
+                })
+            }
+            bnd_count = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+        }
+
+        handle_counts.push(bnd_count)
+        let edge_len: u32 = (ext.hatch_edges.len() - edge_start.to_u64()).to_u32()
+        pending_paths.push(move model.entities_ext.HatchPathRow {
+            path_flags: pflags,
+            edge_start: edge_start,
+            edge_len: edge_len,
+            handle_start: 0u32,
+            handle_len: 0u32,
+        })
+        pi = pi + 1u64
+    }
+
+    let style: i16 = if is_mpolygon {
+        0i16
+    } else {
+        bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+    }
+    let pattern_type: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+
+    let pattern_angle: f64 = 0.0
+    let pattern_scale: f64 = 1.0
+    let is_double: bool = false
+    if !is_solid {
+        pattern_angle = bits.stream.MergedBitCursor.read_bit_double(mut mr, data) * DEG_PER_RAD
+        pattern_scale = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        is_double = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+        let num_lines: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        let li: i16 = 0i16
+        while li < num_lines && !mr.main.has_error {
+            let _la: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+            let _bp: model.types.Vec2 = read_2bit_double_cursor(mut mr.main, data)
+            let _off: model.types.Vec2 = read_2bit_double_cursor(mut mr.main, data)
+            let num_dashes: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+            let di: i16 = 0i16
+            while di < num_dashes && !mr.main.has_error {
+                let _d: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+                di = di + 1i16
+            }
+            li = li + 1i16
+        }
+    }
+
+    let pixel_size: f64 = 0.0
+    let seed_start: u32 = ext.hatch_pts.len().to_u32()
+    if is_mpolygon {
+        let _hc: bits.stream.CmColor = bits.stream.MergedBitCursor.read_cm_color(mut mr, data)
+        let _xd: model.types.Vec2 = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+    } else {
+        if has_derived {
+            pixel_size = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        }
+        let num_seeds: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+        let si: u64 = 0u64
+        while si < num_seeds && !mr.main.has_error {
+            let sp: model.types.Vec2 = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+            ext.hatch_pts.push(move model.entities_ext.Point2Row { x: sp.x, y: sp.y })
+            si = si + 1u64
+        }
+    }
+    let seed_len: u32 = (ext.hatch_pts.len() - seed_start.to_u64()).to_u32()
+
+    let actual_paths: u64 = handle_counts.len()
+    let hi: u64 = 0u64
+    while hi < actual_paths {
+        let cnt: u64 = handle_counts[hi]
+        let hs: u32 = ext.hatch_boundary_handles.len().to_u32()
+        let hj: u64 = 0u64
+        while hj < cnt && !mr.handle.has_error {
+            let bh: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+            if bh != 0u64 {
+                ext.hatch_boundary_handles.push(bh)
+            }
+            hj = hj + 1u64
+        }
+        let pr: model.entities_ext.HatchPathRow = pending_paths[hi]
+        ext.hatch_paths.push(move model.entities_ext.HatchPathRow {
+            path_flags: pr.path_flags,
+            edge_start: pr.edge_start,
+            edge_len: pr.edge_len,
+            handle_start: hs,
+            handle_len: (ext.hatch_boundary_handles.len() - hs.to_u64()).to_u32(),
+        })
+        hi = hi + 1u64
+    }
+
+    ext.hatches.push(move model.entities_ext.HatchRow {
+        handle: ec.handle,
+        owner: ec.owner_handle,
+        layer: layer_id,
+        color_aci: ec.color_aci,
+        color_rgb: ec.color_rgb,
+        line_weight: ec.line_weight,
+        flags: ec.flags,
+        is_mpolygon: is_mpolygon,
+        elevation: elevation,
+        nx: normal.x,
+        ny: normal.y,
+        nz: normal.z,
+        pattern_name: pattern_name,
+        pattern_type: pattern_type.to_u8(),
+        style: style.to_u8(),
+        is_solid: is_solid,
+        is_associative: is_associative,
+        is_double: is_double,
+        pattern_angle: pattern_angle,
+        pattern_scale: pattern_scale,
+        pixel_size: pixel_size,
+        path_start: path_start,
+        path_len: actual_paths.to_u32(),
+        seed_start: seed_start,
+        seed_len: seed_len,
+        span_start: span_start,
+        span_end: span_end,
+    })
+}
+
+fn decode_viewport(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    ver: model.types.DxfVersion,
+    ec: EntityCommon,
+    layer_id: u32,
+    next_vp_id: i16,
+    span_start: u32,
+    span_end: u32,
+    mut text_buf: Vec<u8>,
+    mut ext: model.entities_ext.ExtendedEntities,
+) {
+    let center: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+    let width: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let height: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+
+    let view_target: model.types.Vec3 = model.types.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let view_dir: model.types.Vec3 = model.types.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+    let twist: f64 = 0.0
+    let view_height: f64 = 1.0
+    let lens_length: f64 = 50.0
+    let front_clip: f64 = 0.0
+    let back_clip: f64 = 0.0
+    let snap_angle: f64 = 0.0
+    let view_center: model.types.Vec2 = model.types.Vec2 { x: 0.0, y: 0.0 }
+    let status_flags: u32 = 0u32
+    let render_mode: u8 = 0u8
+    let elevation: f64 = 0.0
+    let style_sheet: str = ""
+    let clip_handle: u64 = 0u64
+    let ucs_handle: u64 = 0u64
+    let visual_style_handle: u64 = 0u64
+    let frozen_start: u32 = ext.vp_frozen_layers.len().to_u32()
+
+    if !is_r13_14(ver) {
+        view_target = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        view_dir = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        twist = bits.stream.MergedBitCursor.read_bit_double(mut mr, data) * DEG_PER_RAD
+        view_height = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        lens_length = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        front_clip = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        back_clip = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        snap_angle = bits.stream.MergedBitCursor.read_bit_double(mut mr, data) * DEG_PER_RAD
+        view_center = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+        let _snap_base: model.types.Vec2 = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+        let _snap_sp: model.types.Vec2 = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+        let _grid_sp: model.types.Vec2 = dwg.convert.to_vec2(bits.stream.BitCursor.read_2raw_double(mut mr.main, data))
+        let _circle_sides: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        if is_r2007_plus(ver) {
+            let _grid_major: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        }
+        let frozen_count: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+        status_flags = bits.stream.MergedBitCursor.read_bit_long(mut mr, data).to_u32()
+        style_sheet = bits.stream.MergedBitCursor.read_variable_text_into(mut mr, data, mut text_buf)
+        render_mode = bits.stream.MergedBitCursor.read_byte(mut mr, data)
+        let _ucs_at_orig: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+        let _ucs_per_vp: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+        let _ucs_orig: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        let _ucs_x: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        let _ucs_y: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        elevation = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        let _ucs_ortho: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        if is_r2004_plus(ver) {
+            let _shade_plot: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        }
+        if is_r2007_plus(ver) {
+            let _dl: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+            let _dlt: u8 = bits.stream.MergedBitCursor.read_byte(mut mr, data)
+            let _br: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+            let _co: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+            let _amb: bits.stream.CmColor = bits.stream.MergedBitCursor.read_cm_color(mut mr, data)
+        }
+
+        let fi: u64 = 0u64
+        while fi < frozen_count && !mr.handle.has_error {
+            let fh: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+            if fh != 0u64 {
+                ext.vp_frozen_layers.push(fh)
+            }
+            fi = fi + 1u64
+        }
+        clip_handle = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        if ver == .AC1015 {
+            let _obs_vph: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+        ucs_handle = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        let _base_ucs_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        if is_r2007_plus(ver) {
+            let _bg_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+            visual_style_handle = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+            let _sp_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+            let _sun_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+    }
+
+    let frozen_len: u32 = (ext.vp_frozen_layers.len() - frozen_start.to_u64()).to_u32()
+    let custom_scale: f64 = if view_height != 0.0 { height / view_height } else { 1.0 }
+
+    ext.viewports.push(move model.entities_ext.ViewportRow {
+        handle: ec.handle,
+        owner: ec.owner_handle,
+        layer: layer_id,
+        color_aci: ec.color_aci,
+        color_rgb: ec.color_rgb,
+        line_weight: ec.line_weight,
+        flags: ec.flags,
+        vp_id: next_vp_id,
+        status_flags: status_flags,
+        render_mode: render_mode,
+        cx: center.x,
+        cy: center.y,
+        cz: center.z,
+        width: width,
+        height: height,
+        view_cx: view_center.x,
+        view_cy: view_center.y,
+        view_cz: 0.0,
+        view_height: view_height,
+        target_x: view_target.x,
+        target_y: view_target.y,
+        target_z: view_target.z,
+        dir_x: view_dir.x,
+        dir_y: view_dir.y,
+        dir_z: view_dir.z,
+        twist_angle: twist,
+        snap_angle: snap_angle,
+        lens_length: lens_length,
+        front_clip_z: front_clip,
+        back_clip_z: back_clip,
+        elevation: elevation,
+        custom_scale: custom_scale,
+        clip_handle: clip_handle,
+        ucs_handle: ucs_handle,
+        visual_style_handle: visual_style_handle,
+        style_sheet: style_sheet,
+        frozen_start: frozen_start,
+        frozen_len: frozen_len,
+        span_start: span_start,
+        span_end: span_end,
+    })
+}
+
+fn decode_leader(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    ver: model.types.DxfVersion,
+    ec: EntityCommon,
+    layer_id: u32,
+    dimstyle_map: Map<u64, str>,
+    span_start: u32,
+    span_end: u32,
+    mut ext: model.entities_ext.ExtendedEntities,
+) {
+    let _ub: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+    let ann_type: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+    let path_type: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+    let num_pts: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+    let vert_start: u32 = ext.leader_verts.len().to_u32()
+    let i: u64 = 0u64
+    while i < num_pts && !mr.main.has_error {
+        let pt: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+        ext.leader_verts.push(move model.entities_ext.Point3Row { x: pt.x, y: pt.y, z: pt.z })
+        i = i + 1u64
+    }
+    let vert_len: u32 = (ext.leader_verts.len() - vert_start.to_u64()).to_u32()
+
+    let origin: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+    let normal: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+    let horiz: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+    let _block_off: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+    if ver >= .AC1014 {
+        let _ann_off: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+    }
+    let dimgap: f64 = if is_r13_14(ver) {
+        bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    } else {
+        0.0
+    }
+    let text_height: f64 = 0.0
+    let text_width: f64 = 0.0
+    if ver <= .AC1021 {
+        text_height = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        text_width = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    }
+    let hookline_x: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+    let arrow_on: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+    let common_ah: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+    let arrowhead_type: i16 = 0i16
+    let dimasz: f64 = 0.0
+    if is_r13_14(ver) {
+        arrowhead_type = common_ah
+        dimasz = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+        let _ub2: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+        let _ub3: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+        let _us1: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        let _bbc: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        let _ub4: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+        let _ub5: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+    } else {
+        let _ub4: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+        let _ub5: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+    }
+    let ann_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    let dimstyle_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+
+    ext.leaders.push(move model.entities_ext.LeaderRow {
+        handle: ec.handle,
+        owner: ec.owner_handle,
+        layer: layer_id,
+        color_aci: ec.color_aci,
+        color_rgb: ec.color_rgb,
+        line_weight: ec.line_weight,
+        flags: ec.flags,
+        dimstyle: resolve_name(dimstyle_map, dimstyle_h),
+        arrow_enabled: arrow_on,
+        path_type: path_type.to_u8(),
+        creation_type: ann_type.to_u8(),
+        hookline_dir: if hookline_x { 1u8 } else { 0u8 },
+        hookline_enabled: hookline_x,
+        text_height: text_height,
+        text_width: text_width,
+        arrow_size: dimasz,
+        dim_gap: dimgap,
+        arrowhead_type: arrowhead_type,
+        annotation_handle: ann_h,
+        nx: normal.x,
+        ny: normal.y,
+        nz: normal.z,
+        hx: horiz.x,
+        hy: horiz.y,
+        hz: horiz.z,
+        ox: origin.x,
+        oy: origin.y,
+        oz: origin.z,
+        vert_start: vert_start,
+        vert_len: vert_len,
+        span_start: span_start,
+        span_end: span_end,
+    })
+}
+
+fn decode_attdef_or_attrib(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    ver: model.types.DxfVersion,
+    is_attdef: bool,
+    ec: EntityCommon,
+    layer_id: u32,
+    style_map: Map<u64, str>,
+    span_start: u32,
+    span_end: u32,
+    mut text_buf: Vec<u8>,
+    mut ext: model.entities_ext.ExtendedEntities,
+) {
+    let tf: (f64, f64, f64, f64, f64, model.types.Vec3, f64, f64, f64, f64, f64, str, i16, i16, i16) =
+        read_text_fields(mut mr, data, ver, mut text_buf)
+    let style_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    let style_name: str = resolve_name(style_map, style_h)
+    let _att_ver: u8 = if is_r2010_plus(ver) {
+        bits.stream.MergedBitCursor.read_byte(mut mr, data)
+    } else {
+        0u8
+    }
+    let att_type: u8 = if is_r2018_plus(ver) {
+        bits.stream.MergedBitCursor.read_byte(mut mr, data)
+    } else {
+        1u8
+    }
+    let value: str = tf.11
+    if att_type > 1u8 {
+        value = read_embedded_mtext_value(mut mr, data, ver, mut text_buf)
+        let ann_sz: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        if ann_sz > 0i16 {
+            skip_bytes(mut mr.main, data, ann_sz.to_u64())
+            let _app_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+            let _unk: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        }
+    }
+    let tag: str = bits.stream.MergedBitCursor.read_variable_text_into(mut mr, data, mut text_buf)
+    let field_length: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+    let att_flags: u8 = bits.stream.MergedBitCursor.read_byte(mut mr, data)
+    let lock_pos: bool = if is_r2007_plus(ver) {
+        bits.stream.MergedBitCursor.read_bit(mut mr, data)
+    } else {
+        false
+    }
+
+    if is_attdef {
+        if is_r2010_plus(ver) {
+            let _v2: u8 = bits.stream.MergedBitCursor.read_byte(mut mr, data)
+        }
+        let prompt: str = bits.stream.MergedBitCursor.read_variable_text_into(mut mr, data, mut text_buf)
+        ext.attdefs.push(move model.entities_ext.AttDefRow {
+            handle: ec.handle,
+            owner: ec.owner_handle,
+            layer: layer_id,
+            color_aci: ec.color_aci,
+            color_rgb: ec.color_rgb,
+            line_weight: ec.line_weight,
+            flags: ec.flags,
+            tag: tag,
+            prompt: prompt,
+            default_value: value,
+            x: tf.0, y: tf.1, z: tf.2,
+            ax: tf.3, ay: tf.4, az: tf.2,
+            height: tf.9,
+            thickness: tf.6,
+            rotation: tf.8 * DEG_PER_RAD,
+            width_factor: tf.10,
+            oblique: tf.7 * DEG_PER_RAD,
+            halign: tf.13,
+            valign: tf.14,
+            text_gen_flags: tf.12,
+            att_flags: att_flags,
+            field_length: field_length,
+            mtext_flag: att_type,
+            lock_position: lock_pos,
+            style: style_name,
+            nx: tf.5.x, ny: tf.5.y, nz: tf.5.z,
+            span_start: span_start,
+            span_end: span_end,
+        })
+    } else {
+        ext.attribs.push(move model.entities_ext.AttribRow {
+            handle: ec.handle,
+            owner: ec.owner_handle,
+            layer: layer_id,
+            color_aci: ec.color_aci,
+            color_rgb: ec.color_rgb,
+            line_weight: ec.line_weight,
+            flags: ec.flags,
+            tag: tag,
+            value: value,
+            x: tf.0, y: tf.1, z: tf.2,
+            ax: tf.3, ay: tf.4, az: tf.2,
+            height: tf.9,
+            thickness: tf.6,
+            rotation: tf.8 * DEG_PER_RAD,
+            width_factor: tf.10,
+            oblique: tf.7 * DEG_PER_RAD,
+            halign: tf.13,
+            valign: tf.14,
+            text_gen_flags: tf.12,
+            att_flags: att_flags,
+            field_length: field_length,
+            mtext_flag: att_type,
+            lock_position: lock_pos,
+            attdef_handle: 0u64,
+            style: style_name,
+            nx: tf.5.x, ny: tf.5.y, nz: tf.5.z,
+            span_start: span_start,
+            span_end: span_end,
+        })
+    }
+}
+
+@overflow(wrap)
+fn decrypt_sat_bytes(mut buf: Vec<u8>) {
+    let i: u64 = 0u64
+    let n: u64 = buf.len()
+    while i < n {
+        let b: u8 = buf[i]
+        if b > 32u8 {
+            buf[i] = 159u8.wrapping_sub(b)
+        }
+        i = i + 1u64
+    }
+}
+
+fn decode_acis(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    ver: model.types.DxfVersion,
+    acis_kind: u8,
+    ec: EntityCommon,
+    layer_id: u32,
+    span_start: u32,
+    span_end: u32,
+    mut ext: model.entities_ext.ExtendedEntities,
+) {
+    let acis_empty: bool = if is_r2013_plus(ver) {
+        !ec.has_ds_data
+    } else {
+        bits.stream.MergedBitCursor.read_bit(mut mr, data)
+    }
+    let is_binary: bool = false
+    let acis_version: u8 = 0u8
+    let acis_start: u32 = 0u32
+    let acis_len: u32 = 0u32
+
+    if ec.has_ds_data && is_r2013_plus(ver) {
+        is_binary = true
+        acis_version = 2u8
+    }
+
+    if !acis_empty && !ec.has_ds_data {
+        let _unk: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+        let ver_bs: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        acis_version = ver_bs.to_u8()
+        if ver_bs == 1i16 {
+            is_binary = false
+            let all: Vec<u8> = Vec.new<u8>()
+            while !mr.main.has_error {
+                let raw_sz: i32 = bits.stream.MergedBitCursor.read_bit_long(mut mr, data)
+                if raw_sz <= 0i32 { break }
+                let bsz: u64 = raw_sz.to_u64()
+                let rem: u64 = bits.stream.BitCursor.remaining_bits(mr.main) / 8u64
+                if bsz > rem { break }
+                let bi: u64 = 0u64
+                while bi < bsz && !mr.main.has_error {
+                    all.push(bits.stream.MergedBitCursor.read_byte(mut mr, data))
+                    bi = bi + 1u64
+                }
+            }
+            decrypt_sat_bytes(mut all)
+            let span: (u32, u32) = model.entities_ext.ExtendedEntities.push_acis_bytes(mut ext, all.view_of())
+            acis_start = span.0
+            acis_len = span.1
+        } else {
+            is_binary = true
+            let rem_bytes: u64 = bits.stream.BitCursor.remaining_bits(mr.main) / 8u64
+            let sab: Vec<u8> = read_bytes_cursor(mut mr.main, data, rem_bytes)
+            let span: (u32, u32) = model.entities_ext.ExtendedEntities.push_acis_bytes(mut ext, sab.view_of())
+            acis_start = span.0
+            acis_len = span.1
+        }
+    }
+
+    ext.solid3ds.push(move model.entities_ext.Solid3DRow {
+        handle: ec.handle,
+        owner: ec.owner_handle,
+        layer: layer_id,
+        color_aci: ec.color_aci,
+        color_rgb: ec.color_rgb,
+        line_weight: ec.line_weight,
+        flags: ec.flags,
+        acis_kind: acis_kind,
+        surface_kind: 0u8,
+        acis_version: acis_version,
+        is_binary: is_binary,
+        uid: "",
+        ref_x: 0.0,
+        ref_y: 0.0,
+        ref_z: 0.0,
+        history_handle: 0u64,
+        u_isolines: 0i16,
+        v_isolines: 0i16,
+        acis_start: acis_start,
+        acis_len: acis_len,
+        span_start: span_start,
+        span_end: span_end,
+    })
+}
+
+struct PendingPoly {
+    handle: u64
+    owner: u64
+    layer: u32
+    color_aci: i16
+    color_rgb: i32
+    line_weight: i16
+    flags: u16
+    poly_kind: u8
+    poly_flags: u16
+    smooth_type: u8
+    elevation: f64
+    start_width: f64
+    end_width: f64
+    thickness: f64
+    owned_start: u64
+    owned_len: u64
+    span_start: u32
+    span_end: u32
+}
+
+struct PendingVert {
+    handle: u64
+    owner: u64
+    x: f64
+    y: f64
+    z: f64
+    start_width: f64
+    end_width: f64
+    bulge: f64
+    curve_tangent: f64
+    vert_flags: u16
+    id: i32
+}
+
+fn decode_polyline_2d(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    ver: model.types.DxfVersion,
+    ec: EntityCommon,
+    layer_id: u32,
+    span_start: u32,
+    span_end: u32,
+    mut owned_handles: Vec<u64>,
+    mut pending_polys: Vec<PendingPoly>,
+) {
+    let pflags: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+    let smooth: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+    let sw: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let ew: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let thick: f64 = bits.stream.MergedBitCursor.read_bit_thickness(mut mr, data)
+    let elev: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let _norm: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_bit_extrusion(mut mr, data))
+    let owned_start: u64 = owned_handles.len()
+    if is_r2004_plus(ver) {
+        let cnt: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+        let i: u64 = 0u64
+        while i < cnt && !mr.handle.has_error {
+            let h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+            if h != 0u64 {
+                owned_handles.push(h)
+            }
+            i = i + 1u64
+        }
+    }
+    let owned_len: u64 = owned_handles.len() - owned_start
+    pending_polys.push(move PendingPoly {
+        handle: ec.handle,
+        owner: ec.owner_handle,
+        layer: layer_id,
+        color_aci: ec.color_aci,
+        color_rgb: ec.color_rgb,
+        line_weight: ec.line_weight,
+        flags: ec.flags,
+        poly_kind: model.entities_ext.POLY_2D,
+        poly_flags: pflags.to_u16(),
+        smooth_type: smooth.to_u8(),
+        elevation: elev,
+        start_width: sw,
+        end_width: ew,
+        thickness: thick,
+        owned_start: owned_start,
+        owned_len: owned_len,
+        span_start: span_start,
+        span_end: span_end,
+    })
+}
+
+fn decode_polyline_3d(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    ver: model.types.DxfVersion,
+    ec: EntityCommon,
+    layer_id: u32,
+    span_start: u32,
+    span_end: u32,
+    mut owned_handles: Vec<u64>,
+    mut pending_polys: Vec<PendingPoly>,
+) {
+    let smooth: u8 = bits.stream.MergedBitCursor.read_byte(mut mr, data)
+    let closed_flag: u8 = bits.stream.MergedBitCursor.read_byte(mut mr, data)
+    let owned_start: u64 = owned_handles.len()
+    if is_r2004_plus(ver) {
+        let cnt: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+        let i: u64 = 0u64
+        while i < cnt && !mr.handle.has_error {
+            let h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+            if h != 0u64 {
+                owned_handles.push(h)
+            }
+            i = i + 1u64
+        }
+    }
+    let owned_len: u64 = owned_handles.len() - owned_start
+    let pflags: u16 = 8u16
+    if (closed_flag & 1u8) != 0u8 { pflags = pflags | 1u16 }
+    if smooth != 0u8 { pflags = pflags | 4u16 }
+    pending_polys.push(move PendingPoly {
+        handle: ec.handle,
+        owner: ec.owner_handle,
+        layer: layer_id,
+        color_aci: ec.color_aci,
+        color_rgb: ec.color_rgb,
+        line_weight: ec.line_weight,
+        flags: ec.flags,
+        poly_kind: model.entities_ext.POLY_3D,
+        poly_flags: pflags,
+        smooth_type: smooth,
+        elevation: 0.0,
+        start_width: 0.0,
+        end_width: 0.0,
+        thickness: 0.0,
+        owned_start: owned_start,
+        owned_len: owned_len,
+        span_start: span_start,
+        span_end: span_end,
+    })
+}
+
+fn decode_vertex_2d(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    ver: model.types.DxfVersion,
+    ec: EntityCommon,
+    mut pending_verts: Vec<PendingVert>,
+    mut vert_by_handle: Map<u64, u64>,
+) {
+    let vflags: u8 = bits.stream.MergedBitCursor.read_byte(mut mr, data)
+    let x: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let y: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let z: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let sw: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let ew: f64 = 0.0
+    if sw < 0.0 {
+        sw = 0.0 - sw
+        ew = sw
+    } else {
+        ew = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    }
+    let bulge: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let vid: i32 = if is_r2010_plus(ver) {
+        bits.stream.MergedBitCursor.read_bit_long(mut mr, data)
+    } else {
+        0i32
+    }
+    let tangent: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let idx: u64 = pending_verts.len()
+    pending_verts.push(move PendingVert {
+        handle: ec.handle,
+        owner: ec.owner_handle,
+        x: x, y: y, z: z,
+        start_width: sw,
+        end_width: ew,
+        bulge: bulge,
+        curve_tangent: tangent,
+        vert_flags: vflags.to_u16(),
+        id: vid,
+    })
+    if ec.handle != 0u64 {
+        vert_by_handle.insert(ec.handle, idx)
+    }
+}
+
+fn decode_vertex_3d(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    ec: EntityCommon,
+    mut pending_verts: Vec<PendingVert>,
+    mut vert_by_handle: Map<u64, u64>,
+) {
+    let vflags: u8 = bits.stream.MergedBitCursor.read_byte(mut mr, data)
+    let pos: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+    let idx: u64 = pending_verts.len()
+    pending_verts.push(move PendingVert {
+        handle: ec.handle,
+        owner: ec.owner_handle,
+        x: pos.x, y: pos.y, z: pos.z,
+        start_width: 0.0,
+        end_width: 0.0,
+        bulge: 0.0,
+        curve_tangent: 0.0,
+        vert_flags: vflags.to_u16(),
+        id: 0i32,
+    })
+    if ec.handle != 0u64 {
+        vert_by_handle.insert(ec.handle, idx)
+    }
+}
+
+fn finalize_polylines(
+    pending_polys: Vec<PendingPoly>,
+    owned_handles: Vec<u64>,
+    pending_verts: Vec<PendingVert>,
+    vert_by_handle: Map<u64, u64>,
+    mut ext: model.entities_ext.ExtendedEntities,
+) {
+    let np: u64 = pending_polys.len()
+    let nv: u64 = pending_verts.len()
+    let pi: u64 = 0u64
+    while pi < np {
+        let p: PendingPoly = pending_polys[pi]
+        let vstart: u32 = ext.poly_verts.len().to_u32()
+        if p.owned_len > 0u64 {
+            let oi: u64 = 0u64
+            while oi < p.owned_len {
+                let vh: u64 = owned_handles[p.owned_start + oi]
+                match vert_by_handle.lookup(vh) {
+                    .Some(vi) => {
+                        let v: PendingVert = pending_verts[vi]
+                        ext.poly_verts.push(move model.entities_ext.PolyVertexRow {
+                            x: v.x, y: v.y, z: v.z,
+                            start_width: v.start_width,
+                            end_width: v.end_width,
+                            bulge: v.bulge,
+                            curve_tangent: v.curve_tangent,
+                            vert_flags: v.vert_flags,
+                            handle: v.handle,
+                            id: v.id,
+                        })
+                    }
+                    .None => {}
+                }
+                oi = oi + 1u64
+            }
+        } else {
+            let vi: u64 = 0u64
+            while vi < nv {
+                let v: PendingVert = pending_verts[vi]
+                if v.owner == p.handle {
+                    ext.poly_verts.push(move model.entities_ext.PolyVertexRow {
+                        x: v.x, y: v.y, z: v.z,
+                        start_width: v.start_width,
+                        end_width: v.end_width,
+                        bulge: v.bulge,
+                        curve_tangent: v.curve_tangent,
+                        vert_flags: v.vert_flags,
+                        handle: v.handle,
+                        id: v.id,
+                    })
+                }
+                vi = vi + 1u64
+            }
+        }
+        let vlen: u32 = (ext.poly_verts.len() - vstart.to_u64()).to_u32()
+        ext.polylines.push(move model.entities_ext.PolylineRow {
+            handle: p.handle,
+            owner: p.owner,
+            layer: p.layer,
+            color_aci: p.color_aci,
+            color_rgb: p.color_rgb,
+            line_weight: p.line_weight,
+            flags: p.flags,
+            poly_kind: p.poly_kind,
+            poly_flags: p.poly_flags,
+            smooth_type: p.smooth_type,
+            elevation: p.elevation,
+            start_width: p.start_width,
+            end_width: p.end_width,
+            thickness: p.thickness,
+            m_count: 0u16,
+            n_count: 0u16,
+            m_smooth: 0u16,
+            n_smooth: 0u16,
+            nx: 0.0,
+            ny: 0.0,
+            nz: 1.0,
+            seqend_handle: 0u64,
+            vert_start: vstart,
+            vert_len: vlen,
+            face_start: 0u32,
+            face_len: 0u32,
+            span_start: p.span_start,
+            span_end: p.span_end,
+        })
+        pi = pi + 1u64
+    }
+}
+
+fn is_extended_target(tc: i16) -> bool {
+    tc == OBJ_SPLINE
+        || tc == OBJ_DIMENSION_ORDINATE
+        || tc == OBJ_DIMENSION_LINEAR
+        || tc == OBJ_DIMENSION_ALIGNED
+        || tc == OBJ_DIMENSION_ANG_3PT
+        || tc == OBJ_DIMENSION_ANG_2LN
+        || tc == OBJ_DIMENSION_RADIUS
+        || tc == OBJ_DIMENSION_DIAMETER
+        || tc == OBJ_HATCH
+        || tc == OBJ_MPOLYGON
+        || tc == OBJ_VIEWPORT
+        || tc == OBJ_LEADER
+        || tc == OBJ_POLYLINE_2D
+        || tc == OBJ_POLYLINE_3D
+        || tc == OBJ_VERTEX_2D
+        || tc == OBJ_VERTEX_3D
+        || tc == OBJ_ATTDEF
+        || tc == OBJ_ATTRIB
+        || tc == OBJ_3DSOLID
+        || tc == OBJ_REGION
+        || tc == OBJ_BODY
+}
+
+pub fn read_dwg_extended_entities(data: [u8]) -> model.entities_ext.ExtendedEntities fails { Error } {
+    let ver: model.types.DxfVersion = dwg.headers.detect_version(data)
+    if ver == .AC1009 {
+        return model.entities_ext.ExtendedEntities.new()
+    }
+    if ver == .Unknown {
+        fail Error { msg: "Unknown or unsupported DWG version signature" }
+    }
+
+    let sec: dwg.headers.DwgSections = try {
+        dwg.headers.extract_sections(data)?
+    } catch {
+        dwg.headers.DwgHeaderError { msg } => {
+            fail Error { msg: msg }
+        }
+    }
+
+    let classes: Vec<dwg.sections.DwgClass> = dwg.sections.read_classes_section(
+        sec.classes.view_of(),
+        sec.version,
+        sec.maintenance_version,
+    )
+    let handles: dwg.sections.HandleEntry.SoA = dwg.sections.read_handles_section(
+        sec.handles.view_of(),
+    )
+
+    let class_type_map: Map<i16, i16> = Map.new<i16, i16>()
+    let ci: u64 = 0u64
+    let nc: u64 = classes.len()
+    while ci < nc {
+        let cls: dwg.sections.DwgClass = classes[ci]
+        if cls.class_number >= 500i16 {
+            let mapped: i16 = dxf_name_to_ext_type(ascii_upper(cls.dxf_name))
+            if mapped != 0i16 {
+                class_type_map.insert(cls.class_number, mapped)
+            }
+        }
+        ci = ci + 1u64
+    }
+
+    let objects: [u8] = sec.objects.view_of()
+    let nh: u64 = handles.len()
+    let cat_offset: Vec<u64> = Vec.with_capacity<u64>(nh)
+    let cat_res_tc: Vec<i16> = Vec.with_capacity<i16>(nh)
+
+    let i: u64 = 0u64
+    if handles_are_sorted(handles) {
+        while i < nh {
+            let off: u64 = handles.offset[i]
+            let tp: (i16, bool) = read_object_type_at(objects, off, sec.version)
+            if tp.1 {
+                let res_tc: i16 = tp.0
+                if res_tc >= 500i16 {
+                    match class_type_map.lookup(res_tc) {
+                        .Some(m) => { res_tc = m }
+                        .None => {}
+                    }
+                }
+                if res_tc == OBJ_LAYER || res_tc == OBJ_STYLE || res_tc == OBJ_DIMSTYLE || is_extended_target(res_tc) {
+                    cat_offset.push(off)
+                    cat_res_tc.push(res_tc)
+                }
+            }
+            i = i + 1u64
+        }
+    } else {
+        let sorted_idx: Vec<u64> = sort_handle_order(handles)
+        while i < nh {
+            let off: u64 = handles.offset[sorted_idx[i]]
+            let tp: (i16, bool) = read_object_type_at(objects, off, sec.version)
+            if tp.1 {
+                let res_tc: i16 = tp.0
+                if res_tc >= 500i16 {
+                    match class_type_map.lookup(res_tc) {
+                        .Some(m) => { res_tc = m }
+                        .None => {}
+                    }
+                }
+                if res_tc == OBJ_LAYER || res_tc == OBJ_STYLE || res_tc == OBJ_DIMSTYLE || is_extended_target(res_tc) {
+                    cat_offset.push(off)
+                    cat_res_tc.push(res_tc)
+                }
+            }
+            i = i + 1u64
+        }
+    }
+
+    let layer_map: Map<u64, u32> = Map.new<u64, u32>()
+    let style_map: Map<u64, str> = Map.new<u64, str>()
+    let dimstyle_map: Map<u64, str> = Map.new<u64, str>()
+    let next_layer_id: u32 = 1u32
+    let ncat: u64 = cat_offset.len()
+
+    i = 0u64
+    while i < ncat {
+        let tc: i16 = cat_res_tc[i]
+        if tc == OBJ_LAYER {
+            let rec: ObjectRecord = read_object_record_at(objects, cat_offset[i], sec.version)
+            if rec.ok {
+                let common: NonEntityCommon = read_common_non_entity_data(mut rec.mr, objects, sec.version)
+                let name: str = bits.stream.MergedBitCursor.read_variable_text(mut rec.mr, objects)
+                if !rec.mr.main.has_error && common.handle != 0u64 {
+                    if name == "0" {
+                        layer_map.insert(common.handle, 0u32)
+                    } else {
+                        layer_map.insert(common.handle, next_layer_id)
+                        next_layer_id = next_layer_id + 1u32
+                    }
+                }
+            }
+        } else if tc == OBJ_STYLE {
+            let rec: ObjectRecord = read_object_record_at(objects, cat_offset[i], sec.version)
+            if rec.ok {
+                let common: NonEntityCommon = read_common_non_entity_data(mut rec.mr, objects, sec.version)
+                let name: str = bits.stream.MergedBitCursor.read_variable_text(mut rec.mr, objects)
+                if !rec.mr.main.has_error && common.handle != 0u64 {
+                    style_map.insert(common.handle, name)
+                }
+            }
+        } else if tc == OBJ_DIMSTYLE {
+            let rec: ObjectRecord = read_object_record_at(objects, cat_offset[i], sec.version)
+            if rec.ok {
+                let common: NonEntityCommon = read_common_non_entity_data(mut rec.mr, objects, sec.version)
+                let name: str = bits.stream.MergedBitCursor.read_variable_text(mut rec.mr, objects)
+                if !rec.mr.main.has_error && common.handle != 0u64 {
+                    dimstyle_map.insert(common.handle, name)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    let ext: model.entities_ext.ExtendedEntities = model.entities_ext.ExtendedEntities.new()
+    let text_buf: Vec<u8> = Vec.with_capacity<u8>(128u64)
+    let pending_polys: Vec<PendingPoly> = Vec.new<PendingPoly>()
+    let owned_handles: Vec<u64> = Vec.new<u64>()
+    let pending_verts: Vec<PendingVert> = Vec.new<PendingVert>()
+    let vert_by_handle: Map<u64, u64> = Map.new<u64, u64>()
+    let next_vp_id: i16 = 1i16
+
+    i = 0u64
+    while i < ncat {
+        let tc: i16 = cat_res_tc[i]
+        if is_extended_target(tc) {
+            let rec: ObjectRecord = read_object_record_at(objects, cat_offset[i], sec.version)
+            if rec.ok {
+                let ec: EntityCommon = read_common_entity_data(mut rec.mr, objects, sec.version)
+                let layer_id: u32 = resolve_layer_id(layer_map, ec.layer_handle)
+                if tc == OBJ_SPLINE {
+                    decode_spline(mut rec.mr, objects, sec.version, ec, layer_id, rec.span_start, rec.span_end, mut ext)
+                } else if tc >= OBJ_DIMENSION_ORDINATE && tc <= OBJ_DIMENSION_DIAMETER {
+                    decode_dimension(mut rec.mr, objects, sec.version, tc, ec, layer_id, dimstyle_map, rec.span_start, rec.span_end, mut text_buf, mut ext)
+                } else if tc == OBJ_HATCH || tc == OBJ_MPOLYGON {
+                    decode_hatch(mut rec.mr, objects, sec.version, tc == OBJ_MPOLYGON, ec, layer_id, rec.span_start, rec.span_end, mut text_buf, mut ext)
+                } else if tc == OBJ_VIEWPORT {
+                    decode_viewport(mut rec.mr, objects, sec.version, ec, layer_id, next_vp_id, rec.span_start, rec.span_end, mut text_buf, mut ext)
+                    next_vp_id = next_vp_id + 1i16
+                } else if tc == OBJ_LEADER {
+                    decode_leader(mut rec.mr, objects, sec.version, ec, layer_id, dimstyle_map, rec.span_start, rec.span_end, mut ext)
+                } else if tc == OBJ_ATTDEF || tc == OBJ_ATTRIB {
+                    decode_attdef_or_attrib(mut rec.mr, objects, sec.version, tc == OBJ_ATTDEF, ec, layer_id, style_map, rec.span_start, rec.span_end, mut text_buf, mut ext)
+                } else if tc == OBJ_3DSOLID {
+                    decode_acis(mut rec.mr, objects, sec.version, model.entities_ext.ACIS_SOLID3D, ec, layer_id, rec.span_start, rec.span_end, mut ext)
+                } else if tc == OBJ_REGION {
+                    decode_acis(mut rec.mr, objects, sec.version, model.entities_ext.ACIS_REGION, ec, layer_id, rec.span_start, rec.span_end, mut ext)
+                } else if tc == OBJ_BODY {
+                    decode_acis(mut rec.mr, objects, sec.version, model.entities_ext.ACIS_BODY, ec, layer_id, rec.span_start, rec.span_end, mut ext)
+                } else if tc == OBJ_POLYLINE_2D {
+                    decode_polyline_2d(mut rec.mr, objects, sec.version, ec, layer_id, rec.span_start, rec.span_end, mut owned_handles, mut pending_polys)
+                } else if tc == OBJ_POLYLINE_3D {
+                    decode_polyline_3d(mut rec.mr, objects, sec.version, ec, layer_id, rec.span_start, rec.span_end, mut owned_handles, mut pending_polys)
+                } else if tc == OBJ_VERTEX_2D {
+                    decode_vertex_2d(mut rec.mr, objects, sec.version, ec, mut pending_verts, mut vert_by_handle)
+                } else if tc == OBJ_VERTEX_3D {
+                    decode_vertex_3d(mut rec.mr, objects, ec, mut pending_verts, mut vert_by_handle)
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    finalize_polylines(pending_polys, owned_handles, pending_verts, vert_by_handle, mut ext)
+    ext
+}

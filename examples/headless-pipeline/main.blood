@@ -1,0 +1,1032 @@
+namespace headless_pipeline
+
+pub const DEFAULT_COUNT: u64 = 100000u64
+pub const DEFAULT_SHARDS: u64 = 8u64
+
+pub struct PipelineReport {
+    pub is_dxf: bool
+    pub is_synthetic: bool
+    pub version_label: str
+    pub entity_count: u64
+    pub input_bytes: u64
+    pub output_bytes: u64
+    pub gen_ns: u64
+    pub encode_ns: u64
+    pub cold_open_ns: u64
+    pub par_open_ns: u64
+    pub par_entities: u64
+    pub lazy_index_ns: u64
+    pub lazy_lookup_ns: u64
+    pub lazy_handles: u64
+    pub lazy_found: bool
+    pub target_handle: u64
+    pub bvh_build_ns: u64
+    pub bvh_query_ns: u64
+    pub bvh_hits: u64
+    pub simd_query_ns: u64
+    pub simd_hits: u64
+    pub simd_layer_hits: u64
+    pub target_layer_name: str
+    pub patch_ns: u64
+    pub patch_mode: str
+    pub patch_count: u64
+    pub patch_fallback: bool
+    pub diff_ns: u64
+    pub diff_added: u64
+    pub diff_removed: u64
+    pub diff_modified: u64
+    pub diff_unchanged: u64
+    pub audit_ns: u64
+    pub audit_errors: u64
+    pub audit_warnings: u64
+    pub render_cold_ns: u64
+    pub render_warm_ns: u64
+    pub render_segments: u64
+    pub original_bytes: Vec<u8>
+    pub patched_bytes: Vec<u8>
+}
+
+pub struct PipelineError {
+    pub msg: str
+}
+
+priv fn next_handle(mut doc: model.doc.CadDocument) -> u64 {
+    let h: u64 = doc.handseed
+    doc.handseed = h + 1u64
+    h
+}
+
+priv fn add_layer(
+    mut doc: model.doc.CadDocument,
+    name: str,
+    aci: i16,
+) -> u32 {
+    let h: u64 = next_handle(mut doc)
+    model.tables.Tables.upsert_layer(mut doc.tables, move model.tables.Layer {
+        handle: h,
+        name: name.clone(),
+        color_aci: aci,
+        color_rgb: -1i32,
+        line_type: "Continuous",
+        line_weight: -3i16,
+        flags: 0u16,
+        is_on: true,
+        is_plottable: true,
+    }).id
+}
+
+priv fn push_valve_label(cell_idx: u64) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    buf.push_str("V-")
+    buf.push_u64(cell_idx + 1u64)
+    buf.to_str() ?? "V"
+}
+
+priv fn push_flange_box(
+    mut doc: model.doc.CadDocument,
+    layer: u32,
+    aci: i16,
+    cx: f64,
+    cy: f64,
+    half: f64,
+) {
+    let x0: f64 = cx - half
+    let y0: f64 = cy - half
+    let x1: f64 = cx + half
+    let y1: f64 = cy + half
+    let vstart: u32 = doc.lw_verts.len().to_u32()
+    doc.lw_verts.push(move model.entities.LwVertexRow { x: x0, y: y0, start_width: 0.0, end_width: 0.0, bulge: 0.0 })
+    doc.lw_verts.push(move model.entities.LwVertexRow { x: x1, y: y0, start_width: 0.0, end_width: 0.0, bulge: 0.0 })
+    doc.lw_verts.push(move model.entities.LwVertexRow { x: x1, y: y1, start_width: 0.0, end_width: 0.0, bulge: 0.0 })
+    doc.lw_verts.push(move model.entities.LwVertexRow { x: x0, y: y1, start_width: 0.0, end_width: 0.0, bulge: 0.0 })
+    let h: u64 = next_handle(mut doc)
+    let _ = model.doc.CadDocument.push_lwpolyline(mut doc, move model.entities.LwPolylineRow {
+        handle: h,
+        layer: layer,
+        color_aci: aci,
+        poly_flags: 1u16,
+        elevation: 0.0,
+        const_width: 0.0,
+        vert_start: vstart,
+        vert_len: 4u32,
+        min_x: x0,
+        min_y: y0,
+        max_x: x1,
+        max_y: y1,
+    })
+}
+
+pub fn build_municipal_network(total_entities: u64) -> model.doc.CadDocument {
+    let doc: model.doc.CadDocument = model.doc.CadDocument.with_capacity(total_entities)
+    doc.version = .AC1032
+    doc.handseed = 256u64
+
+    let _ = add_layer(mut doc, "0", 7i16)
+    let l_pipes: u32 = add_layer(mut doc, "PIPES", 4i16)
+    let l_valves: u32 = add_layer(mut doc, "VALVES", 1i16)
+    let l_flanges: u32 = add_layer(mut doc, "FLANGES", 3i16)
+    let l_grid: u32 = add_layer(mut doc, "GRID", 8i16)
+    let l_labels: u32 = add_layer(mut doc, "LABELS", 7i16)
+
+    let cell_count: u64 = (total_entities + 9u64) / 10u64
+    let cols: u64 = 1u64
+    while cols * cols < cell_count {
+        cols = cols + 1u64
+    }
+    let pitch: f64 = 24.0
+
+    let i: u64 = 0u64
+    while i < total_entities {
+        let cell: u64 = i / 10u64
+        let slot: u64 = i % 10u64
+        let gx: u64 = cell % cols
+        let gy: u64 = cell / cols
+        let bx: f64 = gx.to_f64() * pitch
+        let by: f64 = gy.to_f64() * pitch
+
+        if slot == 0u64 {
+            let h: u64 = next_handle(mut doc)
+            let _ = model.doc.CadDocument.push_line(mut doc, move model.entities.LineRow {
+                handle: h,
+                layer: l_pipes,
+                color_aci: 256i16,
+                x1: bx,
+                y1: by,
+                z1: 0.0,
+                x2: bx + pitch,
+                y2: by,
+                z2: 0.0,
+            })
+        } else if slot == 1u64 {
+            let h: u64 = next_handle(mut doc)
+            let _ = model.doc.CadDocument.push_line(mut doc, move model.entities.LineRow {
+                handle: h,
+                layer: l_pipes,
+                color_aci: 256i16,
+                x1: bx,
+                y1: by,
+                z1: 0.0,
+                x2: bx,
+                y2: by + pitch,
+                z2: 0.0,
+            })
+        } else if slot == 2u64 {
+            let h: u64 = next_handle(mut doc)
+            let _ = model.doc.CadDocument.push_line(mut doc, move model.entities.LineRow {
+                handle: h,
+                layer: l_pipes,
+                color_aci: 256i16,
+                x1: bx + 3.0,
+                y1: by + 3.0,
+                z1: 0.0,
+                x2: bx + 18.0,
+                y2: by + 3.0,
+                z2: 0.0,
+            })
+        } else if slot == 3u64 {
+            let h: u64 = next_handle(mut doc)
+            let _ = model.doc.CadDocument.push_line(mut doc, move model.entities.LineRow {
+                handle: h,
+                layer: l_pipes,
+                color_aci: 256i16,
+                x1: bx + 3.0,
+                y1: by,
+                z1: 0.0,
+                x2: bx + 3.0,
+                y2: by + 6.0,
+                z2: 0.0,
+            })
+        } else if slot == 4u64 {
+            let h: u64 = next_handle(mut doc)
+            let _ = model.doc.CadDocument.push_circle(mut doc, move model.entities.CircleRow {
+                handle: h,
+                layer: l_valves,
+                color_aci: 256i16,
+                cx: bx + 12.0,
+                cy: by + 3.0,
+                cz: 0.0,
+                radius: 1.8,
+                nx: 0.0,
+                ny: 0.0,
+                nz: 1.0,
+            })
+        } else if slot == 5u64 {
+            let h: u64 = next_handle(mut doc)
+            let _ = model.doc.CadDocument.push_arc(mut doc, move model.entities.ArcRow {
+                handle: h,
+                layer: l_valves,
+                color_aci: 256i16,
+                cx: bx + 12.0,
+                cy: by + 3.0,
+                cz: 0.0,
+                radius: 2.6,
+                start_angle: 0.0,
+                end_angle: 180.0,
+                nx: 0.0,
+                ny: 0.0,
+                nz: 1.0,
+            })
+        } else if slot == 6u64 {
+            let h: u64 = next_handle(mut doc)
+            let _ = model.doc.CadDocument.push_point(mut doc, move model.entities.PointRow {
+                handle: h,
+                layer: l_grid,
+                color_aci: 256i16,
+                x: bx + 12.0,
+                y: by + 12.0,
+                z: 0.0,
+            })
+        } else if slot == 7u64 {
+            push_flange_box(mut doc, l_flanges, 256i16, bx + 12.0, by + 3.0, 2.2)
+        } else if slot == 8u64 {
+            let h: u64 = next_handle(mut doc)
+            let _ = model.doc.CadDocument.push_line(mut doc, move model.entities.LineRow {
+                handle: h,
+                layer: l_grid,
+                color_aci: 256i16,
+                x1: bx + 11.0,
+                y1: by + 12.0,
+                z1: 0.0,
+                x2: bx + 13.0,
+                y2: by + 12.0,
+                z2: 0.0,
+            })
+        } else {
+            let h: u64 = next_handle(mut doc)
+            let lbl: str = push_valve_label(cell)
+            let _ = model.doc.CadDocument.push_text(mut doc, move model.entities.TextRow {
+                handle: h,
+                layer: l_labels,
+                color_aci: 256i16,
+                x: bx + 8.5,
+                y: by + 6.5,
+                z: 0.0,
+                ax: bx + 8.5,
+                ay: by + 6.5,
+                az: 0.0,
+                height: 1.2,
+                rotation: 0.0,
+                width_factor: 1.0,
+                value: lbl,
+            })
+        }
+        i = i + 1u64
+    }
+
+    doc
+}
+
+priv fn clone_bytes(src: [u8]) -> Vec<u8> {
+    let n: u64 = src.len()
+    let out: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    if n > 0u64 {
+        std.Vec.copy_from_slice(mut out, 0u64, src, 0u64, n)
+    }
+    out
+}
+
+priv fn version_tag(v: model.types.DxfVersion) -> str {
+    if v == .AC1032 { return "AC1032 (R2018)" }
+    if v == .AC1027 { return "AC1027 (R2013)" }
+    if v == .AC1024 { return "AC1024 (R2010)" }
+    if v == .AC1021 { return "AC1021 (R2007)" }
+    if v == .AC1018 { return "AC1018 (R2004)" }
+    if v == .AC1015 { return "AC1015 (R2000)" }
+    if v == .AC1014 { return "AC1014 (R14)" }
+    if v == .AC1012 { return "AC1012 (R13)" }
+    if v == .AC1009 { return "AC1009 (R12)" }
+    "UNKNOWN"
+}
+
+priv fn is_dwg_signature(data: [u8]) -> bool {
+    dwg.headers.detect_version(data) != .Unknown
+}
+
+priv fn is_delta_patchable_dwg(v: model.types.DxfVersion) -> bool {
+    v == .AC1018 || v == .AC1024 || v == .AC1027 || v == .AC1032
+}
+
+priv fn ends_with_ci(s: str, suffix: str) -> bool {
+    let sl: u64 = s.len()
+    let xl: u64 = suffix.len()
+    if sl < xl {
+        return false
+    }
+    let off: u64 = sl - xl
+    let i: u64 = 0u64
+    while i < xl {
+        let a: u8 = s.byte(off + i)
+        let b: u8 = suffix.byte(i)
+        let al: u8 = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        let bl: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if al != bl {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn choose_query_box(root: model.types.BBox3) -> model.types.BBox3 {
+    let dx: f64 = root.max_x - root.min_x
+    let dy: f64 = root.max_y - root.min_y
+    if dx <= 0.0 && dy <= 0.0 {
+        return root
+    }
+    let x0: f64 = root.min_x + dx * 0.25
+    let x1: f64 = root.min_x + dx * 0.50
+    let y0: f64 = root.min_y + dy * 0.25
+    let y1: f64 = root.min_y + dy * 0.50
+    model.types.BBox3.from_bounds(x0, y0, root.min_z - 1.0, x1, y1, root.max_z + 1.0)
+}
+
+priv fn choose_target_layer(doc: model.doc.CadDocument) -> (u32, str, bool) {
+    if model.tables.Tables.find_layer(doc.tables, "PIPES") is .Some(lid) {
+        return (lid.id, "PIPES", true)
+    }
+    if model.tables.Tables.find_layer(doc.tables, "0") is .Some(lid) {
+        return (lid.id, "0", true)
+    }
+    if doc.tables.layers.len() > 0u64 {
+        let name: str = model.tables.Tables.layer_name(doc.tables, 0u32)
+        return (0u32, name, true)
+    }
+    (0u32, "NONE", false)
+}
+
+priv fn collect_dwg_patch_targets(doc: model.doc.CadDocument, max_ops: u64) -> (Vec<dwg.delta.PatchOp>, u64, bool) {
+    let ops: Vec<dwg.delta.PatchOp> = Vec.with_capacity<dwg.delta.PatchOp>(max_ops)
+    let primary_handle: u64 = 0u64
+    let primary_is_circle: bool = false
+
+    let nc: u64 = doc.circles.len()
+    let nl: u64 = doc.lines.len()
+    if nc > 0u64 {
+        let cidx: u64 = nc / 2u64
+        let h: u64 = doc.circles.view_of().handle[cidx]
+        if h != 0u64 {
+            primary_handle = h
+            primary_is_circle = true
+            ops.push(dwg.delta.PatchOp { handle: h, dx: 2.5, dy: -1.5, dz: 0.0 })
+        }
+        let step_c: u64 = if nc > 4u64 { nc / 4u64 } else { 1u64 }
+        let k: u64 = 0u64
+        while ops.len() < max_ops && k < nc {
+            let ch: u64 = doc.circles.view_of().handle[k]
+            if ch != 0u64 && ch != primary_handle {
+                ops.push(dwg.delta.PatchOp { handle: ch, dx: 1.0, dy: 0.5, dz: 0.0 })
+            }
+            k = k + step_c
+        }
+    }
+    if nl > 0u64 {
+        let lidx: u64 = nl / 2u64
+        let lh0: u64 = doc.lines.view_of().handle[lidx]
+        if primary_handle == 0u64 && lh0 != 0u64 {
+            primary_handle = lh0
+            primary_is_circle = false
+        }
+        let step_l: u64 = if nl > 4u64 { nl / 4u64 } else { 1u64 }
+        let j: u64 = 0u64
+        while ops.len() < max_ops && j < nl {
+            let lh: u64 = doc.lines.view_of().handle[j]
+            if lh != 0u64 && lh != primary_handle {
+                ops.push(dwg.delta.PatchOp { handle: lh, dx: 2.0, dy: 1.0, dz: 0.0 })
+            }
+            j = j + step_l
+        }
+    }
+    (ops, primary_handle, primary_is_circle)
+}
+
+priv fn collect_dxf_patch_ords(doc: model.doc.CadDocument, max_ops: u64) -> (Vec<u64>, u64) {
+    let ords: Vec<u64> = Vec.with_capacity<u64>(max_ops)
+    let primary_handle: u64 = 0u64
+    let n: u64 = doc.order_kind.len()
+    if n == 0u64 {
+        return (ords, primary_handle)
+    }
+    let step: u64 = if n > max_ops { n / max_ops } else { 1u64 }
+    let i: u64 = 0u64
+    while ords.len() < max_ops && i < n {
+        let k: u8 = doc.order_kind[i]
+        if k == model.entities.KIND_LINE || k == model.entities.KIND_CIRCLE {
+            let h: u64 = model.doc.CadDocument.entity_handle_at(doc, i)
+            if h != 0u64 {
+                if primary_handle == 0u64 {
+                    primary_handle = h
+                }
+                ords.push(i)
+            }
+        }
+        i = i + step
+    }
+    if ords.len() == 0u64 {
+        let h0: u64 = model.doc.CadDocument.entity_handle_at(doc, 0u64)
+        primary_handle = h0
+        ords.push(0u64)
+    }
+    (ords, primary_handle)
+}
+
+priv fn run_dwg_pipeline(
+    raw_dwg: Vec<u8>,
+    is_synthetic: bool,
+    gen_ns: u64,
+    encode_ns: u64,
+    keep_bytes: bool,
+) -> PipelineReport needs { std.tasks.Tasks } fails { PipelineError } {
+    let input_len: u64 = raw_dwg.len()
+    let ver: model.types.DxfVersion = dwg.headers.detect_version(raw_dwg.view_of())
+
+    let t0: u64 = std.perf.now_ns()
+    let cold_doc: model.doc.CadDocument = try {
+        dwg.reader.read_dwg_bytes(raw_dwg.view_of())?
+    } catch {
+        dwg.reader.DwgReadError { msg } => {
+            fail PipelineError { msg: msg }
+        }
+    }
+    let cold_open_ns: u64 = std.perf.now_ns() - t0
+
+    let t1: u64 = std.perf.now_ns()
+    let par_doc: model.doc.CadDocument = try {
+        dwg.par.read_dwg_parallel(raw_dwg.view_of(), DEFAULT_SHARDS)?
+    } catch {
+        dwg.par.Error { msg } => {
+            fail PipelineError { msg: msg }
+        }
+    }
+    let par_open_ns: u64 = std.perf.now_ns() - t1
+    let par_entities: u64 = par_doc.entity_count()
+
+    let (ops, primary_handle, primary_is_circle): (Vec<dwg.delta.PatchOp>, u64, bool) =
+        collect_dwg_patch_targets(cold_doc, 4u64)
+
+    let lazy_index_ns: u64 = 0u64
+    let lazy_lookup_ns: u64 = 0u64
+    let lazy_handles: u64 = 0u64
+    let lazy_found: bool = false
+    if ver != .AC1009 {
+        let tli: u64 = std.perf.now_ns()
+        try {
+            let idx: dwg.lazy.LazyDwgIndex = dwg.lazy.LazyDwgIndex.open(raw_dwg.view_of())?
+            lazy_index_ns = std.perf.now_ns() - tli
+            lazy_handles = dwg.lazy.LazyDwgIndex.handle_count(idx)
+            let tll: u64 = std.perf.now_ns()
+            if primary_handle != 0u64 {
+                if primary_is_circle {
+                    if dwg.lazy.LazyDwgIndex.read_circle_by_handle(idx, primary_handle) is .Some(_) {
+                        lazy_found = true
+                    }
+                } else {
+                    if dwg.lazy.LazyDwgIndex.read_line_by_handle(idx, primary_handle) is .Some(_) {
+                        lazy_found = true
+                    }
+                }
+                if !lazy_found {
+                    if dwg.lazy.LazyDwgIndex.decode_record_header(idx, primary_handle) is .Some(_) {
+                        lazy_found = true
+                    }
+                }
+            }
+            lazy_lookup_ns = std.perf.now_ns() - tll
+        } catch {
+            dwg.headers.DwgHeaderError { msg: _ } => {
+                lazy_index_ns = std.perf.now_ns() - tli
+            }
+        }
+    }
+
+    let tb0: u64 = std.perf.now_ns()
+    let bvh: model.bvh.MortonBvh = model.bvh.MortonBvh.build(cold_doc)
+    let bvh_build_ns: u64 = std.perf.now_ns() - tb0
+
+    let qbox: model.types.BBox3 = choose_query_box(bvh.root_bounds)
+    let tb1: u64 = std.perf.now_ns()
+    let bvh_hits: u64 = model.bvh.MortonBvh.query_bbox(bvh, qbox)
+    let bvh_query_ns: u64 = std.perf.now_ns() - tb1
+
+    let (target_layer_id, target_layer_name, has_layer): (u32, str, bool) = choose_target_layer(cold_doc)
+    let ts0: u64 = std.perf.now_ns()
+    let (simd_hits, simd_layer_hits): (u64, u64) =
+        model.simd_query.query_bbox_and_layer_simd(cold_doc, qbox, target_layer_id, has_layer)
+    let simd_query_ns: u64 = std.perf.now_ns() - ts0
+
+    let patch_fallback: bool = false
+    let patch_mode: str = "dwg.delta"
+    let tp0: u64 = std.perf.now_ns()
+    let patched_bytes: Vec<u8> = if is_delta_patchable_dwg(ver) && ops.len() > 0u64 {
+        try {
+            dwg.delta.patch_dwg_translate(raw_dwg.view_of(), ops.view_of())?
+        } catch {
+            dwg.delta.Error { msg: _ } => {
+                patch_fallback = true
+                patch_mode = "rewrite-ac32"
+                let mutated: model.doc.CadDocument = try {
+                    dwg.reader.read_dwg_bytes(raw_dwg.view_of())?
+                } catch {
+                    dwg.reader.DwgReadError { msg } => {
+                        fail PipelineError { msg: msg }
+                    }
+                }
+                let (ords, _): (Vec<u64>, u64) = collect_dxf_patch_ords(mutated, 4u64)
+                let oi: u64 = 0u64
+                while oi < ords.len() {
+                    model.doc.CadDocument.translate_entity(mut mutated, ords[oi], 2.5, -1.5, 0.0)
+                    oi = oi + 1u64
+                }
+                dwg.writer_ac32.write_dwg_ac32(mutated)
+            }
+        }
+    } else {
+        patch_fallback = true
+        patch_mode = "rewrite-ac32"
+        let mutated: model.doc.CadDocument = try {
+            dwg.reader.read_dwg_bytes(raw_dwg.view_of())?
+        } catch {
+            dwg.reader.DwgReadError { msg } => {
+                fail PipelineError { msg: msg }
+            }
+        }
+        let (ords, _): (Vec<u64>, u64) = collect_dxf_patch_ords(mutated, 4u64)
+        let oi: u64 = 0u64
+        while oi < ords.len() {
+            model.doc.CadDocument.translate_entity(mut mutated, ords[oi], 2.5, -1.5, 0.0)
+            oi = oi + 1u64
+        }
+        dwg.writer_ac32.write_dwg_ac32(mutated)
+    }
+    let patch_ns: u64 = std.perf.now_ns() - tp0
+    let output_bytes: u64 = patched_bytes.len()
+
+    let patched_doc: model.doc.CadDocument = try {
+        dwg.reader.read_dwg_bytes(patched_bytes.view_of())?
+    } catch {
+        dwg.reader.DwgReadError { msg } => {
+            fail PipelineError { msg: msg }
+        }
+    }
+
+    let td0: u64 = std.perf.now_ns()
+    let diff: edit.diff.DocDiff = edit.diff.diff_documents(cold_doc, patched_doc, 0.0001)
+    let diff_ns: u64 = std.perf.now_ns() - td0
+
+    let ta0: u64 = std.perf.now_ns()
+    let audit: edit.audit.AuditReport = edit.audit.audit_document(patched_doc)
+    let audit_ns: u64 = std.perf.now_ns() - ta0
+
+    let scene: plot.render.RenderScene = plot.render.RenderScene.with_capacity(patched_doc.entity_count() * 2u64)
+    let tr0: u64 = std.perf.now_ns()
+    plot.render.compile_into(patched_doc, 0.5, mut scene)
+    let render_cold_ns: u64 = std.perf.now_ns() - tr0
+    let render_segments: u64 = plot.render.RenderScene.segment_count(scene)
+
+    let tr1: u64 = std.perf.now_ns()
+    plot.render.compile_into(patched_doc, 0.5, mut scene)
+    let render_warm_ns: u64 = std.perf.now_ns() - tr1
+
+    let saved_orig: Vec<u8> = if keep_bytes { raw_dwg } else { Vec.new<u8>() }
+    let saved_patched: Vec<u8> = if keep_bytes { patched_bytes } else { Vec.new<u8>() }
+
+    PipelineReport {
+        is_dxf: false,
+        is_synthetic: is_synthetic,
+        version_label: version_tag(ver),
+        entity_count: cold_doc.entity_count(),
+        input_bytes: input_len,
+        output_bytes: output_bytes,
+        gen_ns: gen_ns,
+        encode_ns: encode_ns,
+        cold_open_ns: cold_open_ns,
+        par_open_ns: par_open_ns,
+        par_entities: par_entities,
+        lazy_index_ns: lazy_index_ns,
+        lazy_lookup_ns: lazy_lookup_ns,
+        lazy_handles: lazy_handles,
+        lazy_found: lazy_found,
+        target_handle: primary_handle,
+        bvh_build_ns: bvh_build_ns,
+        bvh_query_ns: bvh_query_ns,
+        bvh_hits: bvh_hits,
+        simd_query_ns: simd_query_ns,
+        simd_hits: simd_hits,
+        simd_layer_hits: simd_layer_hits,
+        target_layer_name: target_layer_name,
+        patch_ns: patch_ns,
+        patch_mode: patch_mode,
+        patch_count: ops.len(),
+        patch_fallback: patch_fallback,
+        diff_ns: diff_ns,
+        diff_added: diff.added,
+        diff_removed: diff.removed,
+        diff_modified: diff.modified,
+        diff_unchanged: diff.unchanged,
+        audit_ns: audit_ns,
+        audit_errors: edit.audit.AuditReport.error_count(audit),
+        audit_warnings: edit.audit.AuditReport.warning_count(audit),
+        render_cold_ns: render_cold_ns,
+        render_warm_ns: render_warm_ns,
+        render_segments: render_segments,
+        original_bytes: saved_orig,
+        patched_bytes: saved_patched,
+    }
+}
+
+priv fn run_dxf_pipeline(
+    raw_dxf: Vec<u8>,
+    keep_bytes: bool,
+) -> PipelineReport needs { std.tasks.Tasks } {
+    let input_len: u64 = raw_dxf.len()
+
+    let t0: u64 = std.perf.now_ns()
+    let cold_doc: model.doc.CadDocument = dxf.simd.read_dxf_simd(raw_dxf.view_of())
+    let cold_open_ns: u64 = std.perf.now_ns() - t0
+
+    let t1: u64 = std.perf.now_ns()
+    let par_doc: model.doc.CadDocument = dxf.simd.read_dxf_simd_parallel(raw_dxf.view_of())
+    let par_open_ns: u64 = std.perf.now_ns() - t1
+    let par_entities: u64 = par_doc.entity_count()
+
+    let tb0: u64 = std.perf.now_ns()
+    let bvh: model.bvh.MortonBvh = model.bvh.MortonBvh.build(cold_doc)
+    let bvh_build_ns: u64 = std.perf.now_ns() - tb0
+
+    let qbox: model.types.BBox3 = choose_query_box(bvh.root_bounds)
+    let tb1: u64 = std.perf.now_ns()
+    let bvh_hits: u64 = model.bvh.MortonBvh.query_bbox(bvh, qbox)
+    let bvh_query_ns: u64 = std.perf.now_ns() - tb1
+
+    let (target_layer_id, target_layer_name, has_layer): (u32, str, bool) = choose_target_layer(cold_doc)
+    let ts0: u64 = std.perf.now_ns()
+    let (simd_hits, simd_layer_hits): (u64, u64) =
+        model.simd_query.query_bbox_and_layer_simd(cold_doc, qbox, target_layer_id, has_layer)
+    let simd_query_ns: u64 = std.perf.now_ns() - ts0
+
+    let (ords, primary_handle): (Vec<u64>, u64) = collect_dxf_patch_ords(cold_doc, 4u64)
+    let mutated: model.doc.CadDocument = dxf.simd.read_dxf_simd(raw_dxf.view_of())
+    let tp0: u64 = std.perf.now_ns()
+    let oi: u64 = 0u64
+    while oi < ords.len() {
+        model.doc.CadDocument.translate_entity(mut mutated, ords[oi], 2.5, -1.5, 0.0)
+        oi = oi + 1u64
+    }
+    let patched_bytes: Vec<u8> = dxf.writer.write_dxf_delta(mutated)
+    let patch_ns: u64 = std.perf.now_ns() - tp0
+    let output_bytes: u64 = patched_bytes.len()
+
+    let patched_doc: model.doc.CadDocument = dxf.simd.read_dxf_simd(patched_bytes.view_of())
+
+    let td0: u64 = std.perf.now_ns()
+    let diff: edit.diff.DocDiff = edit.diff.diff_documents(cold_doc, patched_doc, 0.0001)
+    let diff_ns: u64 = std.perf.now_ns() - td0
+
+    let ta0: u64 = std.perf.now_ns()
+    let audit: edit.audit.AuditReport = edit.audit.audit_document(patched_doc)
+    let audit_ns: u64 = std.perf.now_ns() - ta0
+
+    let scene: plot.render.RenderScene = plot.render.RenderScene.with_capacity(patched_doc.entity_count() * 2u64)
+    let tr0: u64 = std.perf.now_ns()
+    plot.render.compile_into(patched_doc, 0.5, mut scene)
+    let render_cold_ns: u64 = std.perf.now_ns() - tr0
+    let render_segments: u64 = plot.render.RenderScene.segment_count(scene)
+
+    let tr1: u64 = std.perf.now_ns()
+    plot.render.compile_into(patched_doc, 0.5, mut scene)
+    let render_warm_ns: u64 = std.perf.now_ns() - tr1
+
+    let saved_orig: Vec<u8> = if keep_bytes { clone_bytes(raw_dxf.view_of()) } else { Vec.new<u8>() }
+    let saved_patched: Vec<u8> = if keep_bytes { patched_bytes } else { Vec.new<u8>() }
+
+    PipelineReport {
+        is_dxf: true,
+        is_synthetic: false,
+        version_label: version_tag(cold_doc.version),
+        entity_count: cold_doc.entity_count(),
+        input_bytes: input_len,
+        output_bytes: output_bytes,
+        gen_ns: 0u64,
+        encode_ns: 0u64,
+        cold_open_ns: cold_open_ns,
+        par_open_ns: par_open_ns,
+        par_entities: par_entities,
+        lazy_index_ns: 0u64,
+        lazy_lookup_ns: 0u64,
+        lazy_handles: 0u64,
+        lazy_found: false,
+        target_handle: primary_handle,
+        bvh_build_ns: bvh_build_ns,
+        bvh_query_ns: bvh_query_ns,
+        bvh_hits: bvh_hits,
+        simd_query_ns: simd_query_ns,
+        simd_hits: simd_hits,
+        simd_layer_hits: simd_layer_hits,
+        target_layer_name: target_layer_name,
+        patch_ns: patch_ns,
+        patch_mode: "dxf.delta",
+        patch_count: ords.len(),
+        patch_fallback: false,
+        diff_ns: diff_ns,
+        diff_added: diff.added,
+        diff_removed: diff.removed,
+        diff_modified: diff.modified,
+        diff_unchanged: diff.unchanged,
+        audit_ns: audit_ns,
+        audit_errors: edit.audit.AuditReport.error_count(audit),
+        audit_warnings: edit.audit.AuditReport.warning_count(audit),
+        render_cold_ns: render_cold_ns,
+        render_warm_ns: render_warm_ns,
+        render_segments: render_segments,
+        original_bytes: saved_orig,
+        patched_bytes: saved_patched,
+    }
+}
+
+pub fn run_synthetic_pipeline(
+    count: u64,
+    keep_bytes: bool,
+) -> PipelineReport needs { std.tasks.Tasks } fails { PipelineError } {
+    let tg0: u64 = std.perf.now_ns()
+    let doc: model.doc.CadDocument = build_municipal_network(count)
+    let gen_ns: u64 = std.perf.now_ns() - tg0
+
+    let te0: u64 = std.perf.now_ns()
+    let dwg_bytes: Vec<u8> = dwg.writer_ac32.write_dwg_ac32(doc)
+    let encode_ns: u64 = std.perf.now_ns() - te0
+
+    run_dwg_pipeline(dwg_bytes, true, gen_ns, encode_ns, keep_bytes)?
+}
+
+priv fn push_pad(mut out: std.bytes.Bytes, s: str, width: u64) {
+    out.push_str(s)
+    let n: u64 = s.len()
+    while n < width {
+        out.push_byte(32u8)
+        n = n + 1u64
+    }
+}
+
+priv fn push_ms_2dp(mut out: std.bytes.Bytes, ns: u64) {
+    let hundredths: u64 = ns / 10000u64
+    let whole: u64 = hundredths / 100u64
+    let frac: u64 = hundredths % 100u64
+    out.push_u64(whole)
+    out.push_byte(46u8)
+    if frac < 10u64 {
+        out.push_byte(48u8)
+    }
+    out.push_u64(frac)
+    out.push_str(" ms")
+}
+
+priv fn push_us_1dp(mut out: std.bytes.Bytes, ns: u64) {
+    let tenths: u64 = ns / 100u64
+    let whole: u64 = tenths / 10u64
+    let frac: u64 = tenths % 10u64
+    out.push_u64(whole)
+    out.push_byte(46u8)
+    out.push_u64(frac)
+    out.push_str(" us")
+}
+
+priv fn format_time_auto(ns: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    if ns < 1000000u64 {
+        push_us_1dp(mut b, ns)
+    } else {
+        push_ms_2dp(mut b, ns)
+    }
+    b.to_str() ?? "0 ms"
+}
+
+priv fn push_row(mut out: std.bytes.Bytes, stage: str, ns: u64, detail: str) {
+    out.push_str("| ")
+    push_pad(mut out, stage, 28u64)
+    out.push_str(" | ")
+    push_pad(mut out, format_time_auto(ns), 12u64)
+    out.push_str(" | ")
+    push_pad(mut out, detail, 34u64)
+    out.push_str(" |\n")
+}
+
+priv fn fmt_bytes_note(a: u64, b: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64)
+    buf.push_u64(a)
+    buf.push_str(b)
+    buf.to_str() ?? ""
+}
+
+priv fn fmt_pair(label1: str, v1: u64, label2: str, v2: u64) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    buf.push_str(label1)
+    buf.push_u64(v1)
+    buf.push_str(label2)
+    buf.push_u64(v2)
+    buf.to_str() ?? ""
+}
+
+priv fn fmt_lazy(found: bool, handle: u64, handles: u64) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    buf.push_str("handle=0x")
+    buf.push_hex(handle, 0u64, std.enc.Case.Upper)
+    if found {
+        buf.push_str(" hit (")
+    } else {
+        buf.push_str(" miss (")
+    }
+    buf.push_u64(handles)
+    buf.push_str(" idx)")
+    buf.to_str() ?? ""
+}
+
+priv fn fmt_diff(added: u64, removed: u64, modified: u64, unchanged: u64) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    buf.push_str("+")
+    buf.push_u64(added)
+    buf.push_str(" -")
+    buf.push_u64(removed)
+    buf.push_str(" ~")
+    buf.push_u64(modified)
+    buf.push_str(" =")
+    buf.push_u64(unchanged)
+    buf.to_str() ?? ""
+}
+
+priv fn fmt_patch(mode: str, count: u64, out_bytes: u64) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    buf.push_str(mode)
+    buf.push_str(" ")
+    buf.push_u64(count)
+    buf.push_str(" ops -> ")
+    buf.push_u64(out_bytes)
+    buf.push_str(" B")
+    buf.to_str() ?? ""
+}
+
+priv fn fmt_layer_hits(layer: str, bbox_hits: u64, layer_hits: u64) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    buf.push_u64(bbox_hits)
+    buf.push_str(" box, ")
+    buf.push_u64(layer_hits)
+    buf.push_str(" on ")
+    buf.push_str(layer)
+    buf.to_str() ?? ""
+}
+
+priv fn format_report(r: PipelineReport, source: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("Vellum Headless Pipeline Telemetry\n")
+    out.push_str("  source:   ")
+    out.push_str(source)
+    out.push_str("\n  format:   ")
+    out.push_str(if r.is_dxf { "DXF " } else { "DWG " })
+    out.push_str(r.version_label)
+    out.push_str("\n  entities: ")
+    out.push_u64(r.entity_count)
+    out.push_str("\n  size:     ")
+    out.push_u64(r.input_bytes)
+    out.push_str(" bytes\n")
+    out.push_str("+------------------------------+--------------+------------------------------------+\n")
+    out.push_str("| Stage                        | Time         | Detail                             |\n")
+    out.push_str("+------------------------------+--------------+------------------------------------+\n")
+    if r.is_synthetic {
+        push_row(mut out, "Generate network (mem)", r.gen_ns, fmt_bytes_note(r.entity_count, " entities"))
+        push_row(mut out, "Write R2018 DWG (AC1032)", r.encode_ns, fmt_bytes_note(r.input_bytes, " bytes"))
+    }
+    push_row(mut out, "Cold open (1T)", r.cold_open_ns, fmt_bytes_note(r.entity_count, " entities"))
+    push_row(mut out, "Parallel open (PoolTasks)", r.par_open_ns, fmt_bytes_note(r.par_entities, " entities"))
+    if !r.is_dxf {
+        push_row(mut out, "Lazy index (AcDb:Handles)", r.lazy_index_ns, fmt_bytes_note(r.lazy_handles, " handles"))
+        push_row(mut out, "Lazy O(1) handle lookup", r.lazy_lookup_ns, fmt_lazy(r.lazy_found, r.target_handle, r.lazy_handles))
+    }
+    push_row(mut out, "Morton LBVH build", r.bvh_build_ns, fmt_bytes_note(r.entity_count, " prims"))
+    push_row(mut out, "Morton LBVH query_bbox", r.bvh_query_ns, fmt_bytes_note(r.bvh_hits, " hits (0 alloc)"))
+    push_row(mut out, "SIMD bbox + layer query", r.simd_query_ns, fmt_layer_hits(r.target_layer_name, r.simd_hits, r.simd_layer_hits))
+    push_row(mut out, "In-place delta patch", r.patch_ns, fmt_patch(r.patch_mode, r.patch_count, r.output_bytes))
+    push_row(mut out, "Semantic diff", r.diff_ns, fmt_diff(r.diff_added, r.diff_removed, r.diff_modified, r.diff_unchanged))
+    push_row(mut out, "Audit document", r.audit_ns, fmt_pair("errors=", r.audit_errors, ", warnings=", r.audit_warnings))
+    push_row(mut out, "Render compile_into (cold)", r.render_cold_ns, fmt_bytes_note(r.render_segments, " segments"))
+    push_row(mut out, "Render compile_into (warm)", r.render_warm_ns, fmt_bytes_note(r.render_segments, " segments (reused)"))
+    out.push_str("+------------------------------+--------------+------------------------------------+\n")
+    out.to_str() ?? ""
+}
+
+priv fn parse_u64(s: str) -> Option<u64> {
+    if s.len() == 0u64 {
+        return .None
+    }
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let d: u64 = (b - 48u8).to_u64()
+        if val > (18446744073709551615u64 - d) / 10u64 {
+            return .None
+        }
+        val = val * 10u64 + d
+        i = i + 1u64
+    }
+    .Some(val)
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dir.len() + name.len() + 2u64)
+    out.push_str(dir)
+    if dir.len() > 0u64 && dir.byte(dir.len() - 1u64) != 47u8 {
+        out.push_byte(47u8)
+    }
+    out.push_str(name)
+    out.to_str() ?? name
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let args: Vec<str> = std.os.args()
+        let count: u64 = DEFAULT_COUNT
+        let out_dir: str = ""
+        let input_path: str = ""
+        let write_out: bool = false
+
+        let ai: u64 = 0u64
+        while ai < args.len() {
+            let arg: str = args[ai].clone()
+            if arg == "--help" || arg == "-h" {
+                let usage: str = "usage: headless-pipeline [file.dwg|file.dxf] [--count N] [--out DIR]\n"
+                try {
+                    std.sys.Stdio.write_out(std.bytes.of_str(usage).view_of())?
+                } catch {
+                    std.sys.IoError { path: _, kind: _ } => {
+                        return 1u8
+                    }
+                }
+                return 0u8
+            } else if arg == "--count" && ai + 1u64 < args.len() {
+                ai = ai + 1u64
+                if parse_u64(args[ai].clone()) is .Some(n) {
+                    if n >= 10u64 {
+                        count = n
+                    }
+                } else {
+                    std.sys.Stdio.eprintln("invalid --count value")
+                    return 2u8
+                }
+            } else if arg == "--out" && ai + 1u64 < args.len() {
+                ai = ai + 1u64
+                out_dir = args[ai].clone()
+                write_out = true
+            } else {
+                input_path = arg
+            }
+            ai = ai + 1u64
+        }
+
+        try {
+            let report: PipelineReport = if input_path.len() > 0u64 {
+                let raw: Vec<u8> = std.sys.Fs.read(input_path)?
+                let as_dwg: bool = is_dwg_signature(raw.view_of()) || ends_with_ci(input_path, ".dwg")
+                if as_dwg {
+                    run_dwg_pipeline(raw, false, 0u64, 0u64, write_out)?
+                } else {
+                    run_dxf_pipeline(raw, write_out)
+                }
+            } else {
+                run_synthetic_pipeline(count, write_out)?
+            }
+
+            let source_label: str = if input_path.len() > 0u64 {
+                input_path
+            } else {
+                "synthetic municipal water-main network"
+            }
+
+            if write_out && out_dir.len() > 0u64 {
+                std.sys.Fs.make_dir_all(out_dir)?
+                let orig_name: str = if report.is_dxf { "original.dxf" } else { "original.dwg" }
+                let patch_name: str = if report.is_dxf { "patched.dxf" } else { "patched.dwg" }
+                if report.original_bytes.len() > 0u64 {
+                    std.sys.Fs.write(join_path(out_dir, orig_name), report.original_bytes)?
+                }
+                if report.patched_bytes.len() > 0u64 {
+                    std.sys.Fs.write(join_path(out_dir, patch_name), report.patched_bytes)?
+                }
+            }
+
+            let table: str = format_report(report, source_label)
+            std.sys.Stdio.write_out(std.bytes.of_str(table).view_of())?
+            0u8
+        } catch {
+            std.sys.IoError { path: p, kind: _ } => {
+                std.sys.Stdio.eprintln("io error: $p")
+                1u8
+            }
+            PipelineError { msg } => {
+                std.sys.Stdio.eprintln("pipeline error: $msg")
+                1u8
+            }
+        }
+    }
+}

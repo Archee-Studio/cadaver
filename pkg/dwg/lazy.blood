@@ -1,0 +1,787 @@
+namespace dwg.lazy
+
+const OBJ_CIRCLE: i16 = 18i16
+const OBJ_LINE: i16 = 19i16
+
+const DWG_LINEWEIGHT_TABLE: [i16; 24] = [
+    0i16, 5i16, 9i16, 13i16, 15i16, 18i16, 20i16, 25i16,
+    30i16, 35i16, 40i16, 50i16, 53i16, 60i16, 70i16, 80i16,
+    90i16, 100i16, 106i16, 120i16, 140i16, 158i16, 200i16, 211i16,
+]
+
+@derive(std.SoA)
+pub struct LazyHandleEntry {
+    pub handle: u64 = 0u64
+    pub offset: u64 = 0u64
+}
+
+pub struct LazyDwgIndex {
+    pub version: model.types.DxfVersion
+    pub maintenance_version: u8
+    pub code_page: u16
+    pub handles: LazyHandleEntry.SoA
+    pub class_count: u64
+    pub class_type_map: Map<i16, i16>
+    pub objects: Vec<u8>
+}
+
+@inline
+fn is_r13_14(v: model.types.DxfVersion) -> bool {
+    v == .AC1012 || v == .AC1014
+}
+
+@inline
+fn is_r2000_plus(v: model.types.DxfVersion) -> bool {
+    v >= .AC1015
+}
+
+@inline
+fn is_r2004_plus(v: model.types.DxfVersion) -> bool {
+    v >= .AC1018
+}
+
+@inline
+fn is_r2007_plus(v: model.types.DxfVersion) -> bool {
+    v >= .AC1021
+}
+
+@inline
+fn is_r2010_plus(v: model.types.DxfVersion) -> bool {
+    v >= .AC1024
+}
+
+@inline
+fn is_r2013_plus(v: model.types.DxfVersion) -> bool {
+    v >= .AC1027
+}
+
+@inline
+fn dwg_lineweight_from_index(idx: u8) -> i16 {
+    if idx == 28u8 || idx == 29u8 {
+        -1i16
+    } else if idx == 30u8 {
+        -2i16
+    } else if idx == 31u8 {
+        -3i16
+    } else if idx.to_u64() < 24u64 {
+        DWG_LINEWEIGHT_TABLE[idx.to_u64()]
+    } else {
+        -3i16
+    }
+}
+
+fn ascii_upper(s: str) -> str {
+    let src: Vec<u8> = std.bytes.of_str(s)
+    let n: u64 = src.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = src[i]
+        if b >= 97u8 && b <= 122u8 {
+            out.push(b - 32u8)
+        } else {
+            out.push(b)
+        }
+        i = i + 1u64
+    }
+    std.text.from_utf8_slice(out) ?? s
+}
+
+fn handles_are_sorted(handles: LazyHandleEntry.SoA) -> bool {
+    let n: u64 = handles.len()
+    if n <= 1u64 {
+        return true
+    }
+    let prev: u64 = handles.handle[0u64]
+    let i: u64 = 1u64
+    while i < n {
+        let cur: u64 = handles.handle[i]
+        if cur < prev {
+            return false
+        }
+        prev = cur
+        i = i + 1u64
+    }
+    true
+}
+
+fn sift_down_handles(mut handles: LazyHandleEntry.SoA, root_in: u64, end: u64) {
+    let root: u64 = root_in
+    while true {
+        let left: u64 = root * 2u64 + 1u64
+        if left >= end {
+            break
+        }
+        let swap: u64 = root
+        if handles.handle[swap] < handles.handle[left] {
+            swap = left
+        }
+        let right: u64 = left + 1u64
+        if right < end && handles.handle[swap] < handles.handle[right] {
+            swap = right
+        }
+        if swap == root {
+            break
+        }
+        let th: u64 = handles.handle[root]
+        let to: u64 = handles.offset[root]
+        handles.handle[root] = handles.handle[swap]
+        handles.offset[root] = handles.offset[swap]
+        handles.handle[swap] = th
+        handles.offset[swap] = to
+        root = swap
+    }
+}
+
+fn sort_handles_in_place(mut handles: LazyHandleEntry.SoA) {
+    let n: u64 = handles.len()
+    if n <= 1u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    while start > 0u64 {
+        start = start - 1u64
+        sift_down_handles(mut handles, start, n)
+    }
+    let end: u64 = n
+    while end > 1u64 {
+        end = end - 1u64
+        let th: u64 = handles.handle[0u64]
+        let to: u64 = handles.offset[0u64]
+        handles.handle[0u64] = handles.handle[end]
+        handles.offset[0u64] = handles.offset[end]
+        handles.handle[end] = th
+        handles.offset[end] = to
+        sift_down_handles(mut handles, 0u64, end)
+    }
+}
+
+fn read_modular_unsigned(data: [u8], offset: u64, width: u64, payload_bits: u64) -> (u64, u64, bool) {
+    let value: u64 = 0u64
+    let shift: u64 = 0u64
+    let pos: u64 = offset
+    let n: u64 = data.len()
+    let mask: u64 = (1u64 << payload_bits) - 1u64
+    let cont_bit: u64 = 1u64 << payload_bits
+    while true {
+        if pos > n || n - pos < width {
+            return (0u64, 0u64, false)
+        }
+        let word: u64 = if width == 2u64 {
+            data[pos].to_u64() | (data[pos + 1u64].to_u64() << 8u64)
+        } else {
+            data[pos].to_u64()
+        }
+        let payload: u64 = word & mask
+        if shift >= 64u64 || (payload != 0u64 && ((payload << shift) >> shift) != payload) {
+            return (0u64, 0u64, false)
+        }
+        value = value | (payload << shift)
+        pos = pos + width
+        if (word & cont_bit) == 0u64 {
+            return (value, pos - offset, true)
+        }
+        shift = shift + payload_bits
+    }
+    (0u64, 0u64, false)
+}
+
+struct LazyRecord {
+    type_code: i16
+    mr: bits.stream.MergedBitCursor
+    span_start: u32
+    span_end: u32
+    ok: bool
+}
+
+fn empty_record(ver: model.types.DxfVersion) -> LazyRecord {
+    let e0: bits.stream.BitCursor = bits.stream.BitCursor.empty(dwg.convert.to_bits_ver(ver))
+    let e1: bits.stream.BitCursor = bits.stream.BitCursor.empty(dwg.convert.to_bits_ver(ver))
+    let e2: bits.stream.BitCursor = bits.stream.BitCursor.empty(dwg.convert.to_bits_ver(ver))
+    LazyRecord {
+        type_code: 0i16,
+        mr: bits.stream.MergedBitCursor.from_cursors(move e0, move e1, false, move e2, false, dwg.convert.to_bits_ver(ver)),
+        span_start: 0u32,
+        span_end: 0u32,
+        ok: false,
+    }
+}
+
+fn open_record_at(objects: [u8], offset: u64, ver: model.types.DxfVersion) -> LazyRecord {
+    if offset >= objects.len() {
+        return empty_record(ver)
+    }
+    let ms: (u64, u64, bool) = read_modular_unsigned(objects, offset, 2u64, 15u64)
+    if !ms.2 {
+        return empty_record(ver)
+    }
+    let size: u64 = ms.0
+    let pos: u64 = offset + ms.1
+    let handle_bits: u64 = 0u64
+    if is_r2010_plus(ver) {
+        let mc: (u64, u64, bool) = read_modular_unsigned(objects, pos, 1u64, 7u64)
+        if !mc.2 {
+            return empty_record(ver)
+        }
+        handle_bits = mc.0
+        pos = pos + mc.1
+    }
+    if size == 0u64 || pos > objects.len() || size > objects.len() - pos {
+        return empty_record(ver)
+    }
+    let span_start: u32 = offset.to_u32()
+    let span_end: u32 = (pos + size).to_u32()
+    if is_r2007_plus(ver) {
+        let main_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, size, dwg.convert.to_bits_ver(ver))
+        let type_code: i16 = bits.stream.BitCursor.read_object_type(mut main_r, objects)
+        let data_start_bits: u64 = 0u64
+        let handle_start: u64 = 0u64
+        let total_data_bits: u64 = size * 8u64
+        if !is_r2010_plus(ver) {
+            let total_size_bits_i32: i32 = bits.stream.BitCursor.read_raw_long(mut main_r, objects)
+            if total_size_bits_i32 <= 0i32 || main_r.has_error {
+                return empty_record(ver)
+            }
+            data_start_bits = bits.stream.BitCursor.bit_position(main_r)
+            handle_start = total_size_bits_i32.to_u64()
+        } else {
+            data_start_bits = bits.stream.BitCursor.bit_position(main_r)
+            if main_r.has_error || handle_bits >= total_data_bits {
+                return empty_record(ver)
+            }
+            handle_start = total_data_bits - handle_bits
+        }
+        if handle_start <= data_start_bits || handle_start > total_data_bits {
+            return empty_record(ver)
+        }
+        let flag_position: u64 = handle_start - 1u64
+        let text_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, size, dwg.convert.to_bits_ver(ver))
+        let main_data_end: u64 = bits.stream.BitCursor.set_position_by_flag(mut text_r, objects, flag_position)
+        if text_r.has_error || main_data_end < data_start_bits {
+            return empty_record(ver)
+        }
+        let handle_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, size, dwg.convert.to_bits_ver(ver))
+        bits.stream.BitCursor.set_bit_position(mut handle_r, objects, handle_start)
+        let mr: bits.stream.MergedBitCursor = bits.stream.MergedBitCursor.from_cursors(
+            move main_r,
+            move text_r,
+            true,
+            move handle_r,
+            true,
+            dwg.convert.to_bits_ver(ver),
+        )
+        return LazyRecord {
+            type_code: type_code,
+            mr: mr,
+            span_start: span_start,
+            span_end: span_end,
+            ok: true,
+        }
+    }
+    let handle_start_bits: u64 = 0u64
+    let total_bits: u64 = size * 8u64
+    if is_r2000_plus(ver) {
+        let temp: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, size, dwg.convert.to_bits_ver(ver))
+        let _tc: i16 = bits.stream.BitCursor.read_object_type(mut temp, objects)
+        let hsb_i32: i32 = bits.stream.BitCursor.read_raw_long(mut temp, objects)
+        if temp.has_error || hsb_i32 < 0i32 || hsb_i32.to_u64() > total_bits {
+            return empty_record(ver)
+        }
+        handle_start_bits = hsb_i32.to_u64()
+    }
+    let main_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, size, dwg.convert.to_bits_ver(ver))
+    let handle_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, size, dwg.convert.to_bits_ver(ver))
+    bits.stream.BitCursor.set_bit_position(mut handle_r, objects, handle_start_bits)
+    let empty_t: bits.stream.BitCursor = bits.stream.BitCursor.empty(dwg.convert.to_bits_ver(ver))
+    let mr: bits.stream.MergedBitCursor = bits.stream.MergedBitCursor.from_cursors(
+        move main_r,
+        move empty_t,
+        false,
+        move handle_r,
+        true,
+        dwg.convert.to_bits_ver(ver),
+    )
+    let type_code: i16 = bits.stream.MergedBitCursor.read_object_type(mut mr, objects)
+    LazyRecord {
+        type_code: type_code,
+        mr: mr,
+        span_start: span_start,
+        span_end: span_end,
+        ok: !mr.main.has_error,
+    }
+}
+
+@inline
+fn safe_count(raw: i32, mr: bits.stream.MergedBitCursor) -> u64 {
+    if raw <= 0i32 {
+        return 0u64
+    }
+    let rem: u64 = bits.stream.BitCursor.remaining_bits(mr.main)
+        + if mr.has_handle { bits.stream.BitCursor.remaining_bits(mr.handle) } else { 0u64 }
+    let r: u64 = raw.to_u64()
+    if r > rem { rem } else { r }
+}
+
+fn skip_bytes(mut r: bits.stream.BitCursor, data: [u8], count: u64) {
+    let i: u64 = 0u64
+    let rem: u64 = bits.stream.BitCursor.remaining_bits(r) / 8u64
+    let take: u64 = if count < rem { count } else { rem }
+    if take < count {
+        r.has_error = true
+    }
+    while i < take {
+        let _b: u8 = bits.stream.BitCursor.read_byte(mut r, data)
+        i = i + 1u64
+    }
+}
+
+fn skip_extended_data(mut mr: bits.stream.MergedBitCursor, data: [u8]) {
+    while !mr.main.has_error {
+        let sz: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
+        if sz < 0i16 {
+            mr.main.has_error = true
+            return
+        }
+        if sz == 0i16 {
+            return
+        }
+        let _app_h: (u8, u64) = bits.stream.BitCursor.read_handle(mut mr.main, data)
+        skip_bytes(mut mr.main, data, sz.to_u64())
+    }
+}
+
+fn read_enc_color_compat(mut mr: bits.stream.MergedBitCursor, data: [u8]) -> bits.stream.EncColor {
+    let raw_word: i16 = bits.stream.BitCursor.read_bit_short(mut mr.main, data)
+    if !is_r2004_plus(dwg.convert.from_bits_ver(mr.version)) {
+        return bits.stream.EncColor {
+            word: 0u16,
+            color: bits.stream.CmColor.from_index(raw_word),
+            has_transparency: false,
+            transparency: 0u32,
+            has_book: false,
+        }
+    }
+    let word: u16 = raw_word.to_u16()
+    let has_book: bool = (word & 0x4000u16) != 0u16
+    let has_rgb: bool = (word & 0x8000u16) != 0u16 && !has_book
+    let color: bits.stream.CmColor = if has_rgb {
+        let packed: u32 = bits.stream.BitCursor.read_bit_long(mut mr.main, data).to_u32()
+        let hi: u32 = packed >> 24u32
+        if hi == 0xC0u32 {
+            bits.stream.CmColor.by_layer()
+        } else if hi == 0xC1u32 {
+            bits.stream.CmColor.by_block()
+        } else if hi == 0xC8u32 {
+            bits.stream.CmColor.none()
+        } else if hi == 0xC3u32 {
+            bits.stream.CmColor.from_index((packed & 0xFFu32).to_i16())
+        } else {
+            bits.stream.CmColor { index: 7i16, rgb: packed, has_rgb: true }
+        }
+    } else if has_book {
+        let mask: u16 = bits.stream.en_color_names(word) ^ 0xFFFFu16
+        bits.stream.CmColor.from_index((word & 0x1FFFu16 & mask).to_i16())
+    } else {
+        bits.stream.CmColor.from_index((word & 0x1FFFu16).to_i16())
+    }
+    let names: u16 = bits.stream.en_color_names(word)
+    if names != 0u16 {
+        let skip_legacy_name: bool = mr.has_text && mr.text.is_empty
+        if (names & bits.stream.EN_COLOR_NAME) != 0u16 {
+            if skip_legacy_name {
+                let nlen: i16 = bits.stream.BitCursor.read_bit_short(mut mr.main, data)
+                if nlen > 0i16 { skip_bytes(mut mr.main, data, nlen.to_u64()) }
+            } else {
+                let _cn: str = bits.stream.MergedBitCursor.read_variable_text(mut mr, data)
+            }
+        }
+        if (names & bits.stream.EN_BOOK_NAME) != 0u16 {
+            if skip_legacy_name {
+                let blen: i16 = bits.stream.BitCursor.read_bit_short(mut mr.main, data)
+                if blen > 0i16 { skip_bytes(mut mr.main, data, blen.to_u64()) }
+            } else {
+                let _bn: str = bits.stream.MergedBitCursor.read_variable_text(mut mr, data)
+            }
+        }
+    }
+    let has_tr: bool = (word & 0x2000u16) != 0u16
+    let tr: u32 = if has_tr {
+        bits.stream.BitCursor.read_bit_long(mut mr.main, data).to_u32()
+    } else {
+        0u32
+    }
+    bits.stream.EncColor {
+        word: word,
+        color: color,
+        has_transparency: has_tr,
+        transparency: tr,
+        has_book: has_book,
+    }
+}
+
+struct EntityCommon {
+    handle: u64
+    owner_handle: u64
+    color_aci: i16
+    color_rgb: i32
+    line_weight: i16
+    flags: u16
+}
+
+fn read_common_entity_data(
+    mut mr: bits.stream.MergedBitCursor,
+    data: [u8],
+    ver: model.types.DxfVersion,
+) -> EntityCommon {
+    if is_r2000_plus(ver) && !is_r2007_plus(ver) {
+        let _size_in_bits: i32 = bits.stream.MergedBitCursor.read_raw_long(mut mr, data)
+    }
+    let handle: u64 = bits.stream.BitCursor.read_handle(mut mr.main, data).1
+    bits.stream.MergedBitCursor.set_ref_handle(mut mr, handle)
+    skip_extended_data(mut mr, data)
+    let has_graphic: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+    if has_graphic {
+        let gsize_i64: i64 = if is_r2010_plus(ver) {
+            bits.stream.MergedBitCursor.read_bit_long_long(mut mr, data)
+        } else {
+            bits.stream.MergedBitCursor.read_raw_long(mut mr, data).to_i64()
+        }
+        if gsize_i64 > 0i64 {
+            let rem_bytes: u64 = bits.stream.BitCursor.remaining_bits(mr.main) / 8u64
+            let gsize: u64 = gsize_i64.to_u64()
+            if gsize <= rem_bytes {
+                skip_bytes(mut mr.main, data, gsize)
+            } else {
+                mr.main.has_error = true
+            }
+        }
+    }
+    if is_r13_14(ver) {
+        let main_size_bits: i32 = bits.stream.MergedBitCursor.read_raw_long(mut mr, data)
+        if main_size_bits >= 0i32 && mr.has_handle {
+            bits.stream.BitCursor.set_bit_position(mut mr.handle, data, main_size_bits.to_u64())
+        }
+    }
+    let entity_mode: u8 = bits.stream.BitCursor.read_2bits(mut mr.main, data)
+    let owner_handle: u64 = if entity_mode == 0u8 {
+        bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    } else {
+        0u64
+    }
+    let reactor_count: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
+    let ri: u64 = 0u64
+    while ri < reactor_count && !mr.handle.has_error {
+        let _rh: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        ri = ri + 1u64
+    }
+    if is_r2004_plus(ver) {
+        let no_xdic: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+        if !no_xdic {
+            let _xh: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+    } else {
+        let _xh: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    }
+    if is_r2013_plus(ver) {
+        let _has_ds: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+    }
+    if is_r13_14(ver) {
+        let _layer_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        let is_bylayer_lt: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+        if !is_bylayer_lt {
+            let _lt_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+    }
+    if !is_r2004_plus(ver) {
+        let nolinks: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
+        if !nolinks {
+            let _prev_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+            let _next_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+    }
+    let enc: bits.stream.EncColor = if is_r2000_plus(ver) {
+        read_enc_color_compat(mut mr, data)
+    } else {
+        let cm: bits.stream.CmColor = bits.stream.MergedBitCursor.read_cm_color(mut mr, data)
+        bits.stream.EncColor { word: 0u16, color: cm }
+    }
+    if is_r2004_plus(ver) && enc.has_book {
+        let _cb_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    }
+    let _lt_scale: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
+    let color_aci: i16 = if enc.color.is_by_layer {
+        256i16
+    } else if enc.color.is_by_block {
+        0i16
+    } else if enc.color.is_none {
+        257i16
+    } else {
+        enc.color.index
+    }
+    let color_rgb: i32 = if enc.color.has_rgb {
+        (enc.color.rgb & 0x00FFFFFFu32).to_i32()
+    } else {
+        -1i32
+    }
+    if is_r13_14(ver) {
+        let inv: bool = (bits.stream.MergedBitCursor.read_bit_short(mut mr, data) & 1i16) != 0i16
+        let flags: u16 = if entity_mode == 1u8 { 1u16 } else { 0u16 }
+        if inv { flags = flags | 2u16 }
+        return EntityCommon {
+            handle: handle,
+            owner_handle: owner_handle,
+            color_aci: color_aci,
+            color_rgb: color_rgb,
+            line_weight: -1i16,
+            flags: flags,
+        }
+    }
+    if is_r2000_plus(ver) {
+        let _layer_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    }
+    let lt_flags: u8 = bits.stream.BitCursor.read_2bits(mut mr.main, data)
+    if lt_flags == 3u8 {
+        let _lt_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+    }
+    if is_r2007_plus(ver) {
+        let mat_flags: u8 = bits.stream.BitCursor.read_2bits(mut mr.main, data)
+        if mat_flags == 3u8 {
+            let _mat_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+        let _shadow_flags: u8 = bits.stream.MergedBitCursor.read_byte(mut mr, data)
+    }
+    if is_r2000_plus(ver) {
+        let ps_flags: u8 = bits.stream.BitCursor.read_2bits(mut mr.main, data)
+        if ps_flags == 3u8 {
+            let _ps_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+    }
+    if is_r2010_plus(ver) {
+        if bits.stream.MergedBitCursor.read_bit(mut mr, data) {
+            let _fvs: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+        if bits.stream.MergedBitCursor.read_bit(mut mr, data) {
+            let _facvs: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+        if bits.stream.MergedBitCursor.read_bit(mut mr, data) {
+            let _evs: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        }
+    }
+    let inv: bool = (bits.stream.MergedBitCursor.read_bit_short(mut mr, data) & 1i16) != 0i16
+    let line_weight: i16 = if is_r2000_plus(ver) {
+        dwg_lineweight_from_index(bits.stream.MergedBitCursor.read_byte(mut mr, data))
+    } else {
+        -1i16
+    }
+    let flags: u16 = if entity_mode == 1u8 { 1u16 } else { 0u16 }
+    if inv { flags = flags | 2u16 }
+    EntityCommon {
+        handle: handle,
+        owner_handle: owner_handle,
+        color_aci: color_aci,
+        color_rgb: color_rgb,
+        line_weight: line_weight,
+        flags: flags,
+    }
+}
+
+pub fn LazyDwgIndex.open(data: [u8]) -> LazyDwgIndex fails { dwg.headers.DwgHeaderError } {
+    let sec: dwg.headers.DwgSections = dwg.headers.extract_sections(data)?
+    let classes: Vec<dwg.sections.DwgClass> = dwg.sections.read_classes_section(
+        sec.classes.view_of(),
+        sec.version,
+        sec.maintenance_version,
+    )
+    let raw_handles: dwg.sections.HandleEntry.SoA = dwg.sections.read_handles_section(
+        sec.handles.view_of(),
+    )
+    let nh: u64 = raw_handles.len()
+    let handles: LazyHandleEntry.SoA = LazyHandleEntry.SoA.with_capacity(nh)
+    let hi: u64 = 0u64
+    while hi < nh {
+        handles.push(move LazyHandleEntry {
+            handle: raw_handles.handle[hi],
+            offset: raw_handles.offset[hi],
+        })
+        hi = hi + 1u64
+    }
+    if !handles_are_sorted(handles) {
+        sort_handles_in_place(mut handles)
+    }
+    let class_type_map: Map<i16, i16> = Map.new<i16, i16>()
+    let nc: u64 = classes.len()
+    let ci: u64 = 0u64
+    while ci < nc {
+        let cls: dwg.sections.DwgClass = classes[ci]
+        if cls.class_number >= 500i16 {
+            let _upper: str = ascii_upper(cls.dxf_name)
+            class_type_map.insert(cls.class_number, cls.item_class_id)
+        }
+        ci = ci + 1u64
+    }
+    LazyDwgIndex {
+        version: sec.version,
+        maintenance_version: sec.maintenance_version,
+        code_page: sec.code_page,
+        handles: handles,
+        class_count: nc,
+        class_type_map: class_type_map,
+        objects: sec.objects,
+    }
+}
+
+pub fn LazyDwgIndex.handle_count(idx: LazyDwgIndex) -> u64 {
+    idx.handles.len()
+}
+
+pub fn LazyDwgIndex.class_count(idx: LazyDwgIndex) -> u64 {
+    idx.class_count
+}
+
+pub fn LazyDwgIndex.lookup_offset(idx: LazyDwgIndex, handle: u64) -> Option<u64> {
+    let n: u64 = idx.handles.len()
+    if n == 0u64 {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let h: u64 = idx.handles.handle[mid]
+        if h < handle {
+            lo = mid + 1u64
+        } else if h > handle {
+            hi = mid
+        } else {
+            let last: u64 = mid
+            while last + 1u64 < n && idx.handles.handle[last + 1u64] == handle {
+                last = last + 1u64
+            }
+            return .Some(idx.handles.offset[last])
+        }
+    }
+    .None
+}
+
+pub fn LazyDwgIndex.decode_record_header(idx: LazyDwgIndex, handle: u64) -> Option<(u16, u64)> {
+    let offset: u64 = match LazyDwgIndex.lookup_offset(idx, handle) {
+        .Some(off) => off
+        .None => return .None
+    }
+    let objects: [u8] = idx.objects.view_of()
+    if offset >= objects.len() {
+        return .None
+    }
+    let ms: (u64, u64, bool) = read_modular_unsigned(objects, offset, 2u64, 15u64)
+    if !ms.2 {
+        return .None
+    }
+    let size: u64 = ms.0
+    let pos: u64 = offset + ms.1
+    if is_r2010_plus(idx.version) {
+        let mc: (u64, u64, bool) = read_modular_unsigned(objects, pos, 1u64, 7u64)
+        if !mc.2 {
+            return .None
+        }
+        pos = pos + mc.1
+    }
+    if size == 0u64 || pos > objects.len() || size > objects.len() - pos {
+        return .None
+    }
+    let take: u64 = if size < 32u64 { size } else { 32u64 }
+    let br: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, take, dwg.convert.to_bits_ver(idx.version))
+    let tc: i16 = bits.stream.BitCursor.read_object_type(mut br, objects)
+    if br.has_error {
+        return .None
+    }
+    .Some((tc.to_u16(), size))
+}
+
+pub fn LazyDwgIndex.read_line_by_handle(idx: LazyDwgIndex, handle: u64) -> Option<model.entities.LineRow> {
+    let offset: u64 = match LazyDwgIndex.lookup_offset(idx, handle) {
+        .Some(off) => off
+        .None => return .None
+    }
+    let objects: [u8] = idx.objects.view_of()
+    let rec: LazyRecord = open_record_at(objects, offset, idx.version)
+    if !rec.ok || rec.type_code != OBJ_LINE {
+        return .None
+    }
+    let mr: bits.stream.MergedBitCursor = rec.mr
+    let ec: EntityCommon = read_common_entity_data(mut mr, objects, idx.version)
+    let x1: f64 = 0.0
+    let y1: f64 = 0.0
+    let z1: f64 = 0.0
+    let x2: f64 = 0.0
+    let y2: f64 = 0.0
+    let z2: f64 = 0.0
+    if is_r13_14(idx.version) {
+        let p1: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, objects))
+        let p2: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, objects))
+        x1 = p1.x; y1 = p1.y; z1 = p1.z
+        x2 = p2.x; y2 = p2.y; z2 = p2.z
+    } else {
+        let z_is_zero: bool = bits.stream.MergedBitCursor.read_bit(mut mr, objects)
+        x1 = bits.stream.MergedBitCursor.read_raw_double(mut mr, objects)
+        x2 = bits.stream.MergedBitCursor.read_default_double(mut mr, objects, x1)
+        y1 = bits.stream.MergedBitCursor.read_raw_double(mut mr, objects)
+        y2 = bits.stream.MergedBitCursor.read_default_double(mut mr, objects, y1)
+        if !z_is_zero {
+            z1 = bits.stream.MergedBitCursor.read_raw_double(mut mr, objects)
+            z2 = bits.stream.MergedBitCursor.read_default_double(mut mr, objects, z1)
+        }
+    }
+    let _thickness: f64 = bits.stream.MergedBitCursor.read_bit_thickness(mut mr, objects)
+    let _normal: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_bit_extrusion(mut mr, objects))
+    if mr.main.has_error {
+        return .None
+    }
+    .Some(model.entities.LineRow {
+        handle: ec.handle,
+        owner: ec.owner_handle,
+        layer: 0u32,
+        color_aci: ec.color_aci,
+        color_rgb: ec.color_rgb,
+        line_weight: ec.line_weight,
+        flags: ec.flags,
+        x1: x1, y1: y1, z1: z1,
+        x2: x2, y2: y2, z2: z2,
+        span_start: rec.span_start,
+        span_end: rec.span_end,
+    })
+}
+
+pub fn LazyDwgIndex.read_circle_by_handle(idx: LazyDwgIndex, handle: u64) -> Option<model.entities.CircleRow> {
+    let offset: u64 = match LazyDwgIndex.lookup_offset(idx, handle) {
+        .Some(off) => off
+        .None => return .None
+    }
+    let objects: [u8] = idx.objects.view_of()
+    let rec: LazyRecord = open_record_at(objects, offset, idx.version)
+    if !rec.ok || rec.type_code != OBJ_CIRCLE {
+        return .None
+    }
+    let mr: bits.stream.MergedBitCursor = rec.mr
+    let ec: EntityCommon = read_common_entity_data(mut mr, objects, idx.version)
+    let center: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, objects))
+    let radius: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, objects)
+    let _thickness: f64 = bits.stream.MergedBitCursor.read_bit_thickness(mut mr, objects)
+    let normal: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_bit_extrusion(mut mr, objects))
+    if mr.main.has_error {
+        return .None
+    }
+    .Some(model.entities.CircleRow {
+        handle: ec.handle,
+        owner: ec.owner_handle,
+        layer: 0u32,
+        color_aci: ec.color_aci,
+        color_rgb: ec.color_rgb,
+        line_weight: ec.line_weight,
+        flags: ec.flags,
+        cx: center.x, cy: center.y, cz: center.z,
+        radius: radius,
+        nx: normal.x, ny: normal.y, nz: normal.z,
+        span_start: rec.span_start,
+        span_end: rec.span_end,
+    })
+}

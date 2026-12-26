@@ -1,0 +1,23 @@
+# Algorithms
+
+Code carries no inline comments. Rationale, citations, and bounds live here.
+
+## Eisel-Lemire `f64` parser (`pkg/bits/float.blood`)
+
+Decimal strings are parsed into a 64-bit significand and base-10 exponent, then multiplied by a 128-bit power of five (`POW5_HI`/`POW5_LO`, covering exponents `-342` to `308`). Both interval endpoints are rounded to IEEE-754 round-to-nearest-even; when they agree, the result is exact to 0 ULP with zero heap allocations. Halfway ties (`< 0.07%`), inputs beyond 19 significant digits, and non-decimal tokens fall back to `std.num.parse_f64`. Daniel Lemire, *Number Parsing at a Gigabyte per Second*, [`arXiv:2101.11408`](https://arxiv.org/abs/2101.11408).
+
+## 2D Morton BVH (`pkg/model/bvh.blood`)
+
+Entity bounding boxes are quantized to 16-bit centers, interleaved into 32-bit Morton Z-order codes, and sorted with a 4-pass 8-bit LSD radix sort in `O(N)` time. Ranges are split iteratively on the highest differing bit with a leaf size of 16, then refit bottom-up into flat SoA columns. Queries traverse with a fixed 64-entry stack, allocate nothing, and match linear `query_bbox_and_layer` counts exactly. Lauterbach et al., *Fast BVH Construction on GPUs* (2009); Karras, *Maximizing Parallelism in the Construction of BVHs, Octrees, and k-d Trees* (2012).
+
+## SIMD 2-stage DXF scanner (`pkg/dxf/simd_reader.blood`)
+
+A register-resident `u8x32` scanner keeps the current 32-byte newline bitmask in one `u32` register and pops line endings via `trailing_zeros` and `mask & (mask - 1)`, avoiding repeated window loads across short DXF lines. Entities return the next group-0 span directly, layer names hit a 128-slot open-addressed span cache, and parallel opens snap shard boundaries to group-0 entities and merge shards in source order with no locks. Langdale and Lemire, *Parsing Gigabytes of JSON per Second*, [`arXiv:1902.08318`](https://arxiv.org/abs/1902.08318).
+
+## Lazy and sharded DWG open (`pkg/dwg/lazy.blood`)
+
+`LazyDwgIndex.open` extracts sections, reads `AcDb:Classes` and `AcDb:Handles` into flat SoA columns, and keeps the object stream unparsed. `lookup_offset` binary-searches handles in `O(log H)` time, and single-entity readers decode only that record through `BitCursor` and `MergedBitCursor`.
+
+## Page-preserving DWG delta patch (`pkg/dwg`)
+
+Edits to existing records patch only the affected object stream bytes and rebuild the touched section pages, CRC/checksums, and handle offsets while leaving untouched pages intact. Outputs pass AutoCAD 2027 `_.AUDIT` with `0 errors / 0 erased`.
