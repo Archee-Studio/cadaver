@@ -65,6 +65,7 @@ const OBJ_LEADER: i16 = 45i16
 const OBJ_TOLERANCE: i16 = 46i16
 const OBJ_MLINE: i16 = 47i16
 
+const OBJ_BLOCK_CONTROL: i16 = 48i16
 const OBJ_BLOCK_HEADER: i16 = 49i16
 const OBJ_LAYER: i16 = 51i16
 const OBJ_STYLE: i16 = 53i16
@@ -168,6 +169,7 @@ struct SharedDecodeInput {
     style_keys: Vec<u64>
     style_vals: Vec<str>
     default_layer_id: u32
+    spaces: dwg.reader.Spaces
     ver: model.types.DxfVersion
 }
 
@@ -1755,6 +1757,7 @@ fn decode_entity_into_shard(
     style_keys: [u64],
     style_vals: [str],
     default_layer_id: u32,
+    spaces: dwg.reader.Spaces,
     mut lw_scratch: LwScratch,
     mut shard: ShardEntities,
 ) {
@@ -1764,6 +1767,7 @@ fn decode_entity_into_shard(
     }
     let mr: bits.stream.MergedBitCursor = rec.mr
     let ec: EntityCommon = read_common_entity_data(mut mr, objects, ver)
+    ec.owner_handle = spaces.owner(ec.entity_mode, ec.owner_handle)
     let layer_id: u32 = resolve_layer_id_flat(layer_keys, layer_vals, ec.layer_handle, default_layer_id)
     let span_start: u32 = rec.span_start
     let span_end: u32 = rec.span_end
@@ -2096,43 +2100,19 @@ fn decode_entity_into_shard(
     }
 
     if resolved_tc == OBJ_MTEXT {
-        let ins: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, objects))
-        let _norm: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, objects))
-        let _xdir: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, objects))
-        let rect_w: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, objects)
-        let _rect_h: f64 = if is_r2007_plus(ver) {
-            bits.stream.MergedBitCursor.read_bit_double(mut mr, objects)
-        } else { 0.0 }
-        let height: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, objects)
-        let attachment: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, objects)
-        let drawing_dir: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, objects)
-        let _ext_h: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, objects)
-        let _ext_w: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, objects)
-        let value: str = bits.stream.MergedBitCursor.read_variable_text_into(mut mr, objects, mut lw_scratch.text_buf)
-        let style_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, objects)
-        let style_name: str = resolve_style_name_flat(style_keys, style_vals, style_h)
-        ShardEntities.push_mtext(
-            mut shard,
-            model.entities.MTextRow {
-                handle: ec.handle,
-                owner: ec.owner_handle,
-                layer: layer_id,
-                color_aci: ec.color_aci,
-                color_rgb: ec.color_rgb,
-                line_weight: ec.line_weight,
-                flags: ec.flags,
-                x: ins.x, y: ins.y, z: ins.z,
-                height: height,
-                rect_width: rect_w,
-                rotation: 0.0,
-                attachment: attachment,
-                drawing_dir: drawing_dir,
-                style: style_name,
-                value: value,
-                span_start: span_start,
-                span_end: span_end,
-            },
-        )
+        let style_h = 0u64
+        let row = dwg.reader.read_mtext_body(mut mr, objects, ver, mut lw_scratch.text_buf, mut style_h)
+        row.handle = ec.handle
+        row.owner = ec.owner_handle
+        row.layer = layer_id
+        row.color_aci = ec.color_aci
+        row.color_rgb = ec.color_rgb
+        row.line_weight = ec.line_weight
+        row.flags = ec.flags
+        row.style = resolve_style_name_flat(style_keys, style_vals, style_h)
+        row.span_start = span_start
+        row.span_end = span_end
+        ShardEntities.push_mtext(mut shard, move row)
         return
     }
 
@@ -2413,6 +2393,7 @@ fn decode_entity_shard(inp: SharedDecodeInput, shard_idx: u64) -> ShardEntities 
                 style_keys,
                 style_vals,
                 inp.default_layer_id,
+                inp.spaces,
                 mut lw_scratch,
                 mut shard,
             )
@@ -2490,6 +2471,10 @@ fn merge_shard_into_doc(mut doc: model.doc.CadDocument, shard: ShardEntities) {
             z: shard.mtexts.view_of().z[i],
             height: shard.mtexts.view_of().height[i],
             rect_width: shard.mtexts.view_of().rect_width[i],
+            frame: shard.mtexts.view_of().frame[i],
+            layout: shard.mtexts.view_of().layout[i],
+            background: shard.mtexts.view_of().background[i],
+            heights: shard.mtexts.view_of().heights[i].clone(),
             rotation: shard.mtexts.view_of().rotation[i],
             attachment: shard.mtexts.view_of().attachment[i],
             drawing_dir: shard.mtexts.view_of().drawing_dir[i],
@@ -2778,6 +2763,8 @@ pub fn read_dwg_parallel(
         entities_section_start: 0u32,
         entities_section_end: 0u32,
     }
+    let control = dwg.reader.Spaces {}
+    let entries = Vec.new<u64>()
     let default_layer_id: u32 = model.tables.Tables.intern_layer_name(mut doc.tables, "0").id
 
     let layer_handle_map: Map<u64, u32> = Map.new<u64, u32>()
@@ -2792,6 +2779,12 @@ pub fn read_dwg_parallel(
                 let rec: ObjectRecord = read_object_record_at(objects_slice, off, sec.version)
                 if rec.ok {
                     decode_layer_entry(mut rec.mr, objects_slice, sec.version, mut doc, mut layer_handle_map)
+                }
+            } else if tc == OBJ_BLOCK_CONTROL {
+                let rec = read_object_record_at(objects_slice, off, sec.version)
+                if rec.ok {
+                    entries.clear()
+                    control = dwg.reader.decode_control(mut rec.mr, objects_slice, sec.version, mut entries)
                 }
             } else if tc == OBJ_BLOCK_HEADER {
                 let rec: ObjectRecord = read_object_record_at(objects_slice, off, sec.version)
@@ -2822,6 +2815,7 @@ pub fn read_dwg_parallel(
         }
     }
 
+    let spaces = dwg.reader.bind_control(mut doc.tables, entries, control)
     let (layer_keys, layer_vals): (Vec<u64>, Vec<u32>) = collect_map_u64_u32(layer_handle_map)
     let (style_keys, style_vals): (Vec<u64>, Vec<str>) = collect_map_u64_str(style_handle_map)
 
@@ -2835,6 +2829,7 @@ pub fn read_dwg_parallel(
             style_keys: style_keys,
             style_vals: style_vals,
             default_layer_id: default_layer_id,
+            spaces,
             ver: sec.version,
         },
     )
