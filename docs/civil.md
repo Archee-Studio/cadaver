@@ -86,3 +86,13 @@ Pass `dwg.aec.patch_architecture` the source bytes and a list of handle and `dwg
 Build a `model.aec.properties.Store` with `Definition.new(handle, name, class)` entries in `definitions`. Use `add` and `remove` to update a definition and all its sets together. `attach` copies defaults to a new set. `update` validates all target sets and the value type before applying a change. `detach` removes a set. Object classes use their C++ names, for example `AecDbWall`.
 
 Call `dwg.architecture.properties` once with the named objects, the store and a free source handle for the Standard format. R2018 writing supports AEC entities and styles in the same drawing. It creates the definition and format dictionaries and attaches sets through each host's extension dictionary. Automatic definitions can be read when they use scalar defaults. Authoring requires manual scalar properties. Formula, list and classified records remain available as raw spans.
+
+### Native record access
+
+`dwg.aec.Catalog.new()` compiles the class tables in `records/aec` once for reuse across drawings. The tables ship in the executable. `catalog.read(scan, index)` takes an index into `scan.records` and returns a record only if its schema consumes the main and text streams and leaves less than one byte of handle padding. The reader bounds the work of each record and stops at 64 nested objects. Unknown classes, unsupported variants and truncated records return `None`. Their source spans stay in the scan.
+
+A record keeps fields in wire order. Field zero is the outer object. Each field's `after` gives the first index past it and its children. Use `record.body()` to find the class-specific object, then `real`, `integer`, `point`, `reference` or `text` with its index and the field name. `find` returns the first matching child index, `all` includes repeated fields and `items` visits an owned array. `set` requires a matching value type.
+
+`catalog.patch(data, records)` rewrites a batch of R2018 records. It preserves common fields, serializes the edited class bodies, decodes them again and compares every field before replacing the records. This edits stored data only. Use the geometry edit operations to update proxy graphics alongside dimensions.
+
+In the tables each row gives the class name, numeric tag or −1, base class and fields. `v` is a version. `B C S L D` stand for a bit, byte, short, long and double. `P Q T H K` stand for a point, pair, text, handle and color. A field may have a name before its type. Single-letter names are local variables. `&` embeds an object, `*` marks an optional object, brackets repeat a group and `?` selects a branch. Conditions can refer to the current class number `L` or last version `V`. A branch containing `!` has no known layout.

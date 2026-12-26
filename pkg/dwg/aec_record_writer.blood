@@ -1,0 +1,122 @@
+namespace dwg.aec
+
+priv fn field_kind(v: Value) -> u8 {
+    match v {
+        .Version(_) => 1u8,
+        .Bit(_) => 2u8,
+        .Byte(_) => 3u8,
+        .Short(_) => 4u8,
+        .Long(_) => 5u8,
+        .Real(_) => 6u8,
+        .Point(_) => 7u8,
+        .Pair(_) => 8u8,
+        .Text(_) => 9u8,
+        .Reference(_, _) => 10u8,
+        .Color(_, _, _, _) => 11u8,
+        .Object(_, _) => 12u8,
+        .Absent => 13u8,
+    }
+}
+
+pub fn Record.set(mut r: Record, parent: u64, name: str, move value: Value) -> bool {
+    let i = r.find(parent, name) ?? return false
+    if field_kind(r.fields[i].value) != field_kind(value) { return false }
+    r.fields[i].value = move value
+    true
+}
+
+priv fn write_value(mut b: dwg.writer_ac32.ObjBuilder32, value: Value) {
+    match value {
+        .Version(v) => b.main.write_bit_short(v),
+        .Bit(v) => b.main.write_bit(v),
+        .Byte(v) => b.main.write_byte(v),
+        .Short(v) => b.main.write_bit_short(v),
+        .Long(v) => b.main.write_bit_long(v),
+        .Real(v) => b.main.write_bit_double(v),
+        .Point(v) => b.main.write_3bit_double(v),
+        .Pair(v) => {
+            b.main.write_raw_double(v.x)
+            b.main.write_raw_double(v.y)
+        }
+        .Text(v) => b.text.write_variable_text(v),
+        .Reference(h, kind) => b.handle.write_handle(kind, h),
+        .Color(index, packed, flags, names) => {
+            b.main.write_bit_short(index)
+            b.main.write_bit_long(packed)
+            b.main.write_byte(flags)
+            for name in names { b.text.write_variable_text(name) }
+        }
+        .Object(class, tag) => {
+            match tag {
+                .Implied => {},
+                .Optional => b.main.write_bit(true),
+                .Number(v) => {
+                    b.main.write_2bits(3u8)
+                    b.main.write_bit_short(v)
+                }
+                .Name => {
+                    b.main.write_2bits(2u8)
+                    b.text.write_variable_text(class)
+                }
+            }
+        }
+        .Absent => b.main.write_bit(false),
+    }
+}
+
+priv fn encode_record(c: Catalog, row: DwgRecord, objects: [u8], edited: Record) -> Option<Vec<u8>> {
+    let rec = read_object_record_at(objects, row.span_start.to_u64(), .AC1032)
+    if !rec.ok || rec.type_code != row.class_number || rec.span_end != row.span_end { return .None }
+    let base = rec.mr.main.base
+    let text = rec.mr.text.bit_position()
+    let handles = rec.mr.handle.bit_position()
+    if !native_start(mut rec.mr, objects, row, .AC1032) { return .None }
+    let raw = objects[base..row.span_end.to_u64()]
+    let b = dwg.writer_ac32.ObjBuilder32.new()
+    dwg.delta.copy_bit_range(mut b.main, raw, 0u64, rec.mr.main.bit_position())
+    if rec.mr.has_text && rec.mr.text.text_stream_pos >= 0i64 {
+        dwg.delta.copy_bit_range(mut b.text, raw, text, rec.mr.text.text_stream_pos.to_u64())
+    }
+    dwg.delta.copy_bit_range(mut b.handle, raw, handles, rec.mr.handle.bit_position())
+    for field in edited.fields { write_value(mut b, field.value) }
+    let (payload, n) = b.finish_three_stream()
+    let start = payload.len() * 8u64 - n
+    let out = dwg.delta.wrap_body(move payload, start)
+    let data = out.view_of()
+    let check = read_object_record_at(data, 0u64, .AC1032)
+    if !check.ok || !native_start(mut check.mr, data, row, .AC1032) { return .None }
+    let decoded = c.decode(move check.mr, data, row.cpp_name, row.handle) ?? return .None
+    if decoded.fields.len() != edited.fields.len() { return .None }
+    let i = 0u64
+    while i < edited.fields.len() {
+        if decoded.fields[i] != edited.fields[i] { return .None }
+        i = i + 1u64
+    }
+    .Some(move out)
+}
+
+pub fn Catalog.patch(c: Catalog, data: [u8], edits: [Record]) -> Vec<u8> fails { Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail Error { msg: "Native AEC edits require R2018" } }
+    if edits.len() == 0u64 { return dwg.delta.clone_range(data, 0u64, data.len()) }
+    let scan = scan_dwg_aec(data)?
+    let rows = Map.new<u64, u64>()
+    let i = 0u64
+    while i < scan.records.len() {
+        rows.insert(scan.records[i].handle, i)
+        i = i + 1u64
+    }
+    let ops = Vec.new<dwg.delta.PatchOp>()
+    let records = Vec.new<Vec<u8>>()
+    for edit in edits {
+        let index = rows.lookup(edit.handle) ?? fail Error { msg: "Missing native AEC handle" }
+        let record = encode_record(c, scan.records[index], scan.object_bytes.view_of(), edit)
+            ?? fail Error { msg: "AEC fields do not match the native layout" }
+        records.push(move record)
+        ops.push(dwg.delta.PatchOp { handle: edit.handle })
+    }
+    try {
+        dwg.delta.patch_records(data, ops.view_of(), records.view_of())?
+    } catch {
+        dwg.delta.Error { msg: m } => fail Error { msg: m }
+    }
+}
