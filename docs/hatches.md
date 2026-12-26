@@ -22,3 +22,18 @@ The native writer uses signed 16-bit counts. Keep each definition and each
 dash sequence within 32,767 entries. A range outside the line array or above
 the limit falls back to a missing definition. An overlong dash sequence writes
 as a continuous line.
+
+## Converting files
+
+The AC1032 writer shares the block and layer tables for core entities and
+extended geometry. The CLI reads both sets for AC1032 output and for modern
+DXF output from DWG. During a native save, boundary references to core curves,
+splines and polylines follow the new handles.
+
+The conversion regression contains a line and an associative custom hatch
+with a seed and signed dashes. A separate six-hatch fixture exercises two
+line families, dots, gaps, rotation and scale. The reference reader recovered
+the same 108 floating-point bit patterns from each of four outputs.
+
+This covers model-space hatch geometry. Gradient stops, arbitrary block
+ownership, extended-data edits and a full object graph round trip remain open.
