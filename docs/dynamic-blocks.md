@@ -33,3 +33,13 @@ Use `name` and `description` for the user-facing parameter label. The element id
 The same calls accept `Associative`, `Network`, `Variable`, `Dependency` and `Group` records. The last holds the 2D constraint group, including the work plane, geometry, rules, sparse node IDs and links. Dependencies cover object, value and geometry targets. A variable carries its expression, evaluated cell, evaluator and optional cached text. Supply consistent values when editing an expression. Vellum stores these fields without evaluating the expression.
 
 Keep the source dependency order, ownership, subentity IDs, group registry and node connections. The writer preserves the source layout for legacy, inline and registered constraints, including the empty registry suffix. It rejects changes to graph topology. The operation edits existing records only.
+
+## Graphs and components
+
+`Graph` exposes the evaluation graph. Node flags and node data are editable. Node IDs, expression handles, edge endpoints and the order of connections must stay intact. `Representation` carries a block reference and its flags.
+
+`Component` carries the object handle, its class and a typed body. It covers grip locations, proxy expressions, dimension dependencies, snap references, arrays, subentity managers, surface and annotation actions, and action parameters. Keep the same body variant. When editing a composite edge keep its curve types and spline array sizes. For array placements the stored flags determine which transforms and references are present.
+
+`ModelerParameter` exposes the name of an ASM or trimming body parameter. A rename retains the embedded binary model and all following data from the source. To inspect the model, use `objects.decode(handle)`.
+
+In seven R2010, R2013 and R2018 drawings, acadrust compared 122 dynamic block records and 87 associative records before and after a Vellum rewrite. All matched. A second run changed 14 parameter dependency names. The comparison matched the expected fields after those changes.
