@@ -29,3 +29,5 @@ The two children of an internal Morton node occupy adjacent slots. Each node sto
 ## Batch edits
 
 When a replacement changes length, sort the replacements by their original byte offsets. Copy the gaps and replacements into one new object section. Each replacement contributes a cumulative shift to subsequent handles. Sorted offsets need one forward pass. A backward jump in the handle table requires a binary search. Even a single size change can require rewriting the entire section.
+
+For text DXF, pack the source offset and entity index into a 64-bit key for each dirty record. Sorting puts duplicate edits next to one another and orders the remaining records for a single copy pass. This avoids searching all prior edits for each new entry. Repeated handles keep the final geometry.
