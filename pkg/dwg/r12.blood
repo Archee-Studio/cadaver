@@ -79,12 +79,15 @@ struct Cursor {
 priv struct R12Tables {
     layer_ids: Vec<u32>
     block_names: Vec<str>
+    block_owners: Map<u64, u64>
+    handle_base: u64
     style_names: Vec<str>
     ltype_names: Vec<str>
 }
 
 struct DecodeState {
     in_block: bool = false
+    owner: u64 = 0u64
     in_polyline: bool = false
     poly_raw_idx: u64 = 0u64
     poly_has_bbox: bool = false
@@ -201,14 +204,6 @@ fn cur_skip_str(data: [u8], mut c: Cursor) fails { Error } {
     let _ = cur_take(mut c, len)?
 }
 
-@inline
-fn hex_nibble(b: u8) -> i32 {
-    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
-    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i32() }
-    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i32() }
-    -1i32
-}
-
 fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
     if cp < 0x80u32 {
         out.push_byte(cp.to_u8())
@@ -237,20 +232,6 @@ fn decode_legacy_bytes(raw: [u8]) -> str {
     let i: u64 = 0u64
     while i < n {
         let b: u8 = raw[i]
-        if b == 92u8 && i + 6u64 < n
-            && (raw[i + 1u64] == 85u8 || raw[i + 1u64] == 117u8)
-            && raw[i + 2u64] == 43u8 {
-            let d0: i32 = hex_nibble(raw[i + 3u64])
-            let d1: i32 = hex_nibble(raw[i + 4u64])
-            let d2: i32 = hex_nibble(raw[i + 5u64])
-            let d3: i32 = hex_nibble(raw[i + 6u64])
-            if d0 >= 0i32 && d1 >= 0i32 && d2 >= 0i32 && d3 >= 0i32 {
-                let cp: u32 = ((d0 << 12i32) | (d1 << 8i32) | (d2 << 4i32) | d3).to_u32()
-                push_utf8_cp(mut out, cp)
-                i = i + 7u64
-                continue
-            }
-        }
         if b < 0x80u8 {
             out.push_byte(b)
         } else {
@@ -258,7 +239,8 @@ fn decode_legacy_bytes(raw: [u8]) -> str {
         }
         i = i + 1u64
     }
-    out.to_str() ?? ""
+    let value = out.to_str() ?? ""
+    bits.cjk.decoded(move value)
 }
 
 fn decode_cstr_fixed(raw: [u8]) -> str {
@@ -475,7 +457,12 @@ fn decode_tables(
         }
     }
 
+    let block_owners = Map.new<u64, u64>()
+    let handle_base = import_base(data)
     let block_loc: TableLocator = locators[TBL_BLOCK]
+    if handle_base > 0xFFFFFFFFFFFFFFFFu64 - 114u64 - block_loc.count.to_u64() {
+        fail Error { msg: "Pre-R13 block handle overflow" }
+    }
     if block_loc.count > 0u16 {
         let rec_sz: u64 = block_loc.record_size.to_u64()
         let start: u64 = block_loc.address.to_u64()
@@ -486,8 +473,14 @@ fn decode_tables(
             let name: str = decode_cstr_fixed(data[(p + 1u64)..(p + 33u64)])
             block_names.push(name.clone())
             if (flags & 0x80u8) == 0u8 {
+                let handle = handle_base + 114u64 + ri
+                let field = if is_r10 { 33u64 } else { 35u64 }
+                if field + 4u64 <= rec_sz {
+                    let off = (read_u32_le(data, p + field) & 0x3FFFFFFFu32).to_u64()
+                    block_owners.insert(off, handle)
+                }
                 let _ = doc.tables.block_records.alloc(model.tables.BlockRecord {
-                    handle: 0u64,
+                    handle,
                     name: name,
                     flags: flags.to_u16(),
                 })
@@ -541,6 +534,8 @@ fn decode_tables(
     R12Tables {
         layer_ids: layer_ids,
         block_names: block_names,
+        block_owners: move block_owners,
+        handle_base,
         style_names: style_names,
         ltype_names: ltype_names,
     }
@@ -681,6 +676,7 @@ fn decode_entity_record(
     let layer_id = header.layer_id
     let opts = header.options
     let ent_flags = header.ent_flags
+    let owner = if st.in_block { st.owner } else if (ent_flags & 1u16) != 0u16 { tables.handle_base + 106u64 } else { tables.handle_base + 110u64 }
     let color_aci = header.color_aci
     let elevation = header.elevation
     let has_follow: bool = (flag & 128u8) != 0u8 && (kind == 14u8 || kind == 19u8)
@@ -703,7 +699,7 @@ fn decode_entity_record(
             mut doc,
             model.entities.LineRow {
                 handle: handle,
-                owner: 0u64,
+                owner,
                 layer: layer_id,
                 color_aci: color_aci,
                 color_rgb: -1i32,
@@ -729,7 +725,7 @@ fn decode_entity_record(
             mut doc,
             model.entities.PointRow {
                 handle: handle,
-                owner: 0u64,
+                owner,
                 layer: layer_id,
                 color_aci: color_aci,
                 color_rgb: -1i32,
@@ -763,7 +759,7 @@ fn decode_entity_record(
             mut doc,
             model.entities.CircleRow {
                 handle: handle,
-                owner: 0u64,
+                owner,
                 layer: layer_id,
                 color_aci: color_aci,
                 color_rgb: -1i32,
@@ -801,7 +797,7 @@ fn decode_entity_record(
             mut doc,
             model.entities.ArcRow {
                 handle: handle,
-                owner: 0u64,
+                owner,
                 layer: layer_id,
                 color_aci: color_aci,
                 color_rgb: -1i32,
@@ -829,7 +825,7 @@ fn decode_entity_record(
             model.entities.RawEntity {
                 type_name: "SHAPE",
                 handle: handle,
-                owner: 0u64,
+                owner,
                 layer: layer_id,
                 color_aci: color_aci,
                 has_bbox: true,
@@ -853,9 +849,9 @@ fn decode_entity_record(
         let style: str = if (opts & 8u16) != 0u16 {
             let si: i16 = cur_u8(data, mut c)?.to_i16()
             let sn: str = resolve_name(tables.style_names, si)
-            if sn.len() == 0u64 { "STANDARD" } else { sn }
+            if sn.len() == 0u64 { "Standard" } else { sn }
         } else {
-            "STANDARD"
+            "Standard"
         }
         if (opts & 16u16) != 0u16 { let _ = cur_u8(data, mut c)? }
         let halign: i16 = if (opts & 32u16) != 0u16 { cur_u8(data, mut c)?.to_i16() } else { 0i16 }
@@ -872,7 +868,7 @@ fn decode_entity_record(
             mut doc,
             model.entities.TextRow {
                 handle: handle,
-                owner: 0u64,
+                owner,
                 layer: layer_id,
                 color_aci: color_aci,
                 color_rgb: -1i32,
@@ -911,7 +907,7 @@ fn decode_entity_record(
             mut doc,
             model.entities.SolidRow {
                 handle: handle,
-                owner: 0u64,
+                owner,
                 layer: layer_id,
                 color_aci: color_aci,
                 color_rgb: -1i32,
@@ -936,6 +932,7 @@ fn decode_entity_record(
 
     if kind == 13u8 {
         st.in_block = false
+        st.owner = 0u64
         return
     }
 
@@ -963,7 +960,7 @@ fn decode_entity_record(
             mut doc,
             model.entities.InsertRow {
                 handle: handle,
-                owner: 0u64,
+                owner,
                 layer: layer_id,
                 color_aci: color_aci,
                 color_rgb: -1i32,
@@ -997,7 +994,7 @@ fn decode_entity_record(
             model.entities.RawEntity {
                 type_name: "ATTDEF",
                 handle: handle,
-                owner: 0u64,
+                owner,
                 layer: layer_id,
                 color_aci: color_aci,
                 has_bbox: true,
@@ -1030,7 +1027,7 @@ fn decode_entity_record(
             model.entities.RawEntity {
                 type_name: "POLYLINE",
                 handle: handle,
-                owner: 0u64,
+                owner,
                 layer: layer_id,
                 color_aci: color_aci,
                 has_bbox: false,
@@ -1073,7 +1070,7 @@ fn decode_entity_record(
             mut doc,
             model.entities.SolidRow {
                 handle: handle,
-                owner: 0u64,
+                owner,
                 layer: layer_id,
                 color_aci: color_aci,
                 color_rgb: -1i32,
@@ -1101,7 +1098,7 @@ fn decode_entity_record(
             model.entities.RawEntity {
                 type_name: "DIMENSION",
                 handle: handle,
-                owner: 0u64,
+                owner,
                 layer: layer_id,
                 color_aci: color_aci,
                 has_bbox: true,
@@ -1125,7 +1122,7 @@ fn decode_entity_record(
             model.entities.RawEntity {
                 type_name: "VIEWPORT",
                 handle: handle,
-                owner: 0u64,
+                owner,
                 layer: layer_id,
                 color_aci: color_aci,
                 has_bbox: true,
@@ -1152,7 +1149,7 @@ fn decode_entity_record(
         model.entities.RawEntity {
             type_name: fallback_name,
             handle: handle,
-            owner: 0u64,
+            owner,
             layer: layer_id,
             color_aci: color_aci,
             has_bbox: false,
@@ -1164,7 +1161,7 @@ fn decode_entity_record(
     )
 }
 
-fn first_import_handle(data: [u8], locators: [TableLocator; 10]) -> u64 fails { Error } {
+priv fn import_base(data: [u8]) -> u64 {
     let seed = 0u64
     let i = 0x4EEu64
     while i < 0x4F6u64 {
@@ -1172,9 +1169,14 @@ fn first_import_handle(data: [u8], locators: [TableLocator; 10]) -> u64 fails { 
         i = i + 1u64
     }
     if seed == 0u64 { seed = 1u64 }
+    seed
+}
+
+fn first_import_handle(data: [u8], locators: [TableLocator; 10]) -> u64 fails { Error } {
+    let seed = import_base(data)
     let reserved: [u64; 8] = [0u64, 1u64, 2u64, 1u64, 0u64, 0u64, 0u64, 1u64]
     let offset = 114u64 + 4u64
-    i = 0u64
+    let i = 0u64
     while i < 8u64 {
         let count = locators[i].count.to_u64()
         if count > reserved[i] { offset = offset + count - reserved[i] }
@@ -1360,6 +1362,9 @@ fn decode_streams(
                 let stop = if is_r10 { pos + size } else { pos + size - 2u64 }
                 let header = read_record_header(data, pos, stop, tables, is_r10)?
                 if generated != 0u64 { header.handle = generated }
+                if kind == 12u8 {
+                    st.owner = tables.block_owners.lookup(pos - spans[0u64].pos) ?? 0u64
+                }
                 decode_entity_record(data, pos, size, header, tables, mut doc, mut st)?
             }
             pos = pos + size
