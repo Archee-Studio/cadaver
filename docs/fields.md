@@ -33,3 +33,7 @@ Both native and DXF readers expose FIELDLIST and FIELD through `get_field_list` 
 Read the extended document with `dxf.ext.read_dxf_extended`. To save an edit to an existing field or list, call `dxf.ext.patch_fields` with the original bytes, the edited document and the selected handles. This keeps model entities, paper space, block definitions and annotation columns around the changed records. Text DXF keeps unselected bytes. Binary DXF goes through the text transcoder. A missing, repeated or mistyped selection fails.
 
 The extended writer also emits newly authored fields. It writes the extended document only. Use the patch function when a drawing contains base geometry. Modern FIELD values carry flags, units, formats, display strings and typed bodies. Point bodies use group 11 and coordinates. Binary values use groups of up to 127 bytes. Field settings and embedded values have independent scopes for group codes 90 through 98.
+
+## Resolving a batch
+
+Use `edit.fields.Graph.build_for(store, doc)` when resolving many fields against the same document. This indexes MTEXT handles once so each host lookup can determine how to escape child text in expected constant time. Rebuild the index after inserting, removing or renumbering MTEXT. The store-only constructor still works across documents and checks the current document for each call.

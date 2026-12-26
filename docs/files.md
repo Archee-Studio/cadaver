@@ -38,6 +38,12 @@ DXF and R2010 through R2018 DWG carry the control points, ordered face loops, in
 
 A POLYLINE can also hold a polyface mesh or a rectangular polygon mesh. The polyface indices start at one. A negative index hides the edge from that vertex to the next, and a zero fourth index ends a triangle. A polygon mesh uses row-major order and closes its rows and columns independently. The R2018 writer keeps the grid dimensions and smoothing settings alongside the owned vertices, face records and SEQEND. Plots show the control grid.
 
+## Multilines
+
+A multiline stores each element’s miter offset and the lengths that start and interrupt the line. The DXF and DWG readers keep these parameters, fill cuts and the direction and miter vectors beside the vertex positions. The R2018 writer links each entity to its MLINESTYLE dictionary entry. The in-memory style uses the DXF flag positions and angles in degrees.
+
+Plots use the stored offsets, element colors and line breaks. The style controls joints, square and outer round caps, and the fill between the outer elements. Entity flags can suppress either end cap. Inner arc caps, custom linetypes and complex fill boundaries remain incomplete.
+
 ## Annotation scales
 
 Some older drawings store a separate copy of a label for each scale. The drawing reader uses the recomposition dictionary and scale records to show one logical entity in source order. It keeps unrelated entities on the same layers. Use `dwg.reader.read_stored_bytes` or `dxf.reader.read_stored_bytes` for the physical records. Both namespaces expose `read_annotations` to list scale copies and column pieces.
