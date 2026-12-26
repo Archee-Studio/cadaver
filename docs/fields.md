@@ -60,3 +60,15 @@ Use `edit.fields.format_with_picture(value, picture, header)` for a measured val
 - `%bl` selects boolean labels. `%lw1%.2f` converts a lineweight from hundredths of a millimeter to millimeters. `%lw2` displays inches. The three inherited weights keep their names.
 
 The reference comparison covered 7,049 number displays and 2,809 point displays. It included values near a complete turn, inch carries, all eight coordinate masks and multibyte separators.
+
+## Time and DIESEL
+
+Use `edit.fields.evaluate_field_code_in` with a `FieldContext` or set `Graph.context` before resolving stored fields. The default clock is the Unix epoch. Supply an astronomical Julian day in `now_julian`, optional creation and modification times in `file_times`, and the saved and plotting flags. Without explicit file times a saved drawing uses TDCREATE and TDUPDATE with their half-day offset. A stored plot date stays unresolved until plotting. An unsaved drawing displays four dashes for its creation and save dates.
+
+`format_date` accepts a Julian day, pattern and `DateLocale`. Calendar conversion rounds to the nearest second before splitting the day. Regional patterns use the supplied month and weekday names and date and time formats. DIESEL edtime uses English names. A zero Julian day gives January 1 of year zero. The weekday then follows the reference convention for each evaluator, Sunday in the date field and Monday in edtime.
+
+`evaluate_diesel` supports nested arithmetic, comparisons, bitwise operators, string operations, branching, date and angle displays, and variable lookup. Only the chosen branch of if or nth is evaluated. The caller supplies login, variables and environment entries. No operating system lookup occurs. Missing variables return no result. Unknown functions concatenate their arguments.
+
+Each macro evaluation has a 16 MiB work budget for input, expansion and visits. It allows up to 32 levels and 65,536 arguments per invocation. Decimal and angle precision is limited to 16 places. Text case 3 capitalizes the first character and 4 capitalizes each word after whitespace. Both preserve subsequent characters.
+
+A differential run checked 4,356 date and macro displays including dates on both sides of the Unix epoch, carry into a new day, nested branches and Unicode text.
