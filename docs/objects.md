@@ -59,3 +59,5 @@ To create a rectangular table, use `dwg.writer_ac32.Content.typed` with column n
 Flag bit 0 suppresses the stored body. Unit code 12 omits the formatted display string. Reading keeps unrecognized type codes with an empty body. Creation accepts one value per cell. Use the original drawing for edits that need to preserve links, geometry or multiple contents.
 
 A separate `TABLEGEOMETRY` record exposes its cell geometry in drawing order. `BREAKDATA` exposes the dimension handle and ordered points. A zero trailing version means a static point with no subentity path. Marker records such as `ACDSSCHEMA` and `ACDSRECORD` identify the class and retain its source bytes.
+
+See [dynamic block properties](dynamic-blocks.md) for saved parameter values and lookup tables.
