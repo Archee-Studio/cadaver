@@ -32,6 +32,12 @@ The CLI requires a recognizable drawing header. Text DXF can start with a UTF-8 
 
 The CLI reads binary DXF and writes it with the `dxf-binary` conversion target. Extended entity serialization covers the fields in the model. Complex leader contexts, table styles, mesh edges and multiline formatting can contain additional data.
 
+## Annotation scales
+
+Some older drawings store a separate copy of a label for each scale. The drawing reader uses the recomposition dictionary and scale records to show one logical entity in source order. It keeps unrelated entities on the same layers. Use `dwg.reader.read_stored_bytes` or `dxf.reader.read_stored_bytes` for the physical records. Both namespaces expose `read_annotations` to list scale copies and column pieces.
+
+Use `dxf.writer.write_dxf_delta_checked` for edits to source-backed text DXF. A logical annotation can occupy several physical records. The CLI checks the edit before writing to the destination.
+
 ## Mesh interchange
 
 `solid.gltf.read_gltf_bytes` takes JSON and a list of resources keyed by exact URI. Supply external buffers explicitly. Embedded base64 buffers need no resources. The result contains geometry in mesh coordinates, primitive ranges and metallic, roughness and base color factors. This entry point leaves textures and node transforms unapplied.

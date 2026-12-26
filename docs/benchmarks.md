@@ -65,6 +65,8 @@ Medians of five consecutive release runs on a four-CPU Linux x86-64 VM with Bloo
 
 On the same input, acadrust 0.6.9 took a median 1,232.96 ms for `DwgReader::from_stream(...).read()`. Both readers returned a million entities and the ordered handle checksum `e0830e09eb414fed` before and after editing. The line and circle coordinate sums matched to six decimal places. These checks cover aggregate values. The readers materialize different amounts of drawing data.
 
+An independent comparison checked ordered handles, entity kinds, 8.1 million binary64 fields, label bytes, polyline lengths and closure flags in both drawings. The serial and parallel readers on macOS and Linux matched the reference after converting angles to the same units. For labels with default alignment, the comparison used the reference reader’s stored coordinates because its document model omits unused alignment points. Only the X and Y centers of 1,024 circles changed. This check excludes table and drawing metadata.
+
 ### Parallel reader and page cache
 
 A follow-up run on the same four-CPU VM alternated the old and new executables five times each. The new reader decodes each catalog shard directly and appends numeric columns in bulk. The patcher addresses edited pages by index. Both original drawings matched byte for byte, as did both patched drawings.
