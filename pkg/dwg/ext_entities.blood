@@ -11,6 +11,11 @@ const OBJ_ATTRIB: i16 = 2i16
 const OBJ_ATTDEF: i16 = 3i16
 const OBJ_VERTEX_2D: i16 = 10i16
 const OBJ_VERTEX_3D: i16 = 11i16
+const OBJ_VERTEX_MESH: i16 = 12i16
+const OBJ_VERTEX_PFACE: i16 = 13i16
+const OBJ_VERTEX_FACE: i16 = 14i16
+const OBJ_POLYLINE_PFACE: i16 = 29i16
+const OBJ_POLYLINE_MESH: i16 = 30i16
 const OBJ_POLYLINE_2D: i16 = 15i16
 const OBJ_POLYLINE_3D: i16 = 16i16
 const OBJ_DIMENSION_ORDINATE: i16 = 20i16
@@ -32,6 +37,7 @@ const OBJ_BLOCK_HEADER: i16 = 49i16
 const OBJ_DIMSTYLE: i16 = 69i16
 const OBJ_HATCH: i16 = 78i16
 const OBJ_MULTILEADER: i16 = -3i16
+const OBJ_MESH: i16 = -2i16
 const OBJ_TABLE: i16 = -16i16
 const OBJ_MPOLYGON: i16 = -28i16
 
@@ -110,6 +116,7 @@ fn ascii_upper(s: str) -> str {
 
 fn dxf_name_to_ext_type(upper: str) -> i16 {
     if upper == "MULTILEADER" { return OBJ_MULTILEADER }
+    if upper == "MESH" { return OBJ_MESH }
     if upper == "ACAD_TABLE" { return OBJ_TABLE }
     if upper == "HATCH" { return OBJ_HATCH }
     if upper == "MPOLYGON" { return OBJ_MPOLYGON }
@@ -310,6 +317,15 @@ fn read_object_record_at(objects: [u8], offset: u64, ver: model.types.DxfVersion
 }
 
 @inline
+priv fn bounded_count(mut r: bits.stream.MergedBitCursor, data: [u8], need: u64, remaining: u64) -> u64 {
+    let n = r.read_bit_long(data)
+    if n < 0i32 || n.to_u64() > remaining || n.to_u64() > r.main.remaining_bits() / need {
+        r.main.has_error = true
+        return 0u64
+    }
+    n.to_u64()
+}
+
 fn safe_count(raw: i32, mr: bits.stream.MergedBitCursor) -> u64 {
     if raw <= 0i32 { return 0u64 }
     let rem: u64 = bits.stream.BitCursor.remaining_bits(mr.main)
@@ -1878,15 +1894,21 @@ struct PendingPoly {
     color_rgb: i32
     line_weight: i16
     flags: u16
-    poly_kind: u8
-    poly_flags: u16
-    smooth_type: u8
-    elevation: f64
-    start_width: f64
-    end_width: f64
-    thickness: f64
+    poly_kind: u8 = model.entities_ext.POLY_2D
+    poly_flags: u16 = 0u16
+    smooth_type: u8 = 0u8
+    elevation: f64 = 0.0
+    start_width: f64 = 0.0
+    end_width: f64 = 0.0
+    thickness: f64 = 0.0
+    normal: model.types.Vec3 = model.types.Vec3 { z: 1.0 }
+    m_count: u16 = 0u16
+    n_count: u16 = 0u16
+    m_smooth: u16 = 0u16
+    n_smooth: u16 = 0u16
+    seqend: u64 = 0u64
     owned_start: u64
-    owned_len: u64
+    owned_len: u64 = 0u64
     span_start: u32
     span_end: u32
 }
@@ -1903,110 +1925,59 @@ struct PendingVert {
     curve_tangent: f64
     vert_flags: u16
     id: i32
+    face: Option<model.entities_ext.PolyFaceRow> = .None
 }
 
-fn decode_polyline_2d(
-    mut mr: bits.stream.MergedBitCursor,
-    data: [u8],
-    ver: model.types.DxfVersion,
-    ec: EntityCommon,
-    layer_id: u32,
-    span_start: u32,
-    span_end: u32,
-    mut owned_handles: Vec<u64>,
-    mut pending_polys: Vec<PendingPoly>,
+priv fn decode_polyline(
+    mut mr: bits.stream.MergedBitCursor, data: [u8], ver: model.types.DxfVersion, tc: i16, ec: EntityCommon,
+    layer_id: u32, span_start: u32, span_end: u32, mut owned: Vec<u64>, mut polys: Vec<PendingPoly>,
 ) {
-    let pflags: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
-    let smooth: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, data)
-    let sw: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
-    let ew: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
-    let thick: f64 = bits.stream.MergedBitCursor.read_bit_thickness(mut mr, data)
-    let elev: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
-    let _norm: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_bit_extrusion(mut mr, data))
-    let owned_start: u64 = owned_handles.len()
+    let p = PendingPoly {
+        handle: ec.handle, owner: ec.owner_handle, layer: layer_id, color_aci: ec.color_aci, color_rgb: ec.color_rgb,
+        line_weight: ec.line_weight, flags: ec.flags, owned_start: owned.len(), span_start, span_end,
+    }
+    if tc == OBJ_POLYLINE_PFACE {
+        p.poly_kind = model.entities_ext.POLY_POLYFACE
+        p.poly_flags = 64u16
+        p.m_count = mr.read_bit_short(data).to_u16()
+        p.n_count = mr.read_bit_short(data).to_u16()
+    } else if tc == OBJ_POLYLINE_MESH {
+        p.poly_kind = model.entities_ext.POLY_POLYGON_MESH
+        p.poly_flags = mr.read_bit_short(data).to_u16() | 16u16
+        p.smooth_type = mr.read_bit_short(data).to_u8()
+        p.m_count = mr.read_bit_short(data).to_u16()
+        p.n_count = mr.read_bit_short(data).to_u16()
+        p.m_smooth = mr.read_bit_short(data).to_u16()
+        p.n_smooth = mr.read_bit_short(data).to_u16()
+    } else if tc == OBJ_POLYLINE_3D {
+        p.poly_kind = model.entities_ext.POLY_3D
+        p.smooth_type = mr.read_byte(data)
+        p.poly_flags = 8u16 | (mr.read_byte(data).to_u16() & 1u16)
+        if p.smooth_type != 0u8 { p.poly_flags = p.poly_flags | 4u16 }
+    } else {
+        p.poly_flags = mr.read_bit_short(data).to_u16()
+        p.smooth_type = mr.read_bit_short(data).to_u8()
+        p.start_width = mr.read_bit_double(data)
+        p.end_width = mr.read_bit_double(data)
+        p.thickness = mr.read_bit_thickness(data)
+        p.elevation = mr.read_bit_double(data)
+        p.normal = dwg.convert.to_vec3(mr.read_bit_extrusion(data))
+    }
     if is_r2004_plus(ver) {
-        let cnt: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
-        let i: u64 = 0u64
-        while i < cnt && !mr.handle.has_error {
-            let h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
-            if h != 0u64 {
-                owned_handles.push(h)
-            }
+        let cnt = safe_count(mr.read_bit_long(data), mr)
+        let i = 0u64
+        while i < cnt && !mr.handle.has_error && !mr.main.has_error {
+            let h = mr.read_handle_resolved(data)
+            if h != 0u64 { owned.push(h) }
             i = i + 1u64
         }
+        p.owned_len = owned.len() - p.owned_start
+    } else {
+        let _ = mr.read_handle_resolved(data)
+        let _ = mr.read_handle_resolved(data)
     }
-    let owned_len: u64 = owned_handles.len() - owned_start
-    pending_polys.push(move PendingPoly {
-        handle: ec.handle,
-        owner: ec.owner_handle,
-        layer: layer_id,
-        color_aci: ec.color_aci,
-        color_rgb: ec.color_rgb,
-        line_weight: ec.line_weight,
-        flags: ec.flags,
-        poly_kind: model.entities_ext.POLY_2D,
-        poly_flags: pflags.to_u16(),
-        smooth_type: smooth.to_u8(),
-        elevation: elev,
-        start_width: sw,
-        end_width: ew,
-        thickness: thick,
-        owned_start: owned_start,
-        owned_len: owned_len,
-        span_start: span_start,
-        span_end: span_end,
-    })
-}
-
-fn decode_polyline_3d(
-    mut mr: bits.stream.MergedBitCursor,
-    data: [u8],
-    ver: model.types.DxfVersion,
-    ec: EntityCommon,
-    layer_id: u32,
-    span_start: u32,
-    span_end: u32,
-    mut owned_handles: Vec<u64>,
-    mut pending_polys: Vec<PendingPoly>,
-) {
-    let smooth: u8 = bits.stream.MergedBitCursor.read_byte(mut mr, data)
-    let closed_flag: u8 = bits.stream.MergedBitCursor.read_byte(mut mr, data)
-    let owned_start: u64 = owned_handles.len()
-    if is_r2004_plus(ver) {
-        let cnt: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
-        let i: u64 = 0u64
-        while i < cnt && !mr.handle.has_error {
-            let h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
-            if h != 0u64 {
-                owned_handles.push(h)
-            }
-            i = i + 1u64
-        }
-    }
-    let owned_len: u64 = owned_handles.len() - owned_start
-    let pflags: u16 = 8u16
-    if (closed_flag & 1u8) != 0u8 { pflags = pflags | 1u16 }
-    if smooth != 0u8 { pflags = pflags | 4u16 }
-    pending_polys.push(move PendingPoly {
-        handle: ec.handle,
-        owner: ec.owner_handle,
-        layer: layer_id,
-        color_aci: ec.color_aci,
-        color_rgb: ec.color_rgb,
-        line_weight: ec.line_weight,
-        flags: ec.flags,
-        poly_kind: model.entities_ext.POLY_3D,
-        poly_flags: pflags,
-        smooth_type: smooth,
-        elevation: 0.0,
-        start_width: 0.0,
-        end_width: 0.0,
-        thickness: 0.0,
-        owned_start: owned_start,
-        owned_len: owned_len,
-        span_start: span_start,
-        span_end: span_end,
-    })
+    p.seqend = mr.read_handle_resolved(data)
+    polys.push(move p)
 }
 
 fn decode_vertex_2d(
@@ -2057,11 +2028,22 @@ fn decode_vertex_3d(
     mut mr: bits.stream.MergedBitCursor,
     data: [u8],
     ec: EntityCommon,
+    tc: i16,
     mut pending_verts: Vec<PendingVert>,
     mut vert_by_handle: Map<u64, u64>,
 ) {
-    let vflags: u8 = bits.stream.MergedBitCursor.read_byte(mut mr, data)
-    let pos: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, data))
+    let vflags = 0u8
+    let pos = model.types.Vec3 {}
+    let face: Option<model.entities_ext.PolyFaceRow> = .None
+    if tc == OBJ_VERTEX_FACE {
+        face = .Some(model.entities_ext.PolyFaceRow {
+            handle: ec.handle, color_aci: ec.color_aci, face_flags: 128u16, index1: mr.read_bit_short(data),
+            index2: mr.read_bit_short(data), index3: mr.read_bit_short(data), index4: mr.read_bit_short(data),
+        })
+    } else {
+        vflags = mr.read_byte(data)
+        pos = dwg.convert.to_vec3(mr.read_3bit_double(data))
+    }
     let idx: u64 = pending_verts.len()
     pending_verts.push(move PendingVert {
         handle: ec.handle,
@@ -2072,11 +2054,19 @@ fn decode_vertex_3d(
         bulge: 0.0,
         curve_tangent: 0.0,
         vert_flags: vflags.to_u16(),
-        id: 0i32,
+        id: 0i32, face,
     })
     if ec.handle != 0u64 {
         vert_by_handle.insert(ec.handle, idx)
     }
+}
+
+priv fn append_vertex(mut ext: model.entities_ext.ExtendedEntities, v: PendingVert) {
+    if v.face is .Some(face) { ext.poly_faces.push(face); return }
+    ext.poly_verts.push(move model.entities_ext.PolyVertexRow {
+        x: v.x, y: v.y, z: v.z, start_width: v.start_width, end_width: v.end_width, bulge: v.bulge,
+        curve_tangent: v.curve_tangent, vert_flags: v.vert_flags, handle: v.handle, id: v.id,
+    })
 }
 
 fn finalize_polylines(
@@ -2088,50 +2078,35 @@ fn finalize_polylines(
 ) {
     let np: u64 = pending_polys.len()
     let nv: u64 = pending_verts.len()
-    let pi: u64 = 0u64
+    let heads = Map.new<u64, u64>()
+    let links = Vec.new<u64>()
+    let pi = 0u64
     while pi < np {
-        let p: PendingPoly = pending_polys[pi]
-        let vstart: u32 = ext.poly_verts.len().to_u32()
+        let p = pending_polys[pi]
+        let vstart = ext.poly_verts.len().to_u32()
+        let fstart = ext.poly_faces.len().to_u32()
         if p.owned_len > 0u64 {
-            let oi: u64 = 0u64
-            while oi < p.owned_len {
-                let vh: u64 = owned_handles[p.owned_start + oi]
-                match vert_by_handle.lookup(vh) {
-                    .Some(vi) => {
-                        let v: PendingVert = pending_verts[vi]
-                        ext.poly_verts.push(move model.entities_ext.PolyVertexRow {
-                            x: v.x, y: v.y, z: v.z,
-                            start_width: v.start_width,
-                            end_width: v.end_width,
-                            bulge: v.bulge,
-                            curve_tangent: v.curve_tangent,
-                            vert_flags: v.vert_flags,
-                            handle: v.handle,
-                            id: v.id,
-                        })
-                    }
-                    .None => {}
-                }
+            let oi = p.owned_start
+            while oi < p.owned_start + p.owned_len {
+                if vert_by_handle.lookup(owned_handles[oi]) is .Some(vi) { append_vertex(mut ext, pending_verts[vi]) }
                 oi = oi + 1u64
             }
-        } else {
-            let vi: u64 = 0u64
-            while vi < nv {
-                let v: PendingVert = pending_verts[vi]
-                if v.owner == p.handle {
-                    ext.poly_verts.push(move model.entities_ext.PolyVertexRow {
-                        x: v.x, y: v.y, z: v.z,
-                        start_width: v.start_width,
-                        end_width: v.end_width,
-                        bulge: v.bulge,
-                        curve_tangent: v.curve_tangent,
-                        vert_flags: v.vert_flags,
-                        handle: v.handle,
-                        id: v.id,
-                    })
+        } else if p.handle != 0u64 {
+            if links.len() == 0u64 {
+                let j = nv
+                while j > 0u64 {
+                    j = j - 1u64
+                    let owner = pending_verts[j].owner
+                    links.push(heads.lookup(owner) ?? nv)
+                    heads.insert(owner, j)
                 }
-                vi = vi + 1u64
             }
+            let vi = heads.lookup(p.handle) ?? nv
+            while vi < nv {
+                append_vertex(mut ext, pending_verts[vi])
+                vi = links[nv - vi - 1u64]
+            }
+            heads.insert(p.handle, nv)
         }
         let vlen: u32 = (ext.poly_verts.len() - vstart.to_u64()).to_u32()
         ext.polylines.push(move model.entities_ext.PolylineRow {
@@ -2149,18 +2124,16 @@ fn finalize_polylines(
             start_width: p.start_width,
             end_width: p.end_width,
             thickness: p.thickness,
-            m_count: 0u16,
-            n_count: 0u16,
-            m_smooth: 0u16,
-            n_smooth: 0u16,
-            nx: 0.0,
-            ny: 0.0,
-            nz: 1.0,
-            seqend_handle: 0u64,
+            m_count: p.m_count,
+            n_count: p.n_count,
+            m_smooth: p.m_smooth,
+            n_smooth: p.n_smooth,
+            nx: p.normal.x, ny: p.normal.y, nz: p.normal.z,
+            seqend_handle: p.seqend,
             vert_start: vstart,
             vert_len: vlen,
-            face_start: 0u32,
-            face_len: 0u32,
+            face_start: fstart,
+            face_len: ext.poly_faces.len().to_u32() - fstart,
             span_start: p.span_start,
             span_end: p.span_end,
         })
@@ -2179,14 +2152,20 @@ fn is_extended_target(tc: i16) -> bool {
         || tc == OBJ_DIMENSION_DIAMETER
         || tc == OBJ_HATCH
         || tc == OBJ_MULTILEADER
+        || tc == OBJ_MESH
         || tc == OBJ_TABLE
         || tc == OBJ_MPOLYGON
         || tc == OBJ_VIEWPORT
         || tc == OBJ_LEADER
         || tc == OBJ_POLYLINE_2D
         || tc == OBJ_POLYLINE_3D
+        || tc == OBJ_POLYLINE_PFACE
+        || tc == OBJ_POLYLINE_MESH
         || tc == OBJ_VERTEX_2D
         || tc == OBJ_VERTEX_3D
+        || tc == OBJ_VERTEX_PFACE
+        || tc == OBJ_VERTEX_FACE
+        || tc == OBJ_VERTEX_MESH
         || tc == OBJ_ATTDEF
         || tc == OBJ_ATTRIB
         || tc == OBJ_3DSOLID
@@ -2355,6 +2334,8 @@ pub fn read_dwg_extended_entities(data: [u8]) -> model.entities_ext.ExtendedEnti
                     next_vp_id = next_vp_id + 1i16
                 } else if tc == OBJ_MULTILEADER {
                     decode_multileader(mut rec.mr, objects, ec, layer_id, rec.span_start, rec.span_end, mut ext)
+                } else if tc == OBJ_MESH {
+                    decode_mesh(mut rec.mr, objects, ec, layer_id, rec.span_start, rec.span_end, mut ext)
                 } else if tc == OBJ_TABLE {
                     decode_table(mut rec.mr, objects, sec.version, ec, layer_id, block_map, rec.span_start, rec.span_end, mut ext)
                 } else if tc == OBJ_LEADER {
@@ -2367,14 +2348,12 @@ pub fn read_dwg_extended_entities(data: [u8]) -> model.entities_ext.ExtendedEnti
                     decode_acis(mut rec.mr, objects, sec.version, model.entities_ext.ACIS_REGION, ec, layer_id, rec.span_start, rec.span_end, mut ext)
                 } else if tc == OBJ_BODY {
                     decode_acis(mut rec.mr, objects, sec.version, model.entities_ext.ACIS_BODY, ec, layer_id, rec.span_start, rec.span_end, mut ext)
-                } else if tc == OBJ_POLYLINE_2D {
-                    decode_polyline_2d(mut rec.mr, objects, sec.version, ec, layer_id, rec.span_start, rec.span_end, mut owned_handles, mut pending_polys)
-                } else if tc == OBJ_POLYLINE_3D {
-                    decode_polyline_3d(mut rec.mr, objects, sec.version, ec, layer_id, rec.span_start, rec.span_end, mut owned_handles, mut pending_polys)
+                } else if tc == OBJ_POLYLINE_2D || tc == OBJ_POLYLINE_3D || tc == OBJ_POLYLINE_PFACE || tc == OBJ_POLYLINE_MESH {
+                    decode_polyline(mut rec.mr, objects, sec.version, tc, ec, layer_id, rec.span_start, rec.span_end, mut owned_handles, mut pending_polys)
                 } else if tc == OBJ_VERTEX_2D {
                     decode_vertex_2d(mut rec.mr, objects, sec.version, ec, mut pending_verts, mut vert_by_handle)
-                } else if tc == OBJ_VERTEX_3D {
-                    decode_vertex_3d(mut rec.mr, objects, ec, mut pending_verts, mut vert_by_handle)
+                } else if tc == OBJ_VERTEX_3D || tc == OBJ_VERTEX_PFACE || tc == OBJ_VERTEX_FACE || tc == OBJ_VERTEX_MESH {
+                    decode_vertex_3d(mut rec.mr, objects, ec, tc, mut pending_verts, mut vert_by_handle)
                 }
             }
         }
