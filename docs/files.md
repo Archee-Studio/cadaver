@@ -26,6 +26,8 @@ The R2018 named object writer accepts groups, XRecords, scales, plot settings, i
 
 For new R2018 drawings, `write_dwg_ac32_objects` also accepts shared raster definitions, image reactors and clipping boundaries on inserts. It rejects missing and recursive block references. The plain DWG and ASCII DXF writers create an empty block for an unresolved insert name. Set each member's owner to the block record handle to include its geometry.
 
+R12 DXF can omit handles and block records. Import restores block ownership, assigns missing handles and reserves the next free handle. Larger explicit handle seeds are preserved.
+
 The CLI requires a recognizable drawing header. Text DXF can start with a UTF-8 byte order mark or group 999 comments, followed by a named section or the EOF record.
 
 The CLI reads binary DXF and writes it with the `dxf-binary` conversion target. Extended entity serialization covers the fields in the model. Complex leader contexts, table styles, mesh edges and multiline formatting can contain additional data.
