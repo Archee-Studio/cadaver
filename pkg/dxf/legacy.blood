@@ -1,0 +1,135 @@
+namespace dxf.reader
+
+priv const R12_FIRST_DYNAMIC_HANDLE: u64 = 0x32u64
+
+priv struct LegacyBlock {
+    rec: model.tables.BlockRecord
+    start: u64
+    end: u64
+}
+
+priv struct LegacyHandles {
+    next: u64 = R12_FIRST_DYNAMIC_HANDLE
+    high: Map<u64, u8>
+}
+
+priv fn reserve(mut ids: LegacyHandles) -> u64 {
+    let h = ids.next
+    ids.next = h + 1u64
+    while ids.high.contains(ids.next) { ids.next = ids.next + 1u64 }
+    h
+}
+
+priv fn assign_missing(mut d: model.doc.CadDocument, mut ids: LegacyHandles, ord: u64) {
+    if d.entity_handle_at(ord) == 0u64 {
+        model.entities.bind_import_identity(mut d, ord, reserve(mut ids), 0u64)
+    }
+}
+
+pub fn restore_r12(src: [u8], mut d: model.doc.CadDocument) {
+    if d.version != .AC1009 { return }
+    let binary = is_binary_dxf(src)
+    let cur = DxfCursor {
+        at: if binary { 22u64 } else { 0u64 },
+        len: src.len(),
+        is_binary: binary,
+        single_byte_codes: binary && src.len() >= 24u64 && src[23u64] >= 32u8,
+    }
+    let blocks = Vec.new<LegacyBlock>()
+    let ids = LegacyHandles { high: Map.new<u64, u8>() }
+    let section = false
+    let header = false
+    let ending = false
+    let seed = false
+    while true {
+        let p = next_pair(src, mut cur)
+        if !p.valid { break }
+        let c = p.code
+        if c == 0i64 {
+            if pair_trimmed_eq(src, p, KW_EOF) { break }
+            if pair_trimmed_eq(src, p, KW_SECTION) {
+                let q = next_pair(src, mut cur)
+                section = q.valid && q.code == 2i64 && pair_trimmed_eq(src, q, KW_BLOCKS)
+            }
+            if pair_trimmed_eq(src, p, KW_ENDSEC) { section = false }
+            header = section && pair_trimmed_eq(src, p, KW_BLOCK)
+            ending = section && pair_trimmed_eq(src, p, KW_ENDBLK) && !blocks.is_empty()
+            if header {
+                blocks.push(LegacyBlock { rec: model.tables.BlockRecord {}, start: p.pair_start, end: p.pair_start })
+            } else if ending {
+                blocks[blocks.len() - 1u64].end = p.pair_start
+            }
+        }
+        if !seed && (c == 5i64 || c == 105i64 || c == 330i64) {
+            let h = pair_handle(src, p)
+            if h >= 0xFFFFFF0000000000u64 {
+                ids.high.insert(h, 1u8)
+            } else if h >= ids.next {
+                ids.next = h + 1u64
+            }
+        }
+        seed = c == 9i64 && pair_trimmed_eq(src, p, KW_HANDSEED)
+        if header {
+            let i = blocks.len() - 1u64
+            if c == 2i64 { blocks[i].rec.name = pair_str_trimmed(src, p) }
+            else if c == 5i64 { blocks[i].rec.block_entity_handle = pair_handle(src, p) }
+            else if c == 330i64 { blocks[i].rec.handle = pair_handle(src, p) }
+            else if c == 70i64 { blocks[i].rec.flags = pair_i64(src, p).to_u16() }
+            else if c == 10i64 { blocks[i].rec.base_point.x = pair_f64(src, p) }
+            else if c == 20i64 { blocks[i].rec.base_point.y = pair_f64(src, p) }
+            else if c == 30i64 { blocks[i].rec.base_point.z = pair_f64(src, p) }
+        } else if ending && c == 5i64 {
+            blocks[blocks.len() - 1u64].rec.block_end_handle = pair_handle(src, p)
+        }
+    }
+    while ids.high.contains(ids.next) { ids.next = ids.next + 1u64 }
+    let ord = 0u64
+    let n = d.order_kind.len()
+    let names = Map.new<str, u64>()
+    let index = 0u64
+    while index < d.tables.block_records.len() {
+        if d.tables.block_records.get_view(model.tables.BlockId { id: index.to_u32() }) is .Some(r) {
+            names.insert(model.blocks.block_key(r.name), r.handle)
+        }
+        index = index + 1u64
+    }
+    blocks.reverse()
+    while !blocks.is_empty() {
+        let b = try {
+            blocks.pop()?
+        } catch {
+            std.NotFound { .. } => break
+        }
+        if b.rec.name == "" || b.end <= b.start { continue }
+        while ord < n && d.entity_span_at(ord).start.to_u64() < b.start {
+            assign_missing(mut d, mut ids, ord)
+            ord = ord + 1u64
+        }
+        let first = ord
+        while ord < n && d.entity_span_at(ord).start.to_u64() < b.end {
+            assign_missing(mut d, mut ids, ord)
+            ord = ord + 1u64
+        }
+        let key = model.blocks.block_key(b.rec.name)
+        if key == "*MODEL_SPACE" || key == "*PAPER_SPACE" || key == "$$MODEL_SPACE" || key == "$$PAPER_SPACE" { continue }
+        let exists = names.contains(key)
+        if names.lookup(key) is .Some(h) {
+            b.rec.handle = h
+        } else {
+            if b.rec.handle == 0u64 { b.rec.handle = reserve(mut ids) }
+            if b.rec.block_entity_handle == 0u64 { b.rec.block_entity_handle = reserve(mut ids) }
+            names.insert(key, b.rec.handle)
+        }
+        let i = first
+        while i < ord {
+            model.entities.bind_import_identity(mut d, i, 0u64, b.rec.handle)
+            i = i + 1u64
+        }
+        if !exists { let _ = d.tables.block_records.alloc(move b.rec) }
+    }
+    while ord < n {
+        assign_missing(mut d, mut ids, ord)
+        ord = ord + 1u64
+    }
+    if ids.next > d.handseed { d.handseed = ids.next }
+}
