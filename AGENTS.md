@@ -1,0 +1,46 @@
+# vellum
+
+The headless AutoCAD agents love, written in Blood. It opens a DWG or DXF drawing, reads it, changes it, plots it and saves it, with no window.
+
+This is the layout. The code is not here yet. The documents describe what we decided to build, so follow them, and change them in the same pull request when a decision changes.
+
+## Where things are
+
+| Path | Holds |
+| --- | --- |
+| `app` | `vellum`, the command a person or an agent types |
+| `pkg/bits` | bits, checksums and compression |
+| `pkg/model` | the drawing in memory |
+| `pkg/dwg`, `pkg/dxf` | the two file formats, read and written |
+| `pkg/solid` | the solids stored inside a drawing |
+| `pkg/edit` | every change a person can make to a drawing |
+| `pkg/plot` | the drawing as it prints |
+| `records` | one table for each kind of record, which the readers and writers follow |
+| `drawings` | real drawings to test against, each with its origin and licence |
+| `examples/launch-tower` | the drawing that tests all of Vellum |
+| `docs` | how each part works |
+
+## Read before you change
+
+| Changing | Read |
+| --- | --- |
+| how a file is read or written | [docs/files.md](docs/files.md) |
+| a record | [docs/records.md](docs/records.md) |
+| anything ported from acadrust | [docs/port.md](docs/port.md) |
+| a version or a release | [docs/release.md](docs/release.md) |
+
+## Rules
+
+- Everything is Blood. No C, no Rust, no foreign calls.
+- Only `app` can touch files. Every package in `pkg` works on bytes it is given, so a bad drawing can do nothing else.
+- A drawing is untrusted. It can be wrong, huge or hostile, and it must never crash Vellum.
+- What Vellum does not understand, it keeps and writes back unchanged.
+- Tests sit beside the code they test, in `name_tests.blood`.
+- No comments in code. The reason for something goes in `docs`.
+- A `.gitkeep` leaves with the first real file in its folder.
+- Commits and pull request titles read `type(scope): what changed`, for example `fix(dwg): keep the handle of a deleted layer`.
+- Commits, pull requests and issues credit people only.
+
+## Check
+
+`just check` needs [just](https://just.systems) and [Bun](https://bun.sh). It checks the layout. The first Blood code adds `blood check` and `blood test` to it.

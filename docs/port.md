@@ -1,0 +1,23 @@
+# Port
+
+Vellum starts as a port of [acadrust](https://github.com/hakanaktt/acadrust), a Rust library by Hakan Seven and its contributors. The whole library moves to Blood.
+
+## Order
+
+1. `bits`, then the parts of a DWG file.
+2. `model`, from the `records` tables.
+3. Reading DWG, newest version first.
+4. Writing DWG.
+5. DXF both ways.
+6. `solid`, `plot` and `edit`.
+
+## Proof
+
+- Vellum and acadrust read the same drawings, and every record has to match.
+- Numbers match bit for bit.
+- Damaged drawings go through both. Vellum may refuse one, but it may not crash.
+- Matching acadrust shows the port is faithful. Drawings opened in other programs show it is right.
+
+## Licence
+
+Ported code stays under the Mozilla Public License 2.0, like the code it came from. acadrust itself carries code from ACadSharp. `THIRD_PARTY_NOTICES.md` keeps both credits.
