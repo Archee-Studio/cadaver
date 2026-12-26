@@ -26,6 +26,12 @@ Call `dwg.aec.add_grading_groups` with the named objects, Civil root handle, gro
 
 For R2018 drawings, `dwg.aec.patch_grading_criteria` accepts one `CriteriaEdit` per key. Use `Number` for elevation, relative elevation, distance or slopes, `Mode` for slope format, corner overlap or search order, and `Surface` for the target handle. A zero surface handle clears the reference. The caller supplies the handle in the destination drawing. Slope copies follow the primary value. A lock can change independently, except that a valueless default cannot be unlocked. `dwg.aec.patch_grading_group` updates the description, positive spacing and positive angle when the group carries readable tessellation settings. These edits preserve the solved geometry already stored in the file.
 
+Build an unlinked grading entity with `GradePlan.pool(anchor)` or `GradePlan.face(anchor)`. Set `second` to supply a second anchor and section counter. Append the result of `plan.body(handle)` to the named object's AEC records. Call `scan.grading_anchors(index)` to read both positions.
+
+Call `scan.site_gradings(index)` on an `AECC_FEATURE_STYLE` container to pair each grading with its cut and fill styles, group and projection faces. A zero grading handle marks an erased link. Call `projection()` for the combined start and end edges, or pass each face to `graph.grading_rings(face)` for its boundary paths. The graph stores nested element headers and any embedded binary solids in `elements`. Building a new topology from a graph with these elements is unsupported.
+
+Use `dwg.aec.patch_grading_styles` with the drawing bytes, container, grading, cut and fill handles to replace existing style links. The number of styles stays fixed. Pass zero for fill if the grading has only a cut style.
+
 ## Survey figures
 
 Use `scan.survey_network_name(index)`, `scan.survey_figure(index)` and `scan.survey_cache(index)` with indices into `scan.records`. A figure identifies its site by name and its display, style and parcel face by handle. The `vertices` array follows the stored traverse, including its closing repeat. If the geometry layout is unknown, the name and site can still be read. A missing `elevations` means the preview did not contain a supported box.
