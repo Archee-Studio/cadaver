@@ -1,0 +1,184 @@
+namespace dwg.delta
+
+pub enum ObjectEdit {
+    Material(u64, dwg.objects_reader.Material)
+    VisualStyle(u64, dwg.objects_reader.VisualStyle)
+    Keys(u64, Vec<(str, str)>)
+    Values(u64, Vec<(u64, model.objects.XRecordVal)>)
+}
+
+priv fn edit_handle(edit: ObjectEdit) -> u64 {
+    match edit {
+        .Keys(h, _) => h, .Values(h, _) => h,
+        .Material(h, _) => h, .VisualStyle(h, _) => h,
+    }
+}
+
+priv fn valid_name(key: str) -> bool {
+    if key.len() == 0u64 || key.len() > 32766u64 { return false }
+    let i = 0u64
+    while i < key.len() {
+        if key.byte(i) < 32u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn rename_keys(mut r: bits.stream.MergedBitCursor, data: [u8], dict: model.objects.Dictionary,
+    changes: [(str, str)], mut text: bits.stream.BitWriter) fails { Error } {
+    if changes.len() == 0u64 || r.text.is_empty { fail Error { msg: "Missing dictionary keys" } }
+    let header = r.main
+    let count = header.read_bit_long(data)
+    let _ = header.read_bit_short(data)
+    let _ = header.read_byte(data)
+    if count < 0i32 || count.to_u64() != dict.entries.len() || header.has_error { fail Error { msg: "Malformed dictionary header" } }
+    let by_name = Map.new<str, u64>()
+    let i = 0u64
+    while i < changes.len() {
+        let key = dwg.objects_reader.ascii_upper(changes[i].0)
+        if by_name.lookup(key) is .Some(_) || !valid_name(changes[i].1) { fail Error { msg: "Duplicate or invalid dictionary edit" } }
+        by_name.insert(move key, i)
+        i = i + 1u64
+    }
+    let used = Map.new<str, u64>()
+    let payload = data[r.text.base..r.text.end_byte]
+    let matched = 0u64
+    i = 0u64
+    while i < dict.entries.len() {
+        let start = r.text.text_stream_pos.to_u64()
+        let name = r.read_variable_text(data)
+        let end = r.text.text_stream_pos.to_u64()
+        if r.text.has_error || end <= start || end > r.text.end_bit || name != dict.entries[i].0 {
+            fail Error { msg: "Invalid dictionary text stream" }
+        }
+        if r.read_handle_resolved(data) != dict.entries[i].1 || r.handle.has_error { fail Error { msg: "Invalid dictionary reference" } }
+        let key = dwg.objects_reader.ascii_upper(name)
+        if by_name.lookup(key) is .Some(j) {
+            text.write_variable_text(changes[j].1)
+            key = dwg.objects_reader.ascii_upper(changes[j].1)
+            matched = matched + 1u64
+        } else { copy_bit_range(mut text, payload, start, end) }
+        if used.lookup(key) is .Some(_) { fail Error { msg: "Dictionary key collision" } }
+        used.insert(move key, i)
+        i = i + 1u64
+    }
+    if matched != changes.len() { fail Error { msg: "Missing dictionary key" } }
+    if dict.default_handle is .Some(h) {
+        if r.read_handle_resolved(data) != h || r.handle.has_error { fail Error { msg: "Invalid dictionary default reference" } }
+    }
+}
+
+priv fn valid_value(code: i32, value: model.objects.XRecordVal) -> bool {
+    if !dwg.writer_ac32.valid_entry(code, value) { return false }
+    match value {
+        .Handle(_) => false,
+        .Str(s) => s.len() <= 32766u64,
+        .Chunk(bytes) => bytes.len() <= 255u64,
+        .Double(x) => std.f64.is_finite(x),
+        .Point3D(x, y, z) => std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.is_finite(z),
+        _ => true,
+    }
+}
+
+priv fn changed_payload(raw: [u8], changes: [(u64, model.objects.XRecordVal)]) -> Vec<u8> fails { Error } {
+    if changes.len() == 0u64 { fail Error { msg: "Missing XRecord changes" } }
+    let index = Map.new<u64, u64>()
+    let i = 0u64
+    while i < changes.len() {
+        let ordinal = changes[i].0
+        if index.lookup(ordinal) is .Some(_) { fail Error { msg: "Duplicate XRecord entry" } }
+        index.insert(ordinal, i)
+        i = i + 1u64
+    }
+    let out = bits.stream.BitWriter.new(.AC1032)
+    let pos = 0u64
+    let matched = 0u64
+    let copied = 0u64
+    i = 0u64
+    while matched < changes.len() {
+        let end = dwg.objects_reader.record_entry_end(raw, pos, true)
+        if end == 0u64 { fail Error { msg: "Missing or undecodable XRecord entry" } }
+        if index.lookup(i) is .Some(j) {
+            let code = dwg.objects_reader.raw_u16_le(raw, pos).to_i16().to_i32()
+            let value = changes[j].1
+            if !valid_value(code, value) { fail Error { msg: "Invalid XRecord value or reference edit" } }
+            out.write_bytes(raw[copied..pos])
+            dwg.writer_ac32.write_entry(mut out, code, value)
+            copied = end
+            matched = matched + 1u64
+        }
+        pos = end
+        i = i + 1u64
+    }
+    out.write_bytes(raw[copied..raw.len()])
+    out.into_bytes()
+}
+
+priv fn replace_object(obj: dwg.objects_reader.DwgObjectsResult, edit: ObjectEdit) -> Vec<u8> fails { Error } {
+    let h = edit_handle(edit)
+    let source = match dwg.objects_reader.catalog_cursor(obj, h) {
+        .Some(v) => move v,
+        .None => fail Error { msg: "Unknown object or malformed header" },
+    }
+    let r = move source.0
+    let data = obj.object_bytes.view_of()
+    let main_start = r.main.bit_position()
+    let text_start = if r.text.is_empty { r.main.end_bit } else { r.text.text_stream_pos.to_u64() }
+    let main = bits.stream.BitWriter.new(r.version)
+    let text = bits.stream.BitWriter.new(r.version)
+    match edit {
+        .Material(_, m) => {
+            let entry = match obj.store.get_unknown(h) { .Some(v) => v, .None => fail Error { msg: "Missing material" } }
+            if entry.type_name != "MATERIAL" { fail Error { msg: "Expected a material" } }
+            let before = dwg.objects_reader.read_material(mut r, data)
+            if before is .Some(value) {
+                if value is .Material(old) {
+                    if old.name != m.name { fail Error { msg: "Cannot rename a material" } }
+                    encode_material(mut main, mut text, m)?
+                } else { fail Error { msg: "Expected a material" } }
+            } else { fail Error { msg: "Invalid material" } }
+        }
+        .VisualStyle(_, v) => {
+            let entry = match obj.store.get_unknown(h) { .Some(item) => item, .None => fail Error { msg: "Missing visual style" } }
+            if entry.type_name != "VISUALSTYLE" { fail Error { msg: "Expected a visual style" } }
+            let name = dwg.objects_reader.entry_name(obj.store, entry.owner, h)
+            let before = dwg.objects_reader.read_visual(obj.store, 0u64, name, mut r, data)
+            if before is .Some(value) {
+                if value is .VisualStyle(old) { encode_visual(mut main, mut text, old, v)? }
+                else { fail Error { msg: "Expected a visual style" } }
+            } else { fail Error { msg: "Invalid visual style" } }
+        }
+        .Keys(_, changes) => {
+            let dict = match obj.store.get_dictionary(h) { .Some(v) => v, .None => fail Error { msg: "Expected a dictionary" } }
+            rename_keys(mut r, data, dict, changes.view_of(), mut text)?
+        }
+        .Values(_, changes) => {
+            if obj.store.get_xrecord(h) is .None { fail Error { msg: "Expected an XRecord" } }
+            let raw = match dwg.objects_reader.read_payload(mut r, data) {
+                .Some(v) => move v,
+                .None => fail Error { msg: "Invalid XRecord byte count" },
+            }
+            let bytes = changed_payload(raw.view_of(), changes.view_of())?
+            if bytes.len() > 2147483647u64 { fail Error { msg: "XRecord exceeds DWG byte limit" } }
+            main.write_bit_long(bytes.len().to_i32())
+            main.write_bytes(bytes.view_of())
+        }
+    }
+    replace_streams(data, r, main_start, text_start, source.1, move main, move text)?
+}
+
+pub fn patch_objects(data: [u8], edits: [ObjectEdit]) -> Vec<u8> fails { Error } {
+    if edits.len() == 0u64 { return clone_range(data, 0u64, data.len()) }
+    let ver = dwg.headers.detect_version(data)
+    if ver != .AC1024 && ver != .AC1027 && ver != .AC1032 { fail Error { msg: "Object editing requires R2010 or later" } }
+    let obj = try { dwg.objects_reader.read_dwg_objects(data)? } catch { dwg.objects_reader.Error { msg } => fail Error { msg } }
+    let ops = Vec.with_capacity<PatchOp>(edits.len())
+    let records = Vec.with_capacity<Vec<u8>>(edits.len())
+    let i = 0u64
+    while i < edits.len() {
+        ops.push(PatchOp { handle: edit_handle(edits[i]) })
+        records.push(replace_object(obj, edits[i])?)
+        i = i + 1u64
+    }
+    patch_records(data, ops.view_of(), records.view_of())?
+}

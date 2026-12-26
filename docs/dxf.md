@@ -76,3 +76,9 @@ A DWG LEADER stores the hook direction separately from the origin and offsets. F
 MULTILEADER records from R2007 through R2018 use the same geometry as DXF leaders. Vellum reads the inline annotation context, each branch and its breaks. R2007 lines inherit the common appearance. The R2018 writer builds a Standard multileader style, resolves block references and writes the text or block content with the stored placement. Block plots apply scale and rotation about the block base point.
 
 Custom style definitions, attribute substitutions inside a content block, nonstandard line types and independent annotation-scale objects can lose detail during conversion.
+
+## Imported identities
+
+R12 records can omit entity and block handles. Vellum reserves source handles before allocating missing ones. When rebuilding an absent block record table, the declared handle seed sets a lower bound for allocation. Model and paper space headers participate in that sequence. For entities without an explicit owner, block membership and paper space group 67 determine the containing record.
+
+Legacy DWG strings and escaped DXF layer names use the same decoder for Unicode code units and supported MIF pairs.
