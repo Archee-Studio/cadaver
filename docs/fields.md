@@ -6,4 +6,10 @@ Integer sums, differences, products and rounded results have signed 32-bit bound
 
 Fixed precision uses the binary significand times five to the requested precision, with the remaining power of two applied in chunks. Discarded bits decide ties only at the last division. This avoids rounding once in floating point and again to decimal. At most 309 integer digits and 12 fractional digits fit in 36 base-billion limbs. Negative zero prints without a sign.
 
-A comparison against acadrust checked 849 displays, including random finite binary64 values, half steps, nested functions and invalid input. Host table formulas and references to stored child fields still need a host resolver.
+A comparison against acadrust checked 849 displays, including random finite binary64 values, half steps, nested functions and invalid input. Host table formulas still need a table resolver.
+
+## Stored fields
+
+Build `edit.fields.Graph` from the drawing’s object store. Call `resolve` with the store, document, header and host handle, or `resolve_handle` with an explicit field handle and host. Rebuild the graph after editing the object links. A missing result lets the caller keep the existing display.
+
+The graph follows owner links through dictionaries. Child indices follow the stored list. A missing entry or an owner mismatch ends that list. Only fields without a list use children sorted by handle. A bounded model checks the resulting prefix in 64 states and 384 transitions. Cycles stop evaluation. Per resolution, the evaluator allows 16 levels, 65,536 visits and a 16 MiB budget for source and substituted bytes.
