@@ -38,6 +38,12 @@ A STYLE record carries the primary and big font filenames, text generation flags
 
 The filenames describe resources referenced by the drawing. Reading a drawing does not load fonts from the filesystem.
 
+## Embedded OLE objects
+
+OLE2FRAME keeps its compound file in `ExtendedEntities.ole_bytes`. Use the row’s `data_start` and `data_len` to pass one frame to `solid.acis.extract_presentation`. It returns the bytes of a native raster image, a DIB bitmap or a Windows or enhanced metafile when present. The reader never runs the object or follows links. Plotting these pictures requires a separate image or metafile decoder.
+
+R2018 and DXF writers update the upper left and lower right corners in a recognized 128-byte header. They preserve the two other corners, extension bytes, stored size and compound sector layout. An unknown envelope passes through unchanged. DWG mode 2 becomes model space when crossing DXF because group 72 is a boolean.
+
 ## Shape files
 
 DWG identifies a SHAPE by its number and STYLE handle. DXF uses the shape name. Supply the SHX file that pairs these values when converting between formats or plotting the strokes.
