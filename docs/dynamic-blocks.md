@@ -70,3 +70,11 @@ A geometric edge dependency names its endpoints by stable vertex identifiers. Se
 R2018 writes the native identifier array between bulges and widths. The R2000, R2004 and R2007 writers store the array in `ACAD_XREC_ROUNDTRIP` under the polyline's extension dictionary. The serial and parallel readers prefer native IDs, then a stored array of the right size. They only reconstruct unnumbered polylines. A complete directed chain of geometric dependencies can supply the IDs when a record is missing. At a fork the lowest successor wins. Cycles start at the lowest ID. Partial chains leave the polyline unchanged.
 
 For a document assembled in memory, add directed edges with `model.vertex_ids.Sources.edge` and records with `Sources.record`. Call `sources.restore(mut doc)` to apply them and return the count of restored polylines.
+
+## Evaluated anonymous blocks
+
+Call `catalog.definition(block)` with a dynamic definition or the anonymous block record for an evaluated variant. The lookup reads the `AcDbBlockRepBTag` extension even for a block with no inserts. `catalog.anonymous` holds the anonymous block handles and their definitions. The properties command accepts either handle.
+
+Call `catalog.bind(doc)` after loading a drawing to include direct inserts and tagged variants in `catalog.instances`. A saved representation takes priority over a block pointer. `catalog.visibility(objects, handle)` returns the visibility parameter for a definition, anonymous block or bound insert when present.
+
+To change a tag, use `dwg.dynamic.representation_tag(definition)` as an application update for the anonymous block record in `ObjectEdit.XData`. This writes the tag alone. Keep the representation geometry and saved values consistent with the selected definition.
