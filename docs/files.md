@@ -32,11 +32,17 @@ The CLI requires a recognizable drawing header. Text DXF can start with a UTF-8 
 
 The CLI reads binary DXF and writes it with the `dxf-binary` conversion target. Extended entity serialization covers the fields in the model. Complex leader contexts, table styles, mesh property overrides and multiline formatting can contain additional data.
 
+## Text styles
+
+A STYLE record carries the primary and big font filenames, text generation flags, fixed and last-used heights, width factor and oblique angle. The in-memory angle uses degrees. The R2018 writer remaps references from TEXT, MTEXT, ATTRIB, ATTDEF, MULTILEADER and DIMSTYLE to the new style handles. It keeps unnamed shape files as distinct records.
+
+The filenames describe resources referenced by the drawing. Reading a drawing does not load fonts from the filesystem.
+
 ## Dimension styles
 
 The DXF readers and the serial and parallel DWG readers store DIMSTYLE entries in `tables.dim_styles`. Each entry carries the scale, arrows, extension lines, text, tolerances, units, precision, alternate measurements and colors. The jog angle uses radians in memory and degrees in DXF.
 
-R2018 output links DIMENSION and LEADER to their named styles and resolves arrow blocks against the new block table. Unknown styles use Standard. R2018 writes use the Standard text style and omit custom dimension linetype references. Native true colors and measurement suffixes survive a DWG round trip. DXF output uses indexed colors.
+R2018 output links DIMENSION and LEADER to their named styles and resolves arrow blocks against the new block table. Unknown styles use Standard. R2018 writes preserve text style links and omit custom dimension linetype references. Native true colors and measurement suffixes survive a DWG round trip. DXF output uses indexed colors.
 
 The DWG reader uses block control order to resolve anonymous picture names. A dimension keeps its picture block across conversions. DXF group 70 bit 128 marks user placement of the text. DWG bit zero marks default placement.
 
