@@ -48,7 +48,7 @@ Use `read_gltf_assembly(data, resources)` or `read_glb_assembly(data)` for stati
 
 ## Plotting and editing
 
-`Drawing.open_plot` also decodes extended records for SVG, PDF and PNG output. When a DIMENSION references a populated drawing block, Vellum uses its stored lines, arrowheads and labels at the group 12 offset. Dimensions without a usable block and table cell spacing are approximate. Unsupported hatch edges and large solid fills can appear as outlines. Use `plot.viewport.project` for a single viewport. For a full layout, select any viewport on it by zero-based index.
+`Drawing.open_plot` also decodes extended records for SVG, PDF and PNG output. When a DIMENSION references a populated drawing block, Vellum uses its stored lines, arrowheads and labels at the group 12 offset. Dimensions without a usable block use approximate geometry. [DXF tables](dxf.md#tables) use their saved row heights, column widths and merged borders. Unsupported hatch edges and large solid fills can appear as outlines. Use `plot.viewport.project` for a single viewport. For a full layout, select any viewport on it by zero-based index.
 
 ```sh
 vellum convert plan.dxf sheet.pdf pdf --viewport 0
