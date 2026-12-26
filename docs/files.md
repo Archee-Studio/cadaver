@@ -38,6 +38,14 @@ A STYLE record carries the primary and big font filenames, text generation flags
 
 The filenames describe resources referenced by the drawing. Reading a drawing does not load fonts from the filesystem.
 
+## Lights
+
+LIGHT records keep the lamp color separate from the entity color. Hotspot and falloff use degrees in memory and DXF. The DWG reader and writer convert these angles to and from radians.
+
+When a light uses photometry, the R2018 writer sets `LIGHTINGUNITS` to 2 and writes a presence bit for every light. A nonzero `LightRow.photometry` selects a one-based entry in `ExtendedEntities.photometry`. This entry holds the lamp temperature, dimensions, intensity, rotation, five web angles and IES filename. Reading the drawing never opens an IES file.
+
+DXF writes rotation in groups 43, 44 and 45, matching the [LIGHT layout](https://github.com/LibreDWG/libredwg/blob/master/src/dwg2.spec#L2600) and [coordinate group offsets](https://github.com/LibreDWG/libredwg/blob/master/src/out_dxf.c#L871-L876). This keeps the fourth angle in group 53 and allows a fractional Z rotation in binary DXF. The reader also accepts older files that used 43, 53 and 63 for rotation.
+
 ## Embedded OLE objects
 
 OLE2FRAME keeps its compound file in `ExtendedEntities.ole_bytes`. Use the row’s `data_start` and `data_len` to pass one frame to `solid.acis.extract_presentation`. It returns the bytes of a native raster image, a DIB bitmap or a Windows or enhanced metafile when present. The reader never runs the object or follows links. Plotting these pictures requires a separate image or metafile decoder.
