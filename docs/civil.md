@@ -24,6 +24,10 @@ A figure with `flat` set uses the compact 2D traverse format. Its curve cache ca
 
 Call `dwg.aec.patch_survey(data, handle, edits)` with one `FigureEdit` per changed vertex. Each index starts at zero in traverse order and excludes the closing repeat. Set `xy`, `elevation` or both. This updates straight closed R2018 figures and their caches together. Elevation-only edits keep the existing traverse bytes. Moving a vertex synchronizes the traverse, including its closing point. Both operations rebuild the preview box and preserve the linked display layers. Curved figures, 3D traverse layouts and conflicting node orders are rejected.
 
+Use `dwg.aec.edit_survey_node(data, handle, edit)` with `NodeEdit.Insert(index, xy)` to insert a zero-elevation vertex before an existing point or `NodeEdit.Delete(index)` to remove it. Both operations require the original single-edge cache with contiguous node IDs. The outer face keeps the first node. New segments are checked for crossings against the rest of the ring. The remaining points must span a box with positive width and height.
+
+Vellum writes the new traverse and preview in the same transaction as the cache, so a fresh read sees the same vertices in both records. This differs from the reference behavior, which leaves the old traverse after insertion and deletion and keeps the original preview after insertion. The cache retains surviving node IDs and assigns a new inner face.
+
 To write a new pair, start with a flat figure from the target survey database. Keep its database context and assign the new handle, display handle, site name, figure name, parcel face and figure style. Pass `figure.bodies(nodes, layers)` the cache vertices without the closing repeat and the destination display layer IDs. Append both returned bodies to `NamedObjects.aec`. Supply the associated parcel and survey style records in the same drawing. The writer does not create an external survey database or derive a style from the traverse.
 
 ## Survey points
