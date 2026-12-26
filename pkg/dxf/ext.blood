@@ -10,6 +10,7 @@ pub struct ExtendedDxfDoc {
     pub attribute_text: Vec<AttributeText>
     pub attribute_inserts: Map<u64, Vec<u8>>
     pub attribute_ends: Map<u64, Vec<u8>>
+    pub stored_objects: std.bytes.Bytes
 }
 
 pub fn ExtendedDxfDoc.new() -> ExtendedDxfDoc {
@@ -23,6 +24,7 @@ pub fn ExtendedDxfDoc.new() -> ExtendedDxfDoc {
         attribute_text: Vec.new<AttributeText>(),
         attribute_inserts: Map.new<u64, Vec<u8>>(),
         attribute_ends: Map.new<u64, Vec<u8>>(),
+        stored_objects: std.bytes.Bytes.new(),
     }
 }
 
@@ -315,7 +317,8 @@ fn parse_tables_ext(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc) {
             }
             if eq_kw(tv, "LAYER") {
                 parse_layer_record(src, mut cur, mut doc)
-            } else if eq_kw(tv, "BLOCK_RECORD") { read_block_record(src, mut cur, mut doc) }
+            } else if eq_kw(tv, "DIMSTYLE") { read_dimension_style(src, mut cur, mut doc) }
+            else if eq_kw(tv, "BLOCK_RECORD") { read_block_record(src, mut cur, mut doc) }
         }
     }
 }
@@ -964,7 +967,7 @@ fn parse_dimension(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, start
 
 fn parse_leader(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, start_off: u64) {
     let row: model.entities_ext.LeaderRow = model.entities_ext.LeaderRow {
-        span_start: start_off.to_u32(),
+        span_start: start_off.to_u32(), hookline_dir: 1u8,
     }
     let vert_start: u32 = doc.ext_entities.leader_verts.len().to_u32()
     let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
@@ -975,6 +978,8 @@ fn parse_leader(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, start_of
     let vy: f64 = 0.0
     let vz: f64 = 0.0
     let vopen: bool = false
+    let prior = model.entities_ext.Point3Row {}
+    let pending = false
 
     while true {
         let p: ExtPair = next_pair(src, mut cur)
@@ -1018,17 +1023,28 @@ fn parse_leader(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, start_of
         else if p.code == 212i64 { row.ox = pair_f64(src, p) }
         else if p.code == 222i64 { row.oy = pair_f64(src, p) }
         else if p.code == 232i64 { row.oz = pair_f64(src, p) }
+        else if p.code == 213i64 { row.annotation_offset.x = pair_f64(src, p) }
+        else if p.code == 223i64 { row.annotation_offset.y = pair_f64(src, p) }
+        else if p.code == 233i64 { row.annotation_offset.z = pair_f64(src, p) }
+        else if p.code == 77i64 { row.override_aci = pair_i64(src, p).to_i16() }
         else if p.code == 10i64 {
             if vopen {
-                doc.ext_entities.leader_verts.push(move model.entities_ext.Point3Row { x: vx, y: vy, z: vz })
+                if pending { doc.ext_entities.leader_verts.push(prior) }
+                prior = model.entities_ext.Point3Row { x: vx, y: vy, z: vz }
+                pending = true
             }
             vx = pair_f64(src, p); vy = 0.0; vz = 0.0; vopen = true
         }
         else if p.code == 20i64 { vy = pair_f64(src, p) }
         else if p.code == 30i64 { vz = pair_f64(src, p) }
     }
+    row.arrow_size = leader_size(doc.tables, row.dimstyle, xd, 0.0)
     if vopen {
-        doc.ext_entities.leader_verts.push(move model.entities_ext.Point3Row { x: vx, y: vy, z: vz })
+        let last = model.entities_ext.Point3Row { x: vx, y: vy, z: vz }
+        if pending && (doc.ext_entities.leader_verts.len() == vert_start.to_u64() || !hook_present(prior, last, row)) {
+            doc.ext_entities.leader_verts.push(prior)
+        }
+        doc.ext_entities.leader_verts.push(last)
     }
     row.vert_start = vert_start
     row.vert_len = (doc.ext_entities.leader_verts.len() - vert_start.to_u64()).to_u32()
@@ -1047,13 +1063,9 @@ fn parse_multileader(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, sta
     let has_xd: bool = false
     let in_brace: bool = false
     let in_ctx: bool = false
-    let in_line: bool = false
+    let context = model.entities_ext.LeaderContext {}
+    let after = false
     let end_off: u64 = start_off
-    let vx: f64 = 0.0
-    let vy: f64 = 0.0
-    let vz: f64 = 0.0
-    let vopen: bool = false
-
     while true {
         let p: ExtPair = next_pair(src, mut cur)
         if !p.valid { end_off = cur.len; break }
@@ -1072,68 +1084,22 @@ fn parse_multileader(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, sta
         }
         if in_brace { continue }
 
-        if p.code == 300i64 {
-            let t: [u8] = model.types.trim_ascii(raw)
-            if eq_kw(t, "CONTEXT_DATA{") { in_ctx = true }
-            continue
-        }
-        if p.code == 301i64 {
-            in_ctx = false
-            continue
-        }
-        if p.code == 304i64 {
-            let t: [u8] = model.types.trim_ascii(raw)
-            if eq_kw(t, "LEADER_LINE{") {
-                in_line = true
-            } else if in_ctx && !in_line {
-                row.text = pair_str(src, p)
-            }
-            continue
-        }
-        if p.code == 305i64 {
-            if vopen {
-                doc.ext_entities.mleader_verts.push(move model.entities_ext.Point3Row { x: vx, y: vy, z: vz })
-                vopen = false
-            }
-            in_line = false
-            continue
-        }
-
-        if in_line {
-            if p.code == 10i64 {
-                if vopen {
-                    doc.ext_entities.mleader_verts.push(move model.entities_ext.Point3Row { x: vx, y: vy, z: vz })
-                }
-                vx = pair_f64(src, p); vy = 0.0; vz = 0.0; vopen = true
-            }
-            else if p.code == 20i64 { vy = pair_f64(src, p) }
-            else if p.code == 30i64 { vz = pair_f64(src, p) }
-            continue
-        }
-
+        if p.code == 300i64 && eq_kw(pair_bytes(src, p), "CONTEXT_DATA{") { in_ctx = true; continue }
+        if p.code == 301i64 { in_ctx = false; after = true; continue }
         if in_ctx {
-            if p.code == 40i64 { row.scale_factor = pair_f64(src, p) }
-            else if p.code == 10i64 { row.landing_x = pair_f64(src, p) }
-            else if p.code == 20i64 { row.landing_y = pair_f64(src, p) }
-            else if p.code == 30i64 { row.landing_z = pair_f64(src, p) }
-            else if p.code == 41i64 { row.text_height = pair_f64(src, p) }
-            else if p.code == 140i64 { row.arrow_size = pair_f64(src, p) }
-            else if p.code == 145i64 { row.dogleg_length = pair_f64(src, p) }
-            else if p.code == 12i64 { row.content_x = pair_f64(src, p) }
-            else if p.code == 22i64 { row.content_y = pair_f64(src, p) }
-            else if p.code == 32i64 { row.content_z = pair_f64(src, p) }
-            else if p.code == 340i64 { row.text_style_handle = pair_handle(src, p) }
-            else if p.code == 42i64 { row.text_rotation = pair_f64(src, p) }
-            else if p.code == 43i64 { row.text_width = pair_f64(src, p) }
-            else if p.code == 15i64 { row.block_sx = pair_f64(src, p) }
-            else if p.code == 25i64 { row.block_sy = pair_f64(src, p) }
-            else if p.code == 35i64 { row.block_sz = pair_f64(src, p) }
-            else if p.code == 110i64 { row.dogleg_x = pair_f64(src, p) }
-            else if p.code == 120i64 { row.dogleg_y = pair_f64(src, p) }
-            else if p.code == 130i64 { row.dogleg_z = pair_f64(src, p) }
+            if p.code == 302i64 && eq_kw(pair_bytes(src, p), "LEADER{") {
+                context.roots.push(read_root(src, mut cur, mut doc.ext_entities))
+            } else if p.code == 304i64 && eq_kw(pair_bytes(src, p), "LEADER_LINE{") {
+                let root = model.entities_ext.LeaderRoot {}
+                root.lines.push(read_line(src, mut cur, mut doc.ext_entities))
+                context.roots.push(move root)
+            } else { read_context_tag(src, mut cur, p, mut row, mut context) }
             continue
         }
-
+        if after && p.code == 330i64 {
+            context.attributes.push(move model.entities_ext.LeaderAttribute { definition: pair_handle(src, p) })
+            continue
+        }
         if p.code == 5i64 { row.handle = pair_handle(src, p) }
         else if p.code == 330i64 { row.owner = pair_handle(src, p) }
         else if p.code == 8i64 { row.layer = intern_layer(mut doc, pair_str(src, p)) }
@@ -1141,21 +1107,16 @@ fn parse_multileader(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, sta
         else if p.code == 420i64 { row.color_rgb = pair_i64(src, p).to_i32() }
         else if p.code == 370i64 { row.line_weight = pair_i64(src, p).to_i16() }
         else if p.code == 60i64 { row.flags = pair_i64(src, p).to_u16() }
-        else if p.code == 340i64 { row.style_handle = pair_handle(src, p) }
-        else if p.code == 342i64 { row.arrowhead_handle = pair_handle(src, p) }
-        else if p.code == 344i64 { row.block_handle = pair_handle(src, p) }
-        else if p.code == 170i64 { row.path_type = pair_i64(src, p).to_u8() }
-        else if p.code == 172i64 { row.content_type = pair_i64(src, p).to_u8() }
-        else if p.code == 290i64 { row.enable_landing = pair_i64(src, p) != 0i64 }
-        else if p.code == 291i64 { row.enable_dogleg = pair_i64(src, p) != 0i64 }
-        else if p.code == 292i64 { row.text_frame = pair_i64(src, p) != 0i64 }
-        else if p.code == 41i64 { row.dogleg_length = pair_f64(src, p) }
-        else if p.code == 42i64 { row.arrow_size = pair_f64(src, p) }
-        else if p.code == 43i64 { row.block_rotation = pair_f64(src, p) }
+        else { read_leader_tag(src, mut cur, p, mut row, mut context) }
     }
-    if vopen {
-        doc.ext_entities.mleader_verts.push(move model.entities_ext.Point3Row { x: vx, y: vy, z: vz })
+    if !context.roots.is_empty() {
+        let axis = context.roots[0u64].direction
+        row.dogleg_x = axis.x
+        row.dogleg_y = axis.y
+        row.dogleg_z = axis.z
     }
+    row.context_index = doc.ext_entities.leader_contexts.len().to_u32() + 1u32
+    doc.ext_entities.leader_contexts.push(move context)
     row.vert_start = vert_start
     row.vert_len = (doc.ext_entities.mleader_verts.len() - vert_start.to_u64()).to_u32()
     row.span_end = end_off.to_u32()
@@ -2714,19 +2675,24 @@ fn parse_objects_section(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc)
         if p.code == 0i64 {
             let tv: [u8] = pair_bytes(src, p)
             if eq_kw(tv, "ENDSEC") { return }
+            let store = false
             if eq_kw(tv, "DICTIONARY") { parse_dictionary(src, mut cur, mut doc) }
             else if eq_kw(tv, "LAYOUT") { parse_layout(src, mut cur, mut doc) }
             else if eq_kw(tv, "GROUP") { parse_group(src, mut cur, mut doc) }
             else if eq_kw(tv, "XRECORD") { parse_xrecord(src, mut cur, mut doc) }
             else if eq_kw(tv, "SCALE") { parse_scale(src, mut cur, mut doc) }
-            else if eq_kw(tv, "PLOTSETTINGS") { parse_plot_settings(src, mut cur, mut doc) }
+            else if eq_kw(tv, "PLOTSETTINGS") { store = true; parse_plot_settings(src, mut cur, mut doc) }
             else if eq_kw(tv, "IMAGEDEF") { parse_imagedef(src, mut cur, mut doc) }
-            else if eq_kw(tv, "SORTENTSTABLE") { parse_sortentstable(src, mut cur, mut doc) }
+            else if eq_kw(tv, "SORTENTSTABLE") { store = true; parse_sortentstable(src, mut cur, mut doc) }
             else if eq_kw(tv, "MLINESTYLE") { parse_mlinestyle(src, mut cur, mut doc) }
-            else if eq_kw(tv, "TABLESTYLE") { parse_tablestyle(src, mut cur, mut doc) }
-            else if eq_kw(tv, "MLEADERSTYLE") { parse_mleaderstyle(src, mut cur, mut doc) }
-            else if eq_kw(tv, "FIELD") { parse_field(src, mut cur, mut doc) }
-            else { parse_unknown_object(src, mut cur, mut doc, tv, p.pair_start) }
+            else if eq_kw(tv, "TABLESTYLE") { store = true; parse_tablestyle(src, mut cur, mut doc) }
+            else if eq_kw(tv, "MLEADERSTYLE") { store = true; parse_mleaderstyle(src, mut cur, mut doc) }
+            else if eq_kw(tv, "FIELD") { store = true; parse_field(src, mut cur, mut doc) }
+            else { store = true; parse_unknown_object(src, mut cur, mut doc, tv, p.pair_start) }
+            if store && !eq_kw(tv, "IMAGEDEF_REACTOR") {
+                let end = if cur.peek.valid { cur.peek.pair_start } else { cur.at }
+                doc.stored_objects.push_bytes(src[p.pair_start..end])
+            }
         }
     }
 }
@@ -2806,7 +2772,8 @@ fn w_hex(mut out: std.bytes.Bytes, code: i64, val: u64) {
 fn w_f64(mut out: std.bytes.Bytes, code: i64, val: f64) {
     out.push_i64(code)
     out.push_byte(10u8)
-    model.types.push_f64_compact(mut out, val)
+    if std.f64.round(val * 1000000.0) / 1000000.0 == val { model.types.push_f64_compact(mut out, val) }
+    else { out.push_str("$val") }
     out.push_byte(10u8)
 }
 
@@ -3139,10 +3106,13 @@ pub fn write_dxf_extended(ext: ExtendedDxfDoc, mut out: std.bytes.Bytes) {
         w_f64(mut out, 40i64, e.leaders.view_of().text_height[i])
         w_f64(mut out, 41i64, e.leaders.view_of().text_width[i])
         let vs: u64 = e.leaders.view_of().vert_start[i].to_u64()
-        let vl: u64 = e.leaders.view_of().vert_len[i].to_u64()
-        w_i64(mut out, 76i64, vl.to_i64())
+        let available = if vs < e.leader_verts.len() { e.leader_verts.len() - vs } else { 0u64 }
+        let vl = std.num.min(available, e.leaders.view_of().vert_len[i].to_u64())
+        let hook = hook_start(ext, i, vl)
+        w_i64(mut out, 76i64, vl.to_i64() + if hook is .Some(_) { 1i64 } else { 0i64 })
         let j: u64 = 0u64
         while j < vl {
+            if j + 1u64 == vl && hook is .Some(start) { vector_tag(mut out, 10i64, start) }
             w_f64(mut out, 10i64, e.leader_verts.view_of().x[vs + j])
             w_f64(mut out, 20i64, e.leader_verts.view_of().y[vs + j])
             w_f64(mut out, 30i64, e.leader_verts.view_of().z[vs + j])
@@ -3154,6 +3124,11 @@ pub fn write_dxf_extended(ext: ExtendedDxfDoc, mut out: std.bytes.Bytes) {
         w_f64(mut out, 210i64, e.leaders.view_of().nx[i])
         w_f64(mut out, 220i64, e.leaders.view_of().ny[i])
         w_f64(mut out, 230i64, e.leaders.view_of().nz[i])
+        let v = e.leaders.view_of()
+        vector_tag(mut out, 211i64, model.types.Vec3 { x: v.hx[i], y: v.hy[i], z: v.hz[i] })
+        vector_tag(mut out, 212i64, model.types.Vec3 { x: v.ox[i], y: v.oy[i], z: v.oz[i] })
+        vector_tag(mut out, 213i64, v.annotation_offset[i])
+        if v.override_aci[i] >= 0i16 { w_i64(mut out, 77i64, v.override_aci[i].to_i64()) }
         w_xdata(ext, h, mut out)
         i = i + 1u64
     }
@@ -3620,6 +3595,7 @@ pub fn write_dxf_extended(ext: ExtendedDxfDoc, mut out: std.bytes.Bytes) {
     }
 
     write_aux_objects(ext, reactors, mut out)
+    out.push_bytes(ext.stored_objects.view_of())
     w_str(mut out, 0i64, "ENDSEC")
     if ext.header.version >= .AC1027 { write_acds(ext, mut out) }
     w_str(mut out, 0i64, "EOF")
@@ -3726,6 +3702,7 @@ pub fn recompose_annotative_layers(mut ext: ExtendedDxfDoc) -> u64 {
         leader_verts: move old.leader_verts,
         multileaders: model.entities_ext.MultiLeaderRow.SoA.with_capacity(old.multileaders.len()),
         mleader_verts: move old.mleader_verts,
+        leader_contexts: move old.leader_contexts,
         viewports: model.entities_ext.ViewportRow.SoA.with_capacity(old.viewports.len()),
         vp_frozen_layers: move old.vp_frozen_layers,
         polylines: model.entities_ext.PolylineRow.SoA.with_capacity(old.polylines.len()),
@@ -3844,6 +3821,8 @@ pub fn recompose_annotative_layers(mut ext: ExtendedDxfDoc) -> u64 {
             arrow_size: old.leaders.view_of().arrow_size[i], dim_gap: old.leaders.view_of().dim_gap[i],
             arrowhead_type: old.leaders.view_of().arrowhead_type[i],
             annotation_handle: old.leaders.view_of().annotation_handle[i],
+            annotation_offset: old.leaders.view_of().annotation_offset[i],
+            override_aci: old.leaders.view_of().override_aci[i],
             nx: old.leaders.view_of().nx[i], ny: old.leaders.view_of().ny[i], nz: old.leaders.view_of().nz[i],
             hx: old.leaders.view_of().hx[i], hy: old.leaders.view_of().hy[i], hz: old.leaders.view_of().hz[i],
             ox: old.leaders.view_of().ox[i], oy: old.leaders.view_of().oy[i], oz: old.leaders.view_of().oz[i],
@@ -3861,6 +3840,7 @@ pub fn recompose_annotative_layers(mut ext: ExtendedDxfDoc) -> u64 {
             handle: old.multileaders.view_of().handle[i], owner: old.multileaders.view_of().owner[i], layer: nl,
             color_aci: old.multileaders.view_of().color_aci[i], color_rgb: old.multileaders.view_of().color_rgb[i],
             line_weight: old.multileaders.view_of().line_weight[i], flags: old.multileaders.view_of().flags[i],
+            context_index: old.multileaders.view_of().context_index[i],
             content_type: old.multileaders.view_of().content_type[i], path_type: old.multileaders.view_of().path_type[i],
             enable_landing: old.multileaders.view_of().enable_landing[i],
             enable_dogleg: old.multileaders.view_of().enable_dogleg[i],

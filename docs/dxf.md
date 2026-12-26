@@ -37,3 +37,11 @@ An INSERT and its ATTRIB records through SEQEND form one editable span. The scal
 Use `dxf.ext.read_dxf_extended` for typed ATTRIB and ATTDEF values. The sequence determines the parent INSERT even in files that put the block record handle in group 330. A nonzero `embedded_index` selects the entry at `embedded_index - 1` in `attribute_text`. Each entry holds the original group 1 fallback and the embedded MTEXT layout. Use `ext_entities.set_attribute_value` to change the formatted value. The R2018 extended writer retains a matching fallback, including an explicitly empty one, or derives a plain value when it becomes stale. Earlier versions omit the embedded object.
 
 The extended writer saves the extended entities and their attribute sequences. Use the document writer to preserve the other geometry in a drawing.
+
+## Leaders
+
+A straight LEADER can store a short hook as a vertex just before its endpoint. The reader recognises the hook by its direction and length, using the dimension style and ACAD overrides. Its logical vertices exclude this extra point. The writer and plotter reconstruct it from the same geometry. Block and annotation offsets are independent.
+
+A MULTILEADER has separate settings at the entity, context, root and line levels. A nonzero `MultiLeaderRow.context_index` locates the entry at `context_index - 1` in `ExtendedEntities.leader_contexts`. Each root holds a connection point, dogleg, breaks and independent lines. A line indexes a range of `mleader_verts`. The plotter draws each line to its own connection point, leaving gaps at segment breaks. It draws each dogleg once. Curved leader lines currently use straight segments.
+
+The extended writer carries through stored object records that lack a typed writer, including referenced multileader styles and materials. Edits to their typed projections do not change those stored records.
