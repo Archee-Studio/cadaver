@@ -16,6 +16,28 @@ For a complete R2018 drawing, use `tin_body`, `grid_body` or `alignment_body` to
 
 These writers emit surface geometry with an empty definition list. They do not reconstruct build history, style dictionaries or companion objects. Keep the original drawing to retain that information.
 
+## Display styles
+
+Call `scan.display_style(index)` for a Civil style. The result exposes ordered fields, display components and an optional roadway marker. Lists 0 through 3 cover plan, model, profile and section views. Lists 4 through 7 include hatch patterns. Component colors use the packed DWG color word. Each marker stores its kind, rotation, size, sizing method, marker type, fixed scales, orientation and block handle.
+
+Use `style.get(key)` and `style.set(key, value)` for existing fields. Setting a missing key returns false. The following keys use hexadecimal notation.
+
+| Setting | Key | Value |
+| --- | --- | --- |
+| Observe parcel fill distance | 0300900D | Byte, 0 or 1 |
+| Parcel fill distance | 0200900E | Nonnegative number |
+| Parcel name template | 0400900A | Text |
+| Section marker style | 1000900F | Reference |
+| Stop leader at marker | 0300520F | Byte, 0 or 1 |
+| Grading marker size type | 0D030301 | Integer from 0 through 2 |
+| Screen fraction, plotted size, fixed size | 02030302 through 02030304 | Positive number |
+| Slope pattern | 10030401 | Reference |
+| Enable slope range | 03030403 | Byte, 0 or 1 |
+| Minimum and maximum slope | 02030404 and 02030405 | Positive rise over run |
+| Last modifier and time | 04001010 and 1600101F | Text and FILETIME stamp |
+
+Pass the edited style and its source R2018 drawing to `dwg.aec.patch_display_style(data, style)`. Keep the keys, component order, view assignments and marker presence unchanged. The caller supplies handles in the source drawing. Metadata changes only when set explicitly. Unknown field payloads and the remaining class data pass through unchanged. The writer reads the replacement back and checks the entire style before patching the drawing.
+
 ## Grading
 
 Use `scan.grading(index)` to read the parcel and label style of an `AECC_GRADING` entity. `scan.grading_group(index)` returns either the tree of name tags and group handles or a named group with its parcel, members, creator and optional tessellation settings. The longer settings layout leaves the automatic surface and volume flags unknown.

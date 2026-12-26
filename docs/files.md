@@ -149,3 +149,9 @@ The scanner reads placement frames, simple straight walls, doors and windows. It
 Civil 3D lot line previews give a label point and an axis-aligned rectangle. Store the rectangle as bounds. Either diagonal can describe a straight lot line, and curved or closed segments can occupy the same rectangle. Pond, channel and underground storage previews supply a placement origin and world-coordinate outlines. Hydraulic parameters remain outside the preview.
 
 The architecture reader uses cached drawing geometry for slabs, roofs, spaces and curtain walls. A single closed outline gives a footprint. Zero thickness or height on these footprints means unknown. A curtain wall with an inferred height carries a flag. Schedules retain positioned labels. Stair dimensions and structural members require matching measurements in the source. Native editing, outlines with holes and schedule cell relationships remain incomplete.
+
+## Geographic coordinates
+
+`model.geo.CoordinateSystem.georeference` builds a version 3 `model.geo.Data` record from an EPSG code, named axes, drawing units and two corresponding points. The scale gives metres per drawing unit. Unknown units use code zero and a scale of one. The definition describes the coordinates already in the drawing. It does not reproject the geometry.
+
+Use `dwg.writer_ac32.NamedObjects.geo` for DWG. The geographic payload, mesh and legacy types now live in `model.geo`. In extended DXF, `set_model_space_geodata` attaches the record to the model-space extension dictionary. A second call keeps the handle. `model_space_geodata` looks up that handle and `geodata` holds the records. Version 1 stores the datum and WKT separately. Later versions store the XML definition in continuation groups.
