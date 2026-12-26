@@ -27,3 +27,9 @@ Call `objects.definition(handle)` for an owned parameter, grip or action. Move t
 Keep the original class, graph node, parent and ordered object references. The writer verifies those against the source, retains the common header, handle stream and trailing data, then rebuilds record sizes, checksums and page offsets. One failed edit rejects the batch. A handle can appear only once.
 
 Use `name` and `description` for the user-facing parameter label. The element identity is separate. A constraint parameter still points at its existing dependency after a definition edit. The patch does not run actions, solve constraints or refresh saved insert geometry.
+
+## Editing associative objects
+
+The same calls accept `Associative`, `Network`, `Variable`, `Dependency` and `Group` records. The last holds the 2D constraint group, including the work plane, geometry, rules, sparse node IDs and links. Dependencies cover object, value and geometry targets. A variable carries its expression, evaluated cell, evaluator and optional cached text. Supply consistent values when editing an expression. Vellum stores these fields without evaluating the expression.
+
+Keep the source dependency order, ownership, subentity IDs, group registry and node connections. The writer preserves the source layout for legacy, inline and registered constraints, including the empty registry suffix. It rejects changes to graph topology. The operation edits existing records only.
