@@ -1,0 +1,154 @@
+namespace dwg.eed
+
+pub struct Names {
+    pub apps: Map<u64, str> = Map.new<u64, str>()
+    pub by_app: Map<str, u64> = Map.new<str, u64>()
+    pub layers: Map<u64, str> = Map.new<u64, str>()
+    pub by_layer: Map<str, u64> = Map.new<str, u64>()
+}
+
+priv fn legacy(raw: [u8], page: u16) -> Option<str> {
+    if page == 1u16 || page == 43u16 { return try { .Some(std.text.from_utf8_slice(raw)?) } catch { std.Malformed { .. } => .None } }
+    if page == 22u16 || page == 38u16 { return .Some(bits.cjk.decode_cjk_bytes(raw, .Cp932ShiftJis)) }
+    if page == 24u16 || page == 41u16 { return .Some(bits.cjk.decode_cjk_bytes(raw, .Cp950Big5)) }
+    if page == 25u16 || page == 40u16 { return .Some(bits.cjk.decode_cjk_bytes(raw, .Cp949Ksc5601)) }
+    if page == 31u16 || page == 39u16 { return .Some(bits.cjk.decode_cjk_bytes(raw, .Cp936Gbk)) }
+    let cp = [0x20ACu16, 129u16, 0x201Au16, 0x0192u16, 0x201Eu16, 0x2026u16, 0x2020u16, 0x2021u16,
+        0x02C6u16, 0x2030u16, 0x0160u16, 0x2039u16, 0x0152u16, 141u16, 0x017Du16, 143u16,
+        144u16, 0x2018u16, 0x2019u16, 0x201Cu16, 0x201Du16, 0x2022u16, 0x2013u16, 0x2014u16,
+        0x02DCu16, 0x2122u16, 0x0161u16, 0x203Au16, 0x0153u16, 157u16, 0x017Eu16, 0x0178u16]
+    let w = bits.stream.BitWriter.new(.AC1032)
+    for c in raw {
+        if c >= 128u8 && page != 30u16 && page != 2u16 && page != 0u16 { return .None }
+        let u = if page != 2u16 && c >= 128u8 && c < 160u8 { cp[c.to_u64() - 128u64] } else { c.to_u16() }
+        w.write_raw_ushort(u)
+    }
+    let bytes = w.into_bytes()
+    .Some(bits.stream.decode_utf16le_to_str(bytes.view_of()))
+}
+
+priv fn string_value(mut r: bits.stream.BitCursor, data: [u8], wide: bool) -> Option<str> {
+    let n = if wide { 2u64 * r.read_raw_ushort(data).to_u64() } else { r.read_byte(data).to_u64() }
+    let page = 0u16
+    if !wide {
+        let hi = r.read_byte(data).to_u16()
+        let lo = r.read_byte(data).to_u16()
+        page = if hi <= 44u16 && lo == 0u16 { hi } else { (hi << 8u16) | lo }
+    }
+    if r.has_error || n > r.remaining_bits() / 8u64 { return .None }
+    let start = r.bit_position() / 8u64
+    r.set_bit_position(data, (start + n) * 8u64)
+    let raw = data[start..start+n]
+    if wide { return .Some(bits.stream.decode_utf16le_to_str(raw)) }
+    if legacy(raw, page) is .Some(s) { return .Some(bits.cjk.decoded(move s)) }
+    .None
+}
+
+priv fn read_id(mut r: bits.stream.BitCursor, data: [u8]) -> u64 {
+    let h = 0u64
+    let i = 0u64
+    while i < 8u64 {
+        h = (h << 8u64) | r.read_byte(data).to_u64()
+        i = i + 1u64
+    }
+    h
+}
+
+pub fn decode(data: [u8], wide: bool, names: Names) -> Option<Vec<model.xdata.Value>> {
+    let values = Vec.new<model.xdata.Value>()
+    let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+    while r.remaining_bits() >= 8u64 {
+        let code = r.read_byte(data)
+        let value: model.xdata.Value = match code {
+            0u8 => match string_value(mut r, data, wide) { .Some(s) => .Str(move s), .None => return .None },
+            2u8 => .ControlBrace(r.read_byte(data) != 1u8),
+            3u8 => .LayerName(names.layers.lookup(read_id(mut r, data)) ?? ""),
+            4u8 => {
+                let n = r.read_byte(data).to_u64()
+                if n > r.remaining_bits() / 8u64 { return .None }
+                let chunk = Vec.with_capacity<u8>(n)
+                while chunk.len() < n { chunk.push(r.read_byte(data)) }
+                .BinaryChunk(move chunk)
+            }
+            5u8 => .DatabaseHandle(read_id(mut r, data)),
+            10u8 | 11u8 | 12u8 | 13u8 => {
+                let p = model.types.Vec3 { x: r.read_raw_double(data), y: r.read_raw_double(data), z: r.read_raw_double(data) }
+                match code {
+                    10u8 => .Real3(p),
+                    11u8 => .WorldPosition(p),
+                    12u8 => .WorldDisplacement(p),
+                    _ => .WorldDirection(p),
+                }
+            }
+            40u8 => .Real(r.read_raw_double(data)),
+            41u8 => .Distance(r.read_raw_double(data)),
+            42u8 => .ScaleFactor(r.read_raw_double(data)),
+            70u8 => .Int16(r.read_raw_short(data)),
+            71u8 => .Int32(r.read_raw_long(data)),
+            _ => return .None,
+        }
+        if r.has_error { return .None }
+        values.push(move value)
+    }
+    .Some(move values)
+}
+
+priv fn write_id(mut w: bits.stream.BitWriter, code: u8, h: u64) {
+    w.write_byte(code)
+    let shift = 64u64
+    while shift > 0u64 {
+        shift = shift - 8u64
+        w.write_byte(((h >> shift) & 255u64).to_u8())
+    }
+}
+
+priv fn write_point(mut w: bits.stream.BitWriter, code: u8, p: model.types.Vec3) {
+    w.write_byte(code)
+    w.write_raw_double(p.x)
+    w.write_raw_double(p.y)
+    w.write_raw_double(p.z)
+}
+
+pub fn encode(values: [model.xdata.Value], names: Names) -> Option<Vec<u8>> {
+    let w = bits.stream.BitWriter.new(.AC1032)
+    for value in values {
+        match value {
+            .Str(s) => {
+                let units = bits.stream.encode_str_to_utf16le(s)
+                if units.len() > 16382u64 { return .None }
+                w.write_byte(0u8)
+                w.write_raw_ushort(units.len().to_u16())
+                for u in units { w.write_raw_ushort(u) }
+            }
+            .ControlBrace(open) => { w.write_byte(2u8); w.write_byte(if open { 0u8 } else { 1u8 }) }
+            .LayerName(s) => {
+                let h = names.by_layer.lookup(dwg.objects_reader.ascii_upper(s)) ?? 0u64
+                if h == 0u64 { return .None }
+                write_id(mut w, 3u8, h)
+            }
+            .BinaryChunk(bytes) => {
+                if bytes.len() > 32765u64 { return .None }
+                let start = 0u64
+                while start < bytes.len() {
+                    let end = if bytes.len() - start > 255u64 { start + 255u64 } else { bytes.len() }
+                    w.write_byte(4u8)
+                    w.write_byte((end - start).to_u8())
+                    w.write_bytes(bytes[start..end])
+                    start = end
+                }
+            }
+            .DatabaseHandle(h) => write_id(mut w, 5u8, h)
+            .Real3(p) => write_point(mut w, 10u8, p)
+            .WorldPosition(p) => write_point(mut w, 11u8, p)
+            .WorldDisplacement(p) => write_point(mut w, 12u8, p)
+            .WorldDirection(p) => write_point(mut w, 13u8, p)
+            .Real(x) => { w.write_byte(40u8); w.write_raw_double(x) }
+            .Distance(x) => { w.write_byte(41u8); w.write_raw_double(x) }
+            .ScaleFactor(x) => { w.write_byte(42u8); w.write_raw_double(x) }
+            .Int16(x) => { w.write_byte(70u8); w.write_raw_short(x) }
+            .Int32(x) => { w.write_byte(71u8); w.write_raw_long(x) }
+        }
+        if w.bit_position() > 32767u64 * 8u64 { return .None }
+    }
+    .Some(w.into_bytes())
+}
