@@ -55,3 +55,16 @@ Use `dxf.ext.read_dxf_extended` for ACAD_TABLE records in ASCII and binary DXF. 
 The extended writer keeps typed values, formats and field references when the display text is unchanged. To replace a value with plain text, edit the corresponding `table_cells` entry. This clears the stale field reference on save. The reader uses cached field results and does not evaluate formulas.
 
 Plotting follows the table direction and the stored dimensions. The layout skips internal borders of merged cells. Missing dimensions use estimated spacing. Cell fonts, border styles and block previews are approximate. Layout skips grids with more than one million cells.
+
+## Reading MTEXT across formats
+
+DWG serial and parallel reads share a decoder for the writing axis, normal,
+spacing, extents, background and column settings. For decomposed annotations,
+the total width equals one column width plus the width and gutter of each
+additional column. The first stored column shifts along the normalized writing
+axis according to the attachment and flow direction. Top-to-bottom text
+uses the cross product of that axis with the extrusion normal.
+
+AC1032 output records the supplied column heights for a manual dynamic layout.
+Their actual count takes precedence over a stale column count. Both frame-only
+and filled backgrounds can carry scale, color and transparency.
