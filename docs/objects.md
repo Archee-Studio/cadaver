@@ -197,3 +197,9 @@ A DGN line style imported into a DWG can store its pattern in a graph of objects
 `ObjectEdit.Dgn` writes the edited record and retains its existing references and version. For opaque definitions it can change the description and style number while copying the unknown bits from the source.
 
 Add a dictionary key and a `bits.stream.CmColor` to `NamedObjects.book_colors` to create a `DBCOLOR` entry under `ACAD_COLOR`. The key is independent of the color and book names. Use `ObjectEdit.BookColor` to change the color or either name while keeping the key.
+
+## Proxy objects
+
+`DwgObjectsResult.decode(handle)` returns `.Proxy` for native object type 499. The record exposes the class ID, subclass, file and maintenance versions, DXF flag and handle references. Each opaque stream carries its byte buffer and exact bit length. Older files combine main and text data in one stream.
+
+`Record.registered()` recognizes the acadrust registered-class envelope. It returns the original class names, embedded payload and ordered properties. For R2010 and later, `ObjectEdit.ProxyProperties` accepts pairs of property index and replacement value. Replacements must preserve the value type and handle targets. The editor rejects unrecognized payloads and preserves unrelated vendor records byte for byte.
