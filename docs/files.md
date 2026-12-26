@@ -46,6 +46,12 @@ A HELIX stores a spline followed by the axis, radius, pitch, turn count, handedn
 
 When a new helix has only parameters, Vellum generates a bounded linear spline around the normalized axis. The plotter draws the projected axis when its endpoints differ. An imported spline takes precedence over parameter-based sampling.
 
+## Polyline vertex identifiers
+
+The ASCII, SIMD and binary DXF readers keep LWPOLYLINE vertex identifiers in `LwVertexRow.vertex_id`. R2010 and newer DXF files use group 91. R13 through R2007 use the polyline’s extension dictionary. Its `ACAD_XREC_ROUNDTRIP` record carries a count and signed identifiers in chunks of up to 127 bytes. If any vertex already has a nonzero ID, the reader leaves that polyline’s IDs alone.
+
+Full saves choose the representation for the target version. Use a full save after editing stored IDs in older files. A delta save of geometry keeps the existing dictionary.
+
 ## Meshes
 
 DXF and R2010 through R2018 DWG carry the control points, ordered face loops, indexed edges and crease weights of a MESH. Each face starts with a count followed by zero-based vertex indices. The readers discard faces with invalid indices and stop at a truncated loop. The R2018 writer preserves the subdivision level and crease blending flag. Plots trace the control faces, including concave outlines, without subdividing the surface.
