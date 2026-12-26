@@ -60,3 +60,9 @@ A main-stream body alone contains geometry in local coordinates and lacks names 
 Pass a `model.aec.arch.WallRow`, `DoorRow` or `WindowRow` to the returned styles' `wall`, `door` or `window` method. Append each body to `NamedObjects.aec` and call `write_dwg_ac32_objects`. The writer registers native classes, attaches styles through the named object dictionary and includes a closed plan outline as a proxy graphic. `scan.placements` exposes the anchor, style and wall cleanup handles after remapping.
 
 Walls use a horizontal centerline. Doors and windows stand alone and use the standard swing. Rotations are degrees. The door preview adds 100 drawing units to the width and 120 to the depth measured from the door width. Window previews use a depth of 50 drawing units. A wall-hosted opening needs additional anchor records and is rejected.
+
+### Continuous walls
+
+`scan.arch.continuous_walls()` joins centered walls in the world XY plane. A chain can grow at either end. When several ends match, the earliest remaining wall in drawing order wins. Endpoint distance must be at most 0.000001 drawing units. Width and height must match to a relative tolerance of 0.000001, with an absolute tolerance of 0.000001 for values below one.
+
+`model.aec.arch.continuous_wall_outline(points, width)` returns a closed plan polygon with mitered joins. Parallel segments use the incoming normal. `store.set_continuous_wall(chain, points, width, height)` requires one point per joint plus both endpoints. It checks every segment and handle before updating the in-memory wall rows. Missing or repeated handles leave the store unchanged.
