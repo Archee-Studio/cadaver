@@ -10,4 +10,13 @@
 3. The release workflow checks the tag against `VERSION` and drafts the release.
 4. A person reads the draft and publishes it.
 
-The workflow does not build downloads yet.
+The draft includes the Linux x86-64 CLI archive and a SHA-256 file. The archive contains the executable, version, licence and third-party notices. The smoke test unpacks a clean copy, converts a one-line DXF into an R2018 DWG and reopens it. Check the version and both attachments before publishing.
+
+To reproduce the package from a checkout on Linux with Blood installed, run the following commands from the repository root.
+
+```sh
+blood pkg fetch
+out=$(mktemp -d)
+bash .github/package-linux.sh "$out"
+(cd "$out" && sha256sum -c *.sha256)
+```
