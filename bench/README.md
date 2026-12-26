@@ -45,4 +45,11 @@ The runner prints one CSV record with the mode, input bytes, elapsed nanoseconds
 
 For CPU profiling, build the benchmark with `--symbols` and run `perf record -e cycles:u -F 400 -- /tmp/measure dwg "$dir/original.dwg"` followed by `perf report --no-children`. Samples cover the whole process.
 
-See the [continuous wall benchmark](walls/README.md) for an in-memory comparison of chain assembly.
+## In-memory operations
+
+| Operation | Size | Rust | Blood | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| [Join shuffled walls](walls/README.md) | 20,000 walls | 688.67 ms | 2.71 ms | 254.5× |
+| [Resolve shuffled labels](fields/README.md) | 24,576 fields | 2,417.72 ms | 8.41 ms | 287.47× |
+
+Each benchmark includes the small cases and the full set of measured sizes. Rust was faster on the two smallest wall chains.

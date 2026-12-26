@@ -27,3 +27,7 @@ Pass fields in `dwg.writer_ac32.NamedObjects.fields` to `write_dwg_ac32_objects`
 A breadth-first traversal rejects unreachable cycles, repeated children, mismatched owners and duplicate roots before encoding. With hash table lookups, expected work is linear in fields, links, text hosts and value bytes. A bounded model checks all 64 assignments of three field owners to three fields and one host against direct owner-chain walks.
 
 The native reader exposes FIELDLIST records in `field_lists` and fields in the object store. For an imported root, follow its dictionary owners back to the label when building a new graph.
+
+## Resolving a batch
+
+Use `edit.fields.Graph.build_for(store, doc)` when resolving many fields against the same document. This indexes MTEXT handles once so each host lookup can determine how to escape child text in expected constant time. Rebuild the index after inserting, removing or renumbering MTEXT. The store-only constructor still works across documents and checks the current document for each call.
