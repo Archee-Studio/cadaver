@@ -1,0 +1,216 @@
+namespace plot.render
+
+priv const MAX_CELLS: u64 = 1000000u64
+priv const MAX_EXPANSION: u64 = 8000000u64
+
+priv struct Frame {
+    world: model.transform.Mat4
+    pen: SourceRange
+    target: u64
+    index: u64
+    cell: u64 = 0u64
+    child: u64 = 0u64
+}
+
+priv fn inherit(d: model.doc.CadDocument, parent: SourceRange, leaf: SourceRange, zero: u32) -> SourceRange {
+    let r = leaf
+    r.member = leaf.handle
+    r.handle = parent.handle
+    r.owner = parent.owner
+    r.flags = (leaf.flags & 2u16) | parent.flags
+    if r.layer == zero { r.layer = parent.layer }
+    if r.aci == 0i16 && r.rgb < 0i32 {
+        r.aci = parent.aci
+        r.rgb = parent.rgb
+        if r.aci == 256i16 && r.rgb < 0i32 {
+            if d.tables.layers.get_view(model.tables.LayerId { id: parent.layer }) is .Some(layer) {
+                r.aci = layer.color_aci
+                r.rgb = layer.color_rgb
+            }
+        }
+    }
+    if r.weight == -2i16 {
+        r.weight = parent.weight
+        if r.weight == -1i16 {
+            if d.tables.layers.get_view(model.tables.LayerId { id: parent.layer }) is .Some(layer) {
+                r.weight = layer.line_weight
+            }
+        }
+    }
+    r
+}
+
+priv fn project_point(m: model.transform.Mat4, x: f32, y: f32) -> (f64, f64) {
+    (m.m00 * x.to_f64() + m.m01 * y.to_f64() + m.m03, m.m10 * x.to_f64() + m.m11 * y.to_f64() + m.m13)
+}
+
+priv fn project_member(
+    d: model.doc.CadDocument, input: Scene, index: u64, style: SourceRange,
+    m: model.transform.Mat4, mut remaining: u64, mut out: Scene,
+) -> bool {
+    let src = input.sources[index]
+    let next = index + 1u64
+    let end = if next < input.sources.len() { input.sources[next].first_segment } else { input.segment_count() }
+    let tri_end = if next < input.sources.len() { input.sources[next].first_triangle } else { input.tri_idx.len() }
+    let work = 1u64 + end - src.first_segment + tri_end - src.first_triangle
+    if work > remaining { return false }
+    remaining = remaining - work
+    if out.collect_sources {
+        let dest = style
+        dest.first_segment = out.segment_count()
+        dest.first_triangle = out.tri_idx.len()
+        out.sources.push(dest)
+    }
+    let old = resolve_color(d, src.layer, src.aci, src.rgb)
+    let color = resolve_color(d, style.layer, style.aci, style.rgb)
+    let i = src.first_segment
+    while i < end {
+        let (x, y) = project_point(m, input.seg_x0[i], input.seg_y0[i])
+        let (u, v) = project_point(m, input.seg_x1[i], input.seg_y1[i])
+        let rgba = input.seg_rgba[i]
+        out.push_seg(x, y, u, v, if rgba == old { color } else { rgba })
+        i = i + 1u64
+    }
+    i = src.first_triangle
+    while i < tri_end {
+        let a = input.tri_idx[i].to_u64()
+        let b = input.tri_idx[i + 1u64].to_u64()
+        let c = input.tri_idx[i + 2u64].to_u64()
+        let (x, y) = project_point(m, input.tri_x[a], input.tri_y[a])
+        let (u, v) = project_point(m, input.tri_x[b], input.tri_y[b])
+        let (s, t) = project_point(m, input.tri_x[c], input.tri_y[c])
+        let rgba = input.tri_rgba[a]
+        out.push_tri(x, y, u, v, s, t, if rgba == old { color } else { rgba })
+        i = i + 3u64
+    }
+    true
+}
+
+priv fn enter(
+    d: model.doc.CadDocument, i: u64, target: u64, zero: u32,
+    mut active: Vec<bool>, mut stack: Vec<Frame>, mut out: Scene,
+) {
+    let v = d.inserts.view_of()
+    let p = v.pattern[i]
+    let cells = p.columns.to_u64() * p.rows.to_u64()
+    if target >= active.len() || active[target] || cells == 0u64 || cells > MAX_CELLS {
+        out.skipped_inserts = out.skipped_inserts + 1u64
+        return
+    }
+    let flags = if d.entities_section_start == 0u32 { v.flags[i] } else { (v.flags[i] & 1u16) << 1u16 }
+    let pen = SourceRange {
+        first_segment: 0u64, first_triangle: 0u64,
+        handle: v.handle[i], owner: v.owner[i], layer: v.layer[i],
+        aci: v.color_aci[i], rgb: v.color_rgb[i], weight: v.line_weight[i], flags,
+    }
+    if d.tables.layers.get_view(model.tables.LayerId { id: pen.layer }) is .Some(layer) {
+        if !layer.is_on || !layer.is_plottable || (layer.flags & 1u16) != 0u16 { pen.flags = pen.flags | 2u16 }
+    }
+    if !stack.is_empty() { pen = inherit(d, stack[stack.len() - 1u64].pen, pen, zero) }
+    active[target] = true
+    stack.push(Frame { world: model.transform.Mat4.identity(), pen, target, index: i })
+}
+
+priv fn expand_blocks(d: model.doc.CadDocument, input: Scene, mut plan: model.blocks.Plan, mut out: Scene) {
+    let zero = d.tables.find_layer("0") ?? model.tables.LayerId { id: 0u32 }
+    let active = Vec.new<bool>()
+    let targets = Vec.new<u64>()
+    let roots = Vec.new<u64>()
+    let stack = Vec.new<Frame>()
+    let identity = model.transform.Mat4.identity()
+    let plain = input.segment_count() + input.tri_idx.len() + input.sources.len()
+    let i = 0u64
+    while i < plan.records.len() { active.push(false); i = i + 1u64 }
+    i = 0u64
+    while i < input.sources.len() {
+        let src = input.sources[i]
+        if plan.by_handle.lookup(src.owner) is .Some(target) {
+            plan.members[target].push(i)
+        } else {
+            let _ = project_member(d, input, i, src, identity, mut plain, mut out)
+        }
+        i = i + 1u64
+    }
+    let v = d.inserts.view_of()
+    i = 0u64
+    while i < d.inserts.len() {
+        if plan.by_handle.lookup(v.owner[i]) is .Some(target) {
+            plan.references[target].push(i)
+        } else {
+            roots.push(i)
+        }
+        targets.push(plan.by_name.lookup(model.blocks.block_key(v.block_name[i])) ?? active.len())
+        i = i + 1u64
+    }
+    let remaining = MAX_EXPANSION
+    for root in roots {
+        enter(d, root, targets[root], zero.id, mut active, mut stack, mut out)
+        while !stack.is_empty() {
+            if remaining == 0u64 { out.skipped_inserts = out.skipped_inserts + 1u64; return }
+            remaining = remaining - 1u64
+            let k = stack.len() - 1u64
+            let target = stack[k].target
+            let idx = stack[k].index
+            let p = v.pattern[idx]
+            let cell = stack[k].cell
+            let cols = p.columns.to_u64()
+            if cell >= cols * p.rows.to_u64() {
+                active[target] = false
+                let _ = try { stack.pop()? } catch { std.NotFound { .. } => return }
+                continue
+            }
+            if stack[k].child == 0u64 {
+                let local = model.blocks.cell_transform(d, idx, plan.records[target].base_point, cell % cols, cell / cols)
+                let m = if k == 0u64 { move local } else { stack[k - 1u64].world.mul(local) }
+                stack[k].world = move m
+                for source in plan.members[target] {
+                    let style = inherit(d, stack[k].pen, input.sources[source], zero.id)
+                    if !project_member(d, input, source, style, stack[k].world, mut remaining, mut out) {
+                        out.skipped_inserts = out.skipped_inserts + 1u64
+                        return
+                    }
+                }
+            }
+            let child = stack[k].child
+            if child < plan.references[target].len() {
+                let next = plan.references[target][child]
+                stack[k].child = child + 1u64
+                enter(d, next, targets[next], zero.id, mut active, mut stack, mut out)
+            } else {
+                stack[k].cell = cell + 1u64
+                stack[k].child = 0u64
+            }
+        }
+    }
+}
+
+pub fn compile_into(d: model.doc.CadDocument, tol: f64, mut out: Scene) {
+    if d.tables.block_records.len() == 0u64 {
+        out.skipped_inserts = out.skipped_inserts + d.inserts.len()
+        compile_core(d, tol, mut out)
+        return
+    }
+    let plan = model.blocks.Plan.from_tables(d.tables)
+    if plan.records.is_empty() {
+        out.skipped_inserts = out.skipped_inserts + d.inserts.len()
+        compile_core(d, tol, mut out)
+        return
+    }
+    let input = Scene.new()
+    input.collect_sources = true
+    compile_core(d, tol, mut input)
+    expand_blocks(d, input, mut plan, mut out)
+}
+
+pub fn compile_extended_into(d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities, tol: f64, mut out: Scene) {
+    let plan = model.blocks.Plan.from_tables(d.tables)
+    if plan.records.is_empty() {
+        out.skipped_inserts = out.skipped_inserts + d.inserts.len()
+        compile_full(d, e, tol, mut out)
+        return
+    }
+    let input = Scene.new()
+    input.collect_sources = true
+    compile_full(d, e, tol, mut input)
+    expand_blocks(d, input, mut plan, mut out)
+}
