@@ -27,3 +27,15 @@ Follow a constraint dependency handle with `decode(handle)`. A `Component` can h
 Array actions keep their transform, item locations, optional relative transforms and references. Array parameter records also retain the vector basis or explicit matrix for each item as stored. Dimension associations preserve the sequence of snap references and each object path. A persistent subentity manager keeps the ordered step IDs, integer and real arguments, and final values.
 
 These records describe how the drawing was built. Reading them does not run the actions or solve the constraints.
+
+## Materials and styles
+
+Look up a material through `ACAD_MATERIAL`, a visual style through `ACAD_VISUALSTYLE` and a table style through `ACAD_TABLESTYLE`. Pass the resulting handle to `decode`. A style's dictionary name and description can differ.
+
+A material has diffuse, specular, reflection, opacity, bump and refraction maps. Each keeps its transform and source. A procedural texture may contain another named table of texture values, up to eight levels deep and 65,536 texture entries across all six maps.
+
+Visual properties keep the DWG order and each operation flag. R2004 and R2007 store 24 values, R2010 stores 28 and R2013 onwards stores 58. A legacy drawing can also carry later properties in an extension XRecord. When `restored` is true, the result has 58 entries, including the flags and values recovered from the XRecord.
+
+For table styles, `base` and `overrides` hold the modern named cell styles. Older drawings have `legacy_rows` in data, title and header order. An extension dictionary can also hold a `cell_map`, a starting table and row formats. Each cell style keeps its content format, margins, border masks and line type handles.
+
+The creation API accepts a subset of the settings. Keep the source file when preserving custom style properties and texture trees across edits.

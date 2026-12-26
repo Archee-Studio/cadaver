@@ -163,6 +163,7 @@ priv fn parse_u64_handle_str(s: str) -> Option<u64> {
             } else {
                 return .None
             }
+            if acc > 1152921504606846975u64 { return .None }
             acc = (acc << 4u64) | d
             i = i + 1u64
         }
@@ -173,7 +174,9 @@ priv fn parse_u64_handle_str(s: str) -> Option<u64> {
     while i < b {
         let c: u8 = s.byte(i)
         if !is_digit(c) { return .None }
-        acc = acc * 10u64 + (c - 48u8).to_u64()
+        let d = (c - 48u8).to_u64()
+        if acc > (18446744073709551615u64-d)/10u64 { return .None }
+        acc = acc * 10u64 + d
         i = i + 1u64
     }
     .Some(acc)
@@ -283,7 +286,9 @@ priv fn parse_fmt_flag_u32(fmt: str, key: str) -> Option<u32> {
     let acc: u32 = 0u32
     let found: bool = false
     while i < fmt.len() && is_digit(fmt.byte(i)) {
-        acc = acc * 10u32 + (fmt.byte(i) - 48u8).to_u32()
+        let d = (fmt.byte(i)-48u8).to_u32()
+        if acc > (4294967295u32-d)/10u32 { return .None }
+        acc = acc * 10u32 + d
         i = i + 1u64
         found = true
     }
@@ -365,50 +370,94 @@ priv fn apply_text_format_owned(move s: str, fmt: str) -> str {
     apply_prefix_suffix(cased, fmt)
 }
 
-priv fn pow10_u64(exp: u32) -> f64 {
-    let acc: f64 = 1.0
-    let i: u32 = 0u32
-    while i < exp {
-        acc = acc * 10.0
-        i = i + 1u32
-    }
-    acc
-}
-
 priv fn format_fixed_f64(val: f64, prec: u32) -> str {
     if !std.f64.is_finite(val) { return "####" }
-    let p: u32 = if prec > 12u32 { 12u32 } else { prec }
-    let neg: bool = val < 0.0
-    let ax: f64 = if neg { 0.0 - val } else { val }
-    let scale: f64 = pow10_u64(p)
-    let rounded: f64 = std.f64.round(ax * scale)
-    let scale_u64: u64 = scale.to_u64()
-    let total: u64 = rounded.to_u64()
-    let int_part: u64 = total / scale_u64
-    let frac_part: u64 = total % scale_u64
-
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
-    if neg && total > 0u64 {
-        out.push_byte(45u8)
+    let p = if prec > 12u32 { 12u64 } else { prec.to_u64() }
+    let raw = std.f64.to_bits(std.f64.abs(val))
+    let exponent = (raw >> 52u64).to_i64()
+    let significand = (raw & 4503599627370495u64) | 4503599627370496u64
+    let shift = exponent-1075i64+p.to_i64()
+    let limbs: [u64; 36] = [0u64; 36]
+    let base = 1000000000u64
+    limbs[0u64] = significand%base
+    limbs[1u64] = significand/base
+    let n = 2u64
+    let factor = 1u64
+    let i = 0u64
+    while i < p {
+        factor = factor*5u64
+        i = i+1u64
     }
-    out.push_u64(int_part)
-    if p > 0u32 {
-        out.push_byte(46u8)
-        let buf: [u8; 12] = [48u8; 12]
-        let rem: u64 = frac_part
-        let k: u64 = p.to_u64()
-        while k > 0u64 {
-            k = k - 1u64
-            buf[k] = 48u8 + (rem % 10u64).to_u8()
-            rem = rem / 10u64
+    while factor > 1u64 || shift > 0i64 {
+        if factor == 1u64 {
+            let k = if shift > 29i64 { 29i64 } else { shift }
+            factor = 1u64 << k.to_u64()
+            shift = shift-k
         }
-        let j: u64 = 0u64
-        while j < p.to_u64() {
-            out.push_byte(buf[j])
-            j = j + 1u64
+        let carry = 0u64
+        i = 0u64
+        while i < n {
+            let v = limbs[i]*factor+carry
+            limbs[i] = v%base
+            carry = v/base
+            i = i+1u64
         }
+        if carry != 0u64 {
+            limbs[n] = carry
+            n = n+1u64
+        }
+        factor = 1u64
     }
-    out.to_str() ?? "0"
+    let sticky = false
+    while shift < 0i64 {
+        let k = if shift < -29i64 { 29i64 } else { 0i64-shift }
+        let divisor = 1u64 << k.to_u64()
+        shift = shift+k
+        let rem = 0u64
+        i = n
+        while i > 0u64 {
+            i = i-1u64
+            let v = limbs[i]+rem*base
+            limbs[i] = v >> k.to_u64()
+            rem = v & (divisor-1u64)
+        }
+        while n > 1u64 && limbs[n-1u64] == 0u64 { n = n-1u64 }
+        if shift == 0i64 && (rem*2u64 > divisor || (rem*2u64 == divisor && (sticky || (limbs[0u64] & 1u64) != 0u64))) {
+            i = 0u64
+            while i < n && limbs[i] == base-1u64 {
+                limbs[i] = 0u64
+                i = i+1u64
+            }
+            limbs[i] = limbs[i]+1u64
+            if i == n { n = n+1u64 }
+        }
+        if n == 1u64 && limbs[0u64] == 0u64 { break }
+        sticky = sticky || rem != 0u64
+    }
+    let digits_buf: [u8; 324] = [48u8; 324]
+    let len = 0u64
+    i = 0u64
+    while i < n {
+        let v = limbs[i]
+        let j = 0u64
+        while j < 9u64 {
+            digits_buf[len] = 48u8+(v%10u64).to_u8()
+            v = v/10u64
+            len = len+1u64
+            j = j+1u64
+        }
+        i = i+1u64
+    }
+    if len <= p { len = p+1u64 }
+    while len > p+1u64 && digits_buf[len-1u64] == 48u8 { len = len-1u64 }
+    let out = std.bytes.Bytes.with_capacity(len+2u64)
+    if val < 0.0 && (n > 1u64 || limbs[0u64] != 0u64) { out.push_byte(45u8) }
+    while len > 0u64 {
+        if len == p { out.push_byte(46u8) }
+        len = len-1u64
+        out.push_byte(digits_buf[len])
+    }
+    out.to_str() ?? ""
 }
 
 priv fn format_number_with_fmt(val: f64, is_exact_int: bool, fmt: str, hdr: model.header.Variables) -> str {
@@ -442,136 +491,191 @@ priv fn format_number_with_fmt(val: f64, is_exact_int: bool, fmt: str, hdr: mode
     apply_prefix_suffix(raw, fmt)
 }
 
+@derive(Copy)
+struct Operand {
+    n: f64
+    real: bool
+}
+
 struct ExprState {
     src: Vec<u8>
-    pos: u64
-    ok: bool
-    has_float: bool
+    pos: u64 = 0u64
+    depth: u64 = 0u64
+    ok: bool = true
+    values: Vec<f64>
+    index: u64 = 0u64
+}
+
+priv fn invalid_operand(mut st: ExprState) -> Operand {
+    st.ok = false
+    Operand { n: 0.0, real: false }
+}
+
+priv fn operand(mut st: ExprState, n: f64, real: bool) -> Operand {
+    if !real && (!std.f64.is_finite(n) || n < -2147483648.0 || n > 2147483647.0) { return invalid_operand(mut st) }
+    Operand { n: n, real: real }
 }
 
 priv fn expr_skip_ws(mut st: ExprState) {
-    while st.pos < st.src.len() && is_ws(st.src[st.pos]) {
-        st.pos = st.pos + 1u64
-    }
+    while st.pos < st.src.len() && is_ws(st.src[st.pos]) { st.pos = st.pos+1u64 }
 }
 
 priv fn expr_eat(mut st: ExprState, ch: u8) -> bool {
     expr_skip_ws(mut st)
-    if st.pos < st.src.len() && st.src[st.pos] == ch {
-        st.pos = st.pos + 1u64
-        return true
-    }
-    false
+    if st.pos == st.src.len() || st.src[st.pos] != ch { return false }
+    st.pos = st.pos+1u64
+    true
 }
 
-priv fn expr_parse_number(mut st: ExprState) -> f64 {
+priv fn digits(mut st: ExprState) -> u64 {
+    let start = st.pos
+    while st.pos < st.src.len() && is_digit(st.src[st.pos]) { st.pos = st.pos+1u64 }
+    st.pos-start
+}
+
+priv fn expr_parse_number(mut st: ExprState) -> Operand {
+    let start = st.pos
+    let count = digits(mut st)
+    let real = false
+    if st.pos < st.src.len() && st.src[st.pos] == 46u8 {
+        real = true
+        st.pos = st.pos+1u64
+        count = count+digits(mut st)
+    }
+    if count == 0u64 { return invalid_operand(mut st) }
+    if st.pos < st.src.len() && to_lower_ascii(st.src[st.pos]) == 101u8 {
+        real = true
+        st.pos = st.pos+1u64
+        if st.pos < st.src.len() && (st.src[st.pos] == 43u8 || st.src[st.pos] == 45u8) { st.pos = st.pos+1u64 }
+        if digits(mut st) == 0u64 { return invalid_operand(mut st) }
+    }
+    let n = model.types.parse_f64_ascii(st.src[start..st.pos])
+    operand(mut st,n,real)
+}
+
+priv fn expr_parse_primary(mut st: ExprState) -> Operand {
     expr_skip_ws(mut st)
-    let start: u64 = st.pos
+    if st.pos >= st.src.len() || st.depth >= 64u64 { return invalid_operand(mut st) }
+    let c = st.src[st.pos]
+    if is_digit(c) || c == 46u8 { return expr_parse_number(mut st) }
+    if c == 0u8 && st.index < st.values.len() {
+        let value = st.values[st.index]
+        st.index = st.index+1u64
+        st.pos = st.pos+1u64
+        return operand(mut st,value,true)
+    }
+    let name = std.bytes.Bytes.with_capacity(6u64)
     while st.pos < st.src.len() {
-        let c: u8 = st.src[st.pos]
-        if is_digit(c) {
-            st.pos = st.pos + 1u64
-        } else if c == 46u8 {
-            st.has_float = true
-            st.pos = st.pos + 1u64
-        } else if (c == 101u8 || c == 69u8) && st.pos > start {
-            st.has_float = true
-            st.pos = st.pos + 1u64
-            if st.pos < st.src.len() && (st.src[st.pos] == 43u8 || st.src[st.pos] == 45u8) {
-                st.pos = st.pos + 1u64
-            }
-        } else {
-            break
-        }
+        let ch = to_lower_ascii(st.src[st.pos])
+        if ch < 97u8 || ch > 122u8 { break }
+        name.push_byte(ch)
+        st.pos = st.pos+1u64
     }
-    if st.pos == start {
-        st.ok = false
-        return 0.0
-    }
-    model.types.parse_f64_ascii(st.src[start..st.pos])
+    let op = name.to_str() ?? ""
+    if op == "pi" { return operand(mut st,PI,true) }
+    if st.pos >= st.src.len() || st.src[st.pos] != 40u8 { return invalid_operand(mut st) }
+    st.pos = st.pos+1u64
+    st.depth = st.depth+1u64
+    let v = expr_parse_add(mut st)
+    st.depth = st.depth-1u64
+    if !st.ok || !expr_eat(mut st,41u8) { return invalid_operand(mut st) }
+    if op == "" { return v }
+    if op == "abs" { return operand(mut st,std.f64.abs(v.n),true) }
+    if op == "round" { return operand(mut st,std.f64.round(v.n),false) }
+    if op == "sqrt" && v.n >= 0.0 { return operand(mut st,std.f64.sqrt(v.n),true) }
+    invalid_operand(mut st)
 }
 
-priv fn expr_parse_primary(mut st: ExprState) -> f64 {
-    expr_skip_ws(mut st)
-    if st.pos >= st.src.len() {
-        st.ok = false
-        return 0.0
-    }
-    let c: u8 = st.src[st.pos]
-    if c == 40u8 {
-        st.pos = st.pos + 1u64
-        let v: f64 = expr_parse_add(mut st)
-        if !expr_eat(mut st, 41u8) {
-            st.ok = false
-            return 0.0
-        }
-        return v
-    }
-    if is_digit(c) || c == 46u8 {
-        return expr_parse_number(mut st)
-    }
-    st.ok = false
-    0.0
+priv fn expr_parse_unary(mut st: ExprState) -> Operand {
+    let neg = expr_eat(mut st,45u8)
+    if !neg { let _ = expr_eat(mut st,43u8) }
+    let v = expr_parse_primary(mut st)
+    if neg { return operand(mut st,0.0-v.n,v.real) }
+    v
 }
 
-priv fn expr_parse_unary(mut st: ExprState) -> f64 {
-    if expr_eat(mut st, 45u8) {
-        return 0.0 - expr_parse_unary(mut st)
-    }
-    if expr_eat(mut st, 43u8) {
-        return expr_parse_unary(mut st)
-    }
-    expr_parse_primary(mut st)
-}
-
-priv fn expr_parse_mul(mut st: ExprState) -> f64 {
-    let v: f64 = expr_parse_unary(mut st)
-    while st.ok {
-        if expr_eat(mut st, 42u8) {
-            v = v * expr_parse_unary(mut st)
-        } else if expr_eat(mut st, 47u8) {
-            let rhs: f64 = expr_parse_unary(mut st)
-            if rhs == 0.0 {
-                st.ok = false
-                return 0.0
-            }
-            let q: f64 = v / rhs
-            if std.f64.abs(q - std.f64.round(q)) >= 0.000000001 {
-                st.has_float = true
-            }
-            v = q
-        } else {
-            break
-        }
+priv fn expr_parse_power(mut st: ExprState) -> Operand {
+    let v = expr_parse_unary(mut st)
+    while st.ok && expr_eat(mut st,94u8) {
+        let rhs = expr_parse_unary(mut st)
+        v = operand(mut st,std.f64.pow(v.n,rhs.n),true)
     }
     v
 }
 
-priv fn expr_parse_add(mut st: ExprState) -> f64 {
-    let v: f64 = expr_parse_mul(mut st)
+priv fn expr_parse_mul(mut st: ExprState) -> Operand {
+    let v = expr_parse_power(mut st)
     while st.ok {
-        if expr_eat(mut st, 43u8) {
-            v = v + expr_parse_mul(mut st)
-        } else if expr_eat(mut st, 45u8) {
-            v = v - expr_parse_mul(mut st)
-        } else {
-            break
-        }
+        if expr_eat(mut st,42u8) {
+            let rhs = expr_parse_power(mut st)
+            v = operand(mut st,v.n*rhs.n,v.real || rhs.real)
+        } else if expr_eat(mut st,47u8) {
+            let rhs = expr_parse_power(mut st)
+            if rhs.n == 0.0 { return invalid_operand(mut st) }
+            v = operand(mut st,v.n/rhs.n,true)
+        } else { break }
     }
     v
 }
 
-priv fn eval_acexpr(expr: str, fmt: str, hdr: model.header.Variables) -> str {
-    let src: Vec<u8> = std.bytes.of_str(expr)
-    let st: ExprState = ExprState { src: move src, pos: 0u64, ok: true, has_float: false }
-    let val: f64 = expr_parse_add(mut st)
-    expr_skip_ws(mut st)
-    if !st.ok || st.pos != st.src.len() || !std.f64.is_finite(val) {
-        return "####"
+priv fn expr_parse_add(mut st: ExprState) -> Operand {
+    let v = expr_parse_mul(mut st)
+    while st.ok {
+        if expr_eat(mut st,43u8) {
+            let rhs = expr_parse_mul(mut st)
+            v = operand(mut st,v.n+rhs.n,v.real || rhs.real)
+        } else if expr_eat(mut st,45u8) {
+            let rhs = expr_parse_mul(mut st)
+            v = operand(mut st,v.n-rhs.n,v.real || rhs.real)
+        } else { break }
     }
-    let rounded: f64 = std.f64.round(val)
-    let is_int: bool = !st.has_float && std.f64.abs(val - rounded) < 0.000000001
-    format_number_with_fmt(val, is_int, fmt, hdr)
+    v
+}
+
+priv fn parse_operand(text: str) -> Option<f64> {
+    let st = ExprState { src: std.bytes.of_str(text), values: Vec.new<f64>() }
+    let v = expr_parse_unary(mut st)
+    expr_skip_ws(mut st)
+    if !st.ok || st.pos != st.src.len() { return .None }
+    .Some(v.n)
+}
+
+priv fn eval_acexpr(expr: str, fmt: str, doc: model.doc.CadDocument, hdr: model.header.Variables) -> str {
+    let parts = parse_field_codes(expr)
+    let st = ExprState { src: Vec.new<u8>(), values: Vec.new<f64>() }
+    let i = 0u64
+    while i < parts.len() {
+        if parts[i] is .Literal(s) {
+            let j = 0u64
+            while j < s.len() {
+                if s.byte(j) == 0u8 { return "####" }
+                st.src.push(s.byte(j))
+                j = j+1u64
+            }
+        } else {
+            let text = match parts[i] {
+                .AcVar(name,_) => eval_acvar(name,"",hdr)
+                .AcObjProp(handle,prop,_) => eval_acobjprop(handle,prop,"",doc,hdr)
+                _ => return "####"
+            }
+            if parse_operand(text) is .Some(n) { st.values.push(n) }
+            else { return "####" }
+            st.src.push(0u8)
+        }
+        i = i+1u64
+    }
+    let val = expr_parse_add(mut st)
+    expr_skip_ws(mut st)
+    if !st.ok || st.pos != st.src.len() { return "####" }
+    if val.real && fmt.len() == 0u64 {
+        if !std.f64.is_finite(val.n) {
+            if val.n < 0.0 { return "-inf" }
+            if val.n > 0.0 { return "inf" }
+            return "NaN"
+        }
+        return format_fixed_f64(val.n,6u32)
+    }
+    format_number_with_fmt(val.n,!val.real,fmt,hdr)
 }
 
 priv fn eval_acvar(name: str, fmt: str, hdr: model.header.Variables) -> str {
@@ -951,7 +1055,7 @@ pub fn evaluate_field_code(
                 out.push_str(eval_acobjprop(handle, prop, fmt, doc, hdr))
             }
             .AcExpr(expr, fmt) => {
-                out.push_str(eval_acexpr(expr, fmt, hdr))
+                out.push_str(eval_acexpr(expr, fmt, doc, hdr))
             }
             .Count(body) => {
                 if body.len() == 0u64 { out.push_str("####") }
