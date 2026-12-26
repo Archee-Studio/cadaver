@@ -6,7 +6,7 @@ const root = join(import.meta.dir, "..");
 const read = (path: string) => readFileSync(join(root, path), "utf8");
 const allowed = new Set([
   ".gitattributes", ".github", ".gitignore", "AGENTS.md", "LICENSE", "README.md", "SECURITY.md",
-  "THIRD_PARTY_NOTICES.md", "VERSION", "app", "docs", "drawings", "examples", "justfile",
+  "THIRD_PARTY_NOTICES.md", "VERSION", "app", "bench", "docs", "drawings", "examples", "justfile",
   "package.lock", "pkg", "records", "workspace.blood",
 ]);
 const problems: string[] = [];
