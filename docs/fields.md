@@ -28,6 +28,12 @@ A breadth-first traversal rejects unreachable cycles, repeated children, mismatc
 
 Both native and DXF readers expose FIELDLIST and FIELD through `get_field_list` and `get_field` in the object store. For an imported root, follow its dictionary owners back to the label when building a new graph.
 
+## Writing table fields
+
+Use `dwg.writer_ac32.write_dwg_ac32_fields` with the base drawing, extended entities and an owned vector of FIELD records. Give each table a distinct input handle. Set the cell’s `field` to a root handle and the root’s owner to that table. Include the root, its descendants and any label fields together. Object references can name the base drawing’s entities or a table.
+
+The writer assigns fresh handles to the tables and fields, emits a hard pointer in each linked cell and lists the same pointers in row order on the table. A table owns its roots directly. Labels retain their extension dictionaries. All fields share one drawing list. A missing root, a repeated link, a bad grid index or an owner mismatch fails before encoding. Pass the field records explicitly when preserving formulas. The geometry writer alone exports the cell display.
+
 ## Editing a DXF field
 
 Read the extended document with `dxf.ext.read_dxf_extended`. To save an edit to an existing field or list, call `dxf.ext.patch_fields` with the original bytes, the edited document and the selected handles. This keeps model entities, paper space, block definitions and annotation columns around the changed records. Text DXF keeps unselected bytes. Binary DXF goes through the text transcoder. A missing, repeated or mistyped selection fails.
