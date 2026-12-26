@@ -72,18 +72,20 @@ priv fn read_point(mut r: bits.stream.BitCursor, data: [u8]) -> model.types.Vec2
     model.types.Vec2 { x: x, y: y }
 }
 
-priv fn element(mut r: bits.stream.BitCursor, data: [u8], mut links: Vec<i32>, last: bool) -> Option<model.aec.civil.AlignSegRow> {
+priv fn element(mut r: bits.stream.BitCursor, data: [u8], last: bool) -> Option<model.aec.civil.Element> {
     if r.read_2bits(data) != 0u8 { return .None }
     let kind = r.read_raw_long(data)
     let version = r.read_bit_short(data)
-    if kind < 257i32 || kind > 259i32 || (version != 0i16 && version != 2i16) { return .None }
+    if kind < 257i32 || kind > 260i32 || (version != 0i16 && version != 2i16) { return .None }
     let _ = r.read_bit(data)
     let constraint = 0i32
+    let speed: Option<f64> = .None
     if kind == 257i32 {
         constraint = r.read_bit_short(data).to_i32()
     } else {
-        let _ = r.read_bit(data)
-        let _ = bd(mut r, data)
+        let governed = r.read_bit(data)
+        let value = bd(mut r, data)
+        if governed { speed = .Some(value) }
         let _ = bd(mut r, data)
         let n = r.read_bit_short(data)
         if n < 0i16 || n > 64i16 { return .None }
@@ -92,113 +94,142 @@ priv fn element(mut r: bits.stream.BitCursor, data: [u8], mut links: Vec<i32>, l
         constraint = bl(mut r, data) & 65535i32
         if kind == 258i32 { let _ = r.read_bit(data) }
     }
-    let id = bl(mut r, data)
-    let prev = bl(mut r, data)
-    let next = bl(mut r, data)
-    if id <= 0i32 || id > 32767i32 || prev < 0i32 || next < 0i32 || r.has_error { return .None }
-    links.push(id)
-    links.push(prev)
-    links.push(next)
+    let e = model.aec.civil.Element {
+        id: bl(mut r, data), previous: bl(mut r, data), next: bl(mut r, data), kind: .Line, speed: speed,
+    }
     if kind == 257i32 && constraint == 0i32 {
-        let a = read_point(mut r, data)
-        let b = read_point(mut r, data)
-        let dx = b.x - a.x
-        let dy = b.y - a.y
-        return .Some(model.aec.civil.AlignSegRow {
-            x1: a.x, y1: a.y, x2: b.x, y2: b.y, length: std.f64.sqrt(dx * dx + dy * dy),
+        e.a = read_point(mut r, data)
+        e.b = read_point(mut r, data)
+    } else if kind == 258i32 && constraint == 2i32 {
+        e.kind = .Arc
+        e.a = read_point(mut r, data)
+        e.mid = read_point(mut r, data)
+        e.b = read_point(mut r, data)
+    } else if kind == 258i32 && (constraint == 29i32 || constraint == 30i32) {
+        e.kind = .FreeArc
+        e.radius = bd(mut r, data)
+        if !last {
+            let probe = r
+            let i = 0u64
+            while i < 5u64 && bd(mut probe, data) == 0.0 { i = i + 1u64 }
+            if i == 5u64 && bl(mut probe, data) == 1i32 && bd(mut probe, data) == 1.0 { r = probe }
+        }
+    } else if kind == 260i32 && constraint == 0i32 {
+        e.kind = .SpiralCurveSpiral
+        e.shape = bl(mut r, data)
+        e.length = bd(mut r, data)
+        e.radius = bd(mut r, data)
+        e.exit_length = bd(mut r, data)
+    } else if kind == 259i32 && constraint >= 0i32 && constraint <= 2i32 {
+        e.shape = bl(mut r, data)
+        e.clockwise = r.read_bit(data)
+        if constraint == 1i32 {
+            e.kind = .SpiralOut
+            e.radius = bd(mut r, data)
+            e.length = bd(mut r, data)
+            e.a = read_point(mut r, data)
+            e.b = read_point(mut r, data)
+        } else {
+            e.kind = if constraint == 2i32 { .Compound } else { .SpiralIn }
+            e.a = read_point(mut r, data)
+            e.b = read_point(mut r, data)
+            if constraint == 2i32 { e.start_radius = bd(mut r, data) }
+            e.length = bd(mut r, data)
+            e.radius = bd(mut r, data)
+        }
+        let probe = r
+        if bd(mut probe, data) == 0.0 && bd(mut probe, data) == 0.0 && bd(mut probe, data) == 1.0 {
+            r = probe
+        } else if !last { return .None }
+    } else { return .None }
+    if r.has_error { return .None }
+    .Some(move e)
+}
+
+priv fn guid(mut r: bits.stream.BitCursor, data: [u8]) -> [u8; 16] {
+    let id: [u8; 16] = [0u8; 16]
+    let i = 0u64
+    while i < 16u64 { id[i] = r.read_byte(data); i = i + 1u64 }
+    id
+}
+
+priv fn timing(cursor: bits.stream.BitCursor, data: [u8], mut design: model.aec.civil.AlignmentDesign) {
+    let r = cursor
+    let related = [bl(mut r, data), bl(mut r, data), bl(mut r, data)]
+    for count in related { if count < 0i32 { return } }
+    let count = bl(mut r, data)
+    if count < 0i32 || count.to_u64() > r.remaining_bits() / 529u64 { return }
+    let anchors = Vec.with_capacity<model.aec.civil.Anchor>(count.to_u64())
+    while anchors.len() < count.to_u64() {
+        anchors.push(model.aec.civil.Anchor {
+            id: guid(mut r, data), flag: r.read_bit(data), kind: bl(mut r, data),
+            value: bd(mut r, data), station: bd(mut r, data), along: bd(mut r, data), remaining: bd(mut r, data),
+            element: bl(mut r, data), previous: bl(mut r, data), next: bl(mut r, data),
+            start: read_point(mut r, data), end: read_point(mut r, data), point: read_point(mut r, data),
         })
+        if r.has_error { return }
     }
-    if kind == 258i32 && constraint == 2i32 {
-        let a = read_point(mut r, data)
-        let b = read_point(mut r, data)
-        let c = read_point(mut r, data)
-        return arc(a, b, c)
-    }
-    if kind == 259i32 && (constraint == 0i32 || constraint == 2i32) {
-        let shape = bl(mut r, data)
-        let clockwise = r.read_bit(data)
-        let a = read_point(mut r, data)
-        let dir = read_point(mut r, data)
-        let radius0 = if constraint == 2i32 { bd(mut r, data) } else { 0.0 }
-        let length = bd(mut r, data)
-        let radius1 = bd(mut r, data)
-        if r.has_error || length <= 0.0 || radius1 <= 0.0 || radius0 < 0.0 || (dir.x == 0.0 && dir.y == 0.0) { return .None }
-        let sign = if clockwise { -1.0 } else { 1.0 }
-        let seg = model.aec.civil.AlignSegRow {
-            seg_kind: model.aec.civil.SEG_SPIRAL, x1: a.x, y1: a.y, length: length, clockwise: clockwise,
-            heading: std.f64.atan2(dir.y, dir.x), curvature0: if radius0 == 0.0 { 0.0 } else { sign / radius0 },
-            curvature1: sign / radius1, spiral_shape: shape, radius: radius1,
+    let n = bl(mut r, data)
+    if n < 0i32 || n > 64i32 { return }
+    let equations = Vec.with_capacity<model.aec.civil.StationEquation>(n.to_u64())
+    while equations.len() < n.to_u64() {
+        if r.read_bit_short(data) != 0x04BEi16 { return }
+        let eq = model.aec.civil.StationEquation {
+            raw: bd(mut r, data), id: guid(mut r, data), back: bd(mut r, data), ahead: bd(mut r, data), increasing: r.read_bit(data),
         }
-        if !last && (bd(mut r, data) != 0.0 || bd(mut r, data) != 0.0 || bd(mut r, data) != 1.0) { return .None }
-        if model.aec.civil.spiral_point(seg, length) is .Some(p) {
-            seg.x2 = p.x
-            seg.y2 = p.y
-            return .Some(seg)
-        }
+        if r.has_error || !valid_equation(eq) { return }
+        equations.push(eq)
     }
-    .None
+    if bl(mut r, data) != 1i32 { return }
+    let m = bl(mut r, data)
+    if m < 0i32 || m > 256i32 { return }
+    let speeds = Vec.with_capacity<model.aec.civil.DesignSpeed>(m.to_u64())
+    while speeds.len() < m.to_u64() {
+        if bl(mut r, data) != 1i32 { return }
+        let speed = model.aec.civil.DesignSpeed { station: bd(mut r, data), speed: bd(mut r, data), id: guid(mut r, data) }
+        if r.has_error || !valid_speed(speed) { return }
+        speeds.push(speed)
+    }
+    if r.has_error { return }
+    design.anchors = move anchors
+    design.related = related
+    design.equations = move equations
+    design.speeds = move speeds
+    let _ = bd(mut r, data)
+    if bl(mut r, data) != 0i32 { return }
+    let code = bl(mut r, data)
+    if code == 0i32 { code = bl(mut r, data) }
+    if code < 1i32 || code > 5i32 { return }
+    if code == 3i32 {
+        let a = bl(mut r, data)
+        let b = bl(mut r, data)
+        if a < 1i32 || a > 2i32 || b < 1i32 || b > 2i32 { return }
+    } else if bl(mut r, data) != 2i32 || bl(mut r, data) != 2i32 || bl(mut r, data) != 2i32 { return }
+    if !r.has_error { design.kind = code }
 }
 
 priv fn alignment_at(cursor: bits.stream.BitCursor, data: [u8], handle: u64, run: u64, mut store: model.aec.civil.CivilStore) -> bool {
     let r = cursor
-    if !skip(mut r, data, run + 73u64) { return false }
-    let reference = bl(mut r, data)
-    let fraction = bd(mut r, data)
-    let station = bd(mut r, data)
-    if !std.f64.is_finite(station) || !std.f64.is_finite(fraction) || !skip(mut r, data, 7u64) { return false }
-    let _ = bd(mut r, data)
+    if !skip(mut r, data, run + 58u64) { return false }
+    let design = model.aec.civil.AlignmentDesign.new(handle)
+    design.kind = 0i32
+    design.edge = ((r.read_byte(data) & 63u8) << 2u8) | r.read_2bits(data)
+    if !skip(mut r, data, 5u64) { return false }
+    design.reference = bl(mut r, data)
+    design.fraction = bd(mut r, data)
+    design.station = bd(mut r, data)
+    design.criteria = (r.read_3bits(data) << 4u8) | (r.read_2bits(data) << 2u8) | r.read_2bits(data)
+    design.gauge = bd(mut r, data)
     let _ = r.read_bit(data)
     let _ = bl(mut r, data)
     let count = bl(mut r, data)
     if count <= 0i32 || count >= 10000i32 || count.to_u64() > r.remaining_bits() / 40u64 { return false }
-    let links = Vec.with_capacity<i32>(count.to_u64() * 3u64)
-    let rows = Vec.with_capacity<model.aec.civil.AlignSegRow>(count.to_u64())
-    let ids = Map.new<i32, u64>()
-    let head = 0i32
-    let i = 0u64
-    while i < count.to_u64() {
-        let row = match element(mut r, data, mut links, i + 1u64 == count.to_u64()) {
-            .Some(s) => s
-            .None => return false
-        }
-        if r.has_error || !std.f64.is_finite(row.length) || row.length <= 0.0 { return false }
-        let id = links[i * 3u64]
-        if ids.lookup(id) is .Some(_) { return false }
-        ids.insert(id, i)
-        if links[i * 3u64 + 1u64] == 0i32 {
-            if head != 0i32 { return false }
-            head = id
-        }
-        rows.push(row)
-        i = i + 1u64
+    while design.elements.len() < count.to_u64() {
+        let e = element(mut r, data, design.elements.len() + 1u64 == count.to_u64()) ?? return false
+        design.elements.push(move e)
     }
-    let order = Vec.with_capacity<u64>(rows.len())
-    let prev = 0i32
-    let total = 0.0
-    let start = station
-    while head != 0i32 {
-        let index = match ids.lookup(head) {
-            .Some(idx) => idx
-            .None => return false
-        }
-        if order.len() >= rows.len() || links[index * 3u64 + 1u64] != prev { return false }
-        if head == reference { start = station - total - fraction * rows[index].length }
-        order.push(index)
-        total = total + rows[index].length
-        prev = head
-        head = links[index * 3u64 + 2u64]
-    }
-    if order.len() != rows.len() || !std.f64.is_finite(start) { return false }
-    store.alignments.push(move model.aec.civil.AlignmentRow {
-        handle: handle, start_station: start, seg_start: store.align_segs.len().to_u32(), seg_len: count.to_u32(),
-    })
-    i = 0u64
-    while i < order.len() {
-        let segment = std.Vec.replace(mut rows, order[i], move model.aec.civil.AlignSegRow {}) ?? return false
-        store.align_segs.push(move segment)
-        i = i + 1u64
-    }
-    true
+    timing(r, data, mut design)
+    add_alignment(move design, mut store)
 }
 
 pub fn read_alignment(cursor: bits.stream.BitCursor, data: [u8], handle: u64, mut store: model.aec.civil.CivilStore) -> bool {
