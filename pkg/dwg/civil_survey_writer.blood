@@ -1,0 +1,168 @@
+namespace dwg.aec
+
+priv fn quantize(v: f64) -> f64 {
+    std.f64.from_bits((std.f64.to_bits(v) + 128u64) & 0xFFFFFFFFFFFFFF00u64)
+}
+
+priv fn survey_polyline(mut w: bits.stream.BitWriter, points: [model.types.Vec3]) {
+    w.write_raw_ulong(12u32 + points.len().to_u32() * 24u32)
+    w.write_raw_ulong(6u32)
+    w.write_raw_ulong(points.len().to_u32())
+    for p in points {
+        w.write_raw_double(p.x)
+        w.write_raw_double(p.y)
+        w.write_raw_double(p.z)
+    }
+}
+
+priv fn survey_box(bounds: model.types.BBox3) -> Option<Vec<u8>> {
+    let x = quantize(bounds.min_x)
+    let y = quantize(bounds.min_y)
+    let u = quantize(bounds.max_x)
+    let v = quantize(bounds.max_y)
+    let z = bounds.min_z
+    let high = bounds.max_z
+    if !bounds.valid || x >= u || y >= v || !pt3_finite(x, y, z) || !pt3_finite(u, v, high) { return .None }
+    let w = bits.stream.BitWriter.new(.AC1032)
+    let word = "AeccDbSvFigure (AeccSurvey130)"
+    let start = 116u32 + 2u32 * word.len().to_u32()
+    w.write_raw_ulong(start + (if high == z { 140u32 } else { 512u32 }))
+    w.write_raw_ulong(if high == z { 3u32 } else { 8u32 })
+    w.write_raw_ulong(start - 8u32)
+    w.write_raw_ulong(36u32)
+    w.write_raw_double(x + 0.1)
+    w.write_raw_double(y + 0.1)
+    for value in [0.0f64, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.2, 1.0, 0.0] { w.write_raw_double(value) }
+    let i = 0u64
+    while i < word.len() {
+        w.write_raw_ushort(word.byte(i).to_u16())
+        i = i + 1u64
+    }
+    w.write_raw_ulong(0u32)
+    let a = model.types.Vec3 { x, y, z }
+    let b = model.types.Vec3 { x: u, y, z }
+    let c = model.types.Vec3 { x: u, y: v, z }
+    let d = model.types.Vec3 { x, y: v, z }
+    survey_polyline(mut w, [a, b, c, d, a])
+    if high != z {
+        let p = model.types.Vec3 { x: u, y: v, z: high }
+        let q = model.types.Vec3 { x: u, y, z: high }
+        let r = model.types.Vec3 { x, y, z: high }
+        let s = model.types.Vec3 { x, y: v, z: high }
+        survey_polyline(mut w, [p, q, r, s, p])
+        for pair in [(p, c), (q, b), (r, a), (s, d)] { survey_polyline(mut w, [pair.0, pair.1]) }
+    }
+    w.write_raw_ulong(8u32)
+    w.write_raw_ulong(21u32)
+    .Some(move w.into_bytes())
+}
+
+priv fn survey_traverse(mut w: bits.stream.BitWriter, nodes: [model.civil_network.Vertex], elevated: bool) {
+    w.write_bit_long(nodes.len().to_i32() + 1i32)
+    let i = 0u64
+    while i <= nodes.len() {
+        let p = nodes[if i == nodes.len() { 0u64 } else { i }].position
+        w.write_bit_double(p.x)
+        w.write_bit_double(p.y)
+        w.write_bit_double(if elevated { p.z } else { 0.0 })
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < SURVEY_TAIL.len() {
+        w.write_bit(SURVEY_TAIL.byte(i) == 49u8)
+        i = i + 1u64
+    }
+}
+
+priv fn survey_cache_body(mut w: bits.stream.BitWriter, nodes: [model.civil_network.Vertex], flags: i32) {
+    let n = nodes.len().to_i32()
+    w.write_bit_short(0x04BEi16)
+    for v in [0i32, 0i32, 0i32, 32i32] { w.write_bit_long(v) }
+    w.write_3bits(3u8)
+    w.write_3bits(5u8)
+    w.write_bit(false)
+    for v in [1i32, 0i32, 1i32, 0i32, 0x80000001u32.to_i32(), n + 1i32, n, 1i32] { w.write_bit_long(v) }
+    let i = 0i32
+    for node in nodes {
+        w.write_bit_double(node.position.x)
+        w.write_bit_double(node.position.y)
+        w.write_bit_double(node.position.z)
+        w.write_3bits(2u8)
+        i = i + 1i32
+        w.write_bit_long(if i == n { 0i32 } else { i + 1i32 })
+    }
+    for v in [2i32, 1i32, 0i32, 1i32, flags, n, 0i32] { w.write_bit_long(v) }
+    i = 0i32
+    for node in nodes {
+        i = i + 1i32
+        let arc = node.bulge != 0.0
+        let mark = if i == n { 0x802i32 } else { 0x812i32 }
+        w.write_bit_long(if arc { 1i32 } else { 0i32 })
+        w.write_bit_long(if arc { mark | 0x10F0000i32 } else { mark })
+        for v in [i, 1i32, 2i32] { w.write_bit_long(v) }
+        if arc {
+            w.write_bit_double(node.bulge)
+            w.write_bit_long(0i32)
+        }
+    }
+    for v in [0i32, 0i32, 0i32, 0i32, 3i32, 2i32] { w.write_bit_long(v) }
+    for id in [1i32, 2i32] {
+        for v in [id, id, 14i32, 1i32, if id == 1i32 { 1i32 } else { n }, 1i32] { w.write_bit_long(v) }
+    }
+    w.write_byte(0x44u8)
+    w.write_bit_long(0i32)
+    for one in [1i32; 12] { w.write_bit_long(one) }
+    w.write_bit_long(0i32)
+    w.write_bit_long(0i32)
+    w.write_byte(0xAAu8)
+}
+
+priv fn survey_bounds(nodes: [model.civil_network.Vertex]) -> Option<model.types.BBox3> {
+    if nodes.len() < 3u64 || nodes.len() > 99999u64 { return .None }
+    let box = model.types.BBox3.empty()
+    let prev = nodes[nodes.len() - 1u64].position
+    for node in nodes {
+        let p = node.position
+        if !pt3_finite(p.x, p.y, p.z) || !std.f64.is_finite(node.bulge) || (p.x == prev.x && p.y == prev.y) { return .None }
+        if std.f64.abs(p.x) >= 1e12 || std.f64.abs(p.y) >= 1e12 || std.f64.abs(p.z) >= 1e12 { return .None }
+        box.expand_pt(p.x, p.y, p.z)
+        prev = p
+    }
+    .Some(box)
+}
+
+pub fn SurveyFigure.bodies(f: SurveyFigure, nodes: [model.civil_network.Vertex], layers: [u32]) -> Option<(Body, Body)> {
+    if !f.flat || f.context.len() != 28u64 || f.name == "" || f.site == "" || f.display == 0u64
+        || f.handle == 0u64 || f.face == 0u64 || f.style == 0u64 || layers.len() == 0u64 { return .None }
+    let bounds = survey_bounds(nodes) ?? return .None
+    let figure = Body.new("AECC_SVFIGURE", f.handle)
+    figure.preview = survey_box(bounds) ?? return .None
+    figure.bounds = bounds
+    for v in [80i32, 0i32, 80i32, 80i32, 0i32, 0x10025F04i32, 32i32] { figure.main.write_bit_long(v) }
+    for zero in [0i32; 3] {
+        figure.main.write_2bits(0u8)
+        figure.main.write_raw_long(zero)
+    }
+    figure.main.write_bit_long(0x01090000i32)
+    figure.main.write_2bits(3u8)
+    dwg.delta.copy_bit_range(mut figure.main, f.context.view_of(), 0u64, 220u64)
+    for v in [24u8; 8] { figure.main.write_byte(v) }
+    figure.main.write_bit(false)
+    survey_traverse(mut figure.main, nodes, false)
+    figure.references.write_handle(4u8, 0u64)
+    figure.references.write_handle(5u8, f.display)
+    figure.references.write_handle(5u8, f.display)
+    figure.references.write_handle(4u8, 0u64)
+    for h in [f.style, 0u64, f.face] { figure.references.write_handle(5u8, h) }
+    for word in ["AeccImpSvFigure", "", ""] { figure.text.write_variable_text(word) }
+    figure.text.write_variable_text(f.name)
+    figure.text.write_variable_text(f.site)
+    let cache = Body.new("AECC_FEATURE_STYLE", f.display)
+    cache.owner = f.face
+    let flags = if bounds.min_z == 0.0 && bounds.max_z == 0.0 { 0x10031i32 } else { 0x10831i32 }
+    survey_cache_body(mut cache.main, nodes, flags)
+    cache.text.write_variable_text("")
+    for h in [f.handle, 0u64, f.face, 0u64, f.face, 0u64] { cache.references.write_handle(4u8, h) }
+    for layer in layers { cache.display_layers.push(layer) }
+    .Some((move figure, move cache))
+}
