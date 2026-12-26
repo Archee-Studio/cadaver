@@ -51,3 +51,14 @@ Read `ACSH_HISTORY_CLASS` with `objects.definition(handle)`. A `History` record 
 Operations cover box, wedge, sphere, cylinder, cone, pyramid, torus, boolean, face color and material, fillet, chamfer, boundary representation, sweep, extrusion, loft and revolve. A fillet preserves the length of each setback list separately. A loft stores each cross section and guide in source order.
 
 A profile exposes its type code and exact bit count. `curve()` reads points, lines, circles, arcs, ellipses, rays, construction lines, lightweight polylines and splines. Arc and circle centers use the stored world coordinates. `modeler()` reads a recognized inline SAB body. Unrecognized bodies stay in the drawing. Edits through `patch_dynamic` keep embedded profiles, BREP data, operand IDs and object references intact. Changing a history field does not rebuild the finished solid.
+
+## Block control and owner handles
+
+DWG uses two implicit entity modes for model space and paper space.
+Both readers take the corresponding handles from the block control record.
+If an implicit handle is absent, the reader tries the named space record.
+An explicit owner stays unchanged.
+
+Bare anonymous names such as `*U` receive the zero-based position of the
+record among live control entries. Named records count toward that position.
+Unresolved handles do not count, and an existing numeric suffix stays intact.
