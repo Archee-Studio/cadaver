@@ -1,0 +1,255 @@
+namespace dwg.dynamic
+
+pub enum Component {
+    Dependency(Link)
+    Variable(Variable)
+    Surface(SurfaceAction)
+    Annotation(AnnotationAction)
+    Parameter(ActionParameter)
+    DimensionBody(i16, i16, str, i16)
+    Expression(i32, i32, i32, Cell, i32, Option<(i32, str)>)
+}
+
+pub struct PersistentId {
+    pub name: str
+    pub code: i32
+    pub leading: bool
+    pub compound: bool
+    pub values: Vec<i32>
+}
+
+pub enum Target {
+    Object
+    Geometry(i16, bool, PersistentId)
+    Value(i32, str, Cell)
+}
+
+pub struct Link {
+    pub version: i16
+    pub status: i32
+    pub read: bool
+    pub write: bool
+    pub attached: bool
+    pub delegated: bool
+    pub order: i32
+    pub object: u64
+    pub name: Option<str>
+    pub read_dependency: u64
+    pub node: u64
+    pub body: u64
+    pub body_id: i32
+    pub target: Target
+}
+
+pub struct Variable {
+    pub action: Action
+    pub version: i32
+    pub name: str
+    pub expression: str
+    pub evaluator: str
+    pub description: str
+    pub value: Cell
+    pub cached: Option<str>
+    pub flag: bool
+    pub dependencies: Vec<(u64, i32)>
+}
+
+@derive(Copy)
+pub struct Child {
+    pub status: i16
+    pub id: i32
+    pub parameter: u64
+    pub secondary: u64 = 0u64
+    pub marker: i32 = 0i32
+    pub tertiary: u64 = 0u64
+}
+
+pub enum ParameterTarget {
+    Basic
+    Compound(i16, i16, Vec<u64>, Option<Child>)
+    Dependency(i32, u64, i32)
+}
+
+@derive(Copy)
+pub enum ParameterValue {
+    Empty
+    Osnap(i16, u8, f64)
+    Path(i32)
+    TrimPath(i32, i32, bits.version.Pt3, u8)
+    Face(i32, i32)
+    Vertex(bits.version.Pt3)
+    TrimBody(i32, i32, i32, u8)
+}
+
+pub struct ActionParameter {
+    pub marker: i16
+    pub version: i32
+    pub name: str
+    pub target: ParameterTarget
+    pub value: ParameterValue
+}
+
+priv fn read_persistent_id(mut r: bits.stream.MergedBitCursor, data: [u8]) -> PersistentId {
+    let compact = r.version >= .AC1027 && r.text.remaining_bits() == 0u64 && r.main.remaining_bits() >= 12u64
+    let leading = compact && r.read_bit(data)
+    let code = 0i32
+    let name = ""
+    if compact {
+        code = r.read_bit_long(data)
+        if code == 1i32 { name = "AcDbAssocSingleEdgePersSubentId" }
+        else if code == 3i32 { name = "AcDbAssocEdgePersSubentId" }
+        else if code == 5i32 { name = "AcDbAssocAsmBasedEntityPersSubentId" }
+    } else if !r.has_text || r.text.remaining_bits() > 0u64 {
+        name = r.read_variable_text(data)
+        if name == "AcDbAssocSingleEdgePersSubentId" { code = 1i32 }
+        else if name == "AcDbAssocEdgePersSubentId" { code = 3i32 }
+        else if name == "AcDbAssocAsmBasedEntityPersSubentId" { code = 5i32 }
+    }
+    let values = Vec.new<i32>()
+    let n = if code == 3i32 || name == "AcDbAssocSimplePersSubentId" { 3u64 } else { 0u64 }
+    if code == 5i32 {
+        values.push(r.read_bit_long(data))
+        let size = count(mut r, data, 2u64)
+        values.push(size.to_i32())
+        n = size + 2u64
+    }
+    while values.len() < n && !damaged(r) { values.push(r.read_bit_long(data)) }
+    let compound = r.main.remaining_bits() != 0u64 && r.read_bit(data)
+    PersistentId { name, code, leading, compound, values: move values }
+}
+
+priv fn assoc_cell(mut r: bits.stream.MergedBitCursor, data: [u8]) -> Cell {
+    let code = r.read_bit_short(data)
+    Cell { code, value: eval_value(mut r, data, code) }
+}
+
+priv fn read_link(mut r: bits.stream.MergedBitCursor, data: [u8], kind: str) -> Link {
+    let version = r.read_bit_short(data)
+    let status = r.read_bit_long(data)
+    let read = r.read_bit(data)
+    let write = r.read_bit(data)
+    let attached = r.read_bit(data)
+    let delegated = r.read_bit(data)
+    let order = r.read_bit_long(data)
+    let object = r.read_handle_resolved(data)
+    let name: Option<str> = if r.read_bit(data) { .Some(r.read_variable_text(data)) } else { .None }
+    let read_dependency = r.read_handle_resolved(data)
+    let node = r.read_handle_resolved(data)
+    let body = r.read_handle_resolved(data)
+    let body_id = r.read_bit_long(data)
+    let target = Target.Object
+    if kind == "ASSOCVALUEDEPENDENCY" {
+        let v = r.read_bit_long(data)
+        let label = r.read_variable_text(data)
+        target = .Value(v, move label, assoc_cell(mut r, data))
+    } else if kind == "ASSOCGEOMDEPENDENCY" {
+        let v = r.read_bit_short(data)
+        let enabled = r.read_bit(data)
+        target = .Geometry(v, enabled, read_persistent_id(mut r, data))
+    }
+    Link { version, status, read, write, attached, delegated, order, object, name, read_dependency, node, body, body_id, target }
+}
+
+priv fn read_action_parameter(mut r: bits.stream.MergedBitCursor, data: [u8], kind: str) -> Option<ActionParameter> {
+    let marker = r.read_bit_short(data)
+    let version = if r.version >= .AC1027 { r.read_bit_long(data) } else { 0i32 }
+    let name = r.read_variable_text(data)
+    let target = ParameterTarget.Basic
+    let value = ParameterValue.Empty
+    let child_ref = kind == "ASSOCPOINTREFACTIONPARAM" || kind == "ASSOCOSNAPPOINTREFACTIONPARAM"
+    if child_ref || kind == "ASSOCCOMPOUNDACTIONPARAM" || kind == "ASSOCPATHACTIONPARAM" || kind == "ASSOCTRIMMINGPATHACTIONPARAM" {
+        let class_version = r.read_bit_short(data)
+        let status = r.read_bit_short(data)
+        let parameters = handles(mut r, data)
+        let child: Option<Child> = .None
+        if child_ref {
+            let c = Child { status: r.read_bit_short(data), id: r.read_bit_long(data), parameter: r.read_handle_resolved(data) }
+            if c.id != 0i32 {
+                c.secondary = r.read_handle_resolved(data)
+                c.marker = r.read_bit_long(data)
+                c.tertiary = r.read_handle_resolved(data)
+            }
+            child = .Some(move c)
+        }
+        target = .Compound(class_version, status, move parameters, move child)
+        if kind == "ASSOCOSNAPPOINTREFACTIONPARAM" {
+            let state = r.read_bit_short(data)
+            let mode = r.read_byte(data)
+            value = .Osnap(state, mode, r.read_bit_double(data))
+        } else if kind == "ASSOCPATHACTIONPARAM" { value = .Path(r.read_bit_long(data)) }
+        else if kind == "ASSOCTRIMMINGPATHACTIONPARAM" {
+            let path_version = r.read_bit_long(data)
+            let v = r.read_bit_long(data)
+            let direction = r.read_3bit_double(data)
+            value = .TrimPath(path_version, v, direction, r.read_byte(data))
+        }
+    } else if kind == "ASSOCOBJECTACTIONPARAM" || kind == "ASSOCVERTEXACTIONPARAM" || kind == "ASSOCFACEACTIONPARAM"
+        || kind == "ASSOCASMBODYACTIONPARAM" || kind == "ASSOCTRIMMINGBODYACTIONPARAM" {
+        let v = r.read_bit_long(data)
+        let dep = r.read_handle_resolved(data)
+        target = .Dependency(v, dep, r.read_bit_long(data))
+        if kind == "ASSOCVERTEXACTIONPARAM" { value = .Vertex(r.read_3bit_double(data)) }
+        else if kind != "ASSOCOBJECTACTIONPARAM" {
+            if r.read_bit(data) { return .None }
+            if kind != "ASSOCASMBODYACTIONPARAM" {
+                let face_version = r.read_bit_long(data)
+                let index = r.read_bit_long(data)
+                if kind == "ASSOCFACEACTIONPARAM" { value = .Face(face_version, index) }
+                else {
+                    let class_version = r.read_bit_long(data)
+                    value = .TrimBody(face_version, index, class_version, r.read_byte(data))
+                }
+            }
+        }
+    } else if kind != "ASSOCACTIONPARAM" { return .None }
+    if damaged(r) { return .None }
+    .Some(ActionParameter { marker, version, name, target, value })
+}
+
+pub fn read_component(mut r: bits.stream.MergedBitCursor, data: [u8], kind: str) -> Option<Component> {
+    let body: Component = if kind == "ASSOCDEPENDENCY" || kind == "ASSOCVALUEDEPENDENCY" || kind == "ASSOCGEOMDEPENDENCY" {
+        .Dependency(read_link(mut r, data, kind))
+    } else if kind == "ASSOCVARIABLE" {
+        let action = match read_action(mut r, data, r.ref_handle, false) { .Some(v) => v, .None => return .None }
+        let version = r.read_bit_long(data)
+        let name = r.read_variable_text(data)
+        let expression = r.read_variable_text(data)
+        let evaluator = r.read_variable_text(data)
+        let description = r.read_variable_text(data)
+        let value = assoc_cell(mut r, data)
+        let cached: Option<str> = if r.read_bit(data) { .Some(r.read_variable_text(data)) } else { .None }
+        let flag = r.read_bit(data)
+        let n = if r.main.remaining_bits() >= 2u64 { count(mut r, data, 10u64) } else { 0u64 }
+        let dependencies = Vec.new<(u64, i32)>()
+        while dependencies.len() < n && !damaged(r) {
+            let h = r.read_handle_resolved(data)
+            dependencies.push((h, r.read_bit_long(data)))
+        }
+        .Variable(move Variable { action, version, name, expression, evaluator, description, value, cached, flag, dependencies: move dependencies })
+    } else if kind == "ASSOCDIMDEPENDENCYBODY" || kind == "ACDBBLOCKPARAMDEPENDENCYBODY" || kind == "BLOCKPARAMDEPENDENCYBODY" {
+        let version = r.read_bit_short(data)
+        let base = r.read_bit_short(data)
+        let name = r.read_variable_text(data)
+        .DimensionBody(version, base, move name, r.read_bit_short(data))
+    } else if kind == "DYNAMICBLOCKPROXYNODE" || kind == "ACDB_DYNAMICBLOCKPROXYNODE" || kind == "BLOCKGRIPLOCATIONCOMPONENT" {
+        let parent = r.read_bit_long(data)
+        let major = r.read_bit_long(data)
+        let minor = r.read_bit_long(data)
+        let code = r.read_bit_short(data)
+        let value = match expression_value(mut r, data, code) { .Some(v) => v, .None => return .None }
+        let node = r.read_bit_long(data)
+        let grip: Option<(i32, str)> = .None
+        if kind == "BLOCKGRIPLOCATIONCOMPONENT" {
+            let t = r.read_bit_long(data)
+            grip = .Some((t, r.read_variable_text(data)))
+        }
+        .Expression(parent, major, minor, move Cell { code, value }, node, move grip)
+    } else if kind.starts_with("ASSOC") && kind.ends_with("ACTIONPARAM") {
+        let p = match read_action_parameter(mut r, data, kind) { .Some(v) => v, .None => return .None }
+        .Parameter(move p)
+    } else if surface_kind(kind) { .Surface(read_surface(mut r, data, kind)) }
+    else if annotation_kind(kind) { .Annotation(read_annotation(mut r, data, kind)) }
+    else { return .None }
+    if damaged(r) { return .None }
+    .Some(move body)
+}

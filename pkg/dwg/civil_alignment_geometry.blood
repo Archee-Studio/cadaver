@@ -1,0 +1,169 @@
+namespace dwg.civil_surface
+
+priv struct Solution {
+    segments: Vec<model.aec.civil.AlignSegRow>
+    start: f64
+    ends: Vec<f64>
+}
+
+priv fn valid_equation(eq: model.aec.civil.StationEquation) -> bool {
+    std.f64.is_finite(eq.raw) && std.f64.abs(eq.ahead) < 1e8 && std.f64.abs(eq.back) < 1e8
+}
+
+priv fn valid_speed(row: model.aec.civil.DesignSpeed) -> bool {
+    std.f64.is_finite(row.station) && row.speed >= 0.0 && row.speed < 1000.0
+}
+
+priv fn finite_point(p: model.types.Vec2) -> bool {
+    std.f64.is_finite(p.x) && std.f64.is_finite(p.y)
+}
+
+priv fn distance(a: model.types.Vec2, b: model.types.Vec2) -> f64 {
+    let x = b.x - a.x
+    let y = b.y - a.y
+    std.f64.sqrt(x * x + y * y)
+}
+
+priv fn spiral(a: model.types.Vec2, heading: f64, length: f64, k0: f64, k1: f64, shape: i32) -> Option<model.aec.civil.AlignSegRow> {
+    let k = if k1 == 0.0 { k0 } else { k1 }
+    if !std.f64.is_finite(k) || k == 0.0 || !std.f64.is_finite(heading) || length <= 0.0 { return .None }
+    let segment = model.aec.civil.AlignSegRow {
+        seg_kind: model.aec.civil.SEG_SPIRAL, x1: a.x, y1: a.y, length: length, clockwise: k < 0.0,
+        heading: heading, curvature0: k0, curvature1: k1, spiral_shape: shape, radius: 1.0 / std.f64.abs(k),
+    }
+    let p = model.aec.civil.spiral_point(segment, length) ?? return .None
+    segment.x2 = p.x
+    segment.y2 = p.y
+    .Some(move segment)
+}
+
+priv fn fit_curve(e: model.aec.civil.Element, next: model.aec.civil.Element, mut pieces: Vec<model.aec.civil.AlignSegRow>) -> Option<model.types.Vec2> {
+    if pieces.len() == 0u64 || next.kind != .Line || e.radius <= 0.0 || !std.f64.is_finite(e.radius) { return .None }
+    let prev = pieces.len() - 1u64
+    if pieces[prev].seg_kind != model.aec.civil.SEG_LINE { return .None }
+    let a = model.types.Vec2 { x: pieces[prev].x1, y: pieces[prev].y1 }
+    let u = std.f64.atan2(pieces[prev].y2 - a.y, pieces[prev].x2 - a.x)
+    let v = std.f64.atan2(next.b.y - next.a.y, next.b.x - next.a.x)
+    let (uy, ux) = std.f64.sin_cos(u)
+    let (vy, vx) = std.f64.sin_cos(v)
+    let cross = ux * vy - uy * vx
+    if std.f64.abs(cross) < 1e-12 { return .None }
+    let delta = std.f64.atan2(cross, ux * vx + uy * vy)
+    let k = if cross > 0.0 { 1.0 / e.radius } else { -1.0 / e.radius }
+    let entry = if e.kind == .SpiralCurveSpiral { e.length } else { 0.0 }
+    let exit = if e.kind == .SpiralCurveSpiral { e.exit_length } else { 0.0 }
+    let into = model.aec.civil.spiral_turn(e.shape, entry, k) ?? return .None
+    let out = model.aec.civil.spiral_turn(e.shape, exit, k) ?? return .None
+    let length = e.radius * (std.f64.abs(delta) - std.f64.abs(into + out))
+    if !std.f64.is_finite(length) || length < -1e-9 { return .None }
+    let p = model.types.Vec2 {}
+    if entry > 1e-9 {
+        let part = spiral(p, u, entry, 0.0, k, e.shape) ?? return .None
+        p = model.types.Vec2 { x: part.x2, y: part.y2 }
+        pieces.push(move part)
+    }
+    if length > 1e-9 {
+        let q = model.types.Vec2 {
+            x: p.x + (std.f64.sin(v - out) - std.f64.sin(u + into)) / k,
+            y: p.y + (std.f64.cos(u + into) - std.f64.cos(v - out)) / k,
+        }
+        pieces.push(model.aec.civil.AlignSegRow {
+            seg_kind: model.aec.civil.SEG_ARC, x1: p.x, y1: p.y, x2: q.x, y2: q.y, length: length, radius: e.radius, clockwise: k < 0.0,
+        })
+        p = q
+    }
+    if exit > 1e-9 {
+        let part = spiral(p, v - out, exit, k, 0.0, e.shape) ?? return .None
+        p = model.types.Vec2 { x: part.x2, y: part.y2 }
+        pieces.push(move part)
+    }
+    let along = ((next.a.x - a.x - p.x) * vy - (next.a.y - a.y - p.y) * vx) / cross
+    if !std.f64.is_finite(along) || along <= 0.0 { return .None }
+    let start = model.types.Vec2 { x: a.x + ux * along, y: a.y + uy * along }
+    let end = model.types.Vec2 { x: start.x + p.x, y: start.y + p.y }
+    if (next.b.x - end.x) * vx + (next.b.y - end.y) * vy <= 0.0 { return .None }
+    pieces[prev].x2 = start.x
+    pieces[prev].y2 = start.y
+    pieces[prev].length = along
+    let i = prev + 1u64
+    while i < pieces.len() {
+        pieces[i].x1 = pieces[i].x1 + start.x
+        pieces[i].y1 = pieces[i].y1 + start.y
+        pieces[i].x2 = pieces[i].x2 + start.x
+        pieces[i].y2 = pieces[i].y2 + start.y
+        i = i + 1u64
+    }
+    .Some(end)
+}
+
+priv fn solve(design: model.aec.civil.AlignmentDesign) -> Option<Solution> {
+    if !std.f64.is_finite(design.station) || !std.f64.is_finite(design.fraction) || !std.f64.is_finite(design.gauge) { return .None }
+    let order = design.order() ?? return .None
+    let pieces = Vec.with_capacity<model.aec.civil.AlignSegRow>(order.len())
+    let boundaries = Vec.with_capacity<u64>(order.len())
+    let ends = Vec.with_capacity<f64>(order.len())
+    let pending: Option<model.types.Vec2> = .None
+    let i = 0u64
+    while i < order.len() {
+        let e = design.elements[order[i]]
+        if !finite_point(e.a) || !finite_point(e.b) || !finite_point(e.mid) { return .None }
+        if e.speed is .Some(speed) {
+            if !std.f64.is_finite(speed) { return .None }
+        }
+        if e.kind == .Line {
+            if e.a == e.b { return .None }
+            let a = pending ?? e.a
+            let length = distance(a, e.b)
+            pieces.push(model.aec.civil.AlignSegRow { x1: a.x, y1: a.y, x2: e.b.x, y2: e.b.y, length: length })
+            pending = .None
+        } else if e.kind == .Arc {
+            let part = arc(e.a, e.mid, e.b) ?? return .None
+            pieces.push(move part)
+        } else if e.kind == .FreeArc || e.kind == .SpiralCurveSpiral {
+            if i + 1u64 == order.len() { return .None }
+            let end = fit_curve(e, design.elements[order[i + 1u64]], mut pieces) ?? return .None
+            pending = .Some(end)
+        } else {
+            if (e.b.x == 0.0 && e.b.y == 0.0) || !std.f64.is_finite(e.radius) || !std.f64.is_finite(e.start_radius) || e.radius <= 0.0 || e.start_radius < 0.0 { return .None }
+            let sign = if e.clockwise { -1.0 } else { 1.0 }
+            let k1 = if e.kind == .SpiralOut { 0.0 } else { sign / e.radius }
+            let k0 = if e.kind == .SpiralOut { sign / e.radius } else if e.start_radius > 0.0 { sign / e.start_radius } else { 0.0 }
+            let part = spiral(e.a, std.f64.atan2(e.b.y, e.b.x), e.length, k0, k1, e.shape) ?? return .None
+            pieces.push(move part)
+        }
+        boundaries.push(pieces.len())
+        ends.push(0.0)
+        i = i + 1u64
+    }
+    let start = design.station
+    let total = 0.0
+    let j = 0u64
+    i = 0u64
+    while i < order.len() {
+        let before = total
+        while j < boundaries[i] {
+            if pieces[j].length <= 0.0 { return .None }
+            total = total + pieces[j].length
+            j = j + 1u64
+        }
+        if total <= before || !std.f64.is_finite(total) { return .None }
+        ends[order[i]] = total
+        if design.elements[order[i]].id == design.reference {
+            start = design.station - before - design.fraction * (total - before)
+        }
+        i = i + 1u64
+    }
+    if !std.f64.is_finite(start) { return .None }
+    .Some(Solution { segments: pieces, start: start, ends: ends })
+}
+
+pub fn add_alignment(move design: model.aec.civil.AlignmentDesign, mut store: model.aec.civil.CivilStore) -> bool {
+    let solution = solve(design) ?? return false
+    if store.align_segs.len() + solution.segments.len() > 4294967295u64 { return false }
+    store.alignments.push(move model.aec.civil.AlignmentRow {
+        handle: design.handle, start_station: solution.start, seg_start: store.align_segs.len().to_u32(), seg_len: solution.segments.len().to_u32(),
+    })
+    for part in move solution.segments { store.align_segs.push(move part) }
+    store.designs.push(move design)
+    true
+}

@@ -1,0 +1,271 @@
+namespace dwg.objects_reader
+
+@derive(Copy)
+pub struct ObjectInfo {
+    pub type_code: i16
+    pub owner: u64
+    pub extension: u64
+    pub reactor_count: u64
+    pub span: model.types.Span
+}
+
+pub struct LayerIndexEntry {
+    pub count: i32
+    pub name: str
+    pub buffer: u64
+}
+
+pub enum NativeObject {
+    Component(dwg.dynamic.Component)
+    Wipeout(i16)
+    RasterVariables(i32, i16, i16, i16)
+    ImageReactor(i32)
+    Underlay(str, str)
+    BlockRepresentation(i16, u64)
+    IdBuffer(u8, Vec<u64>)
+    Index(i32, i32)
+    LayerIndex(i32, i32, Vec<LayerIndexEntry>)
+    Sun(dwg.writer_ac32.Sun, bits.stream.CmColor)
+    GeoData(i32, u64, dwg.writer_ac32.GeoData)
+    SpatialFilter(dwg.writer_ac32.SpatialFilter)
+    DataTable(dwg.writer_ac32.DataTable)
+}
+
+priv fn truncated(r: bits.stream.MergedBitCursor) -> bool {
+    r.main.has_error || (r.has_text && r.text.has_error) || (r.has_handle && r.handle.has_error)
+}
+
+priv fn point2(mut r: bits.stream.MergedBitCursor, data: [u8]) -> model.types.Vec2 {
+    let p = r.main.read_2raw_double(data)
+    model.types.Vec2 { x: p.x, y: p.y }
+}
+
+priv fn point3(mut r: bits.stream.MergedBitCursor, data: [u8]) -> model.types.Vec3 {
+    let p = r.read_3bit_double(data)
+    model.types.Vec3 { x: p.x, y: p.y, z: p.z }
+}
+
+priv fn read_native_table(mut r: bits.stream.MergedBitCursor, data: [u8]) -> Option<NativeObject> {
+    let flags = r.read_bit_short(data)
+    let count = r.read_bit_long(data)
+    let rows = r.read_bit_long(data)
+    if count < 0i32 || rows < 0i32 || count > 1000000i32 || rows > 1000000i32 { return .None }
+    let cells = count.to_u64() * rows.to_u64()
+    let bits_left = r.main.remaining_bits() + r.handle.remaining_bits() + r.text.remaining_bits()
+    if cells > 1000000u64 || cells + count.to_u64() > bits_left / 2u64 { return .None }
+    let name = r.read_variable_text(data)
+    let columns = Vec.new<dwg.writer_ac32.Column>()
+    while columns.len() < count.to_u64() {
+        let code = r.read_bit_long(data)
+        let label = r.read_variable_text(data)
+        if code < 1i32 || code > 9i32 || truncated(r) { return .None }
+        let ints = Vec.new<i32>()
+        let doubles = Vec.new<f64>()
+        let strings = Vec.new<str>()
+        let points = Vec.new<model.types.Vec3>()
+        let refs = Vec.new<u64>()
+        let j = 0i32
+        while j < rows {
+            if code == 1i32 { ints.push(r.read_bit_long(data)) }
+            else if code == 2i32 { doubles.push(r.read_bit_double(data)) }
+            else if code == 3i32 { strings.push(r.read_variable_text(data)) }
+            else if code == 4i32 { points.push(point3(mut r, data)) }
+            else { refs.push(r.read_handle_resolved(data)) }
+            if truncated(r) { return .None }
+            j = j + 1i32
+        }
+        if code == 1i32 { columns.push(.Integers(move label, move ints)) }
+        else if code == 2i32 { columns.push(.Reals(move label, move doubles)) }
+        else if code == 3i32 { columns.push(.Text(move label, move strings)) }
+        else if code == 4i32 { columns.push(.Points(move label, move points)) }
+        else if code == 5i32 { columns.push(.References(move label, move refs)) }
+        else { columns.push(.Links(code, move label, move refs)) }
+    }
+    .Some(.DataTable(move dwg.writer_ac32.DataTable { flags, name, columns: move columns, rows: rows.to_u32() }))
+}
+
+priv fn read_geo(mut r: bits.stream.MergedBitCursor, data: [u8]) -> Option<NativeObject> {
+    let version = r.read_bit_long(data)
+    let host = r.read_handle_resolved(data)
+    let geo = dwg.writer_ac32.GeoData {
+        coordinate_type: r.read_bit_short(data),
+        design_point: model.types.Vec3.zero(),
+        reference_point: model.types.Vec3.zero(),
+    }
+    if version == 1i32 {
+        geo.reference_point = point3(mut r, data)
+        geo.horizontal_units = r.read_bit_long(data)
+        geo.vertical_units = geo.horizontal_units
+        geo.design_point = point3(mut r, data)
+        let _ = point3(mut r, data)
+        geo.up_direction = point3(mut r, data)
+        let angle = 1.5707963267948966 - r.read_bit_double(data)
+        geo.north_x = std.f64.cos(angle)
+        geo.north_y = std.f64.sin(angle)
+        let _ = point3(mut r, data)
+        geo.coordinate_system_definition = r.read_variable_text(data)
+        geo.geo_rss_tag = r.read_variable_text(data)
+        geo.horizontal_unit_scale = r.read_bit_double(data)
+        geo.vertical_unit_scale = geo.horizontal_unit_scale
+        let _ = r.read_variable_text(data)
+        let _ = r.read_variable_text(data)
+    } else if version == 2i32 || version == 3i32 {
+        geo.design_point = point3(mut r, data)
+        geo.reference_point = point3(mut r, data)
+        geo.horizontal_unit_scale = r.read_bit_double(data)
+        geo.horizontal_units = r.read_bit_long(data)
+        geo.vertical_unit_scale = r.read_bit_double(data)
+        geo.vertical_units = r.read_bit_long(data)
+        geo.up_direction = point3(mut r, data)
+        let north = point2(mut r, data)
+        geo.north_x = north.x
+        geo.north_y = north.y
+        geo.scale_estimation_method = r.read_bit_long(data)
+        geo.user_scale_factor = r.read_bit_double(data)
+        geo.sea_level_correction = r.read_bit(data)
+        geo.sea_level_elevation = r.read_bit_double(data)
+        geo.coordinate_projection_radius = r.read_bit_double(data)
+        geo.coordinate_system_definition = r.read_variable_text(data)
+        geo.geo_rss_tag = r.read_variable_text(data)
+    } else { return .None }
+    geo.observation_from = r.read_variable_text(data)
+    geo.observation_to = r.read_variable_text(data)
+    geo.observation_coverage = r.read_variable_text(data)
+    let n = r.read_bit_long(data)
+    if n < 0i32 || n > 50000i32 || n.to_u64() > r.main.remaining_bits() / 256u64 { return .None }
+    let mesh = dwg.writer_ac32.GeoMesh { points: Vec.new<(model.types.Vec2, model.types.Vec2)>(), faces: Vec.new<(i32, i32, i32)>() }
+    while mesh.points.len() < n.to_u64() {
+        let source = point2(mut r, data)
+        mesh.points.push((source, point2(mut r, data)))
+    }
+    let faces = r.read_bit_long(data)
+    if faces < 0i32 || faces > 50000i32 || faces.to_u64() > r.main.remaining_bits() / 6u64 { return .None }
+    while mesh.faces.len() < faces.to_u64() {
+        let a = r.read_bit_long(data)
+        let b = r.read_bit_long(data)
+        let c = r.read_bit_long(data)
+        if a < 0i32 || b < 0i32 || c < 0i32 || a >= n || b >= n || c >= n || truncated(r) { return .None }
+        mesh.faces.push((a, b, c))
+    }
+    if n != 0i32 { geo.mesh = .Some(move mesh) }
+    .Some(.GeoData(version, host, move geo))
+}
+
+priv fn read_filter(s: model.objects.ObjectsStore, owner: u64, mut r: bits.stream.MergedBitCursor, data: [u8]) -> Option<NativeObject> {
+    let n = r.read_bit_short(data)
+    if n < 2i16 || n.to_u64() > r.main.remaining_bits() / 128u64 { return .None }
+    let insert = 0u64
+    if s.get_dictionary(owner) is .Some(dict) {
+        if s.get_dictionary(dict.owner) is .Some(ext) { insert = ext.owner }
+    }
+    let f = dwg.writer_ac32.SpatialFilter { insert, boundary: Vec.new<model.types.Vec2>() }
+    while f.boundary.len() < n.to_u64() { f.boundary.push(point2(mut r, data)) }
+    f.normal = point3(mut r, data)
+    f.origin = point3(mut r, data)
+    f.enabled = r.read_bit_short(data) != 0i16
+    if r.read_bit_short(data) != 0i16 { f.front_clip = .Some(r.read_bit_double(data)) }
+    if r.read_bit_short(data) != 0i16 { f.back_clip = .Some(r.read_bit_double(data)) }
+    let i = 0u64
+    while i < 12u64 { f.inverse_block_transform[i] = r.read_bit_double(data); i = i + 1u64 }
+    i = 0u64
+    while i < 12u64 { f.clip_bound_transform[i] = r.read_bit_double(data); i = i + 1u64 }
+    .Some(.SpatialFilter(move f))
+}
+
+priv fn native_payload(s: model.objects.ObjectsStore, owner: u64, name: str, mut r: bits.stream.MergedBitCursor, data: [u8]) -> Option<NativeObject> {
+    if name == "WIPEOUTVARIABLES" { return .Some(.Wipeout(r.read_bit_short(data))) }
+    if name == "IMAGEDEF_REACTOR" { return .Some(.ImageReactor(r.read_bit_long(data))) }
+    if name == "RASTERVARIABLES" {
+        let ver = r.read_bit_long(data)
+        let frame = r.read_bit_short(data)
+        let quality = r.read_bit_short(data)
+        return .Some(.RasterVariables(ver, frame, quality, r.read_bit_short(data)))
+    }
+    if name == "PDFDEFINITION" || name == "DWFDEFINITION" || name == "DGNDEFINITION" {
+        let path = r.read_variable_text(data)
+        return .Some(.Underlay(move path, r.read_variable_text(data)))
+    }
+    if name == "ACDB_BLOCKREPRESENTATION_DATA" || name == "ACDB_DYNAMICBLOCKPURGEPREVENTER_VERSION" || name == "DYNAMICBLOCKPURGEPREVENTER" {
+        let flag = r.read_bit_short(data)
+        return .Some(.BlockRepresentation(flag, r.read_handle_resolved(data)))
+    }
+    if name == "IDBUFFER" {
+        let flags = r.read_byte(data)
+        let count = r.read_bit_long(data)
+        if count < 0i32 || count.to_u64() > r.handle.remaining_bits() / 8u64 { return .None }
+        let ids = Vec.new<u64>()
+        while ids.len() < count.to_u64() {
+            ids.push(r.read_handle_resolved(data))
+            if truncated(r) { return .None }
+        }
+        return .Some(.IdBuffer(flags, move ids))
+    }
+    if name == "INDEX" || name == "LAYER_INDEX" {
+        let day = r.read_bit_long(data)
+        let time = r.read_bit_long(data)
+        if name == "INDEX" { return .Some(.Index(day, time)) }
+        let count = r.read_bit_long(data)
+        if count < 0i32 || count.to_u64() > r.handle.remaining_bits() / 8u64 { return .None }
+        let entries = Vec.new<LayerIndexEntry>()
+        while entries.len() < count.to_u64() {
+            entries.push(LayerIndexEntry { count: r.read_bit_long(data), name: r.read_variable_text(data), buffer: r.read_handle_resolved(data) })
+            if truncated(r) { return .None }
+        }
+        return .Some(.LayerIndex(day, time, move entries))
+    }
+    if name == "SPATIAL_FILTER" { return read_filter(s, owner, mut r, data) }
+    if name == "DATATABLE" { return read_native_table(mut r, data) }
+    if name == "GEODATA" { return read_geo(mut r, data) }
+    if name == "SUN" {
+        let version = r.read_bit_long(data)
+        let enabled = r.read_bit(data)
+        let color = r.read_cm_color(data)
+        let sun = dwg.writer_ac32.Sun {
+            class_version: version, is_on: enabled,
+            intensity: r.read_bit_double(data), has_shadow: r.read_bit(data),
+            julian_day: r.read_bit_long(data), milliseconds: r.read_bit_long(data),
+            daylight: r.read_bit(data), shadow_type: r.read_bit_long(data),
+            shadow_map_size: r.read_bit_short(data), shadow_softness: r.read_byte(data),
+        }
+        return .Some(.Sun(sun, move color))
+    }
+    if dwg.dynamic.read_component(mut r, data, canonical_component(name)) is .Some(v) { return .Some(.Component(move v)) }
+    .None
+}
+
+priv fn canonical_component(raw: str) -> str {
+    let name = if raw.starts_with("ACDBASSOC") {
+        let bytes = std.bytes.of_str(raw)
+        std.text.from_utf8_slice(bytes[4u64..bytes.len()]) ?? raw
+    } else { raw }
+    if name == "ASSOCALIGNEDIMACTIONBODY" { return "ASSOCALIGNEDDIMACTIONBODY" }
+    name
+}
+
+pub fn DwgObjectsResult.decode(result: DwgObjectsResult, handle: u64) -> Option<NativeObject> {
+    let entry = match result.store.get_unknown(handle) { .Some(v) => v, .None => return .None }
+    let data = result.object_bytes.view_of()
+    let rec = read_object_record_at(data, entry.span.start.to_u64(), result.version)
+    if !rec.ok { return .None }
+    let common = read_common_non_entity_data(mut rec.mr, data, result.version)
+    if common.handle != handle || truncated(rec.mr) { return .None }
+    let value = native_payload(result.store, common.owner_handle, entry.type_name, mut rec.mr, data)
+    if truncated(rec.mr) { return .None }
+    value
+}
+
+pub fn DwgObjectsResult.reactors(result: DwgObjectsResult, handle: u64) -> Option<Vec<u64>> {
+    let info = match result.records.lookup(handle) { .Some(v) => v, .None => return .None }
+    let data = result.object_bytes.view_of()
+    let rec = read_object_record_at(data, info.span.start.to_u64(), result.version)
+    if !rec.ok { return .None }
+    let common = read_common_non_entity_data(mut rec.mr, data, result.version)
+    if common.handle != handle || truncated(rec.mr) { return .None }
+    rec.mr.handle.set_bit_position(data, common.reactor_start)
+    let ids = Vec.new<u64>()
+    while ids.len() < common.reactor_count {
+        ids.push(rec.mr.read_handle_resolved(data))
+        if rec.mr.handle.has_error { return .None }
+    }
+    .Some(move ids)
+}
