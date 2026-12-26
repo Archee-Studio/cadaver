@@ -68,3 +68,9 @@ uses the cross product of that axis with the extrusion normal.
 AC1032 output records the supplied column heights for a manual dynamic layout.
 Their actual count takes precedence over a stale column count. Both frame-only
 and filled backgrounds can carry scale, color and transparency.
+
+## Imported identities
+
+R12 records can omit entity and block handles. Vellum reserves source handles before allocating missing ones. When rebuilding an absent block record table, the declared handle seed sets a lower bound for allocation. Model and paper space headers participate in that sequence. For entities without an explicit owner, block membership and paper space group 67 determine the containing record.
+
+Legacy DWG strings and escaped DXF layer names use the same decoder for Unicode code units and supported MIF pairs.
