@@ -1,0 +1,38 @@
+# Library changes since 0.0.0
+
+The namespace now supplies the common part of each type name. Update type annotations, constructors and static calls together. The command line and file formats are unchanged.
+
+For `bits.stream.MergedBitCursor`, replace `from_cursors` and the two flags with `main_only(main, version)`, `two_stream(main, handles, version)` or `three_stream(main, text, handles, version)`. Each constructor accepts just the streams the record contains.
+
+| Previous type | Current type |
+| --- | --- |
+| `dwg.aec.AecClassEntry` | `dwg.aec.ClassEntry` |
+| `dwg.aec.AecClassKind` | `dwg.aec.ClassKind` |
+| `dwg.aec.AecDwgRecord` | `dwg.aec.DwgRecord` |
+| `dwg.aec.AecDwgScan` | `dwg.aec.DwgScan` |
+| `dwg.lazy.LazyDwgIndex` | `dwg.lazy.DwgIndex` |
+| `dwg.lazy.LazyRecord` | `dwg.lazy.Record` |
+| `edit.audit.AuditIssue` | `edit.audit.Issue` |
+| `edit.audit.AuditReport` | `edit.audit.Report` |
+| `edit.audit.AuditSeverity` | `edit.audit.Severity` |
+| `edit.diff.DiffEntry` | `edit.diff.Entry` |
+| `model.aec.arch.ArchStore` | `model.aec.arch.Store` |
+| `model.aec.arch.ArchVert` | `model.aec.arch.Vert` |
+| `model.aec.civil.CivilStore` | `model.aec.civil.Store` |
+| `model.bvh.BvhNode` | `model.bvh.Node` |
+| `model.header.HeaderValue` | `model.header.Value` |
+| `model.header.HeaderVariables` | `model.header.Variables` |
+| `model.objects.ObjectsStore` | `model.objects.Store` |
+| `model.xdata.XDataValue` | `model.xdata.Value` |
+| `plot.mtext.MtextDoc` | `plot.mtext.Doc` |
+| `plot.mtext.MtextLayout` | `plot.mtext.Layout` |
+| `plot.mtext.MtextParagraph` | `plot.mtext.Paragraph` |
+| `plot.mtext.MtextSpan` | `plot.mtext.Span` |
+| `plot.render.RenderScene` | `plot.render.Scene` |
+| `plot.sheet.SheetSpec` | `plot.sheet.Spec` |
+| `plot.shx.ShxFont` | `plot.shx.Font` |
+| `plot.shx.ShxKind` | `plot.shx.Kind` |
+| `plot.viewport.ViewportSpec` | `plot.viewport.Spec` |
+| `solid.acis.AcisHeader` | `solid.acis.Header` |
+| `solid.mesh.MeshBuffer` | `solid.mesh.Buffer` |
+| `solid.mesh.MeshVert` | `solid.mesh.Vert` |

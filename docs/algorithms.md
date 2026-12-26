@@ -16,7 +16,7 @@ A register-resident `u8x32` scanner keeps the current 32-byte newline bitmask in
 
 ## Lazy and sharded DWG open (`pkg/dwg/lazy.blood`)
 
-`LazyDwgIndex.open` extracts sections, reads `AcDb:Classes` and `AcDb:Handles` into flat SoA columns, and keeps the object stream unparsed. A dense run of handles has a constant difference between handle and row. Predict the row using the middle entry and verify the key and its successor. A hit takes constant time. Gaps and duplicates fall back to an upper-bound search with logarithmic worst-case cost. Single-entity readers decode only that record. See [Adaptive Search over Sorted Sets](https://arxiv.org/abs/1502.03845) for related search strategies.
+`DwgIndex.open` extracts sections, reads `AcDb:Classes` and `AcDb:Handles` into flat SoA columns, and keeps the object stream unparsed. A dense run of handles has a constant difference between handle and row. Predict the row using the middle entry and verify the key and its successor. A hit takes constant time. Gaps and duplicates fall back to an upper-bound search with logarithmic worst-case cost. Single-entity readers decode only that record. See [Adaptive Search over Sorted Sets](https://arxiv.org/abs/1502.03845) for related search strategies.
 
 ## Page-preserving DWG delta patch (`pkg/dwg`)
 
