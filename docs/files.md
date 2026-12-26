@@ -33,3 +33,9 @@ The CLI reads binary DXF and writes it with the `dxf-binary` conversion target. 
 `Drawing.open_plot` also decodes extended records for SVG, PDF and PNG output. Table cell spacing and some dimensions are approximate. Unsupported hatch edges and large solid fills can appear as outlines. Use `plot.viewport.project` for clipped paper-space output.
 
 `edit.region.combine` takes two simple polygon rings. It returns oriented boundaries with ring offsets. Self-crossing input is rejected. `edit.nurbs` accepts clamped knots and positive weights. XY intersections use a supplied tolerance.
+
+## Architecture and Civil 3D
+
+Run `vellum aec drawing.dwg` for record and decoded feature counts. The totals overlap. For example, a wall can have both a placement and a measured baseline. The library returns spans into the decompressed object section with the backing bytes. A recognized class can have a span even when its layout cannot be decoded.
+
+The scanner reads placement frames, simple straight walls, doors and windows. It reads embedded terrain, selected alignment segments, profiles, section samples, corridor headers and network records. It resolves survey point numbers after reading the point database. External terrain files, arbitrary corridor assemblies, parcel polygon reconstruction and native AEC editing remain incomplete.

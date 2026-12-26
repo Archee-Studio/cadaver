@@ -1,0 +1,150 @@
+namespace model.aec.civil
+
+pub struct Grid {
+    pub handle: u64
+    pub origin: model.types.Vec2
+    pub spacing: model.types.Vec2
+    pub orientation: f64
+    pub first_column: i32
+    pub first_row: i32
+    pub rows: u32
+    pub starts: Vec<i32>
+    pub offsets: Vec<u32>
+    pub nodes: Vec<Option<f64>>
+    pub limit_flags: i32
+    pub minimum: f64
+    pub maximum: f64
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Grid.elevation(grid: Grid, column: i32, row: i32) -> Option<f64> {
+    let c = column.to_i64() - grid.first_column.to_i64()
+    if c < 0i64 || c.to_u64() >= grid.starts.len() || c.to_u64() + 1u64 >= grid.offsets.len() { return .None }
+    let j = row.to_i64() - grid.starts[c.to_u64()].to_i64()
+    if j < 0i64 { return .None }
+    let i = grid.offsets[c.to_u64()].to_u64() + j.to_u64()
+    if i >= grid.offsets[c.to_u64() + 1u64].to_u64() || i >= grid.nodes.len() { return .None }
+    grid.nodes[i]
+}
+
+pub fn Grid.position(grid: Grid, column: i32, row: i32) -> model.types.Vec2 {
+    let x = column.to_f64() * grid.spacing.x
+    let y = row.to_f64() * grid.spacing.y
+    let (sn, cs) = std.f64.sin_cos(grid.orientation)
+    model.types.Vec2 { x: grid.origin.x + x * cs - y * sn, y: grid.origin.y + x * sn + y * cs }
+}
+
+priv fn integral(shape: i32, t: f64) -> f64 {
+    if shape == 259i32 { return t * t * t * (1.0 - 0.5 * t) }
+    if shape == 261i32 {
+        return 0.5 * t * t + (std.f64.cos(2.0 * PI * t) - 1.0) / (4.0 * PI * PI)
+    }
+    if shape == 262i32 {
+        if t <= 0.5 { return 2.0 * t * t * t / 3.0 }
+        let u = 1.0 - t
+        return t - 0.5 + 2.0 * u * u * u / 3.0
+    }
+    0.5 * t * t
+}
+
+pub fn spiral_point(seg: AlignSegRow, distance: f64) -> Option<model.types.Vec2> {
+    let shape = seg.spiral_shape
+    if shape != 256i32 && shape != 259i32 && shape != 261i32 && shape != 262i32 { return .None }
+    if !std.f64.is_finite(distance) || distance < 0.0 || distance > seg.length || seg.length <= 0.0 { return .None }
+    let weights: [f64; 3] = [5.0 / 18.0, 8.0 / 18.0, 5.0 / 18.0]
+    let nodes: [f64; 3] = [0.1127016653792583, 0.5, 0.8872983346207417]
+    let steps = if distance >= 20000.0 { 20000u64 } else if distance <= 2.0 { 2u64 } else { std.f64.ceil(distance).to_u64() }
+    let ds = distance / steps.to_f64()
+    let p = model.types.Vec2 { x: seg.x1, y: seg.y1 }
+    let i = 0u64
+    while i < steps {
+        let j = 0u64
+        while j < 3u64 {
+            let s = i.to_f64() * ds + nodes[j] * ds
+            let turn = seg.length * integral(shape, s / seg.length)
+            let angle = seg.heading + seg.curvature0 * s + (seg.curvature1 - seg.curvature0) * turn
+            let (sn, cs) = std.f64.sin_cos(angle)
+            p.x = p.x + cs * (weights[j] * ds)
+            p.y = p.y + sn * (weights[j] * ds)
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) { return .None }
+    .Some(p)
+}
+
+pub fn station_offset(store: CivilStore, index: u64, station: f64, right: f64) -> Option<model.types.Vec2> {
+    let xy = match station_to_xy(store, index, station) {
+        .Some(pt) => pt
+        .None => return .None
+    }
+    let delta = 0.00001
+    let start = store.alignments.start_station[index]
+    let end = start + total_length(store, index)
+    let before = station_to_xy(store, index, if station - delta < start { start } else { station - delta }) ?? xy
+    let after = station_to_xy(store, index, if station + delta > end { end } else { station + delta }) ?? xy
+    let dx = after.0 - before.0
+    let dy = after.1 - before.1
+    let n = std.f64.sqrt(dx * dx + dy * dy)
+    if n <= 0.0 || !std.f64.is_finite(n) { return .None }
+    .Some(model.types.Vec2 { x: xy.0 + right * dy / n, y: xy.1 - right * dx / n })
+}
+
+@derive(Copy)
+pub struct Contour {
+    pub a: model.types.Vec2
+    pub b: model.types.Vec2
+}
+
+pub fn contours(store: CivilStore, index: u64, elevation: f64) -> Vec<Contour> {
+    let out = Vec.new<Contour>()
+    if index >= store.tin_surfaces.len() { return out }
+    let start = store.tin_surfaces.vert_start[index].to_u64()
+    let size = store.tin_surfaces.vert_len[index].to_u64()
+    let i = store.tin_surfaces.tri_start[index].to_u64()
+    let end = i + store.tin_surfaces.tri_len[index].to_u64()
+    if end > store.tin_tris.len() || start + size > store.tin_verts.len() { return out }
+    while i < end {
+        let t = i
+        i = i + 1u64
+        if (store.tin_tris.flags[t] & 5i32) != 0i32 { continue }
+        let ids = [store.tin_tris.i0[t], store.tin_tris.i1[t], store.tin_tris.i2[t]]
+        let first = model.types.Vec2 {}
+        let found = false
+        let j = 0u64
+        while j < 3u64 {
+            let a = start + ids[j].to_u64()
+            let b = start + ids[(j + 1u64) % 3u64].to_u64()
+            j = j + 1u64
+            if a >= start + size || b >= start + size { continue }
+            let za = store.tin_verts.z[a]
+            let zb = store.tin_verts.z[b]
+            if (za > elevation) == (zb > elevation) { continue }
+            let f = (elevation - za) / (zb - za)
+            let p = model.types.Vec2 {
+                x: store.tin_verts.x[a] + f * (store.tin_verts.x[b] - store.tin_verts.x[a]),
+                y: store.tin_verts.y[a] + f * (store.tin_verts.y[b] - store.tin_verts.y[a]),
+            }
+            if found && p != first { out.push(Contour { a: first, b: p }) }
+            first = p
+            found = true
+        }
+    }
+    out
+}
+
+pub struct SurfaceInput {
+    pub surface: u64
+    pub kind: i32
+    pub flags: i32
+    pub objects: u32
+    pub offsets: Vec<u64>
+    pub points: Vec<model.types.Vec3>
+    pub mid_ordinate: f64
+    pub maximum_distance: f64
+    pub weeding_distance: f64
+    pub weeding_angle: f64
+    pub boundary_type: i32
+    pub non_destructive: bool
+}
