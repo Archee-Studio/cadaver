@@ -1,0 +1,178 @@
+namespace dwg.aec
+
+@derive(Copy)
+pub struct FigureEdit {
+    pub index: u64
+    pub xy: Option<model.types.Vec2> = .None
+    pub elevation: Option<f64> = .None
+}
+
+priv fn same_xy(a: model.types.Vec3, b: model.types.Vec3) -> bool {
+    std.f64.abs(a.x - b.x) < 1e-6 && std.f64.abs(a.y - b.y) < 1e-6
+}
+
+priv fn survey_order(f: SurveyFigure, cache: SurveyCache) -> Option<Vec<model.civil_network.Vertex>> {
+    let count = f.vertices.len()
+    if !f.flat || f.elevations is .None || count < 4u64 || cache.figure != f.handle || cache.edge.vertices.len() != count { return .None }
+    let n = count - 1u64
+    if !same_xy(f.vertices[0u64], f.vertices[n]) || cache.edge.vertices[0u64].position != cache.edge.vertices[n].position { return .None }
+    let start = n
+    let i = 0u64
+    while i < n {
+        let v = cache.edge.vertices[i]
+        if v.bulge != 0.0 { return .None }
+        if same_xy(v.position, f.vertices[0u64]) {
+            if start != n { return .None }
+            start = i
+        }
+        i = i + 1u64
+    }
+    if start == n { return .None }
+    let step = if same_xy(cache.edge.vertices[(start + 1u64) % n].position, f.vertices[1u64]) { 1u64 } else { n - 1u64 }
+    let nodes = Vec.with_capacity<model.civil_network.Vertex>(n)
+    while nodes.len() < n {
+        let v = cache.edge.vertices[start]
+        if !same_xy(v.position, f.vertices[nodes.len()]) { return .None }
+        nodes.push(v)
+        start = (start + step) % n
+    }
+    .Some(move nodes)
+}
+
+priv fn finish_survey(move w: bits.stream.BitWriter, raw: [u8], tail: u64, refs: u64) -> Option<Vec<u8>> {
+    if tail > refs || refs > raw.len() * 8u64 { return .None }
+    dwg.delta.copy_bit_range(mut w, raw, tail, refs)
+    let at = w.bit_position()
+    dwg.delta.copy_bit_range(mut w, raw, refs, raw.len() * 8u64)
+    .Some(dwg.delta.wrap_body(move w.into_bytes(), at))
+}
+
+priv fn moved_figure(data: [u8], row: DwgRecord, bounds: model.types.BBox3, nodes: [model.civil_network.Vertex], moved: bool) -> Option<Vec<u8>> {
+    let rec = read_object_record_at(data, row.span_start.to_u64(), .AC1032)
+    if !rec.ok || rec.span_end != row.span_end || rec.type_code != row.class_number { return .None }
+    let main = rec.mr.main
+    let refs = rec.mr.handle.bit_position()
+    let preview = bits.stream.BitCursor.empty(.AC1032)
+    if skip_common_entity_data(mut rec.mr, data, .AC1032, mut preview) != row.handle || preview.end_bit == 0u64 { return .None }
+    let body = rec.mr.main
+    let r = rec.mr
+    r.main = main
+    if r.main.read_handle(data).1 != row.handle { return .None }
+    skip_extended_data(mut r, data)
+    if !r.main.read_bit(data) || r.main.has_error { return .None }
+    let prefix = r.main.bit_position()
+    if r.main.read_bit_long_long(data) != (preview.remaining_bits() / 8u64).to_i64() || r.main.bit_position() != preview.bit_position() { return .None }
+    let graphic = survey_box(bounds) ?? return .None
+    let raw = data[r.main.base..row.span_end.to_u64()]
+    let w = bits.stream.BitWriter.new(.AC1032)
+    dwg.delta.copy_bit_range(mut w, raw, 0u64, prefix)
+    w.write_bit_long_long(graphic.len().to_i64())
+    w.write_bytes(graphic.view_of())
+    let tail = preview.end_bit
+    if moved {
+        if body.remaining_bits() < 501u64 { return .None }
+        body.set_bit_position(data, body.bit_position() + 436u64)
+        for v in [24u8; 8] {
+            if body.read_byte(data) != v { return .None }
+        }
+        if body.read_bit(data) || body.has_error { return .None }
+        dwg.delta.copy_bit_range(mut w, raw, tail, body.bit_position())
+        survey_traverse(mut w, nodes, true)
+        tail = body.end_bit
+    }
+    finish_survey(move w, raw, tail, refs)
+}
+
+priv fn moved_cache(data: [u8], row: DwgRecord, nodes: [model.civil_network.Vertex], elevated: bool) -> Option<Vec<u8>> {
+    let rec = read_object_record_at(data, row.span_start.to_u64(), .AC1032)
+    if !rec.ok || rec.span_end != row.span_end || rec.type_code != row.class_number { return .None }
+    let refs = rec.mr.handle.bit_position()
+    if dwg.objects_reader.common_handle(mut rec.mr, data, .AC1032) != row.handle { return .None }
+    let r = rec.mr.main
+    if r.read_bit_short(data) != 0x04BEi16 { return .None }
+    for word in [0i32, 0i32, 0i32, 32i32] {
+        if r.read_bit_long(data) != word { return .None }
+    }
+    r.set_bit_position(data, r.bit_position() + 7u64)
+    for word in [1i32, 0i32, 1i32, 0i32, 0x80000001u32.to_i32()] {
+        if r.read_bit_long(data) != word { return .None }
+    }
+    let next = r.read_bit_long(data)
+    if next <= nodes.len().to_i32() || r.read_bit_long(data) != nodes.len().to_i32() { return .None }
+    let by_id = Map.new<i32, model.types.Vec3>()
+    for v in nodes {
+        if by_id.contains(v.node) { return .None }
+        by_id.insert(v.node, v.position)
+    }
+    let raw = data[r.base..row.span_end.to_u64()]
+    let w = bits.stream.BitWriter.new(.AC1032)
+    let tail = 0u64
+    let id = r.read_bit_long(data)
+    let i = 0u64
+    while i < nodes.len() {
+        let p = by_id.lookup(id) ?? return .None
+        let begin = r.bit_position()
+        let before = r.read_3bit_double(data)
+        if r.has_error { return .None }
+        if p.x != before.x || p.y != before.y || p.z != before.z {
+            dwg.delta.copy_bit_range(mut w, raw, tail, begin)
+            w.write_bit_double(p.x)
+            w.write_bit_double(p.y)
+            w.write_bit_double(p.z)
+            tail = r.bit_position()
+        }
+        if r.read_3bits(data) != 2u8 { return .None }
+        id = r.read_bit_long(data)
+        i = i + 1u64
+    }
+    if id != 0i32 || r.read_bit_long(data) < 2i32 || r.read_bit_long(data) != 1i32 || r.read_bit_long(data) != 0i32 { return .None }
+    if r.read_bit_long(data) <= 0i32 { return .None }
+    let start = r.bit_position()
+    let flags = r.read_bit_long(data)
+    if r.has_error { return .None }
+    if elevated && (flags & 0x800i32) == 0i32 {
+        dwg.delta.copy_bit_range(mut w, raw, tail, start)
+        w.write_bit_long(flags | 0x800i32)
+        tail = r.bit_position()
+    }
+    finish_survey(move w, raw, tail, refs)
+}
+
+priv fn survey_row(scan: DwgScan, handle: u64) -> Option<u64> {
+    let i = 0u64
+    while i < scan.records.len() {
+        if scan.records[i].handle == handle { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn patch_survey(data: [u8], handle: u64, edits: [FigureEdit]) -> Vec<u8> fails { Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail Error { msg: "Survey edits require R2018" } }
+    if edits.len() == 0u64 { return dwg.delta.clone_range(data, 0u64, data.len()) }
+    let scan = scan_dwg_aec(data)?
+    let index = survey_row(scan, handle) ?? fail Error { msg: "Missing survey figure" }
+    let f = scan.survey_figure(index) ?? fail Error { msg: "Invalid survey figure" }
+    let link = survey_row(scan, f.display) ?? fail Error { msg: "Missing survey cache" }
+    let cache = scan.survey_cache(link) ?? fail Error { msg: "Invalid survey cache" }
+    let nodes = survey_order(f, cache) ?? fail Error { msg: "Expected a straight closed survey ring with matching cache" }
+    let seen = Map.new<u64, bool>()
+    let moved = false
+    for e in edits {
+        if e.index >= nodes.len() || seen.contains(e.index) || (e.xy is .None && e.elevation is .None) { fail Error { msg: "Invalid survey vertex edit" } }
+        seen.insert(e.index, true)
+        if e.xy is .Some(p) {
+            nodes[e.index].position.x = p.x
+            nodes[e.index].position.y = p.y
+            moved = true
+        }
+        if e.elevation is .Some(z) { nodes[e.index].position.z = z }
+    }
+    let bounds = survey_bounds(nodes.view_of()) ?? fail Error { msg: "Invalid survey coordinates" }
+    let objects = scan.object_bytes.view_of()
+    let a = moved_figure(objects, scan.records[index], bounds, nodes.view_of(), moved) ?? fail Error { msg: "Unsupported survey traverse" }
+    let b = moved_cache(objects, scan.records[link], nodes.view_of(), bounds.min_z != 0.0 || bounds.max_z != 0.0) ?? fail Error { msg: "Unsupported survey topology" }
+    let ops = [dwg.delta.PatchOp { handle }, dwg.delta.PatchOp { handle: f.display }]
+    try { dwg.delta.patch_records(data, ops, [move a, move b])? }
+    catch { dwg.delta.Error { msg: m } => fail Error { msg: m } }
+}

@@ -62,3 +62,11 @@ An explicit owner stays unchanged.
 Bare anonymous names such as `*U` receive the zero-based position of the
 record among live control entries. Named records count toward that position.
 Unresolved handles do not count, and an existing numeric suffix stays intact.
+
+## Polyline constraints
+
+A geometric edge dependency names its endpoints by stable vertex identifiers. Set `vertex_id` on each `model.entities.LwVertexRow` before writing a constrained polyline. Zero denotes an unnumbered vertex. Keep IDs with their vertices when changing the order.
+
+R2018 writes the native identifier array between bulges and widths. The R2000, R2004 and R2007 writers store the array in `ACAD_XREC_ROUNDTRIP` under the polyline's extension dictionary. The serial and parallel readers prefer native IDs, then a stored array of the right size. They only reconstruct unnumbered polylines. A complete directed chain of geometric dependencies can supply the IDs when a record is missing. At a fork the lowest successor wins. Cycles start at the lowest ID. Partial chains leave the polyline unchanged.
+
+For a document assembled in memory, add directed edges with `model.vertex_ids.Sources.edge` and records with `Sources.record`. Call `sources.restore(mut doc)` to apply them and return the count of restored polylines.
