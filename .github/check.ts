@@ -58,11 +58,16 @@ if (problems.length > 0) {
   process.exit(1);
 }
 
+const release = read("package.lock").match(/ref: "refs\/tags\/(v[\d.]+)"/)?.[1];
 const bloodCandidates = [
+  release && join(homedir(), ".blood", "toolchains", release, process.platform === "win32" ? "blood.exe" : "blood"),
   Bun.which("blood"),
   join(homedir(), ".blood", "bin", process.platform === "win32" ? "blood.exe" : "blood"),
 ].filter((p): p is string => Boolean(p) && existsSync(p!));
 const bloodBin = bloodCandidates[0];
+if (!bloodBin && (process.platform !== "win32" || !process.env.GITHUB_ACTIONS)) {
+  throw new Error("Install Blood " + release + " before running just check");
+}
 if (bloodBin) {
   for (const args of [["check"], ["lint"], ["test", "--release"]]) {
     const res = Bun.spawnSync([bloodBin, ...args], { cwd: root, stdout: "inherit", stderr: "inherit" });
