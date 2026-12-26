@@ -96,3 +96,11 @@ A record keeps fields in wire order. Field zero is the outer object. Each field'
 `catalog.patch(data, records)` rewrites a batch of R2018 records. It preserves common fields, serializes the edited class bodies, decodes them again and compares every field before replacing the records. This edits stored data only. Use the geometry edit operations to update proxy graphics alongside dimensions.
 
 In the tables each row gives the class name, numeric tag or −1, base class and fields. `v` is a version. `B C S L D` stand for a bit, byte, short, long and double. `P Q T H K` stand for a point, pair, text, handle and color. A field may have a name before its type. Single-letter names are local variables. `&` embeds an object, `*` marks an optional object, brackets repeat a group and `?` selects a branch. Conditions can refer to the current class number `L` or last version `V`. A branch containing `!` has no known layout.
+
+### Hosts and multi-view blocks
+
+Pass the same drawing to `scan_dwg_aec` and `dwg.objects_reader.read_dwg_objects`. Call `scan.entities_anchored_to(objects, host)` to find the AEC entities attached to a host. It follows native anchor references and associative object and geometry dependencies through up to 24 owners. Each entity appears once in ascending handle order. The query leaves the drawing unchanged.
+
+`scan.view_definition(index)` and `scan.view_reference(index)` decode multi-view blocks from the scan's record list. They keep all texts and the recorded parameter bits. Definitions pair each display representation with its view block. References keep their frame, definition handle and ordered view block handles. The supported reference form has at least two view blocks.
+
+To rebuild a definition or reference, call its `encode` method and append the result to `NamedObjects.aec`. The reference also takes a layer ID. Supply the view block records in the drawing's block table, preserving their source handles. A nonzero display handle must resolve in the output drawing. The R2018 writer remaps block and definition handles, creates `AEC_MVBLOCK_DEFS` under the named object dictionary and copies the stored scale and cut parameters. New parameter runs and view-dependent preview generation are outside this operation.
