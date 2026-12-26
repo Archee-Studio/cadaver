@@ -1,0 +1,39 @@
+# Hatch patterns
+
+A hatch points to a range in `ExtendedEntities.hatch_lines` using
+`pattern_start` and `pattern_len`. A line stores a base point, the displacement
+to the next parallel line, an angle in radians and a sequence of signed lengths.
+Positive lengths draw, negative lengths skip, and a zero marks a dot.
+DXF group 53 uses degrees. DWG stores radians. The overall hatch angle in
+`HatchRow` uses degrees.
+
+The stored lines already include scale and rotation. The plotter projects the
+displacement onto the line and its normal to recover dash phase and spacing.
+It only looks up a named pattern when the drawing supplies no lines.
+
+`edit.hatch.record_origin` updates the top-level ACAD point without shifting
+geometry. `edit.hatch.transform_pattern` scales and rotates the lines around
+that point, or the drawing origin if absent. It leaves the descriptive angle
+and scale unchanged. Set those fields separately when changing the displayed
+properties. An invalid range, nonpositive factor or nonfinite result leaves
+the geometry untouched.
+
+The native writer uses signed 16-bit counts. Keep each definition and each
+dash sequence within 32,767 entries. A range outside the line array or above
+the limit falls back to a missing definition. An overlong dash sequence writes
+as a continuous line.
+
+## Converting files
+
+The AC1032 writer shares the block and layer tables for core entities and
+extended geometry. The CLI reads both sets for AC1032 output and for modern
+DXF output from DWG. During a native save, boundary references to core curves,
+splines and polylines follow the new handles.
+
+The conversion regression contains a line and an associative custom hatch
+with a seed and signed dashes. A separate six-hatch fixture exercises two
+line families, dots, gaps, rotation and scale. The reference reader recovered
+the same 108 floating-point bit patterns from each of four outputs.
+
+This covers model-space hatch geometry. Gradient stops, arbitrary block
+ownership, extended-data edits and a full object graph round trip remain open.
