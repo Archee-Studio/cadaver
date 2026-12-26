@@ -1,0 +1,46 @@
+# Rust → Blood on Linux
+
+One million network entities, eight fresh processes per reader and format. Each process loads the file once, then times the decode from memory. Median elapsed time and peak resident memory on one four-vCPU AMD EPYC VM.
+
+| Input | acadrust (Rust) | Vellum (Blood) | Speedup | Vellum worker pool | Speedup vs Rust |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| R2018 DWG, 18,293,383 bytes | 1,272.84 ms | 304.79 ms | 4.18× | 182.24 ms | 6.98× |
+| Text DXF, 123,256,838 bytes | 2,351.99 ms | 211.07 ms | 11.14× | 225.49 ms | 10.43× |
+| DWG peak RSS | 1,017.22 MiB | 203.29 MiB | | 264.45 MiB | |
+| DXF peak RSS | 894.56 MiB | 249.02 MiB | | 332.14 MiB | |
+
+The pool helped on DWG. The single-thread SIMD reader was faster on this DXF and used less memory. Drawings with different mixes of objects, curves and text can behave differently.
+
+[All 48 measurements](linux.csv) include alternating forward and reverse order. Both speedups divide the Rust median by the Blood median. GNU time measured the entire process for RSS. The timer excludes disk I/O, checksum calculation and destruction of the result.
+
+The Rust reference was [acadrust 0.6.9](https://github.com/hakanaktt/acadrust/tree/198c1e27) with default features, rustc 1.100.1 and Cargo release settings. For each file start an Instant after reading into a byte vector, then time `DwgReader::from_stream(Cursor::new(bytes)).read()` or `DxfReader::from_reader(Cursor::new(bytes)).unwrap().read()` through the return of the document. Vellum used the readers from `344d85ba` with Blood 0.0.24 in release mode. The two libraries materialize different document structures.
+
+All runs returned 1,000,000 entities. The FNV-1a hash over ordered little-endian 64-bit handles was `E0830E09EB414FED`. At six decimal places the line endpoint coordinates summed to 7576005600.000000 and the circle centers and radii summed to 757930559.999561. These are quick checks. See [field comparisons, edits, queries, rendering and earlier runs](../docs/benchmarks.md) for the scope of the deeper checks.
+
+## Run it
+
+From the repository root on Linux with Blood 0.0.24 installed, use a fresh directory for the drawings.
+
+```sh
+blood pkg fetch
+blood build app --release -o /tmp/vellum
+blood build examples/headless-pipeline --release -o /tmp/network
+blood build bench --release -o /tmp/measure
+dir=$(mktemp -d)
+/tmp/network --stress --out "$dir"
+/tmp/vellum convert "$dir/original.dwg" "$dir/original.dxf" dxf
+sha256sum "$dir"/original.*
+for mode in dwg dwg-par dxf dxf-par
+do
+    /usr/bin/time -f '%M KiB' /tmp/measure "$mode" "$dir/original.${mode%-par}"
+done
+```
+
+The runner prints one CSV record with the mode, input bytes, elapsed nanoseconds, entity count, handle hash, line sum and circle sum. Match file hashes before comparing times across revisions.
+
+| File | SHA-256 |
+| --- | --- |
+| original.dwg | `2fc5f37d6cfd036d1c751777031167bc2b1a57efd7db67c34d7a64f3612f10d2` |
+| original.dxf | `5e2ac1525f2703872fc57fed4617766513f35850ed659f17b6268e9e0e9660c1` |
+
+For CPU profiling, build the benchmark with `--symbols` and run `perf record -e cycles:u -F 400 -- /tmp/measure dwg "$dir/original.dwg"` followed by `perf report --no-children`. Samples cover the whole process.

@@ -1,6 +1,13 @@
 namespace dwg.dynamic
 
 pub enum Component {
+    Array(ArrayAction)
+    ArrayParameters(Items, [i32; 3])
+    Dimension(Association)
+    Subentities(Subentities)
+    Center(i32, Option<LegacyBody>, i32)
+    Implied(i32, i32)
+    View(i32, i16, u64, i32, f64)
     Dependency(Link)
     Variable(Variable)
     Surface(SurfaceAction)
@@ -70,8 +77,12 @@ pub enum ParameterTarget {
     Dependency(i32, u64, i32)
 }
 
-@derive(Copy)
 pub enum ParameterValue {
+    Edge(u64, Option<i32>, Vec<CurveValue>)
+    View(i16)
+    Hatch(i16, bits.version.Pt3, i32, i32)
+    Label(i16, i16, bits.version.Pt2, u8)
+    HatchManager(i16, Vec<(i64, i64, i32, u64)>)
     Empty
     Osnap(i16, u8, f64)
     Path(i32)
@@ -82,6 +93,7 @@ pub enum ParameterValue {
 }
 
 pub struct ActionParameter {
+    pub modeler: Option<solid.acis_brep.AcisModel>
     pub marker: i16
     pub version: i32
     pub name: str
@@ -154,10 +166,13 @@ priv fn read_action_parameter(mut r: bits.stream.MergedBitCursor, data: [u8], ki
     let marker = r.read_bit_short(data)
     let version = if r.version >= .AC1027 { r.read_bit_long(data) } else { 0i32 }
     let name = r.read_variable_text(data)
+    let modeler: Option<solid.acis_brep.AcisModel> = .None
     let target = ParameterTarget.Basic
     let value = ParameterValue.Empty
     let child_ref = kind == "ASSOCPOINTREFACTIONPARAM" || kind == "ASSOCOSNAPPOINTREFACTIONPARAM"
-    if child_ref || kind == "ASSOCCOMPOUNDACTIONPARAM" || kind == "ASSOCPATHACTIONPARAM" || kind == "ASSOCTRIMMINGPATHACTIONPARAM" {
+    let view = kind == "ASSOCVIEWBORDERACTIONPARAM" || kind == "ASSOCVIEWREPACTIONPARAM" || kind == "ASSOCVIEWSYMBOLACTIONPARAM"
+        || kind == "ASSOCVIEWSTYLEACTIONPARAM" || kind == "ASSOCVIEWREPHATCHACTIONPARAM" || kind == "ASSOCVIEWLABELACTIONPARAM"
+    if child_ref || kind == "ASSOCVIEWREPHATCHMANAGER" || kind == "ASSOCCOMPOUNDACTIONPARAM" || kind == "ASSOCPATHACTIONPARAM" || kind == "ASSOCTRIMMINGPATHACTIONPARAM" {
         let class_version = r.read_bit_short(data)
         let status = r.read_bit_short(data)
         let parameters = handles(mut r, data)
@@ -172,7 +187,18 @@ priv fn read_action_parameter(mut r: bits.stream.MergedBitCursor, data: [u8], ki
             child = .Some(move c)
         }
         target = .Compound(class_version, status, move parameters, move child)
-        if kind == "ASSOCOSNAPPOINTREFACTIONPARAM" {
+        if kind == "ASSOCVIEWREPHATCHMANAGER" {
+            let v = r.read_bit_short(data)
+            let n = count(mut r, data, 16u64)
+            let entries = Vec.new<(i64, i64, i32, u64)>()
+            while entries.len() < n && !damaged(r) {
+                let first = r.read_bit_long_long(data)
+                let second = r.read_bit_long_long(data)
+                let state = r.read_bit_long(data)
+                entries.push((first, second, state, r.read_handle_resolved(data)))
+            }
+            value = .HatchManager(v, move entries)
+        } else if kind == "ASSOCOSNAPPOINTREFACTIONPARAM" {
             let state = r.read_bit_short(data)
             let mode = r.read_byte(data)
             value = .Osnap(state, mode, r.read_bit_double(data))
@@ -183,14 +209,39 @@ priv fn read_action_parameter(mut r: bits.stream.MergedBitCursor, data: [u8], ki
             let direction = r.read_3bit_double(data)
             value = .TrimPath(path_version, v, direction, r.read_byte(data))
         }
-    } else if kind == "ASSOCOBJECTACTIONPARAM" || kind == "ASSOCVERTEXACTIONPARAM" || kind == "ASSOCFACEACTIONPARAM"
+    } else if view || kind == "ASSOCEDGEACTIONPARAM" || kind == "ASSOCOBJECTACTIONPARAM" || kind == "ASSOCVERTEXACTIONPARAM" || kind == "ASSOCFACEACTIONPARAM"
         || kind == "ASSOCASMBODYACTIONPARAM" || kind == "ASSOCTRIMMINGBODYACTIONPARAM" {
         let v = r.read_bit_long(data)
         let dep = r.read_handle_resolved(data)
         target = .Dependency(v, dep, r.read_bit_long(data))
-        if kind == "ASSOCVERTEXACTIONPARAM" { value = .Vertex(r.read_3bit_double(data)) }
+        if view {
+            let class_version = r.read_bit_short(data)
+            if kind == "ASSOCVIEWLABELACTIONPARAM" {
+                let label_version = r.read_bit_short(data)
+                let offset = r.main.read_2raw_double(data)
+                value = .Label(class_version, label_version, offset, r.read_byte(data))
+            } else if kind == "ASSOCVIEWREPHATCHACTIONPARAM" {
+                let normal = r.read_3bit_double(data)
+                let index = r.read_bit_long(data)
+                value = .Hatch(class_version, normal, index, r.read_bit_long(data))
+            } else { value = .View(class_version) }
+        } else if kind == "ASSOCEDGEACTIONPARAM" {
+            let parameter = r.read_handle_resolved(data)
+            let curve = Vec.new<CurveValue>()
+            let code: Option<i32> = .None
+            if r.read_bit(data) {
+                let c = r.read_bit_long(data)
+                if !read_curve(mut r, data, c, mut curve, 0u8) { return .None }
+                code = .Some(c)
+            }
+            value = .Edge(parameter, code, move curve)
+        } else if kind == "ASSOCVERTEXACTIONPARAM" { value = .Vertex(r.read_3bit_double(data)) }
         else if kind != "ASSOCOBJECTACTIONPARAM" {
-            if r.read_bit(data) { return .None }
+            if r.read_bit(data) {
+                if kind == "ASSOCFACEACTIONPARAM" { return .None }
+                modeler = inline_modeler(mut r, data)
+                if modeler is .None { return .None }
+            }
             if kind != "ASSOCASMBODYACTIONPARAM" {
                 let face_version = r.read_bit_long(data)
                 let index = r.read_bit_long(data)
@@ -203,7 +254,7 @@ priv fn read_action_parameter(mut r: bits.stream.MergedBitCursor, data: [u8], ki
         }
     } else if kind != "ASSOCACTIONPARAM" { return .None }
     if damaged(r) { return .None }
-    .Some(ActionParameter { marker, version, name, target, value })
+    .Some(ActionParameter { marker, version, name, target, value, modeler: move modeler })
 }
 
 pub fn read_component(mut r: bits.stream.MergedBitCursor, data: [u8], kind: str) -> Option<Component> {
@@ -244,7 +295,31 @@ pub fn read_component(mut r: bits.stream.MergedBitCursor, data: [u8], kind: str)
             grip = .Some((t, r.read_variable_text(data)))
         }
         .Expression(parent, major, minor, move Cell { code, value }, node, move grip)
-    } else if kind.starts_with("ASSOC") && kind.ends_with("ACTIONPARAM") {
+    } else if kind == "ASSOCARRAYACTIONBODY" || kind == "ASSOCARRAYMODIFYACTIONBODY" {
+        .Array(array_body(mut r, data, kind == "ASSOCARRAYMODIFYACTIONBODY"))
+    } else if kind == "ASSOCARRAYMODIFYPARAMETERS" || kind == "ASSOCARRAYPATHPARAMETERS"
+        || kind == "ASSOCARRAYPOLARPARAMETERS" || kind == "ASSOCARRAYRECTANGULARPARAMETERS" {
+        let items = array_items(mut r, data, false)
+        .ArrayParameters(move items, triple(mut r, data))
+    } else if kind == "DIMASSOC" {
+        let d = match association(mut r, data) { .Some(v) => v, .None => return .None }
+        .Dimension(move d)
+    } else if kind == "ASSOCPERSSUBENTMANAGER" || kind == "PERSUBENTMGR" {
+        .Subentities(subentities(mut r, data, kind == "ASSOCPERSSUBENTMANAGER"))
+    } else if kind == "ACDBCENTERMARKACTIONBODY" || kind == "ACDBCENTERLINEACTIONBODY" {
+        let v = r.read_bit_long(data)
+        let legacy = legacy_body(mut r, data)
+        .Center(v, move legacy, r.read_bit_long(data))
+    } else if kind == "ASSOCIMPLIEDSURFACEORSOLIACTIONBODY" || kind == "ASSOCIMPLIEDSURFACEORSOLIDACTIONBODY" {
+        let v = r.read_bit_long(data)
+        .Implied(v, r.read_bit_long(data))
+    } else if kind == "ASSOCVIEWREPACTIONBODY" {
+        let v = r.read_bit_long(data)
+        let version = r.read_bit_short(data)
+        let view_handle = r.read_handle_resolved(data)
+        let view_type = r.read_bit_long(data)
+        .View(v, version, view_handle, view_type, r.read_bit_double(data))
+    } else if (kind.starts_with("ASSOC") && kind.ends_with("ACTIONPARAM")) || kind == "ASSOCVIEWREPHATCHMANAGER" {
         let p = match read_action_parameter(mut r, data, kind) { .Some(v) => v, .None => return .None }
         .Parameter(move p)
     } else if surface_kind(kind) { .Surface(read_surface(mut r, data, kind)) }

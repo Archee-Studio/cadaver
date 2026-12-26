@@ -31,3 +31,9 @@ The two children of an internal Morton node occupy adjacent slots. Each node sto
 When a replacement changes length, sort the replacements by their original byte offsets. Copy the gaps and replacements into one new object section. Each replacement contributes a cumulative shift to subsequent handles. Sorted offsets need one forward pass. A backward jump in the handle table requires a binary search. Even a single size change can require rewriting the entire section.
 
 For text DXF, pack the source offset and entity index into a 64-bit key for each dirty record. Sorting puts duplicate edits next to one another and orders the remaining records for a single copy pass. This avoids searching all prior edits for each new entry. Repeated handles keep the final geometry.
+
+## DWG record prefixes and matches
+
+An aligned R2010 or newer object with tag 00 or 01 stores its type in ten bits. Decode both bytes together when ten bits remain, then leave six bits in the cursor. Extended types, unaligned starts and short inputs take the sequential path. The test compares all 1,024 prefixes at each bit limit from zero through 24.
+
+In an AC1018 compressed page a match can overlap its destination. Every byte appended advances the readable prefix by one, so a forward copy at constant distance works even when the length exceeds the distance. The output limit caps the work. A match of length n takes Θ(n) byte writes and constant extra space apart from the output.

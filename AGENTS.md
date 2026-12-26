@@ -19,6 +19,7 @@ Change the documentation in the same pull request when a decision changes.
 | `pkg/plot` | the drawing as it prints |
 | `records` | one table for each kind of record, which the readers and writers follow |
 | `drawings` | real drawings to test against, each with its origin and licence |
+| `bench` | Linux reader measurements, raw samples and reproduction steps |
 | `examples/headless-pipeline` | 100k-entity headless open, query, binary delta patch, diff, and plot showcase |
 | `examples/entity-atlas` | full CAD entity gallery matching acadrust's entity atlas |
 | `docs` | how each part works |
@@ -44,7 +45,7 @@ Change the documentation in the same pull request when a decision changes.
 ## Rules
 
 - Everything is Blood. No C, no Rust, no foreign calls.
-- Only `app` can touch files. Every package in `pkg` works on bytes it is given, so a bad drawing can do nothing else.
+- Only `app` can touch files in production. The benchmark reads its input before timing. Every package in `pkg` works on bytes it is given, so a bad drawing can do nothing else.
 - A drawing is untrusted. It can be wrong, huge or hostile, and it must never crash Vellum.
 - What Vellum does not understand, it keeps and writes back unchanged.
 - Tests sit beside the code they test, in `name_tests.blood`.

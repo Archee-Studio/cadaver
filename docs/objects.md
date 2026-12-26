@@ -22,6 +22,8 @@ A full write builds a new dictionary tree. Keep the source drawing and use a DWG
 
 Property tables keep both parameter handles for each column, typed defaults, row IDs and cells in row order. The code on a cell distinguishes a Boolean or blank from an integer. An unknown cell code invalidates the table so later rows cannot be misread.
 
-Follow a constraint dependency handle with `decode(handle)`. A `Component` can hold an associative dependency, variable, action parameter, surface action, annotation action or dimension dependency body. Geometry links carry persistent subentity identifiers. A parameter containing an unsupported embedded solid remains available as source bytes.
+Follow a constraint dependency handle with `decode(handle)`. A `Component` can hold an associative dependency, variable, action parameter, surface action, annotation action or dimension dependency body. Geometry links carry persistent subentity identifiers. Edge parameters expose the curve kind and ordered curve values. ASM and trimming body parameters expose the inline binary model in `modeler`. A missing model terminator rejects the parameter so trailing fields cannot be mistaken for model data.
+
+Array actions keep their transform, item locations, optional relative transforms and references. Array parameter records also retain the vector basis or explicit matrix for each item as stored. Dimension associations preserve the sequence of snap references and each object path. A persistent subentity manager keeps the ordered step IDs, integer and real arguments, and final values.
 
 These records describe how the drawing was built. Reading them does not run the actions or solve the constraints.
