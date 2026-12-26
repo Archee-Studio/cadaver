@@ -94,3 +94,13 @@ Build `edit.doc_ops.Explosion` once for a drawing. Call `insert` with the unchan
 Explosion applies the block base point, resolves layer zero and ByBlock colors and lineweights, and copies one level of geometry. Nested references that can still be expressed as inserts keep their links to the source definitions. Those definitions stay in the source drawing. A nested shear needs a new anonymous definition, so the result includes its member geometry and block record. A nonuniform transform splits bulged polylines before transforming the arcs. The operation leaves the original insert in place.
 
 The operation returns no result for missing, external, array or protected root definitions, unsupported members and unrepresentable nested arrays. It does not clone extension dictionaries. For a flattened copy with repeated rows or columns use `ncopy_block_entities`.
+
+## Ordered handle selection
+
+A batch of H requests assigns each distinct nonzero handle its first output slot. An index hit fills that slot only when the drawing ordinal still points to the requested handle. Every unresolved slot contains N, one past the last drawing ordinal.
+
+On a miss, the smallest and largest unresolved handles define a closed interval. For unsigned 64-bit h and endpoints a ≤ b, wrapping h−a is at most b−a exactly when a ≤ h ≤ b. Below a, the wrapped value is at least 2⁶⁴−a, larger than b−a. A reduction over contiguous handle columns can therefore prove that every outstanding request is absent. Raw records require a scan.
+
+Otherwise a single drawing pass fills only unresolved slots, so later duplicates cannot replace the first match. Stable compaction removes the remaining sentinels. Expected time with hash tables is O(H) for all hits and O(H+N) with misses, using O(H) auxiliary space. An incomplete index and unsorted input can require inspecting every entity to establish absence.
+
+The bounded test checks every four-request sequence over three present handles, zero and one absent handle against a direct scan. Each index entry independently takes three states, absent, correct or stale, for 16,875 comparisons.
