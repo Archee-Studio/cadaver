@@ -1,7 +1,12 @@
 namespace dwg.writer_ac32
 
 priv fn validate_fields(d: model.doc.CadDocument, a: NamedObjects, ids: Map<u64, u64>) fails { Error } {
-    if a.fields.len() == 0u64 { return }
+    validate_links(d,a,ids,Map.new<u64,u64>())?
+}
+
+priv fn validate_links(d: model.doc.CadDocument, a: NamedObjects, ids: Map<u64,u64>, cells: Map<u64,u64>) fails { Error } {
+    if a.fields.len() == 0u64 && cells.len() == 0u64 { return }
+    let linked = 0u64
     let index = Map.new<u64, u64>()
     let hosts = Map.new<u64, bool>()
     let i = 0u64
@@ -27,7 +32,12 @@ priv fn validate_fields(d: model.doc.CadDocument, a: NamedObjects, ids: Map<u64,
     while i < a.fields.len() {
         let f = a.fields[i]
         if f.owner == 0u64 { fail Error { msg: "Missing field owner" } }
-        if hosts.lookup(f.owner) is .Some(used) {
+        if cells.lookup(f.handle) is .Some(table) {
+            if f.owner != table { fail Error { msg: "Cell field belongs to a different table" } }
+            queue.push(i)
+            seen[i] = true
+            linked = linked+1u64
+        } else if hosts.lookup(f.owner) is .Some(used) {
             if used { fail Error { msg: "Multiple root fields for one label" } }
             hosts.insert(f.owner, true)
             queue.push(i)
@@ -47,6 +57,7 @@ priv fn validate_fields(d: model.doc.CadDocument, a: NamedObjects, ids: Map<u64,
         i = i + 1u64
     }
     i = 0u64
+    if linked != cells.len() { fail Error { msg: "Missing cell field" } }
     while i < queue.len() {
         let f = a.fields[queue[i]]
         let j = 0u64
@@ -117,7 +128,7 @@ priv fn field_extensions(a: NamedObjects, first: u64, ids: Map<u64, u64>, mut ex
     let next = first + 1u64 + a.fields.len()
     while i < a.fields.len() {
         let host = a.fields[i].owner
-        if ids.contains(host) {
+        if (ids.lookup(host) ?? 0u64) != 0u64 {
             extensions.insert(host, next)
             next = next + 2u64
         }
@@ -126,9 +137,8 @@ priv fn field_extensions(a: NamedObjects, first: u64, ids: Map<u64, u64>, mut ex
     next
 }
 
-priv fn emit_fields(mut os: ObjectStream32, a: NamedObjects, first: u64, ids: Map<u64, u64>, extensions: Map<u64, u64>, map: MapPlan) -> u64 {
+priv fn emit_fields(mut os: ObjectStream32, a: NamedObjects, first: u64, ids: Map<u64, u64>, extensions: Map<u64, u64>, map: MapPlan, fields: Map<u64,u64>) -> u64 {
     if a.fields.len() == 0u64 { return first }
-    let fields = Map.new<u64, u64>()
     let list = ObjBuilder32.new()
     ob_common_non_entity(mut list, 520i16, first, H_NOD)
     list.main.write_bit_long(a.fields.len().to_i32())
@@ -136,7 +146,6 @@ priv fn emit_fields(mut os: ObjectStream32, a: NamedObjects, first: u64, ids: Ma
     let i = 0u64
     while i < a.fields.len() {
         let h = first + 1u64 + i
-        fields.insert(a.fields[i].handle, h)
         list.handle.write_handle(REF_SOFT_PTR, h)
         i = i + 1u64
     }
@@ -147,8 +156,10 @@ priv fn emit_fields(mut os: ObjectStream32, a: NamedObjects, first: u64, ids: Ma
         let f = a.fields[i]
         let owner = fields.lookup(f.owner) ?? 0u64
         if owner == 0u64 {
-            owner = (extensions.lookup(f.owner) ?? 0u64) + 1u64
-            next = next + 2u64
+            if extensions.lookup(f.owner) is .Some(dict) {
+                owner = dict+1u64
+                next = next+2u64
+            } else { owner = ids.lookup(f.owner) ?? 0u64 }
         }
         emit_field(mut os, f, first + 1u64 + i, owner, fields, ids)
         i = i + 1u64
@@ -165,4 +176,42 @@ priv fn emit_fields(mut os: ObjectStream32, a: NamedObjects, first: u64, ids: Ma
         i = i + 1u64
     }
     next
+}
+
+pub fn write_dwg_ac32_fields(d: model.doc.CadDocument, ext: model.entities_ext.ExtendedEntities, move fields: Vec<model.objects.FieldObject>) -> Vec<u8> fails { Error } {
+    let a = geometry_objects(d,ext)
+    a.fields = move fields
+    let ids = Map.new<u64,u64>()
+    let _ = drawing_entity_ids(d,mut ids)?
+    let i = 0u64
+    let cells = Map.new<u64,u64>()
+    let t = ext.tables.view_of()
+    while i < ext.tables.len() {
+        let h = t.handle[i]
+        if h != 0u64 {
+            if ids.contains(h) { fail Error { msg: "Duplicate table handle" } }
+            ids.insert(h,0u64)
+        }
+        let pos = t.grid_index[i].to_u64()
+        if pos > ext.table_grids.len() { fail Error { msg: "Invalid table grid index" } }
+        if pos > 0u64 {
+            let cols = t.col_count[i].to_u64()
+            let count = cols*t.row_count[i].to_u64()
+            let grid = ext.table_grids[pos-1u64]
+            let j = 0u64
+            while j < grid.cells.len() {
+                let field = grid.cells[j].field
+                if field != 0u64 {
+                    if h == 0u64 || j >= count || cols > 65536u64 || count > 1000000u64 || cells.contains(field) {
+                        fail Error { msg: "Invalid or repeated cell field" }
+                    }
+                    cells.insert(field,h)
+                }
+                j = j+1u64
+            }
+        }
+        i = i+1u64
+    }
+    validate_links(d,a,ids,cells)?
+    encode_geometry(d,a,ids,move model.blocks.Plan.build(d),ext,move MapPlan {})
 }
