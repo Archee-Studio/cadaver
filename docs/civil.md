@@ -22,7 +22,15 @@ An `AECC_COGO_POINT` entity stores its point number. The `AECC_POINT_NODE` datab
 
 Build a `model.cogo.Database` with distinct database and root handles and call `add` with each `Point.new(handle, number, position)`. Numbers must be positive and unique. Call `dwg.cogo.add_points` once with the named objects, database and layer ID. The writer links the Civil root to the point database and writes each symbol. Supply referenced styles and label components separately. This operation leaves group queries, defaults and proxy graphics to the caller.
 
-Use `set_positions` for a checked batch of point-number and position pairs. `dwg.cogo.patch_database` writes the updated R2018 point node and checks every stored point and property column before replacing it. It keeps entity handles and point numbers fixed. Group membership, display geometry and extents stay unchanged.
+Use `set_positions` for a checked batch of point-number and position pairs. `dwg.cogo.patch_database` writes the updated R2018 point node and checks every stored point and property column before replacing it. It keeps entity handles and point numbers fixed. A change to position, name, format or description refreshes member numbers and group extents for supported queries in the same patch. The operation fails if a group cannot be refreshed. Display geometry stays unchanged.
+
+### Point groups
+
+For a new database use `dwg.cogo.add_grouped_points` with the named objects, database, layer ID, first free source handle and a slice of `model.cogo.Selection` values. Reserve four consecutive handles plus two per selection for the group directory, query directory, `_All Points` and the named groups with their statements. The writer creates the group directories under the Civil root. Point styles and settings default to null.
+
+Each selection has a unique name, optional description and a `model.cogo.Query`. Its `include` and `exclude` rules accept point numbers, elevation comparisons, closed elevation ranges or patterns over names and descriptions. At least one rule is required. `*` matches any run of characters and `?` one character. Name matching folds ASCII case. A description rule without exclusions can set `case_sensitive`. Written points use their raw description as the full description. Consecutive numbers become ranges. The stored statement can hold 255 constants including the separator between two rules. The reader expands up to a million numbers per rule.
+
+Read `scan.civil.groups` for stored membership, bounds, overrides, classification and serial. `dwg.cogo.group_query(scan, group)` returns a named group's query when its streams match a supported statement. Use `query.members(database)` to recalculate sorted membership. Custom expressions and group references retain their source records. `dwg.cogo.set_draw_order` takes R2018 drawing bytes and an ordered slice of group handles, top first. It changes only their serials.
 
 ## Alignments
 
