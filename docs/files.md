@@ -38,6 +38,12 @@ A STYLE record carries the primary and big font filenames, text generation flags
 
 The filenames describe resources referenced by the drawing. Reading a drawing does not load fonts from the filesystem.
 
+## Underlays
+
+PDF, DWF and DGN references use separate dictionaries. Each entry identifies the source file and page, sheet or model. The extended readers link every placement to its definition by handle. The R2018 and DXF writers rebuild these dictionaries and record all placements as reactors. The ACAD `NOLOAD` marker survives conversion.
+
+A placement keeps its insertion point, extrusion direction, three scale factors, rotation, clipping polygon, contrast and fade. Use `clip_inverted` to edit the clipping direction. Angles in the model use degrees. The engine never opens a file named in an underlay and does not plot its contents.
+
 ## Image references and wipeouts
 
 The extended readers keep IMAGE and WIPEOUT geometry, including pixel axes, display settings and clip boundaries. An IMAGE references an IMAGEDEF by handle. Multiple placements can share the same definition, dictionary name and source path. Each placement has its own reactor. R2018 saves rebuild these links and modern DXF exports include the image dictionary. The drawing stores a reference to an external file. Reading it never opens that file.
