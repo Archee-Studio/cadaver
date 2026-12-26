@@ -22,6 +22,8 @@ The object reader keeps raw spans alongside decoded evaluation graphs, linear, r
 
 The R2018 named object writer accepts groups, XRecords, scales, plot settings, image definitions, sort order tables and wipeout variables. It can create default table styles, materials with diffuse textures, default visual styles, sun settings, version 2 geodata without a mesh, typed data tables and text table content. Use it for new objects. It cannot yet rebuild every object dictionary.
 
+For new R2018 drawings, `write_dwg_ac32_objects` also accepts shared raster definitions, image reactors and clipping boundaries on inserts. It rejects missing and recursive block references. The plain DWG and ASCII DXF writers create an empty block for an unresolved insert name. Set each member's owner to the block record handle to include its geometry.
+
 The CLI reads binary DXF and writes it with the `dxf-binary` conversion target. Extended entity serialization covers the fields in the model. Complex leader contexts, table styles, mesh edges and multiline formatting can contain additional data.
 
 ## Mesh interchange
