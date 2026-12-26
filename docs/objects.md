@@ -129,3 +129,11 @@ The sun study's `shade_plot_type` and `viewport_count` precede the row and colum
 Use `ObjectEdit.Registered` for model views and their model-space sources. You can edit the view settings, model transforms, sketch geometry and block path metadata. A spline keeps independent headers for knots, weights and control points. The first value in each header must match its array length. The writer keeps the same models, sketches, section paths and reference targets.
 
 Map 3D stores table descriptors and entity records in separate objects. `ObjectDataDictionary` lets you change keys while keeping the same targets. `ObjectDataDescriptor` and `ObjectDataRecord` accept replacement payload bytes. The encoder preserves the original header, descriptor kind and trailing fields and recomputes the stored length. Use the table's declared field order when replacing values.
+
+## Reading Map 3D attributes
+
+`objects.map_tables()` returns the table descriptors in dictionary order. Each pair contains a handle and a `model.map_data.Table`. `objects.map_table(handle)` reads one definition. `objects.map_data(entity)` returns attachments in the entity's extension dictionary order. Each has a record handle, a table handle and values in field order. The reader checks both the dictionary owner and the entity's extension handle.
+
+Use `ObjectEdit.MapValues(record, values)` for typed changes. Supply one `model.map_data.Value` per field using `Real`, `Integer` or `Character`. An unknown field type stays visible in the table as `Other`. Its records remain available as raw bytes through `decode`. Typed edits preserve the record header and any trailing private data. Embedded NUL characters are omitted when encoding strings.
+
+For a standalone payload, `table.descriptor()` encodes the schema and `table.record(values)` encodes a row. `model.map_data.read_table(bytes)` and `table.values(bytes)` decode those payloads. A table with field defaults needs the raw descriptor API.
