@@ -21,3 +21,11 @@ Use `translate_entity` on the logical document. Translation updates the coordina
 | Original encoding with edited spans replaced | `dxf.writer.write_dxf_delta_checked` |
 
 For a drawing with decomposed annotations, even a full save uses the original storage. Keep the source entity order, version and layers. The checked writers reject additions, removals and unsupported edits to the logical annotation. They do not create new annotation scales or rebuild arbitrary table edits. Use the checked functions when writing a file. On an unsupported annotation edit the convenience functions preserve the source instead of reporting the failure.
+
+## Text and columns
+
+The text value in memory contains actual line breaks. ASCII DXF uses caret escapes and binary DXF uses literal bytes. Long MTEXT values use group 3 continuations and a final group 1. Each part fits in 250 bytes, with complete UTF-8 characters and complete caret escapes.
+
+`TextRow.layout` holds thickness, generation flags and the extrusion normal. `MTextRow.frame` holds the writing direction vector and normal. Its `layout` stores measured extents, line spacing and column settings. Its `background` holds fill, scale, colour and transparency. Manual column heights live in `MTextRow.heights`. The direction vector takes precedence over group 50. Rotation in memory uses degrees.
+
+R2007 through R2013 store columns in ACAD extended data. R2018 stores them in an embedded object. Its group 10 is an axis and group 11 repeats the insertion point. Translating a label moves both copies of the insertion point. Earlier DXF versions omit column layout, and the R12 text writer emits separate TEXT lines.
