@@ -120,8 +120,13 @@ Pass `dwg.aec.patch_architecture` the source bytes and a list of handle and `dwg
 | Edit | Changes |
 | --- | --- |
 | `Wall(start, end, width, height)` | XY endpoints of a centered horizontal wall, local axes, length, width, height and closed five-point preview |
+| `Translate(delta)` | Shift the wall in XY, including every preview ring. Keep the local axes and elevation. |
+| `Bounds(low, high)` | Fit an axis-aligned wall to opposite corners in XY. Keep its direction and height. |
+| `Rectangle(start, end, width)` | Use the supplied edge as the right side of a wall. Measure the width to the left of that edge. Keep the height. |
 | `Opening(width, height)` | Door, window or opening dimensions and the corresponding local preview extents |
 | `Member(length)` | Both stored lengths and all corners in a rectangular structural member's preview |
+
+For an entity in R2007 or newer, `scan.graphics(index)` reads the stored preview at a `scan.records` index. Each `profiles` entry gives a start index and count in `points`. Text records are in `labels`. To move a wall from edited preview coordinates, pass all proposed points in the same order to `graphics.reshape(points)`. It returns a `Translate` edit only if all points move together in XY. Use `Wall` or `Rectangle` to change orientation.
 
 `patch_continuous_wall` accepts a chain from `scan.arch.continuous_walls()`, the new XY vertices, width and height. It applies one wall edit per handle in the same pass. The existing elevation stays fixed. A compact numeric field can grow to a full double. The writer updates offsets and checksums while preserving the remaining object payload. These edits do not regenerate dependent objects or drawing-wide extents.
 

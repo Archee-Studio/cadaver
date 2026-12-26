@@ -47,3 +47,16 @@ Call `evaluate` with a host handle, formula, referenced handles and drawing head
 `Table(%<\_ObjIdx 0>%).Evaluate(A1+B2)` evaluates against the first referenced table. A nested expression can refer back to a host cell after the closing parenthesis. Evaluation follows up to eight levels of stored cell formulas. One evaluation has a budget of 16,777,216 cell visits and nested formula bytes. A range is clipped to the grid before visiting cells. Each aggregate keeps a fixed number of running totals.
 
 A comparison with acadrust checked 2,890 results, including 2,500 generated formulas with nested operations and formatting.
+
+## Numbers and coordinates
+
+Use `edit.fields.format_with_picture(value, picture, header)` for a measured value and `format_point_with_picture(x, y, z, picture, header)` for coordinates. Expressions, variables and numeric object properties use these rules when given a picture.
+
+- `%lu1` through `%lu5` select scientific, decimal, engineering, architectural and fractional units. `%lu6` follows the drawing. Precision is capped at 16 decimal places and fractions at 1/256.
+- `%au0` through `%au4` take radians and display degrees, degrees with minutes and seconds, grads, radians or survey bearings. `%au5` follows the drawing. With a linear mode, flag 2 selects normalized angles and flag 4 keeps the sign.
+- `%zs` combines bits 1, 2, 4 and 8 to hide zero feet, zero inches, leading zeros and trailing zeros. `%qf` accepts the same bits shifted left eight places.
+- `%pt5%ls[·]%pr1` displays X and Z with one decimal and a middle dot separator. Axis bits are 1, 2 and 4.
+- `%ct8[2.54]%ps[Length , cm]` scales and labels a measurement. Invalid reciprocals display `####`. `%nn1` wraps a negative result in parentheses. `%ds44%th46` selects a decimal comma and groups thousands with periods.
+- `%bl` selects boolean labels. `%lw1%.2f` converts a lineweight from hundredths of a millimeter to millimeters. `%lw2` displays inches. The three inherited weights keep their names.
+
+The reference comparison covered 7,049 number displays and 2,809 point displays. It included values near a complete turn, inch carries, all eight coordinate masks and multibyte separators.
