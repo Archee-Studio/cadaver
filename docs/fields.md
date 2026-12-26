@@ -78,3 +78,13 @@ Use `edit.fields.evaluate_field_code_in` with a `FieldContext` or set `Graph.con
 Each macro evaluation has a 16 MiB work budget for input, expansion and visits. It allows up to 32 levels and 65,536 arguments per invocation. Decimal and angle precision is limited to 16 places. Text case 3 capitalizes the first character and 4 capitalizes each word after whitespace. Both preserve subsequent characters.
 
 A differential run checked 4,356 date and macro displays including dates on both sides of the Unix epoch, carry into a new day, nested branches and Unicode text.
+
+## Composing and editing labels
+
+`FieldTree.compose` takes the host handle, the first free field handle, host kind, template and an ordered slice of `FieldCode` entries. Reserve one consecutive range for the tree. Each entry contains an inline code, an initial display and a vector of input object handles. The template can repeat or reorder children with markers such as `%<\_FldIdx 0>%`.
+
+The result contains the displayed text, its field spans and the ordered FIELD records. Use the display on the label and supply the records to the writer. For a table, assign the first handle to the linked cell. Expressions split into nested records. Each record gets its own object index list. MTEXT doubles backslashes inside substitutions. The label checksum and cached lengths count UTF-16 units.
+
+`Graph.inline_code` expands nested operands into a single editable code and resolves their object indices into one list. `Graph.field_spans` returns half-open UTF-8 byte ranges only when the full current text agrees with the stored child displays. This prevents a stale cache from selecting unrelated characters after an edit. Expansion is limited to 16 levels and uses a work budget to bound repeated references.
+
+A comparison with acadrust covered 400 nested trees. Inline text, reference order, cached text and byte ranges agreed, including repeated handles and non-BMP characters.

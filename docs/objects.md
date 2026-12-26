@@ -154,3 +154,11 @@ let bytes = dwg.writer_ac32.write_dwg_ac32_objects(doc, a)?
 ```
 
 The writer creates the five base type descriptors once. It checks table names without regard to ASCII case and rejects missing hosts, missing table indexes and values that disagree with the schema. Attachments can share an extension dictionary with text fields or insert clipping. Hosts must belong to the document's entity order. Separately supplied raster and AEC objects cannot host these rows.
+
+## Extended entity data
+
+Use `objects.eed(handle)` for the original DWG application handles and raw payloads. Use `objects.xdata(handle)` for named, typed `model.xdata` records. Both work on entities, table records and ordinary objects. Missing handles or damaged framing return `None`. An unknown code or truncated item keeps that entire application in the raw view only.
+
+Modern strings use UTF-16. The reader also accepts legacy Western, UTF-8 and supported East Asian encodings, including byte-swapped code page tags. Unrecognized legacy pages containing non-ASCII text stay raw. Layer references resolve to names. Database handles and wire layer handles use big-endian order.
+
+For R2010 and newer, supply a vector of `model.xdata.AppXData` in `ObjectEdit.XData(handle, apps)` and call `dwg.delta.patch_objects`. Each update names an existing APPID. An empty value list removes that application's record. Unlisted applications retain their original bytes. The writer rejects unknown layers, duplicate updates, ambiguous repeated application records and payloads above 32,767 bytes. It divides binary data into chunks of at most 255 bytes.
