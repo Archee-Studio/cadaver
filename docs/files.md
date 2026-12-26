@@ -40,6 +40,12 @@ R2018 output links DIMENSION and LEADER to their named styles and resolves arrow
 
 The DWG reader uses block control order to resolve anonymous picture names. A dimension keeps its picture block across conversions. DXF group 70 bit 128 marks user placement of the text. DWG bit zero marks default placement.
 
+## Feature control frames
+
+TOLERANCE records keep their insertion point, direction, plane normal, dimension style and text. DXF uses `^J` for line breaks. The in-memory value contains a newline. R2018 output remaps a leader’s link to the frame when the entity handle changes.
+
+The plotter draws each nonempty `%%v` cell and strokes the geometric tolerance symbols in the frame plane. R13 and R14 DWG files can store the height and gap directly. Later files use the named style’s text height, gap and scale. Per-entity style overrides and viewport-specific placement remain outside this drawing path.
+
 ## Helices
 
 A HELIX stores a spline followed by the axis, radius, pitch, turn count, handedness and constraint. Vellum keeps the spline in `helix_splines` and shares the knot, weight and control point arrays with standalone splines. The embedded curve contributes no extra drawing entity. DXF and R2007 through R2018 DWG readers retain it for plotting and R2018 or DXF output.
