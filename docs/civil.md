@@ -1,4 +1,4 @@
-# Civil 3D surfaces
+# Civil 3D
 
 `dwg.aec.scan_dwg_aec` returns the embedded grids and TIN meshes in `civil`. Each surface has the handle of its source entity. To read supplementary geometry, find the record index in `records` and call `scan.surface_body(index)`. The returned bit cursor reads from `scan.object_bytes`.
 
@@ -12,7 +12,9 @@ For a grid stored beside a drawing, give `dwg.civil_surface.read_grid_file` the 
 
 `dwg.civil_surface.write_tin` and `write_grid` append the native main-stream body to a bit writer. Pass a second mesh index to include a TIN snapshot. For grids with a million or more stored nodes, set the external flag and obtain the separate uncompressed member from `grid_file_member`.
 
-These writers emit geometry with an empty definition list. They do not reconstruct build history, names, style references, companion objects or the surrounding DWG entity. Keep the original drawing to retain that information.
+For a complete R2018 drawing, use `tin_body`, `grid_body` or `alignment_body` to add the name, text and reference streams. Push each body into `dwg.writer_ac32.NamedObjects.aec` and call `write_dwg_ac32_objects`. Use unique, nonzero source handles. The writer registers the classes, assigns new handles and remaps references in model space. Every nonzero reference must point to a supplied entity. The grid member parameter holds the external file suffix, or an empty string for an embedded grid.
+
+These writers emit surface geometry with an empty definition list. They do not reconstruct build history, style dictionaries or companion objects. Keep the original drawing to retain that information.
 
 ## Alignments
 
@@ -21,3 +23,12 @@ These writers emit geometry with an empty definition list. They do not reconstru
 `dwg.civil_surface.add_alignment` solves a linked design into geometry for queries. Fixed lines and three-point arcs carry their own endpoints. A free arc or a spiral–curve–spiral group fits between two lines and trims them at the tangent points. Spiral shape codes 256 through 262 select clothoid, sine half-wave, Japanese cubic, Bloss, cubic parabola, sinusoidal and biquadratic curves. Angles use radians. For a standalone spiral, `a` is the start and `b` is the direction vector.
 
 `write_alignment` emits a native centerline, utility or rail main-stream body. It rejects broken links and curves that cannot fit. It writes the geometry stamp and timing tables, without a superelevation block or custom keys. Offsets, intersections, best-fit records and companion objects need additional data. Keep the original drawing when these are present.
+
+
+## Pipe networks
+
+`scan.network.systems` lists gravity and pressure systems, names, part lists and member handles. The scan resolves membership after visiting every record. Members it cannot classify stay in `unresolved`. Use `scan.network.links` with a part handle to find its network, style and definition.
+
+In `dwg.civil_network`, `write_system`, `write_pipe`, `write_structure` and `write_pressure` return bodies for the same R2018 writer. A gravity pipe uses the corrugated metal record layout with a supplied family name. A null structure has a rotated placement and a four-arc plan outline. Supply a distinct 16-byte identifier for each gravity part. The writer sets the version and variant bits.
+
+Pressure pipes use twelve ductile iron sizes from 4 through 36 inches. The bulge is the tangent of one quarter of the signed plan angle, from −1 to 1. Port directions point outwards along the sloped tangents. An open port has part handle zero and port number −1. These APIs leave catalog definitions, connection objects and rules to the caller. A drawing with null style and catalog references carries geometry and membership only.

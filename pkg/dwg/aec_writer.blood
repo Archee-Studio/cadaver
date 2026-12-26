@@ -1,0 +1,128 @@
+namespace dwg.writer_ac32
+
+const AEC_NAMES: [(str, str, str); 10] = [
+    ("AECC_TIN_SURFACE", "AeccDbSurfaceTin", "AeccLand130"),
+    ("AECC_GRID_SURFACE", "AeccDbSurfaceGrid", "AeccLand130"),
+    ("AECC_ALIGNMENT", "AeccDbAlignment", "AeccLand130"),
+    ("AECC_NETWORK", "AeccDbNetwork", "AeccNetwork130"),
+    ("AECC_PIPE", "AeccDbPipe", "AeccNetwork130"),
+    ("AECC_STRUCTURE", "AeccDbStructure", "AeccNetwork130"),
+    ("AECC_PRESSUREPIPES_NETWORK", "AeccDbPressurePipeNetwork", "AeccPressurePipes130"),
+    ("AECC_PRESSUREPIPE", "AeccDbPressurePipe", "AeccPressurePipes130"),
+    ("AECC_FITTING", "AeccDbFitting", "AeccPressurePipes130"),
+    ("AECC_APPURTENANCE", "AeccDbAppurtenance", "AeccPressurePipes130"),
+]
+
+@derive(Copy)
+priv struct Classes {
+    ids: [i16; 10] = [0i16; 10]
+    counts: [i32; 10] = [0i32; 10]
+    last: i16
+}
+
+priv fn aec_index(name: str) -> Option<u64> {
+    let i = 0u64
+    while i < AEC_NAMES.len() {
+        if name == AEC_NAMES[i].0 { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn aec_classes(a: NamedObjects) -> Classes {
+    let plan = Classes { last: last_class(a) }
+    for body in a.aec {
+        if aec_index(body.dxf_name) is .Some(index) {
+            plan.counts[index] = plan.counts[index] + 1i32
+        }
+    }
+    let i = 0u64
+    while i < plan.counts.len() {
+        if plan.counts[i] > 0i32 {
+            plan.last = plan.last + 1i16
+            plan.ids[i] = plan.last
+        }
+        i = i + 1u64
+    }
+    plan
+}
+
+priv fn emit_aec_classes(mut b: ObjBuilder32, plan: Classes) {
+    let i = 0u64
+    while i < plan.ids.len() {
+        if plan.ids[i] != 0i16 {
+            let (name, cpp, module) = AEC_NAMES[i]
+            b.main.write_bit_short(plan.ids[i])
+            b.main.write_bit_short(0x37Di16)
+            b.text.write_variable_text(module)
+            b.text.write_variable_text(cpp)
+            b.text.write_variable_text(name)
+            b.main.write_bit(false)
+            b.main.write_bit_short(498i16)
+            b.main.write_bit_long(plan.counts[i])
+            b.main.write_bit_long(25i32)
+            b.main.write_bit_long(0i32)
+            b.main.write_bit_long(0i32)
+            b.main.write_bit_long(0i32)
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn valid_stream(w: bits.stream.BitWriter) -> bool {
+    w.version == .AC1032 && w.bit_shift <= 7u8 && w.write_pos == w.buffer.len()
+}
+
+priv fn validate_aec(a: NamedObjects, mut ids: Map<u64, u64>, first: u64) fails { Error } {
+    if a.aec.len() > 2147483647u64 { fail Error { msg: "Too many AEC entities" } }
+    let h = first
+    for body in a.aec {
+        if body.handle == 0u64 || ids.lookup(body.handle) is .Some(_) { fail Error { msg: "Missing or duplicate AEC handle" } }
+        if aec_index(body.dxf_name) is .None { fail Error { msg: "Unsupported AEC class" } }
+        if !valid_stream(body.main) || !valid_stream(body.text) || !valid_stream(body.references) || body.references.bit_shift != 0u8 || body.main.bit_position() == 0u64 {
+            fail Error { msg: "Invalid AEC body streams" }
+        }
+        ids.insert(body.handle, h)
+        h = h + 1u64
+    }
+    for body in a.aec {
+        let data = body.references.buffer.view_of()
+        let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+        while r.remaining_bits() > 0u64 {
+            let (code, target) = r.read_handle(data)
+            if r.has_error || code < 2u8 || code > 5u8 { fail Error { msg: "Invalid AEC reference" } }
+            if target != 0u64 && ids.lookup(target) is .None { fail Error { msg: "Missing AEC reference target" } }
+        }
+    }
+}
+
+priv fn append_stream(mut w: bits.stream.BitWriter, src: bits.stream.BitWriter) {
+    w.write_bytes(src.buffer.view_of())
+    let i = 0u8
+    while i < src.bit_shift {
+        w.write_bit((src.last_byte & (128u8 >> i)) != 0u8)
+        i = i + 1u8
+    }
+}
+
+priv fn emit_aec(mut os: ObjectStream32, a: NamedObjects, ids: Map<u64, u64>, first: u64, layers: Map<u32, u64>, fallback: u64, mut bbox: model.types.BBox3) {
+    if a.aec.len() == 0u64 { return }
+    let plan = aec_classes(a)
+    let h = first
+    for body in a.aec {
+        let index = aec_index(body.dxf_name) ?? return
+        let b = ObjBuilder32.new()
+        ob_common_entity(mut b, plan.ids[index], h, 2u8, H_MODEL_SPACE_BR, layers.lookup(body.layer) ?? fallback, 256i16, -1i32, -1i16)
+        append_stream(mut b.main, body.main)
+        append_stream(mut b.text, body.text)
+        let data = body.references.buffer.view_of()
+        let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+        while r.remaining_bits() > 0u64 && !r.has_error {
+            let (code, target) = r.read_handle(data)
+            b.handle.write_handle(code, ids.lookup(target) ?? 0u64)
+        }
+        ObjectStream32.emit(mut os, h, move b)
+        bbox.expand_box(body.bounds)
+        h = h + 1u64
+    }
+}
