@@ -1,0 +1,162 @@
+namespace dwg.aec
+
+pub struct ClassBody {
+    pub bytes: Vec<u8>
+    pub bits: u64
+}
+
+@derive(Copy, Eq)
+pub struct BlockView {
+    pub display: u64
+    pub block: u64
+}
+
+pub struct ViewDefinition {
+    pub handle: u64
+    pub views: Vec<BlockView>
+    pub texts: Vec<str>
+    pub body: ClassBody
+}
+
+pub struct ViewReference {
+    pub handle: u64
+    pub definition: u64
+    pub frame: Placement
+    pub blocks: Vec<u64>
+    pub texts: Vec<str>
+    pub body: ClassBody
+}
+
+priv fn class_body(r: bits.stream.BitCursor, data: [u8]) -> Option<ClassBody> {
+    let bits_left = r.remaining_bits()
+    if bits_left < 64u64 || r.end_byte > data.len() { return .None }
+    let w = bits.stream.BitWriter.new(r.version)
+    dwg.delta.copy_bit_range(mut w, data[r.base..r.end_byte], r.bit_position(), r.end_bit)
+    .Some(move ClassBody { bytes: w.into_bytes(), bits: bits_left })
+}
+
+priv fn texts(mut r: bits.stream.BitCursor, data: [u8], mut out: Vec<str>) -> bool {
+    if r.is_empty || r.text_stream_pos < 0i64 { return false }
+    while r.text_stream_pos < r.text_stream_end_pos {
+        let at = r.text_stream_pos
+        let text = r.read_variable_text(data)
+        if r.has_error || r.text_stream_pos <= at { return false }
+        out.push(move text)
+    }
+    r.text_stream_pos == r.text_stream_end_pos
+}
+
+priv fn view_pointer(mut r: bits.stream.MergedBitCursor, data: [u8]) -> Option<u64> {
+    let (code, h) = r.read_handle(data)
+    if code != 5u8 || r.handle.has_error { return .None }
+    .Some(h)
+}
+
+pub fn DwgScan.view_definition(scan: DwgScan, index: u64) -> Option<ViewDefinition> {
+    if scan.version < .AC1021 || index >= scan.records.len() { return .None }
+    let row = scan.records[index]
+    if row.dxf_name != "AEC_MVBLOCK_DEF" { return .None }
+    let data = scan.object_bytes.view_of()
+    let rec = read_object_record_at(data, row.span_start.to_u64(), scan.version)
+    if !rec.ok || dwg.objects_reader.common_handle(mut rec.mr, data, scan.version) != row.handle { return .None }
+    let r = rec.mr
+    if r.read_bit_short(data) != 80i16 || !r.read_bit(data) || !r.read_bit(data) || r.read_bit_short(data) != 86i16
+        || r.read_bit_short(data) != 80i16 || r.read_bit_short(data) != 80i16 || r.read_bit(data)
+        || r.read_byte(data) != 0u8 || r.read_bit_short(data) != 80i16 { return .None }
+    let names = Vec.new<str>()
+    if !texts(mut r.text, data, mut names) || names.len() < 2u64 || names[0u64] == "" { return .None }
+    let body = class_body(r.main, data) ?? return .None
+    let views = Vec.new<BlockView>()
+    while r.handle.remaining_bits() >= 8u64 {
+        let display = view_pointer(mut r, data) ?? return .None
+        if r.handle.remaining_bits() < 8u64 {
+            if display != 0u64 || views.len() == 0u64 { return .None }
+            return .Some(move ViewDefinition { handle: row.handle, views, texts: names, body })
+        }
+        let block = view_pointer(mut r, data) ?? return .None
+        views.push(BlockView { display, block })
+    }
+    .None
+}
+
+pub fn DwgScan.view_reference(scan: DwgScan, index: u64) -> Option<ViewReference> {
+    if scan.version < .AC1021 || index >= scan.records.len() { return .None }
+    let row = scan.records[index]
+    if row.dxf_name != "AEC_MVBLOCK_REF" { return .None }
+    let data = scan.object_bytes.view_of()
+    let rec = read_object_record_at(data, row.span_start.to_u64(), scan.version)
+    if !rec.ok { return .None }
+    let preview = bits.stream.BitCursor.empty(rec.mr.version)
+    if skip_common_entity_data(mut rec.mr, data, scan.version, mut preview) != row.handle { return .None }
+    let r = rec.mr
+    let frame = placement(mut r, data, row.handle) ?? return .None
+    if frame.schema != 87i16 || frame.description == "" || r.read_bit_short(data) != 80i16 { return .None }
+    let names = Vec.new<str>()
+    names.push(frame.description.clone())
+    names.push(frame.identifier.clone())
+    if !texts(mut r.text, data, mut names) || names.len() < 3u64 { return .None }
+    let body = class_body(r.main, data) ?? return .None
+    let (code, owner) = r.read_handle(data)
+    if code != 3u8 || owner != 0u64 { return .None }
+    let definition = view_pointer(mut r, data) ?? return .None
+    let blocks = Vec.new<u64>()
+    while r.handle.remaining_bits() >= 8u64 {
+        let h = view_pointer(mut r, data) ?? return .None
+        blocks.push(h)
+    }
+    if blocks.len() < 2u64 { return .None }
+    .Some(move ViewReference { handle: row.handle, definition, frame, blocks, texts: names, body })
+}
+
+priv fn view_prefix(class: str, handle: u64, schema: i16, names: Vec<str>, body: ClassBody) -> Option<Body> {
+    if body.bits < 64u64 || body.bits > body.bytes.len() * 8u64 || names.len() < 2u64 || handle == 0u64 { return .None }
+    if model.types.trim_ascii(std.bytes.of_str(names[0u64])).len() == 0u64 { return .None }
+    let b = Body.new(class, handle)
+    b.main.write_bit_short(80i16)
+    b.main.write_2bits(3u8)
+    b.main.write_bit_short(schema)
+    b.main.write_bit_short(80i16)
+    b.main.write_bit_short(80i16)
+    for text in names { b.text.write_variable_text(text) }
+    .Some(move b)
+}
+
+pub fn ViewDefinition.encode(d: ViewDefinition) -> Option<Body> {
+    if d.views.len() == 0u64 { return .None }
+    let b = view_prefix("AEC_MVBLOCK_DEF", d.handle, 86i16, d.texts, d.body) ?? return .None
+    b.key = d.texts[0u64].clone()
+    b.main.write_bit(false)
+    b.main.write_byte(0u8)
+    b.main.write_bit_short(80i16)
+    dwg.delta.copy_bit_range(mut b.main, d.body.bytes.view_of(), 0u64, d.body.bits)
+    for view in d.views {
+        b.references.write_handle(5u8, view.display)
+        b.references.write_handle(5u8, view.block)
+    }
+    b.references.write_handle(5u8, 0u64)
+    .Some(move b)
+}
+
+pub fn ViewReference.encode(ref: ViewReference, layer: u32) -> Option<Body> {
+    if ref.blocks.len() < 2u64 || ref.definition == 0u64 || ref.texts.len() < 3u64 || ref.texts[0u64] != ref.frame.description || ref.texts[1u64] != ref.frame.identifier { return .None }
+    let b = view_prefix("AEC_MVBLOCK_REF", ref.handle, 87i16, ref.texts, ref.body) ?? return .None
+    b.layer = layer
+    b.main.write_bit_short(0i16)
+    b.main.write_byte(1u8)
+    b.main.write_bit(false)
+    b.main.write_bit_short(80i16)
+    for p in [ref.frame.origin, ref.frame.x_axis, ref.frame.y_axis, ref.frame.z_axis] {
+        if !pt3_finite(p.x, p.y, p.z) { return .None }
+        b.main.write_3bit_double(p)
+    }
+    b.bounds.expand_pt(ref.frame.origin.x, ref.frame.origin.y, ref.frame.origin.z)
+    b.main.write_bit_short(80i16)
+    dwg.delta.copy_bit_range(mut b.main, ref.body.bytes.view_of(), 0u64, ref.body.bits)
+    b.references.write_handle(3u8, 0u64)
+    b.references.write_handle(5u8, ref.definition)
+    for h in ref.blocks {
+        if h == 0u64 { return .None }
+        b.references.write_handle(5u8, h)
+    }
+    .Some(move b)
+}
