@@ -1,0 +1,274 @@
+namespace solid.gltf
+
+pub struct Assembly {
+    pub source: Scene
+    pub nodes: Vec<Instance>
+    pub world: Vec<[f64; 16]>
+}
+
+priv fn numeric(v: view std.json.Value) -> f64 fails { Error } {
+    let x = if std.json.Value.as_f64(v) is .Some(f) { f }
+        else if std.json.Value.as_u64(v) is .Some(u) { u.to_f64() }
+        else if std.json.Value.as_i64(v) is .Some(i) { i.to_f64() }
+        else { fail Error { msg: "glTF expected a number" } }
+    if !std.f64.is_finite(x) { fail Error { msg: "glTF non-finite transform" } }
+    x
+}
+
+priv fn components(v: view std.json.Value, count: u64) -> [f64; 16] fails { Error } {
+    if !std.json.Value.is_array(v) || std.json.Value.len(v) != count { fail Error { msg: "glTF invalid transform length" } }
+    let values = [0.0f64; 16]
+    let i = 0u64
+    while i < count {
+        if std.json.Value.at_view(v, i) is .Some(x) { values[i] = numeric(x)? }
+        i = i + 1u64
+    }
+    values
+}
+
+priv fn label_or_index(item: view std.json.Value, fallback: str, prefix_text: str, index: u64) -> str fails { Error } {
+    if std.json.Value.get_view(item, "name") is .Some(v) {
+        if std.json.Value.as_str(v) is .Some(text) {
+            if text.len() != 0u64 { return text }
+        } else {
+            fail Error { msg: "glTF expected a string name" }
+        }
+    }
+    if fallback != "" { return fallback.clone() }
+    let out = std.bytes.Bytes.with_capacity(26u64)
+    out.push_str(prefix_text)
+    out.push_u64(index)
+    out.to_str() ?? ""
+}
+
+priv fn local_matrix(node: view std.json.Value) -> [f64; 16] fails { Error } {
+    if std.json.Value.get_view(node, "matrix") is .Some(v) {
+        if std.json.Value.get_view(node, "translation") is .Some(_) || std.json.Value.get_view(node, "rotation") is .Some(_) || std.json.Value.get_view(node, "scale") is .Some(_) {
+            fail Error { msg: "glTF matrix conflicts with TRS" }
+        }
+        let m = components(v, 16u64)?
+        if m[3u64] != 0.0 || m[7u64] != 0.0 || m[11u64] != 0.0 || m[15u64] != 1.0 {
+            fail Error { msg: "glTF requires an affine matrix" }
+        }
+        return m
+    }
+    let t = [0.0f64; 16]
+    let s = [1.0f64; 16]
+    let q = [0.0f64; 16]
+    q[3u64] = 1.0
+    if std.json.Value.get_view(node, "translation") is .Some(v) { t = components(v, 3u64)? }
+    if std.json.Value.get_view(node, "scale") is .Some(v) { s = components(v, 3u64)? }
+    if std.json.Value.get_view(node, "rotation") is .Some(v) { q = components(v, 4u64)? }
+    let x = q[0u64]
+    let y = q[1u64]
+    let z = q[2u64]
+    let w = q[3u64]
+    let norm = x * x + y * y + z * z + w * w
+    if std.f64.abs(norm - 1.0) > 0.0001 { fail Error { msg: "glTF rotation must be a unit quaternion" } }
+    let k = 2.0 / norm
+    [
+        (1.0 - k * (y * y + z * z)) * s[0u64],
+        k * (x * y + w * z) * s[0u64],
+        k * (x * z - w * y) * s[0u64], 0.0,
+        k * (x * y - w * z) * s[1u64],
+        (1.0 - k * (x * x + z * z)) * s[1u64],
+        k * (y * z + w * x) * s[1u64], 0.0,
+        k * (x * z + w * y) * s[2u64],
+        k * (y * z - w * x) * s[2u64],
+        (1.0 - k * (x * x + y * y)) * s[2u64], 0.0,
+        t[0u64], t[1u64], t[2u64], 1.0,
+    ]
+}
+
+priv fn compose(a: [f64; 16], b: [f64; 16]) -> [f64; 16] fails { Error } {
+    let out = [0.0f64; 16]
+    let i = 0u64
+    while i < 16u64 {
+        let row = i % 4u64
+        let col = i - row
+        let x = a[row] * b[col] + a[row + 4u64] * b[col + 1u64] + a[row + 8u64] * b[col + 2u64] + a[row + 12u64] * b[col + 3u64]
+        if !std.f64.is_finite(x) { fail Error { msg: "glTF world transform overflow" } }
+        out[i] = x
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn array_length(root: view std.json.Value, key: str) -> u64 fails { Error } {
+    if std.json.Value.get_view(root, key) is .Some(v) {
+        if !std.json.Value.is_array(v) { fail Error { msg: "glTF expected an array" } }
+        return std.json.Value.len(v)
+    }
+    0u64
+}
+
+priv fn checked_index(v: view std.json.Value, limit: u64) -> u64 fails { Error } {
+    let n = if std.json.Value.as_u64(v) is .Some(x) { x }
+        else if std.json.Value.as_i64(v) is .Some(x) { if x < 0i64 { limit } else { x.to_u64() } }
+        else { limit }
+    if n >= limit { fail Error { msg: "glTF invalid scene, node or mesh index" } }
+    n
+}
+
+priv fn references(obj: view std.json.Value, key: str, limit: u64) -> Vec<u64> fails { Error } {
+    let n = array_length(obj, key)?
+    let out = Vec.with_capacity<u64>(n)
+    if std.json.Value.get_view(obj, key) is .Some(list) {
+        let i = 0u64
+        while i < n {
+            if std.json.Value.at_view(list, i) is .Some(value) { out.push(checked_index(value, limit)?) }
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn forest_roots(root: view std.json.Value, parent: [u64], children: [Vec<u64>]) -> Vec<u64> fails { Error } {
+    let n = parent.len()
+    let all = Vec.new<u64>()
+    let i = 0u64
+    while i < n {
+        if parent[i] == n { all.push(i) }
+        i = i + 1u64
+    }
+    let roots = all.len()
+    i = 0u64
+    while i < all.len() {
+        let node = all[i]
+        let j = 0u64
+        while j < children[node].len() {
+            all.push(children[node][j])
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    if all.len() != n { fail Error { msg: "glTF cyclic node hierarchy" } }
+    let count = array_length(root, "scenes")?
+    let selected = if std.json.Value.get_view(root, "scene") is .Some(v) { checked_index(v, count)? } else { 0u64 }
+    let output = Vec.new<u64>()
+    if count == 0u64 {
+        i = 0u64
+        while i < roots {
+            output.push(all[i])
+            i = i + 1u64
+        }
+        return output
+    }
+    let seen = Vec.new<u64>()
+    i = 0u64
+    while i < n { seen.push(count); i = i + 1u64 }
+    if std.json.Value.get_view(root, "scenes") is .Some(scenes) {
+        i = 0u64
+        while i < count {
+            if std.json.Value.at_view(scenes, i) is .Some(scene) {
+                if !std.json.Value.is_object(scene) { fail Error { msg: "glTF invalid scene" } }
+                let list = references(scene, "nodes", n)?
+                let j = 0u64
+                while j < list.len() {
+                    let id = list[j]
+                    if parent[id] != n || seen[id] == i { fail Error { msg: "glTF scene roots must be unique parentless nodes" } }
+                    seen[id] = i
+                    if i == selected { output.push(id) }
+                    j = j + 1u64
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    output
+}
+
+priv fn push_reversed(mut stack: Vec<(u64, Option<u64>)>, ids: [u64], parent: Option<u64>) {
+    let i = ids.len()
+    while i > 0u64 {
+        i = i - 1u64
+        stack.push((ids[i], parent))
+    }
+}
+
+priv fn assemble(root: view std.json.Value, move source: Scene) -> Assembly fails { Error } {
+    if !std.json.Value.is_object(root) { fail Error { msg: "glTF invalid root" } }
+    let mesh_count = array_length(root, "meshes")?
+    let mesh_names = Vec.new<str>()
+    if std.json.Value.get_view(root, "meshes") is .Some(meshes) {
+        let i = 0u64
+        while i < mesh_count {
+            if std.json.Value.at_view(meshes, i) is .Some(mesh) {
+                if !std.json.Value.is_object(mesh) { fail Error { msg: "glTF invalid mesh" } }
+                mesh_names.push(label_or_index(mesh, "", "mesh_", i)?)
+            }
+            i = i + 1u64
+        }
+    }
+    let n = array_length(root, "nodes")?
+    let parent = Vec.with_capacity<u64>(n)
+    let children = Vec.with_capacity<Vec<u64>>(n)
+    let local = Vec.with_capacity<Instance>(n)
+    let i = 0u64
+    while i < n { parent.push(n); i = i + 1u64 }
+    if std.json.Value.get_view(root, "nodes") is .Some(nodes) {
+        i = 0u64
+        while i < n {
+            if std.json.Value.at_view(nodes, i) is .Some(node) {
+                if !std.json.Value.is_object(node) { fail Error { msg: "glTF invalid node" } }
+                let mesh: Option<u64> = if std.json.Value.get_view(node, "mesh") is .Some(v) { .Some(checked_index(v, mesh_count)?) } else { .None }
+                let name = if mesh is .Some(m) {
+                    label_or_index(node, mesh_names[m], "node_", i)?
+                } else {
+                    label_or_index(node, "", "node_", i)?
+                }
+                let matrix = local_matrix(node)?
+                local.push(move Instance { name, mesh, matrix })
+                let list = references(node, "children", n)?
+                let j = 0u64
+                while j < list.len() {
+                    let id = list[j]
+                    if parent[id] != n { fail Error { msg: "glTF node has multiple incoming edges" } }
+                    parent[id] = i
+                    j = j + 1u64
+                }
+                children.push(move list)
+            }
+            i = i + 1u64
+        }
+    }
+    let roots = forest_roots(root, parent.view_of(), children.view_of())?
+    let stack = Vec.new<(u64, Option<u64>)>()
+    push_reversed(mut stack, roots.view_of(), .None)
+    let out = Assembly { source: move source, nodes: Vec.new<Instance>(), world: Vec.new<[f64; 16]>() }
+    while stack.len() > 0u64 {
+        let (id, up) = stack.pop() ?? (0u64, .None)
+        let node = local[id]
+        let world = if up is .Some(p) { compose(out.world[p], node.matrix)? } else { node.matrix }
+        let index = out.nodes.len()
+        out.world.push(world)
+        out.nodes.push(move Instance { name: node.name.clone(), mesh: node.mesh, matrix: node.matrix, parent: up })
+        push_reversed(mut stack, children[id].view_of(), .Some(index))
+    }
+    if n == 0u64 {
+        i = 0u64
+        while i < mesh_count {
+            let node = Instance { name: mesh_names[i].clone(), mesh: .Some(i) }
+            out.world.push(node.matrix)
+            out.nodes.push(move node)
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+pub fn read_gltf_assembly(data: [u8], resources: [Resource]) -> Assembly fails { Error } {
+    let root = parse_gltf(data)?
+    let scene = if array_length(root, "meshes")? == 0u64 {
+        decode(root, [], [], false)?
+    } else {
+        decode_resources(root, resources)?
+    }
+    assemble(root, move scene)?
+}
+
+pub fn read_glb_assembly(data: [u8]) -> Assembly fails { Error } {
+    let parts = parse_glb(data)?
+    let scene = decode_glb(parts, data)?
+    assemble(parts.root, move scene)?
+}

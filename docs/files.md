@@ -30,7 +30,9 @@ The CLI reads binary DXF and writes it with the `dxf-binary` conversion target. 
 
 ## Mesh interchange
 
-`solid.gltf.read_gltf_bytes` takes JSON and a list of resources keyed by exact URI. Supply external buffers explicitly. Embedded base64 buffers need no resources. The result contains geometry in mesh coordinates, primitive ranges and metallic, roughness and base color factors. Textures and node transforms are not applied on import.
+`solid.gltf.read_gltf_bytes` takes JSON and a list of resources keyed by exact URI. Supply external buffers explicitly. Embedded base64 buffers need no resources. The result contains geometry in mesh coordinates, primitive ranges and metallic, roughness and base color factors. This entry point leaves textures and node transforms unapplied.
+
+Use `read_gltf_assembly(data, resources)` or `read_glb_assembly(data)` for static scenes. The result stores each mesh once in `source`, lists instances in parent-first order in `nodes` and supplies column-major world matrices in `world`. Call `flatten(max_triangles)` to expand instances into world coordinates. It transforms normals and reverses winding for reflected instances. The triangle budget applies to the expanded scene.
 
 `solid.gltf.write_assembly` takes meshes and instances in parent-first order. Multiple instances can share a mesh. It removes zero-area triangles, welds corners that have identical positions and normals, and flips triangles that face away from their supplied normals. Each primitive uses at most 65,535 vertices.
 
@@ -43,6 +45,8 @@ vellum convert plan.dxf sheet.pdf pdf --viewport 0
 ```
 
 This option also accepts SVG and PNG. It plots 2D top views, clips projected geometry to each visible window and draws the paper geometry once. A missing clip boundary suppresses that window. Layouts without owner handles cannot be distinguished.
+
+`edit.spatial.rotate3d` and `mirror3d` take a selection of handles and return the number processed. They support lines, points, circles, arcs, solids, 3D faces, rays and construction lines. Angles are in radians. Use `reference_angle` to measure a signed turn about an axis. Circles and arcs keep their centers in object coordinates. DXF output includes the extrusion direction for tilted planes.
 
 `edit.region.combine` takes two simple polygon rings. It returns oriented boundaries with ring offsets. Self-crossing input is rejected. `edit.nurbs` accepts clamped knots and positive weights. XY intersections use a supplied tolerance.
 
