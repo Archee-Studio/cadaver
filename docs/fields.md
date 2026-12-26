@@ -13,3 +13,9 @@ A comparison against acadrust checked 849 displays, including random finite bina
 Build `edit.fields.Graph` from the drawing’s object store. Call `resolve` with the store, document, header and host handle, or `resolve_handle` with an explicit field handle and host. Rebuild the graph after editing the object links. A missing result lets the caller keep the existing display.
 
 The graph follows owner links through dictionaries. Child indices follow the stored list. A missing entry or an owner mismatch ends that list. Only fields without a list use children sorted by handle. A bounded model checks the resulting prefix in 64 states and 384 transitions. Cycles stop evaluation. Per resolution, the evaluator allows 16 levels, 65,536 visits and a 16 MiB budget for source and substituted bytes.
+
+## Legacy MTEXT
+
+Some older drawings store a compatible rendering in the entity and the original contents in an extension dictionary. The reader follows the MTEXT dictionary to ACAD_MTEXT_2008_RT. It checks the sum of the legacy UTF-16 code units multiplied by their one-based positions before joining the saved chunks or substituting cached FIELD values. This runs before column assembly. A stale checksum, missing child or malformed index leaves the legacy text in place.
+
+FIELD and TABLE share the typed value representation in model.objects.CellValue. The DWG reader also retains field evaluation settings, error information, display strings and named child values.
