@@ -102,3 +102,13 @@ The operation returns no result for missing, external, array or protected root d
 A nonempty interval must fit below its representable exclusive end and must exclude the reserved handle `0x5C9DE1B7A3F2468B`. Only a successful reservation updates the seed. `get` indexes the original interval and `take` advances a cursor. Storage for the interval is constant. Checking identities takes one map entry per record.
 
 The check covers the core document and the supplied object store. It rejects raw drawing data, embedded field expressions in entity text, opaque objects and incomplete or binary XRECORD entries. Extended entities and external metadata are separate inputs and remain outside this check.
+
+## Ordered handle selection
+
+A batch of H requests assigns each distinct nonzero handle its first output slot. An index hit fills that slot only when the drawing ordinal still points to the requested handle. Every unresolved slot contains N, one past the last drawing ordinal.
+
+On a miss, the smallest and largest unresolved handles define a closed interval. For unsigned 64-bit h and endpoints a ≤ b, wrapping h−a is at most b−a exactly when a ≤ h ≤ b. Below a, the wrapped value is at least 2⁶⁴−a, larger than b−a. A reduction over contiguous handle columns can therefore prove that every outstanding request is absent. Raw records require a scan.
+
+Otherwise a single drawing pass fills only unresolved slots, so later duplicates cannot replace the first match. Stable compaction removes the remaining sentinels. Expected time with hash tables is O(H) for all hits and O(H+N) with misses, using O(H) auxiliary space. An incomplete index and unsorted input can require inspecting every entity to establish absence.
+
+The bounded test checks every four-request sequence over three present handles, zero and one absent handle against a direct scan. Each index entry independently takes three states, absent, correct or stale, for 16,875 comparisons.
