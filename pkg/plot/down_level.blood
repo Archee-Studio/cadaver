@@ -175,11 +175,11 @@ priv fn spatial_polyline(
 
 priv fn path(
     mut s: State, mut d: model.doc.CadDocument, mut e: model.entities_ext.ExtendedEntities, src: Source,
-    move points: Vec<model.types.Vec3>, normal: model.types.Vec3,
+    move points: Vec<model.types.Vec3>, normal: model.types.Vec3, closing: bool,
 ) -> bool {
     if points.len() < 2u64 || points.len() > 32000u64 { return false }
     for p in points { if !finite(p) { return false } }
-    let closed = points.len() > 2u64 && span(points[0u64], points[points.len() - 1u64]) <= 1.0e-9 * (1.0 + span(points[0u64], model.types.Vec3 {}))
+    let closed = closing && points.len() > 2u64 && span(points[0u64], points[points.len() - 1u64]) <= 1.0e-9 * (1.0 + span(points[0u64], model.types.Vec3 {}))
     if closed { points.truncate(points.len() - 1u64) }
     let used = if finite(normal) && dot(normal, normal) > 0.0 { normal } else { model.types.Vec3.z_axis() }
     let (ax, ay, az) = model.transform.ocs_axes(used)
@@ -217,7 +217,7 @@ priv fn ellipse_points(c: model.types.Vec3, major: model.types.Vec3, normal: mod
     }
     if sweep > TAU { sweep = TAU }
     let minor = model.transform.ellipse_minor(major, normal, ratio)
-    let count = std.num.clamp(std.f64.ceil(sweep / TAU * 72.0).to_u64(), 8u64, 72u64)
+    let count = std.num.clamp(std.f64.ceil(sweep / TAU * 96.0).to_u64(), 8u64, 512u64)
     for i in 0u64..count + 1u64 {
         let (sn, cs) = std.f64.sin_cos(t0 + sweep * i.to_f64() / count.to_f64())
         out.push(v3(c.x + major.x * cs + minor.x * sn, c.y + major.y * cs + minor.y * sn, c.z + major.z * cs + minor.z * sn))
@@ -228,7 +228,69 @@ priv fn ellipse_points(c: model.types.Vec3, major: model.types.Vec3, normal: mod
 priv fn spline_points(e: model.entities_ext.ExtendedEntities, i: u64) -> Vec<model.types.Vec3> {
     let v = e.splines.view_of()
     if v.degree[i] < 1i32 || v.degree[i] > 32i32 { return Vec.new<model.types.Vec3>() }
-    edit.geom.sample_spline(e, i, edit.geom.spline_steps(e, i))
+    if v.ctrl_len[i] < 2u32 || model.spline.clamped(e, e.splines, i) is .Some(_) { return edit.geom.sample_spline(e, i, edit.geom.spline_steps(e, i)) }
+    let out = knot_points(e, e.splines, i)
+    if (v.spline_flags[i] & model.entities_ext.SPLINE_FLAG_CLOSED) != 0u16 && out.len() > 2u64 && span(out[0u64], out[out.len() - 1u64]) > 0.0 {
+        let first = out[0u64]
+        out.push(first)
+    }
+    out
+}
+
+priv fn helix_path(e: model.entities_ext.ExtendedEntities, i: u64) -> Vec<model.types.Vec3> {
+    let v = e.helixes.view_of()
+    let at = v.spline_index[i].to_u64()
+    if v.has_spline[i] && at < e.helix_splines.len() {
+        let out = knot_points(e, e.helix_splines, at)
+        if out.len() >= 2u64 { return out }
+    }
+    e.helix_points(i)
+}
+
+priv fn knot_points(e: model.entities_ext.ExtendedEntities, rows: model.entities_ext.SplineRow.SoA, i: u64) -> Vec<model.types.Vec3> {
+    let out = Vec.new<model.types.Vec3>()
+    let v = rows.view_of()
+    let start = v.ctrl_start[i].to_u64()
+    let n = v.ctrl_len[i].to_u64()
+    if n < 2u64 || start + n > e.spline_ctrls.len() { return out }
+    let degree = if v.degree[i] < 0i32 { 3u64 } else { std.num.max(v.degree[i].to_u64(), 1u64) }
+    let p = std.num.min(degree, n - 1u64)
+    let from = v.knot_start[i].to_u64()
+    let stored = v.knot_len[i].to_u64()
+    let knots = Vec.new<f64>()
+    if stored == n + p + 1u64 && from + stored <= e.spline_knots.len() {
+        for j in 0u64..stored { knots.push(e.spline_knots[from + j]) }
+        for j in 1u64..stored { if !(knots[j] >= knots[j - 1u64]) { knots.clear(); break } }
+    }
+    if knots.len() == 0u64 {
+        let inner = (n - p).to_f64()
+        for j in 0u64..n + p + 1u64 { knots.push(if j <= p { 0.0 } else if j >= n { 1.0 } else { (j - p).to_f64() / inner }) }
+    }
+    let c = e.spline_ctrls.view_of()
+    let rational = false
+    for j in start..start + n { if std.f64.abs(c.w[j] - 1.0) > 1.0e-12 { rational = true } }
+    let xs = Vec.with_capacity<f64>(n)
+    let ys = Vec.with_capacity<f64>(n)
+    let zs = Vec.with_capacity<f64>(n)
+    let ws = Vec.with_capacity<f64>(n)
+    for j in start..start + n {
+        xs.push(c.x[j])
+        ys.push(c.y[j])
+        zs.push(c.z[j])
+        ws.push(if rational && c.w[j] > 0.0 { c.w[j] } else { 1.0 })
+    }
+    for k in p..n {
+        let low = knots[k]
+        let high = knots[k + 1u64]
+        if high - low <= 1.0e-15 { continue }
+        let first = if out.is_empty() { 0u64 } else { 1u64 }
+        for s in first..17u64 {
+            let u = low + (high - low) * s.to_f64() / 16.0
+            out.push(model.spline.evaluate_span(knots.view_of(), xs.view_of(), ys.view_of(), zs.view_of(), ws.view_of(), p, k, u))
+        }
+    }
+    if out.is_empty() { for j in 0u64..n { out.push(v3(xs[j], ys[j], zs[j])) } }
+    out
 }
 
 priv fn open_block(mut s: State, mut d: model.doc.CadDocument, prefix: str) -> (u64, str) {
@@ -480,7 +542,7 @@ priv fn lower_leader(mut s: State, mut d: model.doc.CadDocument, mut e: model.en
     let mark = d.order_kind.len()
     adopt(mut s, mut d, parts.doc, at, true)
     for i in 0u64..parts.geometry.splines.len() {
-        let _ = path(mut s, mut d, mut e, at, spline_points(parts.geometry, i), model.types.Vec3.z_axis())
+        let _ = path(mut s, mut d, mut e, at, spline_points(parts.geometry, i), model.types.Vec3.z_axis(), true)
     }
     if d.order_kind.len() == mark { return .Drop(label.clone()) }
     close_group(mut s, mut d, src, name)
@@ -696,7 +758,7 @@ priv fn lower_raw(
         return .Replace
     }
     if t.kind == model.entities_ext.KIND_HELIX {
-        if path(mut s, mut d, mut e, src, move e.helix_points(i), model.types.Vec3.z_axis()) { return .Replace }
+        if path(mut s, mut d, mut e, src, helix_path(e, i), model.types.Vec3.z_axis(), false) { return .Replace }
         return .Drop(label.clone())
     }
     if s.format == .Legacy { return .Keep }
@@ -705,7 +767,7 @@ priv fn lower_raw(
     if t.kind == model.entities_ext.KIND_SPLINE {
         let v = e.splines.view_of()
         let normal = v3(v.nx[i], v.ny[i], v.nz[i])
-        if path(mut s, mut d, mut e, src, spline_points(e, i), normal) { return .Replace }
+        if path(mut s, mut d, mut e, src, spline_points(e, i), normal, false) { return .Replace }
         return .Drop(label.clone())
     }
     if t.kind == model.entities_ext.KIND_HATCH { return lower_hatch(mut s, mut d, e, src, i) }
@@ -800,6 +862,20 @@ priv fn targets_of(d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntit
     let wanted = Map.new<u64, u8>()
     for row in d.raw_entities { if row.handle != 0u64 { wanted.insert(row.handle, 1u8) } }
     e.targets(wanted)
+}
+
+priv fn follow_copies(d: model.doc.CadDocument, mut e: model.entities_ext.ExtendedEntities) {
+    if d.annotation_sources.len() == 0u64 { return }
+    let wanted = Map.new<u64, u8>()
+    for s in d.annotation_sources {
+        wanted.insert(s.source, 1u8)
+        wanted.insert(s.target, 1u8)
+    }
+    let found = e.targets(wanted)
+    for s in d.annotation_sources {
+        if found.contains(s.target) { continue }
+        if found.lookup(s.source) is .Some(t) { e.set_handle(t, s.target) }
+    }
 }
 
 priv fn settle_layouts(
@@ -947,6 +1023,7 @@ pub fn lower(mut d: model.doc.CadDocument, mut e: model.entities_ext.ExtendedEnt
     if older {
         for _ in 0u64..part_names(mut d, mut e) { report.converted.add("BLOCK to NEW NAME") }
     }
+    follow_copies(d, mut e)
     let targets = targets_of(d, e)
     let top = fresh
     if older { top = build_pictures(mut d, mut e, top) }
@@ -987,7 +1064,7 @@ pub fn lower(mut d: model.doc.CadDocument, mut e: model.entities_ext.ExtendedEnt
             let src = Source { handle: origin, owner: v.owner[idx], layer: v.layer[idx], aci: v.color_aci[idx], rgb: v.color_rgb[idx], weight: v.line_weight[idx], flags: v.flags[idx] }
             let normal = v3(v.nx[idx], v.ny[idx], v.nz[idx])
             let points = ellipse_points(v3(v.cx[idx], v.cy[idx], v.cz[idx]), v3(v.mx[idx], v.my[idx], v.mz[idx]), normal, v.ratio[idx], v.start_param[idx], v.end_param[idx])
-            outcome = if path(mut s, mut d, mut e, src, points, normal) { .Replace } else { .Drop("ELLIPSE") }
+            outcome = if path(mut s, mut d, mut e, src, points, normal, true) { .Replace } else { .Drop("ELLIPSE") }
         } else if older && (kind == model.entities.KIND_RAY || kind == model.entities.KIND_XLINE) {
             let v = d.rays.view_of()
             let both = kind == model.entities.KIND_XLINE || v.is_xline[idx]
