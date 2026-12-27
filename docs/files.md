@@ -520,3 +520,13 @@ The renderer stores 277 distinct paths. The glyph table gives each character its
 ## Dimension associations
 
 R2018 output uses the dimension and entity handles in `ExtendedEntities.dimension_links` to rebuild extension dictionaries, DIMASSOC objects and reactors. Use `model.assoc.Dimension.empty`, `model.assoc.snap` and `retarget` to prepare links before writing. A dimension owns one association with up to four active slots. The writer remaps source handles and coalesces repeated references to the same geometry. Missing targets and invalid chains fail the write. The geometry reader also imports DIMASSOC records from DWG and DXF. Text and binary DXF export rebuild these links for targets in the core drawing. A missing dimension or target fails conversion. Retargeting leaves the dimension picture unchanged.
+
+## Modeler parts
+
+`solid.acis_brep.read_body(geometry, row)` reads the SAT text or SAB bytes of a solid, body, surface or region. `solid.acis_brep.explode(geometry, row, limit)` returns a document of curves and an extended collection of face records. It returns `.None` if the input is unsupported or the number of parts exceeds the limit.
+
+A 3DSOLID, BODY or PLANESURFACE produces detached first-loop wires in `parts.extended`. Planar faces become REGION records and curved faces become generic SURFACE records. Each wire follows the oriented edges in world coordinates. A wire describes the boundary only. It carries no editable ACIS body or inner loops.
+
+A REGION produces LINE, CIRCLE and ELLIPSE entities in `parts.curves`. Cached wire segments take precedence. A wire with three or more points closes automatically. For regions without cached wires the reader walks every loop, including holes, and applies the body placement. A collapsed apex contributes no edge.
+
+A B-spline edge in a REGION becomes a SPLINE in `parts.extended`. A complete span retains its knots, control points and weights. A trimmed span uses 33 fit points. Shared ACIS curve definitions resolve through the subtype index. Surface trimming and outline plots sample the same definitions, including reversed edges. The evaluator lives in `model.spline.evaluate`. The existing `edit.geom.eval_nurbs_point` entry point delegates to it.
