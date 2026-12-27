@@ -44,6 +44,8 @@ Use `drawing.selection.set(handles)` before rendering. `drawing.selection.contai
 
 The R10 DWG reader accepts AC1006 drawings with 158 or 160 header variables. It follows relocation records and assigns handles when the file omits them. Converting these drawings to DXF uses R12. An unknown numeric DWG signature returns an error.
 
+The current pre-R13 view and drafting settings live in `CadDocument.legacy_header`, independently of named viewports. Snap angles use radians. The R12 writer retains the 204-variable R11 layout or 205-variable R12 layout, the AC1009 or AD1009 marker, the maintenance byte and the declared code page. R10 imports use default user units. Read a unit label with `unit_name(index)` or replace it with `set_unit_name(index, name)`. Slots run from zero through three. The setter rejects embedded NULs and labels longer than 32 encoded bytes without changing the old label.
+
 The `dwg-ac15` and `dwg-ac21` conversion targets select R2000 and R2007 respectively.
 
 An R2018 DWG batch accepts one operation per handle. Combine translation, indexed color, layer handle and supported text or rotation changes in that operation. Text replacement requires R2010 or newer. MTEXT rotation is in the XY plane. Ambiguous framed and background layouts can be refused.
