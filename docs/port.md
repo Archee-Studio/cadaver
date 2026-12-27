@@ -27,3 +27,5 @@ See [library migration](migration.md) for type and constructor changes.
 ## Where Vellum differs on purpose
 
 The built-in stroke font started as acadrust's. Its lowercase `a` had a bowl shorter than its stem, so it read as `d`, and its lowercase `s` was mirrored. Vellum draws both correctly, so plots that use these letters differ from acadrust's.
+
+Plots leave out what a CAD plot leaves out: invisible entities, layers that are off, frozen or marked not to plot, and the constraint dimensions of dynamic blocks on `*ADSK_CONSTRAINTS`. acadrust keeps non-plotting layers and draws the constraint dimensions.
