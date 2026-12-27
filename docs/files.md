@@ -38,6 +38,12 @@ A STYLE record carries the primary and big font filenames, text generation flags
 
 The filenames describe resources referenced by the drawing. Reading a drawing does not load fonts from the filesystem.
 
+## Express Tools text
+
+`ARCALIGNEDTEXT` keeps the arc link separately from the owner. The DXF reader switches the meaning of group 330 at the `AcDbArcAlignedText` subclass. The DWG writer remaps that link to the new arc handle and stores size, scale, spacing and the three offsets as decimal strings. Use degrees for the arc angles in `ArcTextRow`.
+
+The plotter uses built-in strokes for curved text, following the drawing plane and character spacing. Font selection and bold weight are preserved as data. `RTEXT` keeps the original text, style reference, mode and raw rotation through DXF and DWG. Vellum leaves these labels out of plots. It never opens a file named by a label or evaluates a DIESEL expression.
+
 ## Arc length and jogged dimensions
 
 `ARC_DIMENSION` and `LARGE_RADIAL_DIMENSION` keep their native subclasses through DXF and AC1032. The arc subclass uses groups 70, 71 and 41 again for partial arcs, leaders and the end parameter. The common dimension still carries its type, attachment and line spacing. Arc parameters and the jog angle use radians.
@@ -182,6 +188,6 @@ Line and plane mirrors keep TEXT and MTEXT readable by default. Pass `model.enti
 
 The DWG readers resolve each layer’s line type after loading the tables. R2018 output remaps text style references, stores label offsets in UTF-16 units and links definitions to the LTYPE control. The checked writer rejects more than 255 elements or labels exceeding the shared 256-unit buffer including terminators.
 
-DXF line type elements keep signed lengths, text or shape flags, style handles, offsets, scale and rotation in degrees. R12 output keeps the lengths only. A stored pattern takes precedence over a built-in pattern of the same name. Layer patterns on LINE entities fit a whole number of repeats to the length in three dimensions before projection. Embedded labels and shapes retain their settings but are not drawn by this path.
+DXF line type elements keep signed lengths, text or shape flags, style handles, offsets, scale and rotation in degrees. R12 output keeps the lengths only. A stored pattern takes precedence over a built-in pattern of the same name. Layer patterns on LINE entities fit a whole number of repeats to the length in three dimensions before projection. Embedded text uses the built-in stroke font. For a numbered shape, supply the matching SHX font with `--shx`. Each mark is centered on its fitted element before applying offsets along and across the line. Relative rotations follow the tangent. Absolute rotations stay in drawing coordinates.
 
 `plot.dash.pattern_runs` clips a repeating pattern to an interval at a chosen phase. `plot.dash.fit_path` splits fitted runs at 3D vertices, keeping source segment indices and interpolation fractions. Zero-length elements produce dots. Fitting falls back to a continuous stroke above 50,000 repeats or 1,048,576 pattern steps.
