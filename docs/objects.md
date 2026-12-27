@@ -363,3 +363,9 @@ Use `doc.proxy_object(handle)` on an extended DXF document to inspect an `ACAD_P
 Read a standalone `DATATABLE` or `ACDBDATATABLE` with `doc.data_table(handle)`. Call `doc.replace_data_table(handle, table)` after changing values, flags or column labels. The table name, dimensions, column kinds and referenced objects must stay the same. The reference kinds distinguish object IDs, hard and soft owners, and hard and soft pointers. Unsupported column types stay in the saved document.
 
 Use `doc.data_link(handle)` for the connection settings, timestamp, linked handles and optional custom data map. `doc.replace_data_link(handle, link)` rejects changed targets, changed map sizes and invalid values. It never opens the external data source. Both replacement methods return false on failure and leave the record intact.
+
+### DXF materials
+
+Use `doc.material(handle)` to read surface colors, six mapping channels, transform matrices and nested procedural textures. A map with no source group defaults to a file texture. Missing matrix entries use the identity matrix. The reader recognizes textures placed after the source or after the matrix. The writer places a procedural texture beside its source so the reader can associate it with the correct map.
+
+Pass the edited material to `doc.replace_material(handle, material)`. It can also update `assets.advanced` in an existing `ADVMATERIAL` XRecord while preserving unrelated entries. The material name and checker links stay fixed. Built-in materials, unknown body groups and unsupported texture structures keep their original bytes and reject replacement.
