@@ -164,7 +164,9 @@ Map 3D stores table descriptors and entity records in separate objects. `ObjectD
 
 `objects.map_tables()` returns the table descriptors in dictionary order. Each pair contains a handle and a `model.map_data.Table`. `objects.map_table(handle)` reads one definition. `objects.map_data(entity)` returns attachments in the entity's extension dictionary order. Each has a record handle, a table handle and values in field order. The reader checks both the dictionary owner and the entity's extension handle.
 
-Use `ObjectEdit.MapValues(record, values)` for typed changes. Supply one `model.map_data.Value` per field using `Real`, `Integer` or `Character`. An unknown field type stays visible in the table as `Other`. Its records remain available as raw bytes through `decode`. Typed edits preserve the record header and any trailing private data. Embedded NUL characters are omitted when encoding strings.
+For text or binary DXF, call the same three methods on `dxf.ext.read_dxf_extended(bytes)`. Edit the values returned by `map_data` and pass those attachments to `dxf.ext.patch_map_data(bytes, edits)`. It replaces only the selected group 1004 chunks and returns a drawing in the original encoding. A duplicate or missing record, changed table handle or incorrect value type fails the whole batch.
+
+For DWG use `ObjectEdit.MapValues(record, values)` for typed changes. Supply one `model.map_data.Value` per field using `Real`, `Integer` or `Character`. An unknown field type stays visible in the table as `Other`. Its records remain available as raw bytes through `decode`. Typed edits preserve the record header and any trailing private data. Embedded NUL characters are omitted when encoding strings.
 
 For a standalone payload, `table.descriptor()` encodes the schema and `table.record(values)` encodes a row. `model.map_data.read_table(bytes)` and `table.values(bytes)` decode those payloads. A table with field defaults needs the raw descriptor API.
 
