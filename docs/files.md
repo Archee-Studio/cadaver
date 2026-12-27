@@ -361,6 +361,8 @@ A cylinder or cone can have openings across its angular seam. The tessellator sw
 
 For spherical trims, a stereographic projection moves the longitude seam and poles out of the triangulation. Oriented circular boundaries distinguish a cap from its complement. The tessellator keeps the sampled edge chords fixed and shares new interior midpoints between neighboring triangles. Refinement stops at the chord error for the requested angular resolution, 16 passes or 16,384 vertices.
 
+On a torus, the tessellator unwraps turns around both the axis and the tube. It aligns nested loops across either seam and joins two winding rings along a cut that avoids openings. It uses face direction to distinguish opposite half bands. Ambiguous winding or invalid data falls back to angular bounds.
+
 For a 2D polygon, call `model.tin.triangulate_xy(points, starts)` with unclosed rings of XY points and their first indices beginning at zero. Use simple, nonintersecting rings. The result indexes the original points in counterclockwise order.
 
 Set `scene.visual_style` before `Drawing.compile_into` to request fills. The shaded view uses front-facing mesh triangles and falls back to outlines when no triangle projects. Block instances use the same placement and color rules as linework. These are planar projections. They do not resolve occlusion between bodies, and views of tilted tori use approximate rings.
