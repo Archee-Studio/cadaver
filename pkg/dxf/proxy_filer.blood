@@ -1,0 +1,97 @@
+namespace dxf.ext
+
+priv fn filer_long(mut r: bits.stream.BitCursor, raw: [u8]) -> Option<i32> {
+    match r.read_2bits(raw) {
+        0u8 => .Some(r.read_raw_long(raw))
+        1u8 => .Some(r.read_byte(raw).to_i32())
+        2u8 => .Some(0i32)
+        _ => .None
+    }
+}
+
+priv fn filer_double(mut r: bits.stream.BitCursor, raw: [u8]) -> Option<f64> {
+    let v = match r.read_2bits(raw) {
+        0u8 => r.read_raw_double(raw)
+        1u8 => 1.0
+        2u8 => 0.0
+        _ => return .None
+    }
+    if !std.f64.is_finite(v) { return .None }
+    .Some(v)
+}
+
+priv fn filer_finished(mut r: bits.stream.BitCursor, raw: [u8]) -> bool {
+    if r.has_error || r.remaining_bits() >= 8u64 { return false }
+    while r.remaining_bits() > 0u64 {
+        if r.read_bit(raw) || r.has_error { return false }
+    }
+    true
+}
+
+priv fn filer_point(code: i64) -> bool {
+    (code >= 10i64 && code <= 18i64) || (code >= 110i64 && code <= 112i64) ||
+        (code >= 210i64 && code <= 213i64) || (code >= 1010i64 && code <= 1013i64)
+}
+
+priv fn filer_groups(s: model.entities_ext.ProxyEntity) -> Option<Vec<u8>> {
+    if !s.from_dxf || s.data_bits == 0u64 || !s.dxf_data.is_empty() { return .None }
+    let data = s.data.view_of()
+    let strings = s.text.view_of()
+    if s.data_bits > data.len() * 8u64 || s.text_bits > strings.len() * 8u64 { return .None }
+    let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1018)
+    let t = bits.stream.BitCursor.slice(0u64, strings.len(), .AC1021)
+    r.set_end_bit(s.data_bits)
+    t.set_end_bit(s.text_bits)
+    let _ = filer_long(mut r, data) ?? return .None
+    let _ = filer_long(mut r, data) ?? return .None
+    let out = std.bytes.Bytes.new()
+    let ref_idx = 0u64
+    while true {
+        let code = r.read_bit_short(data).to_i64()
+        if code == 0i64 { break }
+        if code < 0i64 || r.has_error { return .None }
+        let kind: dxf.binary.ValueType = if code == 1005i64 || code == 105i64 { .String }
+            else { dxf.binary.group_code_value_type(code) }
+        match kind {
+            .Double => {
+                let axes = if filer_point(code) { 3i64 } else { 1i64 }
+                let i = 0i64
+                while i < axes {
+                    let v = filer_double(mut r, data) ?? return .None
+                    w_f64(mut out, code + i * 10i64, v)
+                    i = i + 1i64
+                }
+            }
+            .Int16 => w_i64(mut out, code, r.read_bit_short(data).to_i64())
+            .Int32 => {
+                let v = filer_long(mut r, data) ?? return .None
+                w_i64(mut out, code, v.to_i64())
+            }
+            .Int64 => w_i64(mut out, code, r.read_bit_long_long(data))
+            .Bool => w_i64(mut out, code, if r.read_bit_short(data) == 0i16 { 0i64 } else { 1i64 })
+            .Handle => {
+                if ref_idx >= s.references.len() { return .None }
+                w_hex(mut out, code, s.references[ref_idx].handle)
+                ref_idx = ref_idx + 1u64
+            }
+            .String => {
+                let v = if s.text_bits == 0u64 { r.read_variable_text(data) } else { t.read_variable_text(strings) }
+                if !proxy_line(v) { return .None }
+                w_str(mut out, code, v)
+            }
+            .BinaryChunk => {
+                let n = filer_long(mut r, data) ?? return .None
+                if n < 0i32 || n.to_u64() > r.remaining_bits() / 8u64 { return .None }
+                let chunk = std.bytes.Bytes.with_capacity(n.to_u64())
+                let i = 0i32
+                while i < n { chunk.push_byte(r.read_byte(data)); i = i + 1i32 }
+                if n == 0i32 { w_str(mut out, code, "") }
+                else { proxy_chunks(mut out, code, chunk.view_of()) }
+            }
+            .Unknown => return .None
+        }
+        if r.has_error || t.has_error { return .None }
+    }
+    if ref_idx != s.references.len() || !filer_finished(mut r, data) || !filer_finished(mut t, strings) { return .None }
+    .Some(out.into_vec())
+}
