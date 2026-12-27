@@ -14,6 +14,7 @@ pub struct ExtendedDxfDoc {
     pub attribute_ends: Map<u64, Vec<u8>>
     pub geodata: Vec<GeoRecord> = Vec.new<GeoRecord>()
     dictionary_extra: Map<u64,Vec<u8>> = Map.new<u64,Vec<u8>>()
+    record_sources: Map<u64,Vec<u8>> = Map.new<u64,Vec<u8>>()
     pub field_groups: Map<u64, Vec<u8>> = Map.new<u64, Vec<u8>>()
     pub leader_tags: Map<u64, LeaderTags> = Map.new<u64, LeaderTags>()
     pub plot_extra: Map<u64, Vec<u8>> = Map.new<u64, Vec<u8>>()
@@ -387,7 +388,7 @@ fn parse_spline(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, start_of
         else if p.code == 420i64 { row.color_rgb = pair_i64(src, p).to_i32() }
         else if p.code == 370i64 { row.line_weight = pair_i64(src, p).to_i16() }
         else if p.code == 60i64 { row.flags = pair_i64(src, p).to_u16() }
-        else if p.code == 70i64 { row.spline_flags = pair_i64(src, p).to_u16() }
+        else if p.code == 70i64 { read_spline_flags(mut row, pair_i64(src, p).to_u16()) }
         else if p.code == 71i64 { row.degree = pair_i64(src, p).to_i32() }
         else if p.code == 42i64 { row.knot_tol = pair_f64(src, p) }
         else if p.code == 43i64 { row.ctrl_tol = pair_f64(src, p) }
@@ -2333,49 +2334,6 @@ fn classify_xrecord_val(code: i64, raw: [u8]) -> model.objects.XRecordVal {
     }
 }
 
-fn parse_xrecord(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc) {
-    let obj: model.objects.XRecord = model.objects.XRecord.new(0u64, 0u64)
-    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
-    let has_xd: bool = false
-    let in_brace: bool = false
-    let in_data: bool = false
-
-    while true {
-        let p: ExtPair = next_pair(src, mut cur)
-        if !p.valid { break }
-        if p.code == 0i64 {
-            unread_pair(mut cur, p)
-            break
-        }
-        let raw: [u8] = src[p.val_start..p.val_end]
-        if record_xdata_pair(mut xd, mut has_xd, p.code, raw) { continue }
-        if p.code == 102i64 && !in_data {
-            let t: [u8] = model.types.trim_ascii(raw)
-            if is_brace_open(t) { in_brace = true }
-            else if is_brace_close(t) { in_brace = false }
-            continue
-        }
-        if in_brace { continue }
-        if !in_data {
-            if p.code == 5i64 { obj.handle = pair_handle(src, p) }
-            else if p.code == 330i64 { obj.owner = pair_handle(src, p) }
-            else if p.code == 100i64 {
-                let sub: [u8] = model.types.trim_ascii(raw)
-                if eq_kw(sub, "AcDbXrecord") { in_data = true }
-            }
-        } else {
-            if p.code == 280i64 && obj.entries.len() == 0u64 {
-                obj.cloning_flags = pair_i64(src, p).to_i16()
-            } else {
-                obj.entries.push((p.code.to_i32(), classify_xrecord_val(p.code, raw)))
-            }
-        }
-    }
-    let h: u64 = obj.handle
-    let _ = model.objects.Store.insert_xrecord(mut doc.objects, move obj)
-    flush_xdata(mut doc, h, has_xd, move xd)
-}
-
 fn parse_scale(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc) {
     let obj: model.objects.Scale = model.objects.Scale.new(0u64, 0u64, "", 1.0, 1.0)
     let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
@@ -2669,7 +2627,7 @@ fn parse_objects_section(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc)
             else if eq_kw(tv,"ACDBPLACEHOLDER") { parse_dictionary(src,mut cur,mut doc,.Placeholder) }
             else if eq_kw(tv, "LAYOUT") { parse_plot_object(src, mut cur, mut doc, true) }
             else if eq_kw(tv, "GROUP") { parse_group(src, mut cur, mut doc) }
-            else if eq_kw(tv, "XRECORD") { parse_xrecord(src, mut cur, mut doc) }
+            else if eq_kw(tv, "XRECORD") { parse_xrecord(src, mut cur, mut doc, p.pair_start) }
             else if eq_kw(tv, "SCALE") { parse_scale(src, mut cur, mut doc) }
             else if eq_kw(tv, "PLOTSETTINGS") { parse_plot_object(src, mut cur, mut doc, false) }
             else if cloud_object(tv) is .Some(kind) { parse_cloud_object(src, mut cur, mut doc, kind) }
@@ -3509,8 +3467,14 @@ pub fn write_dxf_extended(ext: ExtendedDxfDoc, mut out: std.bytes.Bytes) {
     while i < n {
         if ext.objects.xrecords.get_view(model.objects.XRecordId { id: i.to_u32() }) is .Some(xr) {
             if sets.replaced.contains(xr.handle) { i = i + 1u64; continue }
+            if !xr.entries_complete && ext.record_sources.get_view(xr.handle) is .Some(original) {
+                out.push_bytes(original.view_of())
+                i = i + 1u64
+                continue
+            }
             w_str(mut out, 0i64, "XRECORD")
             w_hex(mut out, 5i64, xr.handle)
+            if ext.record_sources.get_view(xr.handle) is .Some(raw) { write_record_groups(mut out,raw.view_of()) }
             w_hex(mut out, 330i64, xr.owner)
             w_str(mut out, 100i64, "AcDbXrecord")
             w_i64(mut out, 280i64, xr.cloning_flags.to_i64())
@@ -3527,7 +3491,7 @@ pub fn write_dxf_extended(ext: ExtendedDxfDoc, mut out: std.bytes.Bytes) {
                     while j < ne && xr.entries[j].0 != 102i32 { j = j + 1u64 }
                     continue
                 }
-                write_record_value(mut out, code.to_i64(), val)
+                write_xrecord_value(mut out, code.to_i64(), val)
                 j = j + 1u64
             }
             if !written && types is .Some(data) { out.push_bytes(data.view_of()) }
@@ -3774,6 +3738,7 @@ pub fn recompose_annotative_layers(mut ext: ExtendedDxfDoc) -> u64 {
             color_aci: old.splines.view_of().color_aci[i], color_rgb: old.splines.view_of().color_rgb[i],
             line_weight: old.splines.view_of().line_weight[i], flags: old.splines.view_of().flags[i],
             degree: old.splines.view_of().degree[i], spline_flags: old.splines.view_of().spline_flags[i],
+            dwg_scenario: old.splines.view_of().dwg_scenario[i], dwg_flags1: old.splines.view_of().dwg_flags1[i],
             knot_param: old.splines.view_of().knot_param[i], knot_tol: old.splines.view_of().knot_tol[i],
             ctrl_tol: old.splines.view_of().ctrl_tol[i], fit_tol: old.splines.view_of().fit_tol[i],
             nx: old.splines.view_of().nx[i], ny: old.splines.view_of().ny[i], nz: old.splines.view_of().nz[i],
@@ -4299,7 +4264,7 @@ priv fn write_spline_data(e: model.entities_ext.ExtendedEntities, sp: model.enti
     w_f64(mut out, 210i64, sp.view_of().nx[i])
     w_f64(mut out, 220i64, sp.view_of().ny[i])
     w_f64(mut out, 230i64, sp.view_of().nz[i])
-    w_i64(mut out, 70i64, sp.view_of().spline_flags[i].to_i64())
+    w_i64(mut out, 70i64, spline_flags(e, sp, i).to_i16().to_i64())
     w_i64(mut out, 71i64, sp.view_of().degree[i].to_i64())
     w_i64(mut out, 72i64, sp.view_of().knot_len[i].to_i64())
     w_i64(mut out, 73i64, sp.view_of().ctrl_len[i].to_i64())
@@ -4307,10 +4272,12 @@ priv fn write_spline_data(e: model.entities_ext.ExtendedEntities, sp: model.enti
     w_f64(mut out, 42i64, sp.view_of().knot_tol[i])
     w_f64(mut out, 43i64, sp.view_of().ctrl_tol[i])
     w_f64(mut out, 44i64, sp.view_of().fit_tol[i])
-    if sp.view_of().fit_len[i] > 0u32 {
+    if sp.view_of().begin_tx[i] != 0.0 || sp.view_of().begin_ty[i] != 0.0 || sp.view_of().begin_tz[i] != 0.0 {
         w_f64(mut out, 12i64, sp.view_of().begin_tx[i])
         w_f64(mut out, 22i64, sp.view_of().begin_ty[i])
         w_f64(mut out, 32i64, sp.view_of().begin_tz[i])
+    }
+    if sp.view_of().end_tx[i] != 0.0 || sp.view_of().end_ty[i] != 0.0 || sp.view_of().end_tz[i] != 0.0 {
         w_f64(mut out, 13i64, sp.view_of().end_tx[i])
         w_f64(mut out, 23i64, sp.view_of().end_ty[i])
         w_f64(mut out, 33i64, sp.view_of().end_tz[i])
