@@ -1,0 +1,119 @@
+namespace dwg.aec
+
+@derive(Eq)
+priv struct LabelField {
+    name: str
+    value: StyleValue
+}
+
+@derive(Eq)
+pub struct LabelStyle {
+    pub handle: u64
+    pub id: u32
+    pub name: str
+    pub components: Vec<u64>
+    pub references: Vec<u64>
+    fields: Vec<LabelField>
+}
+
+pub fn LabelStyle.get(s: LabelStyle, name: str) -> Option<StyleValue> {
+    for f in s.fields { if f.name == name { return .Some(f.value.clone()) } }
+    .None
+}
+
+priv struct LabelLayout {
+    style: LabelStyle
+    slots: Vec<StyleSlot>
+}
+
+priv fn label_list(mut r: bits.stream.BitCursor, data: [u8], mut l: LabelLayout, fields: [(str, str)]) -> bool {
+    for pair in fields {
+        let start = r.bit_position()
+        let kind = pair.1
+        let v = StyleValue.Byte(0u8)
+        if kind == "B" { if r.read_bit(data) { v = .Byte(1u8) } }
+        else if kind == "Bl" { v = .Integer(r.read_bit_long(data)) }
+        else if kind == "Bd" { v = .Number(civil_number(mut r, data)) }
+        else if kind == "Cmc" { v = style_data(mut r, data, 14u32) ?? return false }
+        else if kind == "Text" { v = style_data(mut r, data, 24u32) ?? return false }
+        else if kind == "Bits9" {
+            let hi = r.read_byte(data).to_i32() * 2i32
+            v = .Integer(if r.read_bit(data) { hi + 1i32 } else { hi })
+        } else { return false }
+        if r.has_error { return false }
+        if pair.0 == "" { continue }
+        l.slots.push(StyleSlot { start, end: r.bit_position() })
+        l.style.fields.push(move LabelField { name: pair.0.clone(), value: move v })
+    }
+    true
+}
+
+priv fn label_repeat(mut r: bits.stream.BitCursor, data: [u8], mut l: LabelLayout, fields: [(str, str)]) -> bool {
+    let n = r.read_bit_long(data)
+    if r.has_error || n < 0i32 || n.to_u64() > r.remaining_bits() / (2u64 * fields.len()) { return false }
+    let i = 0i32
+    while i < n {
+        if !label_list(mut r, data, mut l, fields) { return false }
+        i = i + 1i32
+    }
+    true
+}
+
+priv fn label_tail(mut r: bits.stream.BitCursor, data: [u8], mut l: LabelLayout, kind: str) -> bool {
+    if !label_list(mut r, data, mut l, aec.labels.BASE) ||
+        !label_repeat(mut r, data, mut l, [("", "Bl")]) ||
+        !label_list(mut r, data, mut l, [("mask_c", "Bl")]) { return false }
+    if kind == "AECC_LABEL_COLLECTOR_STYLE" {
+        return label_list(mut r, data, mut l, aec.labels.DRAGGED) &&
+            label_repeat(mut r, data, mut l, aec.labels.ENTRY) &&
+            label_list(mut r, data, mut l, aec.labels.DRAGGED_END)
+    }
+    if kind == "AECC_LABEL_RADIAL_LINE_STYLE" { return label_list(mut r, data, mut l, aec.labels.LINE) }
+    if kind == "AECC_LABEL_BLOCK_STYLE" { return label_list(mut r, data, mut l, aec.labels.BLOCK) }
+    if kind == "AECC_LABEL_TICK_STYLE" { return label_list(mut r, data, mut l, aec.labels.TICK) }
+    if kind == "AECC_LABEL_VECTOR_ARROW_STYLE" { return label_list(mut r, data, mut l, aec.labels.ARROW) }
+    if !label_list(mut r, data, mut l, aec.labels.TEXT) { return false }
+    if kind == "AECC_LABEL_TEXT_STYLE" { return true }
+    if kind == "AECC_LABEL_TEXT_PROPFIELDOBJECT_STYLE" {
+        return r.read_bit(data) && label_list(mut r, data, mut l, [("pf_value", "Bl")])
+    }
+    if !label_list(mut r, data, mut l, aec.labels.ITERATOR) { return false }
+    if kind == "AECC_LABEL_TEXT_ITERATOR_STYLE" { return true }
+    kind == "AECC_LABEL_TEXT_ITERATOR_CURVE_OR_SPIRAL_STYLE" && label_list(mut r, data, mut l, aec.labels.CURVE_ITERATOR)
+}
+
+priv fn label_layout(mut r: bits.stream.MergedBitCursor, data: [u8], row: DwgRecord) -> Option<LabelLayout> {
+    let head = r.main
+    let _ = head.read_bit_short(data)
+    let id = head.read_bit_long(data).to_u32()
+    let end = r.text.bit_position()
+    let base = style_layout(mut r, data, row) ?? return .None
+    if base.first == 0u64 || base.first - 1u64 > base.handles.len() { return .None }
+    let name = if id >= 0x80000000u32 && base.strings.len() > 0u64 { base.strings[0u64].clone() } else { "" }
+    let s = LabelStyle { handle: row.handle, id, name, components: Vec.new<u64>(), references: Vec.new<u64>(), fields: Vec.new<LabelField>() }
+    let i = base.first - 1u64
+    while i < base.handles.len() {
+        s.references.push(base.handles[i])
+        i = i + 1u64
+    }
+    if row.dxf_name == "AECC_LABEL_COLLECTOR_STYLE" && s.references.len() >= 10u64 {
+        let n = (s.references.len() - 10u64) / 3u64
+        i = 0u64
+        while i < n {
+            s.components.push(s.references[9u64 + i])
+            i = i + 1u64
+        }
+    }
+    let l = LabelLayout { style: move s, slots: Vec.new<StyleSlot>() }
+    if !label_tail(mut r.main, data, mut l, row.dxf_name) || r.main.bit_position() != end { return .None }
+    .Some(move l)
+}
+
+pub fn DwgScan.label_style(scan: DwgScan, index: u64) -> Option<LabelStyle> {
+    if index >= scan.records.len() || !scan.records[index].is_object { return .None }
+    let row = scan.records[index]
+    if !row.dxf_name.starts_with("AECC_LABEL_") { return .None }
+    let r = grading_record(scan, index, row.dxf_name) ?? return .None
+    let l = label_layout(mut r, scan.object_bytes.view_of(), row) ?? return .None
+    .Some(l.style)
+}
