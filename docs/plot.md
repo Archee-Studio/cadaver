@@ -42,7 +42,7 @@ A wipeout hides the lines, fills and referenced images drawn before it and nothi
 vellum render-png site.dwg site.png --image-dir photos
 ```
 
-`--image-dir` repeats on `render-png` and `convert` to SVG, PDF or PNG. Only the named folders are read, not their subfolders, and files match the image definition by name without regard to case or the folder stored in the drawing. An image that is absent or unreadable keeps its frame and is listed under `missing_images` in the JSON. GIF, PNG, TIFF and BMP are read; JPEG is not. Clip boundary, rotation, brightness, contrast, fade and the transparency flag apply. Images lie beneath all lines and fills. Without `--image-dir` neither image nor frame is drawn. In Blood set `Drawing.image_files` to name and byte pairs, with lower case file names.
+`--image-dir` repeats on `render-png` and `convert` to SVG, PDF or PNG. Only the named folders are read, not their subfolders, and files match the image definition by name without regard to case or the folder stored in the drawing. An image that is absent or unreadable keeps its frame and is listed under `missing_images` in the JSON. GIF, PNG, TIFF, BMP and JPEG are read. Clip boundary, rotation, brightness, contrast, fade and the transparency flag apply. Images lie beneath all lines and fills. Without `--image-dir` neither image nor frame is drawn. In Blood set `Drawing.image_files` to name and byte pairs, with lower case file names.
 
 ## Annotation scales
 
@@ -56,7 +56,9 @@ Set `scene.collect_sources` and `scene.collect_representations` before precompil
 
 Lines, circles, arcs, ellipses, splines, helixes and 2D and 3D polylines are cut to their linetype, from DWG, text DXF or binary DXF. The pattern runs across polyline vertices, is scaled by `$LTSCALE`, and takes per-entity linetype and scale. With `PSLTSCALE` on, each viewport dashes model space so the pattern keeps its length on paper; one sheet compiles up to 16 viewport scales and further viewports use the model pattern.
 
-A stored pattern wins over a built-in one of the same name. Layer patterns on LINE entities fit a whole number of repeats to the 3D length before projection. Text and shapes inside a linetype are drawn on straight lines only, text in the built-in font; a numbered shape needs `--shx`. Marks are centered on their fitted element, then offset along and across the line; relative rotations follow the tangent and absolute ones stay in drawing coordinates.
+A stored pattern wins over a built-in one of the same name. Layer patterns on LINE entities fit a whole number of repeats to the 3D length before projection. Text and shapes inside a linetype are placed along lines and curves, text in the built-in font; a numbered shape needs `--shx`. Marks are centered on their fitted element, then offset along and across the line; relative rotations follow the tangent and absolute ones stay in drawing coordinates.
+
+A lightweight or 2D polyline with width is filled as a band, tapers and dashes included, unless FILLMODE is off. Its centerline is stroked too, so a band narrower than the pen stays visible. A linetype inherited from a block reference dashes the centerline and leaves the band solid.
 
 `plot.dash.pattern_runs` clips a pattern to an interval at a phase. `plot.dash.fit_path` splits fitted runs at 3D vertices. Zero-length elements are dots, and fitting falls back to a continuous stroke above 50,000 repeats or 1,048,576 pattern steps.
 
@@ -112,9 +114,11 @@ The DWF reader takes finite `(Line x,y x,y)` records and skips other opcodes. DW
 
 ## Embedded pictures
 
-An OLE2FRAME or OLEFRAME is drawn as its frame plus what it holds: WMF and EMF rectangles, polylines and filled polygons (unknown records skipped, stopping at the first bad boundary or after 100,000), and GIF, PNG, TIFF and uncompressed 8-bit indexed, 24-bit BGR or 32-bit BGRA bitmaps up to eight million pixels. SVG and PDF embed each image once; PNG samples it at output resolution. A row of zero alpha in an uncompressed 32-bit DIB is opaque. Clipping only hides pixels: the SVG and PDF still hold the whole image. Unsupported formats show the frame alone. The object never runs and links are not followed.
+An OLE2FRAME or OLEFRAME is drawn as its frame plus what it holds: WMF and EMF rectangles, polylines and filled polygons (unknown records skipped, stopping at the first bad boundary or after 100,000), and GIF, PNG, TIFF, JPEG and uncompressed 8-bit indexed, 24-bit BGR or 32-bit BGRA bitmaps up to eight million pixels. SVG and PDF embed each image once; PNG samples it at output resolution. A row of zero alpha in an uncompressed 32-bit DIB is opaque. Clipping only hides pixels: the SVG and PDF still hold the whole image. Unsupported formats show the frame alone. The object never runs and links are not followed.
 
-GIF uses the first image with either palette layout, transparency, interlacing and offsets. PNG covers grayscale, indexed, truecolor and alpha at all bit depths with Adam7 and transparency keys, checks CRCs, bounds decompression and takes only the default image of an animation. TIFF uses the first image: both byte orders, strips of interleaved unsigned samples, grayscale, palette, RGB and CMYK, horizontal prediction, raw, PackBits, LZW or Deflate. Tiles, separate planes, JPEG and fax are unsupported. `solid.acis.extract_presentation` returns the native image, DIB or metafile of a frame.
+GIF uses the first image with either palette layout, transparency, interlacing and offsets. PNG covers grayscale, indexed, truecolor and alpha at all bit depths with Adam7 and transparency keys, checks CRCs, bounds decompression and takes only the default image of an animation. TIFF uses the first image: both byte orders, strips of interleaved unsigned samples, grayscale, palette, RGB and CMYK, horizontal prediction, raw, PackBits, LZW or Deflate. Tiles, separate planes, JPEG and fax are unsupported.
+
+JPEG covers baseline, extended and progressive Huffman files with 8 bits in grayscale, YCbCr, RGB, CMYK and YCCK, up to 32 million pixels. Pixels match libjpeg. Arithmetic, lossless and 12-bit files are unsupported, and EXIF orientation is not applied. `solid.acis.extract_presentation` returns the native image, DIB or metafile of a frame.
 
 ## Proxy graphics
 
