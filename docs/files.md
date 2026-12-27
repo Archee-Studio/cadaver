@@ -38,6 +38,12 @@ A STYLE record carries the primary and big font filenames, text generation flags
 
 The filenames describe resources referenced by the drawing. Reading a drawing does not load fonts from the filesystem.
 
+## Arc length and jogged dimensions
+
+`ARC_DIMENSION` and `LARGE_RADIAL_DIMENSION` keep their native subclasses through DXF and AC1032. The arc subclass uses groups 70, 71 and 41 again for partial arcs, leaders and the end parameter. The common dimension still carries its type, attachment and line spacing. Arc parameters and the jog angle use radians.
+
+For radial and diameter dimensions, `DimensionRow` uses `d1` for DXF group 10 and `d4` for group 15 in both readers. For old DWG radius rows, move `d1` to `d4` and `d2` to `d1`. For old diameter rows move `d2` to `d4`. The plotter uses the cached dimension block with its insertion scale and rotation when present. Without one it traces the offset arc and optional leader, or draws the jog in plan view. The measurement comes from the source geometry.
+
 ## Underlays
 
 PDF, DWF and DGN references use separate dictionaries. Each entry identifies the source file and page, sheet or model. The extended readers link every placement to its definition by handle. The R2018 and DXF writers rebuild these dictionaries and record all placements as reactors. The ACAD `NOLOAD` marker survives conversion.
@@ -173,6 +179,8 @@ Use `dwg.writer_ac32.NamedObjects.geo` for DWG. The geographic payload, mesh and
 Line and plane mirrors keep TEXT and MTEXT readable by default. Pass `model.entities.MirrorOptions` to `edit.cad_ops.mirror_with_options` or `edit.spatial.mirror3d_with_options` to mirror glyphs as well. Set `mirror_text` from the drawing’s MIRRTEXT variable. For a measured single-line label, supply its width in drawing units as `text_width`. Otherwise the estimate uses character widths, height and width factor.
 
 ## Custom line types
+
+The DWG readers resolve each layer’s line type after loading the tables. R2018 output remaps text style references, stores label offsets in UTF-16 units and links definitions to the LTYPE control. The checked writer rejects more than 255 elements or labels exceeding the shared 256-unit buffer including terminators.
 
 DXF line type elements keep signed lengths, text or shape flags, style handles, offsets, scale and rotation in degrees. R12 output keeps the lengths only. A stored pattern takes precedence over a built-in pattern of the same name. Layer patterns on LINE entities fit a whole number of repeats to the length in three dimensions before projection. Embedded labels and shapes retain their settings but are not drawn by this path.
 
