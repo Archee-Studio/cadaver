@@ -235,3 +235,9 @@ Use `ObjectEdit.MLeaderStyle` with the style from `DwgObjectsResult.decode` to c
 Both the object catalog and extended geometry reader resolve line types on each multiline style element. Before R2018, `linetype_index` counts table entries other than ByLayer and ByBlock. From R2018, `linetype_handle` points to a line type record.
 
 For a new drawing, declare each custom line type in the drawing table and use its name in the style. For an existing drawing, `ObjectEdit.MLineStyle` changes cap angles, flags, offsets, colors or description while keeping the style name, element count and line type references.
+
+## Field values and insert clips
+
+Use `ObjectEdit.Field` with the field returned by `decode`. Set its code, typed value, display string and stored string length together. The patch does not run a field evaluator or refresh the host label. Named child values may change in place. The writer keeps the parent, children, object references and handles inside values. `ObjectEdit.FieldList` changes the stored flag while preserving the ordered list of fields.
+
+`ObjectEdit.SpatialFilter(handle, filter)` can replace the clip on the same insert. Supply two corners for a rectangle or three or more points for a polygon. The two optional clipping planes and both transforms are independent. Invalid sizes, nonfinite coordinates or a different insert reject the batch.

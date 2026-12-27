@@ -1,0 +1,165 @@
+namespace dwg.aec
+
+fn label_table(body: Body, index: u64) -> i32 {
+    if body.label_template >= aec.labels.STYLES.len() { return -1i32 }
+    let row = aec.labels.STYLES[body.label_template]
+    let count = row.3.1 - row.3.0
+    if index < count || index - count >= row.4.1 - row.4.0 { return -1i32 }
+    aec.labels.TARGETS[row.4.0 + index - count].1
+}
+
+priv fn label_run(mut w: bits.stream.BitWriter, index: u64) {
+    let run = aec.labels.RUNS[index]
+    style_run(mut w, run.0, run.1)
+}
+
+priv fn label_record(tree: u64, base: u64, index: u64) -> Body {
+    let row = aec.labels.STYLES[index]
+    let b = Body.new(row.0, base + index)
+    b.label_template = index
+    b.owner = if row.1 == 255u64 { tree } else { base + row.1 }
+    b.main.write_bit_short(0x04BEi16)
+    label_run(mut b.main, row.2[0u64])
+    b.main.write_bit_long((row.3.1 - row.3.0).to_i32())
+    let i = row.3.0
+    while i < row.3.1 {
+        let child = aec.labels.CHILDREN[i]
+        b.main.write_bit_long(child.0.to_i32())
+        b.references.write_handle(2u8, base + child.1)
+        i = i + 1u64
+    }
+    label_run(mut b.main, row.2[1u64])
+    b.main.write_bytes([0u8; 8])
+    label_run(mut b.main, row.2[2u64])
+    b.main.write_bytes([0u8; 8])
+    label_run(mut b.main, row.2[3u64])
+    i = row.4.0
+    while i < row.4.1 {
+        let target = aec.labels.TARGETS[i]
+        b.references.write_handle(target.0, if target.1 < 0i32 { 0u64 } else { base + target.1.to_u64() })
+        i = i + 1u64
+    }
+    i = row.5.0
+    while i < row.5.1 {
+        b.text.write_variable_text(aec.labels.WORDS[i])
+        i = i + 1u64
+    }
+    b
+}
+
+priv fn link_labels(mut tree: Body, base: u64) -> bool {
+    let data = materialize(tree.main)
+    let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+    r.set_end_bit(tree.main.bit_position())
+    if r.read_bit_short(data.view_of()) != 0x04BEi16 || r.read_bit_long(data.view_of()) != 31i32 { return false }
+    let n = r.read_bit_long(data.view_of())
+    if n < 0i32 || n > 10000i32 || n.to_u64() > r.remaining_bits() / 2u64 { return false }
+    let refs = tree.references.buffer.view_of()
+    let h = bits.stream.BitCursor.slice(0u64, refs.len(), .AC1032)
+    let main = bits.stream.BitWriter.new(.AC1032)
+    let handles = bits.stream.BitWriter.new(.AC1032)
+    main.write_bit_short(0x04BEi16)
+    main.write_bit_long(31i32)
+    main.write_bit_long(n + 2i32)
+    main.write_bit_long(96i32)
+    handles.write_handle(2u8, base + 36u64)
+    let i = 0i32
+    let linked = false
+    while i < n {
+        let key = r.read_bit_long(data.view_of())
+        let (code, target) = h.read_handle(refs)
+        if r.has_error || h.has_error || key == 96i32 || key == 3i32 || code != 2u8 || target == 0u64 { return false }
+        if !linked && (key & 7i32) > 3i32 {
+            main.write_bit_long(3i32)
+            handles.write_handle(2u8, base)
+            linked = true
+        }
+        main.write_bit_long(key)
+        handles.write_handle(2u8, target)
+        i = i + 1i32
+    }
+    if !linked { main.write_bit_long(3i32); handles.write_handle(2u8, base) }
+    if r.read_bit_long(data.view_of()) != 0i32 || r.read_3bits(data.view_of()) != 2u8 || r.has_error ||
+        r.remaining_bits() != 0u64 || h.remaining_bits() != 0u64 { return false }
+    main.write_bit_long(0i32)
+    main.write_3bits(2u8)
+    tree.main = move main
+    tree.references = move handles
+    true
+}
+
+priv fn intersection_labels(mut objects: dwg.writer_ac32.NamedObjects, reserved: u64) -> Option<u64> {
+    let taken = Map.new<u64, bool>()
+    taken.insert(reserved, true)
+    let tree = objects.aec.len()
+    let i = 0u64
+    for b in objects.aec {
+        if b.label_template == 40u64 { return .Some(b.handle) }
+        if b.dxf_name == "AECC_TREE_NODE" && b.owner != 0u64 {
+            let data = materialize(b.main)
+            let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+            if r.read_bit_short(data.view_of()) == 0x04BEi16 && r.read_bit_long(data.view_of()) == 31i32 { tree = i }
+        }
+        taken.insert(b.handle, true)
+        i = i + 1u64
+    }
+    if tree >= objects.aec.len() { return .None }
+    let base = 0x7FFFFFFFFFFFFE00u64
+    let n = aec.labels.STYLES.len()
+    i = 0u64
+    while i < n {
+        if taken.contains(base + i) { base = base - n; i = 0u64 } else { i = i + 1u64 }
+    }
+    if !link_labels(mut objects.aec[tree], base) { return .None }
+    let owner = objects.aec[tree].handle
+    i = 0u64
+    while i < n {
+        objects.aec.push(move label_record(owner, base, i))
+        i = i + 1u64
+    }
+    .Some(base + 40u64)
+}
+
+pub fn add_intersection_location_label(mut objects: dwg.writer_ac32.NamedObjects, intersection: u64, handle: u64, layer: u32) -> bool {
+    if handle == 0u64 || intersection == 0u64 { return false }
+    let found = false
+    for b in objects.aec {
+        if b.handle == handle { return false }
+        if b.handle == intersection && b.dxf_name == "AECC_INTERSECTION" { found = true }
+    }
+    if !found { return false }
+    let style = intersection_labels(mut objects, handle) ?? return false
+    let body = Body.new("AECC_INTERSECTION_LOCATION_LABEL", handle)
+    body.layer = layer
+    style_run(mut body.main, 647u64, "542541508045f02104800000000000000000000000000000001505400000be043fffffc012030020018008054808f36a001ea2a0350aaaaaaaaaaab6a7e2aaaaaaaaaaae29f8000000000000b281417c08")
+    for h in [0u64, 0u64, intersection] { body.references.write_handle(4u8, h) }
+    body.references.write_handle(5u8, style)
+    body.references.write_handle(5u8, intersection)
+    for text in ["AeccImpIntersectionLocationLabel", "", "", ""] { body.text.write_variable_text(text) }
+    objects.aec.push(move body)
+    true
+}
+
+@derive(Copy)
+pub struct LocationLabel {
+    pub intersection: u64
+    pub style: u64
+}
+
+pub fn DwgScan.intersection_label(scan: DwgScan, index: u64) -> Option<LocationLabel> {
+    if index >= scan.records.len() { return .None }
+    let row = scan.records[index]
+    if row.dxf_name != "AECC_INTERSECTION_LOCATION_LABEL" || row.is_object { return .None }
+    let data = scan.object_bytes.view_of()
+    let record = read_object_record_at(data, row.span_start.to_u64(), scan.version)
+    if !record.ok || record.type_code != row.class_number { return .None }
+    let preview = bits.stream.BitCursor.empty(record.mr.main.version)
+    let h = skip_common_entity_data(mut record.mr, data, scan.version, mut preview)
+    if h != row.handle || record.mr.main.has_error || record.mr.handle.has_error { return .None }
+    let _ = record.mr.read_handle(data)
+    let _ = record.mr.read_handle(data)
+    let intersection = record.mr.read_handle_resolved(data)
+    let style = record.mr.read_handle_resolved(data)
+    if intersection == 0u64 || record.mr.read_handle_resolved(data) != intersection || record.mr.handle.has_error { return .None }
+    .Some(LocationLabel { intersection, style })
+}
