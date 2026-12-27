@@ -158,6 +158,8 @@ The sun study's `shade_plot_type` and `viewport_count` precede the row and colum
 
 Use `ObjectEdit.Registered` for model views and their model-space sources. You can edit the view settings, model transforms, sketch geometry and block path metadata. A spline keeps independent headers for knots, weights and control points. The first value in each header must match its array length. The writer keeps the same models, sketches, section paths and reference targets.
 
+In DXF, `ExtendedDxfDoc.view_object(handle)` reads views, model-space sources, source managers, standards, orientations, section definitions and selection sets. Use `replace_view_object` on a record from that drawing. Models share their sketch types with DWG. DXF stores six values in the standard and uses signed 64-bit IDs.
+
 Map 3D stores table descriptors and entity records in separate objects. `ObjectDataDictionary` lets you change keys while keeping the same targets. `ObjectDataDescriptor` and `ObjectDataRecord` accept replacement payload bytes. The encoder preserves the original header, descriptor kind and trailing fields and recomputes the stored length. Use the table's declared field order when replacing values.
 
 ## Reading Map 3D attributes

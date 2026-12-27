@@ -94,3 +94,7 @@ Use `model.objects` for the shared `BreakPoint`, `IndexItem` and `LayerIndexEntr
 ## Section generation and detail styles
 
 Use `model.objects` for `SectionType`, `SectionGeometry` and `DetailViewStyle` from `dwg.objects_reader`.
+
+## Model view records
+
+Use `model.objects` in place of `dwg.objects_reader` for `ViewRep`, `ViewModel`, `ViewSource`, `Guid`, `ViewBlockPath`, `ViewRepOrientation`, `ViewRepSectionDefinition`, `ViewSketch`, `SketchGeometry` and `SketchSpline`.
