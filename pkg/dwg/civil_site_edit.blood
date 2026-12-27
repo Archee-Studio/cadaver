@@ -1,0 +1,613 @@
+namespace dwg.aec
+
+@derive(Copy)
+pub struct LotLinePiece {
+    pub start: model.types.Vec2
+    pub end: model.types.Vec2
+    pub bulge: f64
+    pub station: f64
+    pub length: f64
+}
+
+pub struct LotLineRuns {
+    pub drawing: Vec<u8>
+    pub records: Vec<u64>
+}
+
+pub struct LotLineRun {
+    pub vertices: Vec<(model.types.Vec2, f64)>
+    pub closed: bool
+}
+
+pub struct ParcelsMade {
+    pub drawing: Vec<u8>
+    pub parcels: Vec<u64>
+}
+
+priv struct SiteParcel {
+    handle: u64
+    number: i32
+    style: u64
+    label_style: u64
+    labels: Vec<model.types.Vec2>
+    faces: Vec<Vec<i32>>
+    fresh: bool = false
+    layer: u64 = 0u64
+}
+
+priv struct LinePart {
+    path: Vec<model.arrangement.Knot>
+    ids: Vec<(i32, i32)>
+    closed: bool
+}
+
+priv struct LineSite {
+    container: u64
+    site: u64
+    edge: i32
+}
+
+priv fn deny(msg: str) -> Error { Error { msg: msg.clone() } }
+
+priv fn not_lot_line() -> Error { Error { msg: "The record is not a lot line of a site" } }
+
+priv fn segment_length(a: model.types.Vec2, b: model.types.Vec2, bulge: f64) -> f64 {
+    let chord = gap(a, b)
+    if bulge == 0.0 { return chord }
+    let half = 2.0 * std.f64.abs(std.f64.atan(bulge))
+    chord * half / std.f64.sin(half)
+}
+
+priv fn Stored.lot_line_site(s: Stored, segment: u64) -> Option<LineSite> {
+    if s.class_of(segment) != "AECC_PARCEL_SEGMENT" { return .None }
+    let b = s.body(segment) ?? return .None
+    let data = materialize(b.main)
+    let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+    r.set_end_bit(b.main.bit_position())
+    let edge = dwg.civil_network.feature_edge(mut r, data.view_of()) ?? return .None
+    let links = b.links()
+    if links.len() < 2u64 { return .None }
+    let holder = s.body(links[1u64]) ?? return .None
+    .Some(LineSite { container: links[1u64], site: holder.owner, edge: edge.1 })
+}
+
+priv fn Stored.topology_of(s: Stored, container: u64) -> Option<dwg.civil_network.ContainerRead> {
+    let b = s.body(container) ?? return .None
+    s.class_reader(b)
+}
+
+pub fn lot_line_pieces(data: [u8], segment: u64) -> Option<Vec<LotLinePiece>> fails { Error } {
+    let s = open_stored(data)?
+    let at = s.lot_line_site(segment) ?? return .None
+    let read = s.topology_of(at.container) ?? return .None
+    for e in read.graph.edges {
+        if e.id != at.edge { continue }
+        let station = 0.0
+        let out = Vec.new<LotLinePiece>()
+        let k = 0u64
+        while k + 1u64 < e.vertices.len() {
+            let a = e.vertices[k]
+            let b = e.vertices[k + 1u64]
+            k = k + 1u64
+            if a.node == b.node { continue }
+            let start = model.types.Vec2 { x: a.position.x, y: a.position.y }
+            let end = model.types.Vec2 { x: b.position.x, y: b.position.y }
+            let length = segment_length(start, end, a.bulge)
+            out.push(LotLinePiece { start, end, bulge: a.bulge, station, length })
+            station = station + length
+        }
+        return .Some(move out)
+    }
+    .None
+}
+
+pub fn lot_line_attachment(data: [u8], segment: u64) -> Option<model.civil_network.Attachment> fails { Error } {
+    let s = open_stored(data)?
+    let at = s.lot_line_site(segment) ?? return .None
+    let read = s.topology_of(at.container) ?? return .None
+    for a in read.graph.attachment { if a.edge == at.edge { return .Some(a) } }
+    .None
+}
+
+pub fn parcel_at(data: [u8], p: model.types.Vec2) -> Option<u64> fails { Error } {
+    let s = open_stored(data)?
+    let best = Option<(f64, u64)>.None
+    for parcel in s.scan.network.parcels {
+        if parcel.site == 0u64 { continue }
+        let links = s.links(parcel.site)
+        if links.len() < 6u64 { continue }
+        let read = s.topology_of(links[5u64]) ?? continue
+        for f in parcel.faces {
+            let inside = false
+            let area = 0.0
+            for ring in read.graph.face_polylines(f) {
+                let n = ring.len()
+                for i in 0u64..n {
+                    let a = ring[i]
+                    let b = ring[(i + 1u64) % n]
+                    area = area + (a.x * b.y - a.y * b.x) / 2.0
+                    if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y) { inside = !inside }
+                }
+            }
+            let size = std.f64.abs(area)
+            if !inside { continue }
+            let better = true
+            if best is .Some(held_best) { better = size < held_best.0 }
+            if better { best = .Some((size, parcel.handle)) }
+        }
+    }
+    if best is .Some(found_parcel) { return .Some(found_parcel.1) }
+    .None
+}
+
+priv fn Stored.site_parcel(s: Stored, handle: u64) -> Option<SiteParcel> {
+    for p in s.scan.network.parcels {
+        if p.handle != handle { continue }
+        if p.site == 0u64 || p.parts.is_empty() { return .None }
+        let labels = Vec.new<model.types.Vec2>()
+        let faces = Vec.new<Vec<i32>>()
+        for part in p.parts {
+            if part.first + part.count > p.faces.len() { return .None }
+            labels.push(model.types.Vec2 { x: part.label.x, y: part.label.y })
+            let own = Vec.new<i32>()
+            for i in part.first..part.first + part.count { own.push(p.faces[i]) }
+            faces.push(move own)
+        }
+        let looks = s.parcel_looks(handle, 0u64, 0u64)
+        return .Some(SiteParcel { handle, number: p.number, style: looks.0, label_style: looks.1, labels: move labels, faces: move faces })
+    }
+    .None
+}
+
+priv fn Stored.site_parcels(s: Stored, parcels: [u64]) -> Vec<SiteParcel> fails { Error } {
+    let out = Vec.new<SiteParcel>()
+    for h in sorted_parcels(parcels) {
+        out.push(s.site_parcel(h) ?? fail Error { msg: "A parcel of the site cannot be read" })
+    }
+    move out
+}
+
+priv fn copy_parcel(p: SiteParcel) -> SiteParcel {
+    let faces = Vec.new<Vec<i32>>()
+    for part in p.faces { faces.push(part.clone()) }
+    SiteParcel {
+        handle: p.handle, number: p.number, style: p.style, label_style: p.label_style, labels: p.labels.clone(),
+        faces: move faces, fresh: p.fresh, layer: p.layer,
+    }
+}
+
+priv fn face_owners(a: Arranged, parcels: [SiteParcel]) -> Vec<u64> {
+    let owners = Vec.new<u64>()
+    for _ in 1u64..a.faces.len() { owners.push(0u64) }
+    for p in parcels {
+        for part in p.faces {
+            for f in part {
+                let n = a.face_number(f) ?? continue
+                if n >= 2i32 && n.to_u64() - 2u64 < owners.len() { owners[n.to_u64() - 2u64] = p.handle }
+            }
+        }
+    }
+    move owners
+}
+
+priv fn Stored.rewrite_parts(mut s: Stored, site: u64, p: SiteParcel, a: Arranged) fails { Error } {
+    let outline = Vec.new<Vec<model.types.Vec2>>()
+    let faces = Vec.new<i32>()
+    let parts = Vec.new<model.civil_network.ParcelEntry>()
+    for i in 0u64..p.faces.len() {
+        let first = faces.len()
+        for f in p.faces[i] {
+            faces.push(f)
+            let n = a.face_number(f) ?? continue
+            for ring in a.face_outline(n) { outline.push(ring.clone()) }
+        }
+        parts.push(model.civil_network.ParcelEntry {
+            label: model.types.Vec3 { x: p.labels[i].x, y: p.labels[i].y, z: 0.0 }, first, count: p.faces[i].len(),
+        })
+    }
+    let label = model.types.Vec2 { x: 0.0, y: 0.0 }
+    if !p.labels.is_empty() { label = p.labels[0u64] }
+    let record = model.civil_network.Parcel {
+        handle: p.handle, number: p.number, label, elevation: 0.0, faces: move faces, parts: move parts, pinned: false,
+        site, style: p.style, label_style: p.label_style,
+    }
+    if !s.store_parcel(record, outline.view_of(), p.layer, p.fresh) { fail Error { msg: "A parcel cannot be written" } }
+}
+
+priv fn member_place(members: [SiteMember], handle: u64) -> Option<u64> {
+    for i in 0u64..members.len() { if members[i].handle == handle { return .Some(i) } }
+    .None
+}
+
+priv fn single_faces(parcels: [SiteParcel]) -> bool {
+    for p in parcels { for part in p.faces { if part.len() != 1u64 { return false } } }
+    true
+}
+
+pub fn union_parcels(data: [u8], destination: u64, joined: [u64]) -> Vec<u8> fails { Error } {
+    let s = open_stored(data)?
+    let target = s.site_parcel(destination) ?? fail Error { msg: "The destination is not a parcel" }
+    let site = 0u64
+    for p in s.scan.network.parcels { if p.handle == target.handle { site = p.site } }
+    let record = s.members_of(site)?
+    let all = s.site_parcels(record.parcels.view_of())?
+    let place = Option<u64>.None
+    for i in 0u64..all.len() { if all[i].handle == destination { place = .Some(i); break } }
+    let at = place ?? fail Error { msg: "The destination is not a parcel of its site" }
+    let taken = Vec.new<u64>()
+    let merged = copy_parcel(all[at])
+    for h in joined {
+        if h == destination || kept_handle(taken.view_of(), h) { continue }
+        for p in all {
+            if p.handle != h { continue }
+            for label in p.labels { merged.labels.push(label) }
+            for part in p.faces { merged.faces.push(part.clone()) }
+            taken.push(h)
+            break
+        }
+    }
+    if taken.is_empty() { return s.finish()? }
+    for h in taken { if !s.remove(h) { fail Error { msg: "A joined parcel cannot be removed" } } }
+    let kept = Vec.new<SiteParcel>()
+    for p in all {
+        if kept_handle(taken.view_of(), p.handle) { continue }
+        if p.handle == destination { kept.push(copy_parcel(merged)) }
+        else { kept.push(copy_parcel(p)) }
+    }
+    let a = arranged_of(record.members.view_of(), record.state.outside) ?? fail unarranged()
+    let owners = face_owners(a, kept.view_of())
+    let written = s.put_container(record.container, site, record.members.view_of(), owners.view_of(), record.style, record.state)
+        ?? fail refused_write()
+    s.rewrite_parts(site, merged, written)?
+    s.finish()?
+}
+
+pub fn dissolve_parcel_union(data: [u8], parcel: u64, layer: str) -> ParcelsMade fails { Error } {
+    let s = open_stored(data)?
+    let p = s.site_parcel(parcel) ?? fail Error { msg: "The record is not a parcel" }
+    if p.faces.len() < 2u64 { return ParcelsMade { drawing: s.finish()?, parcels: Vec.new<u64>() } }
+    let site = 0u64
+    for row in s.scan.network.parcels { if row.handle == parcel { site = row.site } }
+    let on = s.layer_named(layer)?
+    let record = s.members_of(site)?
+    let all = s.site_parcels(record.parcels.view_of())?
+    let style = s.default_style(2i32) ?? p.style
+    let label_style = s.default_area_label_style()
+    if label_style == 0u64 { label_style = p.label_style }
+    let number = 0i32
+    let kept = Vec.new<SiteParcel>()
+    for q in all {
+        if q.number > number { number = q.number }
+        if q.handle != parcel { kept.push(copy_parcel(q)) }
+    }
+    if !s.remove(parcel) { fail Error { msg: "The parcel union cannot be removed" } }
+    let made = Vec.new<u64>()
+    for i in 0u64..p.faces.len() {
+        number = number + 1i32
+        let handle = s.allocate()
+        made.push(handle)
+        let labels = Vec.new<model.types.Vec2>()
+        labels.push(p.labels[i])
+        let faces = Vec.new<Vec<i32>>()
+        faces.push(p.faces[i].clone())
+        kept.push(SiteParcel { handle, number, style, label_style, labels: move labels, faces: move faces, fresh: true, layer: on })
+    }
+    let a = arranged_of(record.members.view_of(), record.state.outside) ?? fail unarranged()
+    let owners = face_owners(a, kept.view_of())
+    let written = s.put_container(record.container, site, record.members.view_of(), owners.view_of(), record.style, record.state)
+        ?? fail refused_write()
+    for q in kept { if q.fresh { s.rewrite_parts(site, q, written)? } }
+    ParcelsMade { drawing: s.finish()?, parcels: move made }
+}
+
+pub fn remove_lot_line_piece(data: [u8], segment: u64, piece: u64) -> LotLineRuns fails { Error } {
+    let s = open_stored(data)?
+    let at = s.lot_line_site(segment) ?? fail not_lot_line()
+    let record = s.members_of(at.site)?
+    let mi = member_place(record.members.view_of(), segment) ?? fail Error { msg: "The lot line is not a member of its site" }
+    if !record.members[mi].lot_line() { fail Error { msg: "The record is not a lot line" } }
+    let closed = record.members[mi].kind == .ClosedLotLine
+    let old = arranged_of(record.members.view_of(), record.state.outside) ?? fail unarranged()
+    if !single_faces(s.site_parcels(record.parcels.view_of())?.view_of()) { fail Error { msg: "A parcel of the site lies over several faces" } }
+    let node_ids = read_node_ids(record.members.view_of(), old)
+    let n = old.edges[mi].vertices.len()
+    let count = if closed { n } else if n > 0u64 { n - 1u64 } else { 0u64 }
+    if piece >= count { fail Error { msg: "The lot line has no such piece" } }
+    let left = old.edges[mi].vertices[piece].left
+    let runs = Vec.new<Vec<u64>>()
+    if closed {
+        let run = Vec.new<u64>()
+        for i in piece + 1u64..piece + n + 1u64 { run.push(i % n) }
+        runs.push(move run)
+    } else {
+        let head = Vec.new<u64>()
+        for i in 0u64..piece + 1u64 { head.push(i) }
+        let tail = Vec.new<u64>()
+        for i in piece + 1u64..n { tail.push(i) }
+        runs.push(move head)
+        runs.push(move tail)
+    }
+    let parts = Vec.new<LinePart>()
+    for run in runs {
+        if run.len() < 2u64 { continue }
+        let path = Vec.new<model.arrangement.Knot>()
+        let ids = Vec.new<(i32, i32)>()
+        let sweep = 0.0f64
+        for j in 0u64..run.len() {
+            let v = old.edges[mi].vertices[run[j]]
+            let last = j + 1u64 == run.len()
+            if j == 0u64 || last || !v.inserted {
+                if !path.is_empty() { path[path.len() - 1u64].bulge = if sweep != 0.0 { std.f64.tan(sweep / 4.0) } else { 0.0 } }
+                let p = old.nodes[v.node.to_u64() - 1u64]
+                path.push(model.arrangement.Knot { x: p.x, y: p.y, z: p.z })
+                ids.push((node_ids[v.node.to_u64() - 1u64], 0i32))
+                sweep = 0.0
+            }
+            if !last { sweep = sweep + 4.0 * std.f64.atan(v.bulge) }
+        }
+        parts.push(LinePart { path: move path, ids: move ids, closed: false })
+    }
+    let records = s.rebuild_lot_line(segment, at.site, move record, mi, parts.view_of(), .Some(left), .None)?
+    let made = Vec.new<u64>()
+    if records.len() > 1u64 { made.push(records[1u64]) }
+    LotLineRuns { drawing: s.finish()?, records: move made }
+}
+
+pub fn set_lot_line(data: [u8], segment: u64, runs: [LotLineRun], attach: Option<f64>) -> LotLineRuns fails { Error } {
+    let s = open_stored(data)?
+    let at = s.lot_line_site(segment) ?? fail not_lot_line()
+    let record = s.members_of(at.site)?
+    let mi = member_place(record.members.view_of(), segment) ?? fail Error { msg: "The lot line is not a member of its site" }
+    let old = arranged_of(record.members.view_of(), record.state.outside) ?? fail unarranged()
+    let node_ids = read_node_ids(record.members.view_of(), old)
+    let parts = Vec.new<LinePart>()
+    for run in runs {
+        let n = run.vertices.len()
+        if n < 2u64 { continue }
+        let path = Vec.new<model.arrangement.Knot>()
+        let ids = Vec.new<(i32, i32)>()
+        for k in 0u64..n {
+            let (p, bulge) = run.vertices[k]
+            path.push(model.arrangement.Knot { x: p.x, y: p.y, bulge: if k + 1u64 < n || run.closed { bulge } else { 0.0 } })
+            let id = 0i32
+            for q in 0u64..old.nodes.len() {
+                if solved_near(flat(old.nodes[q]), p) { id = node_ids[q]; break }
+            }
+            ids.push((id, 0i32))
+        }
+        parts.push(LinePart { path: move path, ids: move ids, closed: run.closed && n >= 3u64 })
+    }
+    let records = s.rebuild_lot_line(segment, at.site, move record, mi, parts.view_of(), .None, attach)?
+    LotLineRuns { drawing: s.finish()?, records: move records }
+}
+
+pub fn raise_lot_line(data: [u8], segment: u64, dz: f64) -> Vec<u8> fails { Error } {
+    if !std.f64.is_finite(dz) { fail Error { msg: "The height is not a number" } }
+    let s = open_stored(data)?
+    let at = s.lot_line_site(segment) ?? fail not_lot_line()
+    let record = s.members_of(at.site)?
+    let mi = member_place(record.members.view_of(), segment) ?? fail Error { msg: "The lot line is not a member of its site" }
+    let members = copy_members(record.members.view_of(), 0xFFFFFFFFu64)
+    let line = copy_member(members[mi])
+    for i in 0u64..line.path.len() { line.path[i].z = line.path[i].z + dz }
+    members[mi] = move line
+    let _ = s.put_container(record.container, at.site, members.view_of(), record.parcels.view_of(), record.style, record.state)
+        ?? fail refused_write()
+    s.finish()?
+}
+
+priv fn Stored.rewrite_segment(mut s: Stored, handle: u64, edge: i32, container: u64) fails { Error } {
+    let body = dwg.civil_network.write_member(model.civil_network.Member {
+        handle, container, edge, name: "", feature: false, style: 0u64,
+    }) ?? fail Error { msg: "The lot line cannot be written" }
+    let old = s.body(handle) ?? fail Error { msg: "The lot line cannot be read" }
+    old.main = body.main.clone()
+    old.text = body.text.clone()
+    old.references = body.references.clone()
+    if !s.put(move old) { fail Error { msg: "The lot line cannot be written" } }
+}
+
+priv fn claim_wins(left: Option<i32>, was: i32, other: i32, number: i32, held_number: i32) -> bool {
+    let mine = false
+    let theirs = false
+    if left is .Some(side) {
+        mine = was == side
+        theirs = other == side
+    }
+    (mine && !theirs) || (!theirs && !mine && number > held_number)
+}
+
+priv fn Stored.rebuild_lot_line(mut s: Stored, segment: u64, site: u64, move record: SiteRecord, mi: u64, parts: [LinePart],
+    left: Option<i32>, attach: Option<f64>) -> Vec<u64> fails { Error } {
+    let old = arranged_of(record.members.view_of(), record.state.outside) ?? fail unarranged()
+    let earlier = s.site_parcels(record.parcels.view_of())?
+    let before_ids = member_edge_ids(record.state, record.members.len())
+    let old_edge = 0i32
+    if mi < before_ids.len() { old_edge = before_ids[mi] }
+    let members = copy_members(record.members.view_of(), mi)
+    if mi < record.state.edge_ids.len() {
+        let ids = Vec.new<i32>()
+        for k in 0u64..record.state.edge_ids.len() { if k != mi { ids.push(record.state.edge_ids[k]) } }
+        record.state.edge_ids = move ids
+    }
+    let layer = 0u64
+    if s.layer_of(segment) is .Some(found_layer) { layer = found_layer }
+    else { layer = s.layer_zero()? }
+    let records = Vec.new<u64>()
+    for k in 0u64..parts.len() {
+        let handle = segment
+        if k != 0u64 { handle = s.allocate() }
+        let line = SiteMember { handle, kind: if parts[k].closed { MemberKind.ClosedLotLine } else { MemberKind.LotLine } }
+        for knot in parts[k].path {
+            line.path.push(knot)
+            line.elevation_points.push(false)
+        }
+        for id in parts[k].ids { line.ids.push(id) }
+        members.push(move line)
+        records.push(handle)
+    }
+    let made = arranged_of(members.view_of(), record.state.outside) ?? fail unarranged()
+    let claim = Vec.new<(i64, i64)>()
+    for _ in made.faces { claim.push((-1i64, -1i64)) }
+    for pi in 0u64..earlier.len() {
+        for ei in 0u64..earlier[pi].faces.len() {
+            let f = made.face_at(earlier[pi].labels[ei], 0i32) ?? continue
+            if f < 1i32 || f.to_u64() > claim.len() || earlier[pi].faces[ei].is_empty() { continue }
+            let was = old.face_number(earlier[pi].faces[ei][0u64]) ?? 0i32
+            let slot = claim[f.to_u64() - 1u64]
+            let better = true
+            if slot.0 >= 0i64 {
+                let other = old.face_number(earlier[slot.0.to_u64()].faces[slot.1.to_u64()][0u64]) ?? 0i32
+                better = claim_wins(left, was, other, earlier[pi].number, earlier[slot.0.to_u64()].number)
+            }
+            if better { claim[f.to_u64() - 1u64] = (pi.to_i64(), ei.to_i64()) }
+        }
+    }
+    let kept = Vec.new<SiteParcel>()
+    for pi in 0u64..earlier.len() {
+        let labels = Vec.new<model.types.Vec2>()
+        let faces = Vec.new<Vec<i32>>()
+        for ei in 0u64..earlier[pi].faces.len() {
+            let place = Option<u64>.None
+            for f in 0u64..claim.len() { if claim[f].0 == pi.to_i64() && claim[f].1 == ei.to_i64() { place = .Some(f); break } }
+            let f = place ?? continue
+            let was = old.face_number(earlier[pi].faces[ei][0u64]) ?? 1i32
+            let was_area = old.face_area(was)
+            let label = made.faces[f].label
+            if std.f64.abs(made.face_area(f.to_i32() + 1i32) - was_area) <= 1e-9 * (1.0 + was_area) { label = earlier[pi].labels[ei] }
+            labels.push(label)
+            let own = Vec.new<i32>()
+            own.push(made.face_id(f.to_i32() + 1i32))
+            faces.push(move own)
+        }
+        if faces.is_empty() {
+            if !s.remove(earlier[pi].handle) { fail Error { msg: "A parcel cannot be removed" } }
+        } else {
+            let p = copy_parcel(earlier[pi])
+            p.labels = move labels
+            p.faces = move faces
+            kept.push(move p)
+        }
+    }
+    let fallback = 0u64
+    if !kept.is_empty() { fallback = kept[0u64].style }
+    let style = s.default_style(2i32) ?? fallback
+    let label_style = s.default_area_label_style()
+    let number = 0i32
+    for p in earlier { if p.number > number { number = p.number } }
+    for f in 1u64..made.faces.len() {
+        if claim[f].0 >= 0i64 { continue }
+        number = number + 1i32
+        let labels = Vec.new<model.types.Vec2>()
+        labels.push(made.faces[f].label)
+        let own = Vec.new<i32>()
+        own.push(made.face_id(f.to_i32() + 1i32))
+        let faces = Vec.new<Vec<i32>>()
+        faces.push(move own)
+        let handle = s.allocate()
+        kept.push(SiteParcel { handle, number, style, label_style, labels: move labels, faces: move faces, fresh: true, layer })
+    }
+    let owners = face_owners(made, kept.view_of())
+    let ids = member_edge_ids(record.state, members.len())
+    let was = Option<u64>.None
+    for k in 0u64..record.state.attachments.len() {
+        if old_edge != 0i32 && record.state.attachments[k].edge == old_edge { was = .Some(k); break }
+    }
+    if was is .Some(k) {
+        if attach is .Some(angle) && !records.is_empty() {
+            let a = record.state.attachments[k]
+            a.edge = ids[members.len() - records.len()]
+            a.angle = angle
+            record.state.attachments[k] = a
+        } else {
+            let rest = Vec.new<model.civil_network.Attachment>()
+            for j in 0u64..record.state.attachments.len() { if j != k { rest.push(record.state.attachments[j]) } }
+            record.state.attachments = move rest
+        }
+    }
+    let written = s.put_container(record.container, site, members.view_of(), owners.view_of(), record.style, record.state)
+        ?? fail refused_write()
+    for p in kept { s.rewrite_parts(site, p, written)? }
+    if records.is_empty() {
+        if !s.remove(segment) { fail Error { msg: "The lot line cannot be removed" } }
+        return move records
+    }
+    let first = members.len() - records.len()
+    for k in 0u64..records.len() {
+        if records[k] == segment { s.rewrite_segment(segment, ids[first + k], record.container)? }
+        else if !s.write_member_line(records[k], ids[first + k], record.container, layer, Vec.new<u8>()) {
+            fail Error { msg: "The lot line cannot be written" }
+        }
+    }
+    move records
+}
+
+priv fn Arranged.face_area(a: Arranged, number: i32) -> f64 {
+    if number < 1i32 || number.to_u64() > a.inner.faces.len() { return 0.0 }
+    a.inner.area(a.inner.faces[number.to_u64() - 1u64].id) ?? 0.0
+}
+
+pub struct SiteGeometry {
+    pub alignments: Vec<Vec<(model.types.Vec2, model.types.Vec2, f64)>>
+    pub faces: Vec<(u64, Vec<model.types.Vec2>)>
+}
+
+pub fn site_geometry(data: [u8], site: u64) -> SiteGeometry fails { Error } {
+    let s = open_stored(data)?
+    let record = s.members_of(site)?
+    let a = arranged_of(record.members.view_of(), 0i32) ?? fail unarranged()
+    let alignments = Vec.new<Vec<(model.types.Vec2, model.types.Vec2, f64)>>()
+    for m in record.members {
+        if m.kind != .Alignment || m.path.len() < 2u64 { continue }
+        let pieces = Vec.new<(model.types.Vec2, model.types.Vec2, f64)>()
+        for i in 0u64..m.path.len() - 1u64 { pieces.push((xy(m.path[i]), xy(m.path[i + 1u64]), m.path[i].bulge)) }
+        alignments.push(move pieces)
+    }
+    let faces = Vec.new<(u64, Vec<model.types.Vec2>)>()
+    for h in record.parcels {
+        for p in s.scan.network.parcels {
+            if p.handle != h || p.parts.len() != 1u64 || p.faces.is_empty() || p.site == 0u64 { continue }
+            let prefer = a.face_number(p.faces[0u64]) ?? 0i32
+            let f = a.face_at(p.label, prefer) ?? break
+            let rings = a.face_outline(f)
+            if rings.is_empty() || rings[0u64].is_empty() { break }
+            let ring = Vec.new<model.types.Vec2>()
+            for i in 0u64..rings[0u64].len() - 1u64 { ring.push(rings[0u64][i]) }
+            faces.push((h, move ring))
+            break
+        }
+    }
+    SiteGeometry { alignments: move alignments, faces: move faces }
+}
+
+pub fn site_container_of(data: [u8], alignment: u64) -> Option<u64> fails { Error } {
+    let s = open_stored(data)?
+    s.container_on_site(alignment)
+}
+
+fn Stored.container_on_site(s: Stored, alignment: u64) -> Option<u64> {
+    let links = s.links(alignment)
+    if links.len() < 2u64 { return .None }
+    let container = links[1u64]
+    if s.class_of(container) != "AECC_FEATURE_STYLE" { return .None }
+    let holder = s.body(container) ?? return .None
+    if s.class_of(holder.owner) != "AECC_PARCEL" { return .None }
+    .Some(container)
+}
+
+fn Stored.join_profile(mut s: Stored, container: u64, profile: u64) -> i32 fails { Error } {
+    let holder = s.body(container) ?? fail Error { msg: "The site's container is missing" }
+    let record = s.members_of(holder.owner)?
+    ungraded(record.state)?
+    if member_place(record.members.view_of(), profile) is .Some(i) {
+        let ids = member_edge_ids(record.state, record.members.len())
+        return ids[i]
+    }
+    if record.members.len() >= 255u64 { fail Error { msg: "The site's container has too many members for a profile" } }
+    let members = copy_members(record.members.view_of(), 0xFFFFFFFFu64)
+    members.push(SiteMember { handle: profile, kind: MemberKind.Profile })
+    let id = last_edge_id(record.state, members.len())
+    let _ = s.put_container(record.container, holder.owner, members.view_of(), record.parcels.view_of(), record.style, record.state)
+        ?? fail refused_write()
+    id
+}
