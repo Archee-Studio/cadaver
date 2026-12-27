@@ -225,6 +225,8 @@ Set `TextStyle.annotative` or `DimStyle.annotative` to enable annotation scaling
 
 R2000, R2004, R2007 and R2018 DWG saves write the Standard dimension style and named styles from `tables.dim_styles`. Text style references follow their new handles. R2000 uses indexed colors. R2004 and later also support true colors. R2007 and later write fixed extension lengths and remap extension and dimension line types. Custom arrow blocks require the R2018 block writer.
 
+Text and binary DXF use the same dimension settings. R12 through R14 store arrow names, `dimunit` and `dimfit`. R2000 and later store arrow handles, `dimatfit` and line weights. R2007 adds fill color, fixed extension lines and line type handles. R2010 adds text direction. A full save writes only the fields supported by the target release.
+
 ## Text style fonts
 
 Set `TextStyle.true_type_font` to a face name such as `宋体`. The separate `font` and `big_font` fields hold file names. `true_type_font_flags` defaults to 34. DWG and DXF readers take the face and its flags from the ACAD application on the STYLE entry. Writers omit that application when the face is blank and use 2.5 for a nonpositive last height.
