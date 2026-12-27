@@ -152,7 +152,9 @@ Use `dwg.civil_surface.add_offsets` with the named objects, parent design, name,
 
 This operation creates the parent and its children together. Reserve three consecutive helper handles plus one per offset, starting at the first unused handle. The parent needs edge 1 and no existing site or profile links. Each drawing accepts one such set. Assign a style by its source handle. The writer builds the companion paths and pairs the parent's range anchors with the offsets using deterministic identifiers based on the child handle.
 
-After reading, inspect `design.offset` for the parent, side, locks, regions, transitions, element map and anchor identifiers. The geometry builder creates constant offsets. Other offset records can expose existing widening parameters when the underlying alignment elements are readable. Rewriting a nonlinear transition is unsupported.
+For a wider lane, append `model.aec.civil.Widening` values to the draft's `widenings` in parent station order. The entry ramp starts at `start` and reaches the new signed `offset` after `entry` units. The exit ramp starts at `end` and runs for `exit` units. Both lengths may be zero for an immediate step. The offset must stay on the same side of the parent. Two widenings can share a ramp if the first exit and second entry finish at the same station.
+
+Each ramp stores a point sequence, sampling the parent at element boundaries and arc midpoints. The query geometry follows the full sequence. After reading, inspect `design.offset` for the parent, side, locks, regions, transitions, element map and anchor identifiers. Rewriting a nonlinear transition is unsupported.
 
 ### Curb returns
 
