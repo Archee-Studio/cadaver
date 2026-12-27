@@ -33,49 +33,64 @@ priv fn numeric_rule(terms: [str]) -> Option<model.cogo.Rule> {
     .Some(.Numbers(move numbers))
 }
 
-priv fn read_clause(mut r: bits.stream.BitCursor, data: [u8], move terms: Vec<str>) -> Option<(bool, model.cogo.Rule)> {
+priv struct Part {
+    excluded: bool = false
+    rule: Option<model.cogo.Rule> = .None
+    groups: Vec<str> = Vec.new<str>()
+}
+
+priv fn read_clause(mut r: bits.stream.BitCursor, data: [u8], terms: [str]) -> Option<Part> {
     if terms.len() == 0u64 { return .None }
     let kind = 0u8
     let flags = 0u8
     let op = 0u8
-    let excluded = false
+    let out = Part {}
+    let values = Vec.new<str>()
     let i = 0u64
     while i < terms.len() {
         let start = r.bit_position()
         if r.remaining_bits() < 52u64 { return .None }
-        if i == 0u64 {
-            r.set_bit_position(data, start + 7u64)
-            kind = r.read_3bits(data)
-            flags = r.read_byte(data)
-            r.set_bit_position(data, start + 36u64)
-            op = r.read_byte(data)
-            excluded = r.read_byte(data) == 2u8
-        } else { r.set_bit_position(data, start + 52u64) }
+        r.set_bit_position(data, start + 7u64)
+        let each = r.read_3bits(data)
+        let mark = r.read_byte(data)
+        r.set_bit_position(data, start + 36u64)
+        let code = r.read_byte(data)
+        let negated = r.read_byte(data) == 2u8
+        if i == 0u64 { out.excluded = negated }
+        if each == 5u8 { out.groups.push(terms[i].clone()) }
+        else {
+            if values.len() == 0u64 { kind = each; flags = mark; op = if i == 0u64 { code } else { 1u8 } }
+            values.push(terms[i].clone())
+        }
         i = i + 1u64
     }
-    if r.has_error || (kind != 2u8 && op != 1u8) { return .None }
-    if kind == 1u8 { return .Some((excluded, move (numeric_rule(terms.view_of()) ?? return .None))) }
-    if kind == 2u8 && terms.len() == 1u64 {
-        let (a, b) = split_range(terms[0u64])
+    if r.has_error { return .None }
+    if values.len() == 0u64 { return .Some(move out) }
+    if kind != 2u8 && op != 1u8 { return .None }
+    if kind == 1u8 { out.rule = .Some(move (numeric_rule(values.view_of()) ?? return .None)) }
+    else if kind == 2u8 && values.len() == 1u64 {
+        let (a, b) = split_range(values[0u64])
         let low = std.num.parse_f64(a) ?? return .None
         if b != "" {
             let high = std.num.parse_f64(b) ?? return .None
-            return .Some((excluded, .ElevationRange(low, high)))
+            out.rule = .Some(.ElevationRange(low, high))
+        } else {
+            let compare: model.cogo.Comparison = match op {
+                1u8 => .Equal,
+                3u8 => .Greater,
+                4u8 => .Less,
+                5u8 => .AtLeast,
+                6u8 => .AtMost,
+                _ => return .None,
+            }
+            out.rule = .Some(.Elevation(compare, low))
         }
-        let compare: model.cogo.Comparison = match op {
-            1u8 => .Equal,
-            3u8 => .Greater,
-            4u8 => .Less,
-            5u8 => .AtLeast,
-            6u8 => .AtMost,
-            _ => return .None,
-        }
-        return .Some((excluded, .Elevation(compare, low)))
     }
-    if kind == 3u8 && flags == 16u8 { return .Some((excluded, .Names(move terms))) }
-    if kind == 3u8 { return .Some((excluded, .RawDescription(move terms))) }
-    if kind == 4u8 { return .Some((excluded, .FullDescription(move terms))) }
-    .None
+    else if kind == 3u8 && flags == 16u8 { out.rule = .Some(.Names(move values)) }
+    else if kind == 3u8 { out.rule = .Some(.RawDescription(move values)) }
+    else if kind == 4u8 { out.rule = .Some(.FullDescription(move values)) }
+    else { return .None }
+    .Some(move out)
 }
 
 priv fn same_bits(cursor: bits.stream.BitCursor, data: [u8], w: bits.stream.BitWriter) -> bool {
@@ -90,7 +105,40 @@ priv fn same_bits(cursor: bits.stream.BitCursor, data: [u8], w: bits.stream.BitW
 }
 
 fn read_query(scan: dwg.aec.DwgScan, row: dwg.aec.DwgRecord) -> Option<model.cogo.Query> {
-    if !row.is_object || row.dxf_name != "AECC_QUERY_STATEMENT" { return .None }
+    let taken = Vec.new<(str, model.cogo.Query)>()
+    read_query_taking(scan, row, mut taken, 0u32)
+}
+
+pub fn taken_queries(scan: dwg.aec.DwgScan, names: [str], mut taken: Vec<(str, model.cogo.Query)>, depth: u32) -> bool {
+    if depth > 8u32 { return false }
+    for name in names {
+        let known = false
+        for t in taken { if t.0 == name { known = true } }
+        if known { continue }
+        let query = 0u64
+        for group in scan.civil.groups { if group.name == name { query = group.query; break } }
+        let found = false
+        for row in scan.records {
+            if query != 0u64 && row.handle == query {
+                let q = read_query_taking(scan, row, mut taken, depth + 1u32) ?? return false
+                if q.custom is .Some(_) { return false }
+                taken.push((name.clone(), move q))
+                found = true
+                break
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+pub fn query_at(scan: dwg.aec.DwgScan, handle: u64) -> Option<model.cogo.Query> {
+    for row in scan.records { if row.handle == handle { return read_query(scan, row) } }
+    .None
+}
+
+priv fn read_query_taking(scan: dwg.aec.DwgScan, row: dwg.aec.DwgRecord, mut taken: Vec<(str, model.cogo.Query)>, depth: u32) -> Option<model.cogo.Query> {
+    if !row.is_object || row.dxf_name != "AECC_QUERY_STATEMENT" || depth > 8u32 { return .None }
     let data = scan.object_bytes.view_of()
     let rec = dwg.aec.read_object_record_at(data, row.span_start.to_u64(), scan.version)
     if !rec.ok || dwg.objects_reader.common_handle(mut rec.mr, data, scan.version) != row.handle { return .None }
@@ -99,34 +147,49 @@ fn read_query(scan: dwg.aec.DwgScan, row: dwg.aec.DwgRecord) -> Option<model.cog
     if rec.mr.read_bit_short(data) != 0x04BEi16 { return .None }
     let tag = rec.mr.read_bit_long(data)
     if rec.mr.read_bit_long(data) != 0i32 || rec.mr.read_bit_long(data) != 0i32 { return .None }
-    if rec.mr.main.read_3bits(data) != 2u8 || rec.mr.read_bit(data) { return .None }
+    if rec.mr.main.read_3bits(data) != 2u8 { return .None }
+    let custom = rec.mr.read_bit(data)
     let query = model.cogo.Query { case_sensitive: rec.mr.read_bit(data) }
     let n = rec.mr.read_bit_long(data)
     if n < 1i32 || n > 255i32 { return .None }
     let title = rec.mr.read_variable_text(data)
     if rec.mr.read_variable_text(data) != "" { return .None }
-    let terms = Vec.new<str>()
-    let i = 0i32
-    while i <= n {
-        let value = if i < n { rec.mr.read_variable_text(data) } else { "" }
-        if value == "" {
-            let (excluded, rule) = read_clause(mut rec.mr.main, data, move terms) ?? return .None
-            terms = Vec.new<str>()
-            if excluded { query.exclude = .Some(move rule) } else { query.include = .Some(move rule) }
-            if i < n {
-                if excluded || rec.mr.main.remaining_bits() < 52u64 { return .None }
-                let next = rec.mr.main.bit_position() + 52u64
-                rec.mr.main.set_bit_position(data, next)
-            }
-        } else { terms.push(move value) }
-        i = i + 1i32
+    if custom {
+        let next = rec.mr.main.bit_position() + 7u64
+        rec.mr.main.set_bit_position(data, next)
+        let texts = Vec.new<str>()
+        for _ in 0i32..n { texts.push(rec.mr.read_variable_text(data)) }
+        query.custom = .Some(move (read_custom(mut rec.mr.main, data, texts.view_of()) ?? return .None))
+    } else {
+        let terms = Vec.new<str>()
+        let i = 0i32
+        while i <= n {
+            let value = if i < n { rec.mr.read_variable_text(data) } else { "" }
+            if value == "" {
+                let part = read_clause(mut rec.mr.main, data, terms.view_of()) ?? return .None
+                terms = Vec.new<str>()
+                if part.excluded {
+                    if part.groups.len() > 0u64 { return .None }
+                    query.exclude = .Some(move (part.rule ?? return .None))
+                } else {
+                    query.include = move part.rule
+                    query.groups = move part.groups
+                }
+                if i < n {
+                    if part.excluded || rec.mr.main.remaining_bits() < 52u64 { return .None }
+                    let next = rec.mr.main.bit_position() + 52u64
+                    rec.mr.main.set_bit_position(data, next)
+                }
+            } else { terms.push(move value) }
+            i = i + 1i32
+        }
     }
-    let b = statement(row.handle, 0u64, tag, title, query, false) ?? return .None
+    if !taken_queries(scan, query.groups.view_of(), mut taken, depth) { return .None }
+    let b = query_statement(row.handle, 0u64, tag, title, query, false, taken.view_of()) ?? return .None
     if b.main.bit_position() != main.remaining_bits() || !same_bits(main, data, b.main) || !same_bits(text, data, b.text) { return .None }
     .Some(move query)
 }
 
 pub fn group_query(scan: dwg.aec.DwgScan, group: model.cogo.Group) -> Option<model.cogo.Query> {
-    for row in scan.records { if row.handle == group.query { return read_query(scan, row) } }
-    .None
+    query_at(scan, group.query)
 }
