@@ -412,3 +412,9 @@ Open a `dwg.lazy.DwgIndex` and call `dwg.filer.read(index, handle)` for an R2010
 The generic reader recognizes named prefixes for Vehicle Tracking, spatial indexes, IDW, Map resources and DM classes. It infers the remaining bit, integer and double boundaries with a minimum-cost parse. A read succeeds only if re-encoding reproduces the entire body and handle bit count. Several interpretations can have the same bytes. Use a class-specific reader when the meaning of a field matters.
 
 For a raw record use `dwg.filer.decode` and `dwg.filer.encode` with the body after the size headers and before the CRC. The handle bit count includes the final padding. The low-level writer preserves the original common data and appends the supplied tail bits before byte alignment. A longer tail can decode as an extra reference.
+
+## Built-in stroke font
+
+Vellum uses Acadrust Stroke for built-in lettering. The cap height is 72 units and the descender is 20 units. The 202 glyphs include distinct lowercase letters, accented forms, fractions and engineering symbols. The digits have equal advances. Use `plot.shx.builtin_shx()` for a compiled shapes 1.0 font or `plot.shx.builtin_shp()` for its text source.
+
+The renderer stores 277 distinct paths. The glyph table gives each character its path range and advance. Printable ASCII has a direct index. Other code points use a presence mask and a population count within a 64-code block. Horizontal text scales the precomputed bounds. Rotated text computes bounds from transformed strokes. See the [Linux lettering benchmark](../bench/lettering/README.md).
