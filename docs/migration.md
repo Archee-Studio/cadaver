@@ -114,3 +114,7 @@ DXF and DWG now return each `SortEntsTable.entries` pair as `(sort_key, entity_h
 ## Annotation scale contexts
 
 Use `model.context` for `Leaf`, `Placement`, `Label`, `Paragraph`, `Columns`, `Embedded`, `Dimension`, `Leader`, `MultiLeader`, `Hatch` and `PatternLine` from `dwg.context`. Existing DWG decode and edit calls work with the shared types.
+
+## Point rows
+
+`model.entities.PointRow` now stores the normal, thickness and symbol angle. Move the row into `push_point` with `doc.push_point(move row)`. To reuse its values, read them through `doc.points.view_of()`. Angles in `x_axis_angle` use degrees.
