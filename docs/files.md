@@ -192,6 +192,8 @@ The plotter draws each nonempty `%%v` cell and strokes the geometric tolerance s
 
 ## Helices
 
+SPLINE and HELIX share the AcDbSpline flags. Group 70 records the method, frame visibility and knot parameterization alongside closure and rational weights. The reader keeps the DWG scenario and original flag word. Native saves mark fit geometry with method and parameter bits, then repeat the first point to close a fit loop. A custom knot method with fit points alone falls back to chord spacing, since a custom DWG record needs control points.
+
 A HELIX stores a spline followed by the axis, radius, pitch, turn count, handedness and constraint. Vellum keeps the spline in `helix_splines` and shares the knot, weight and control point arrays with standalone splines. The embedded curve contributes no extra drawing entity. DXF and R2007 through R2018 DWG readers retain it for plotting and R2018 or DXF output.
 
 When a new helix has only parameters, Vellum generates a bounded linear spline around the normalized axis. The plotter draws the projected axis when its endpoints differ. An imported spline takes precedence over parameter-based sampling.
@@ -360,6 +362,8 @@ SAT and SAB store the placement matrix for row vectors. The reader transposes it
 A cylinder or cone can have openings across its angular seam. The tessellator sweeps sampled loops in angle and height, then evaluates the analytic radius and normal for each strip. A collapsed loop, an inconsistent sweep or a face with over 524,288 strips falls back to the angular and height bounds. Curves without a sampler use endpoint chords.
 
 For spherical trims, a stereographic projection moves the longitude seam and poles out of the triangulation. Oriented circular boundaries distinguish a cap from its complement. The tessellator keeps the sampled edge chords fixed and shares new interior midpoints between neighboring triangles. Refinement stops at the chord error for the requested angular resolution, 16 passes or 16,384 vertices.
+
+On a torus, the tessellator unwraps turns around both the axis and the tube. It aligns nested loops across either seam and joins two winding rings along a cut that avoids openings. It uses face direction to distinguish opposite half bands. Ambiguous winding or invalid data falls back to angular bounds.
 
 For a 2D polygon, call `model.tin.triangulate_xy(points, starts)` with unclosed rings of XY points and their first indices beginning at zero. Use simple, nonintersecting rings. The result indexes the original points in counterclockwise order.
 

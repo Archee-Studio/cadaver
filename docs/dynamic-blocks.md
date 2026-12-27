@@ -96,6 +96,14 @@ objects.dynamic_blocks.push(move block)
 let variant = objects.create_evaluated_block(mut doc, 700u64)?
 ```
 
-`Block.add` maintains node order. Set `block.graph.edges` to supply directed links. The writer checks expression identities, graph order and referenced handles. It writes native evaluation graphs, geometric parameters, visibility states, grips and actions. Constraint parameters that need separate associative objects and user property tables still require an existing drawing.
+`Block.add` maintains node order. Set `block.graph.edges` to supply directed links. The writer checks graph endpoints, expression handles and external references. A lookup action can point back to one of its inputs. Such a graph can be stored even when it has no topological evaluation order. It writes native evaluation graphs, geometric parameters, visibility states, grips and actions. Constraint parameters that need separate associative objects and user property tables still require an existing drawing.
 
 `create_evaluated_block` adds a new empty anonymous block with the next `*U` number, sets its representation tag and returns its source handle. Use that handle as the owner of the evaluated geometry. The caller supplies the geometry and any inserts. `objects.copy_evaluated_block_metadata(doc, source, target)` copies application records between declared anonymous blocks in this drawing. Call `write_dwg_ac32_objects(doc, objects)` once to assign final handles and write the drawing.
+
+## Move a definition to another drawing
+
+Call `dwg.writer_ac32.export_block_graph(source_objects, source_block)` on the result of `dwg.objects_reader.read_dwg_objects`. Create the target block and its geometry. Pass a map from old member handles to new handles to `objects.import_block_graph(mut doc, graph, target_block, members)`. Include external references in block XDATA in the map when those records move too. Write with `write_dwg_ac32_objects`.
+
+One export can supply multiple copies. Each import reserves separate handles for the graph, expressions and optional purge preventer. Graph node numbers and expression IDs stay independent. The copy includes block XDATA, visibility membership, action targets, grip components and link directions. Unmapped external handles keep their values and must resolve when written.
+
+Export returns `None` for unsupported extension dictionary entries, including a separate associative network. Import refuses an existing dynamic definition or conflicting application data before changing the destination.
