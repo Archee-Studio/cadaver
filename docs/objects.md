@@ -357,3 +357,9 @@ Changing a display string replaces that cell’s old contents and cached field i
 Use `doc.proxy_object(handle)` on an extended DXF document to inspect an `ACAD_PROXY_OBJECT`. Its `streams()` method returns the binary payload and string stream in separate buffers. Each keeps its declared bit length. To change the payload, call `set_streams(data_bits, data, text_bits, text)` on the record, then `doc.replace_proxy(record)`. Objects carrying their own DXF groups reject binary replacement. The writer updates class numbers when the class list changes.
 
 `doc.registered_object(handle)` reads ordered properties from a registered-class envelope or a direct wrapper, refedit tracker, xref panel, nonpersistent collection or McDbContainer2 record. Use `doc.set_registered_property(handle, index, value)` to replace a value of the same type. Handles are read-only. The index is zero-based and distinguishes repeated codes in a subclass.
+
+### DXF data tables and links
+
+Read a standalone `DATATABLE` or `ACDBDATATABLE` with `doc.data_table(handle)`. Call `doc.replace_data_table(handle, table)` after changing values, flags or column labels. The table name, dimensions, column kinds and referenced objects must stay the same. The reference kinds distinguish object IDs, hard and soft owners, and hard and soft pointers. Unsupported column types stay in the saved document.
+
+Use `doc.data_link(handle)` for the connection settings, timestamp, linked handles and optional custom data map. `doc.replace_data_link(handle, link)` rejects changed targets, changed map sizes and invalid values. It never opens the external data source. Both replacement methods return false on failure and leave the record intact.

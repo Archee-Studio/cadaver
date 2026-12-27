@@ -60,3 +60,7 @@ Action parameters can embed ACIS bodies. Replace `dwg.dynamic.ActionParameter` w
 Action body types moved from `dwg.dynamic` to `model.assoc`. Change the namespace for `LegacyBody`, `SurfaceAction`, `AnnotationAction`, `Placement`, `ArrayItem`, `Items`, `ArrayAction`.
 
 Constraint groups also use `model.assoc`. The moved types are `Relation`, `Spline`, `Geometry`, `Circular`, `Constraint`, `ConstraintNode`, `ConstraintGroup`.
+
+## Data tables and links
+
+Use `model.objects.DataTable` and `model.objects.Column` in place of the types in `dwg.writer_ac32`. Use `model.objects.DataLink` in place of `dwg.objects_reader.DataLink`. DWG and DXF now share the same fields and column variants.
