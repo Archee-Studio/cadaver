@@ -67,6 +67,14 @@ Use `style.get(key)` and `style.set(key, value)` for existing fields. Setting a 
 
 Pass the edited style and its source R2018 drawing to `dwg.aec.patch_display_style(data, style)`. Keep the keys, component order, view assignments and marker presence unchanged. The caller supplies handles in the source drawing. Metadata changes only when set explicitly. An unrecognized field type prevents decoding. Unchanged payloads and the remaining class data pass through unchanged. The writer reads the replacement back and checks the entire style before patching the drawing.
 
+## Site intersections
+
+Build a `model.arrangement.Path` from `Knot` values with XY coordinates, elevation and a bulge for the segment starting at each point. Set `closed` to join the last point back to the first. Leave the repeated endpoint out of closed paths. Set `feature` for feature lines. The default is a lot line.
+
+Use `model.arrangement.crossings(a, b, c, d)` for the parameters and XY points shared by two segments. Use `paths_meet(a, b)` to test two paths. Tangencies give one point, and a shared straight stretch splits at its ends. Zero-length segments and ambiguous overlapping arcs can prevent a split.
+
+Pass paths in drawing order to `model.arrangement.split_paths`. Each resulting edge holds zero-based indices into the shared node array. Crossings take the later path's interpolated elevation. Shared endpoints keep their earlier elevations. Subarcs retain their center and their share of the signed sweep. The split describes connectivity before face numbering.
+
 ## Grading
 
 Use `scan.grading(index)` to read the parcel and label style of an `AECC_GRADING` entity. `scan.grading_group(index)` returns either the tree of name tags and group handles or a named group with its parcel, members, creator and optional tessellation settings. The longer settings layout leaves the automatic surface and volume flags unknown.
