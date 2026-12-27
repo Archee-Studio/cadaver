@@ -27,6 +27,6 @@ The program reports body count, input record count, output byte count and elapse
 
 ## Why the gap grows
 
-The reference splitter scans the input for each body to recover record order. Vellum visits each reachable record once per owning body. A list on each source record stores which bodies reached it. Scanning those lists in source order fills a contiguous slice for each body. This uses the same change of indexing as a [sparse graph transpose](https://arxiv.org/abs/2012.06012). One temporary array translates references into local record numbers.
+The reference splitter scans the input for each body to recover record order. Cadaver visits each reachable record once per owning body. A list on each source record stores which bodies reached it. Scanning those lists in source order fills a contiguous slice for each body. This uses the same change of indexing as a [sparse graph transpose](https://arxiv.org/abs/2012.06012). One temporary array translates references into local record numbers.
 
 With dense IDs, time is linear in input records plus the total size of the models produced. Sparse IDs add hash lookups with expected constant cost. Shared records count once for every body that needs them. Temporary space grows with input records and body memberships. These measurements cover independent boxes. A model that shares most of its geometry across bodies can require far more copying.

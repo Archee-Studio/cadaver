@@ -31,6 +31,6 @@ All runs agree on line and point counts and a checksum. Round each coordinate to
 
 ## Why this case scales
 
-For more than eight rings, Vellum sorts their centers in Morton order and stores a balanced tree of bounding boxes. A scan line can skip whole groups of straight boundaries. A midpoint test visits only boxes that could contain the point. The exact containment rule still decides which intervals to draw. Analytic arcs stay eligible for line intersections even when a sampled box misses an extremum.
+For more than eight rings, Cadaver sorts their centers in Morton order and stores a balanced tree of bounding boxes. A scan line can skip whole groups of straight boundaries. A midpoint test visits only boxes that could contain the point. The exact containment rule still decides which intervals to draw. Analytic arcs stay eligible for line intersections even when a sampled box misses an extremum.
 
 The index needs linear space. Visits depend on box overlap. With many coincident boundaries a query can still visit every ring. For background on spatial filtering of polygon queries, see [HiVision](https://arxiv.org/abs/2005.12489).

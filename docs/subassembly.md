@@ -16,7 +16,7 @@ Scripts and compiled libraries are never run or loaded.
 
 ## Authoring
 
-`model.pkt.Package.new("Lane", model.pkt.part_name("Lane"))` (a seed gives a stable 32-digit ID; reuse it to keep tool identity; the creator is Vellum). Add `pkg.flow.parameters` with `parameter`, `parameter_double`, `parameter_grade` or `parameter_slope`; build with `point_delta`, `point_slope`, `join_points`, `shape`; the first point has an empty start name and `connect` links later ones; `pkg.flow.chain` replaces the flowchart linearly. `pkg.parts()` then `write_parts`. Include image and help bytes in `pkg.assets`. For an existing package use `from_parts` on `read_parts` to change declarations; a compiled library stays opaque and its workflow must not change.
+`model.pkt.Package.new("Lane", model.pkt.part_name("Lane"))` (a seed gives a stable 32-digit ID; reuse it to keep tool identity; the creator is Cadaver). Add `pkg.flow.parameters` with `parameter`, `parameter_double`, `parameter_grade` or `parameter_slope`; build with `point_delta`, `point_slope`, `join_points`, `shape`; the first point has an empty start name and `connect` links later ones; `pkg.flow.chain` replaces the flowchart linearly. `pkg.parts()` then `write_parts`. Include image and help bytes in `pkg.assets`. For an existing package use `from_parts` on `read_parts` to change declarations; a compiled library stays opaque and its workflow must not change.
 
 ## Gravity part catalogs
 

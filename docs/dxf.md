@@ -1,6 +1,6 @@
 # DXF annotations
 
-A label can occupy several records. A drawing may store a copy for each drawing scale, with additional MTEXT records for columns. Vellum uses the recomposition dictionary, layer scale records and extended data to assemble the logical label. An unrelated entity on the same layer stays separate.
+A label can occupy several records. A drawing may store a copy for each drawing scale, with additional MTEXT records for columns. Cadaver uses the recomposition dictionary, layer scale records and extended data to assemble the logical label. An unrelated entity on the same layer stays separate.
 
 | To read | ASCII | Binary |
 | --- | --- | --- |
@@ -50,7 +50,7 @@ Use `dxf.extended.read` for typed ATTRIB and ATTDEF values from ASCII or binary 
 
 For pre-R2018 DWG and DXF files, the extended readers use the `ACAD_MLATT` XRECORD to recover the original attribute tag. A complete embedded object also restores the formatted value, frame, mask and line spacing. References to other lines only merge attributes from the same INSERT or definitions from the same block. An incomplete record leaves the source lines intact. Editing the base document preserves its original sequence.
 
-When writing an older DXF from extended geometry, Vellum splits each multiline value at `\P`. The first line keeps the attribute handle. Each continuation follows the text rotation at a pitch of five thirds of the height times the line spacing factor. The first line’s extension dictionary links the real tag and MTEXT to all the numbered lines. Editing an existing extended DXF reuses continuation handles that still have dictionaries. R2018 stores the embedded text directly.
+When writing an older DXF from extended geometry, Cadaver splits each multiline value at `\P`. The first line keeps the attribute handle. Each continuation follows the text rotation at a pitch of five thirds of the height times the line spacing factor. The first line’s extension dictionary links the real tag and MTEXT to all the numbered lines. Editing an existing extended DXF reuses continuation handles that still have dictionaries. R2018 stores the embedded text directly.
 
 The extended writer saves the extended entities and their attribute sequences. Use the document writer to preserve the other geometry in a drawing.
 
@@ -103,7 +103,7 @@ and filled backgrounds can carry scale, color and transparency.
 
 A DWG LEADER stores the hook direction separately from the origin and offsets. For a straight leader with text or a tolerance, the reader draws the hook when the last segment is more than 15 degrees from the horizontal axis in either direction.
 
-MULTILEADER records from R2007 through R2018 use the same geometry as DXF leaders. Vellum reads the inline annotation context, each branch and its breaks. R2007 lines inherit the common appearance. The R2018 writer builds a Standard multileader style, resolves block references and writes the text or block content with the stored placement. Block plots apply scale and rotation about the block base point.
+MULTILEADER records from R2007 through R2018 use the same geometry as DXF leaders. Cadaver reads the inline annotation context, each branch and its breaks. R2007 lines inherit the common appearance. The R2018 writer builds a Standard multileader style, resolves block references and writes the text or block content with the stored placement. Block plots apply scale and rotation about the block base point.
 
 Custom style definitions, attribute substitutions inside a content block, nonstandard line types and independent annotation-scale objects can lose detail during conversion.
 
@@ -115,7 +115,7 @@ Custom style definitions, attribute substitutions inside a content block, nonsta
 
 ## Imported identities
 
-R12 records can omit entity and block handles. Vellum reserves source handles before allocating missing ones. When rebuilding an absent block record table, the declared handle seed sets a lower bound for allocation. Model and paper space headers participate in that sequence. For entities without an explicit owner, block membership and paper space group 67 determine the containing record.
+R12 records can omit entity and block handles. Cadaver reserves source handles before allocating missing ones. When rebuilding an absent block record table, the declared handle seed sets a lower bound for allocation. Model and paper space headers participate in that sequence. For entities without an explicit owner, block membership and paper space group 67 determine the containing record.
 
 Legacy DWG strings and escaped DXF layer names use the same decoder for Unicode code units and supported MIF pairs.
 
@@ -125,7 +125,7 @@ The extended reader returns plain SAT for inline text and SAB bytes for binary b
 
 Both DXF writers emit inline SAT for older 3D solids and associate R2013 and newer solid handles with binary bodies in ACDSDATA. An unrecognized binary payload stays binary. Conversion to an older release can retain a newer modeler version when a computed surface requires it. For strict conversion, call [the modeler version check](solids.md#acis-records) before export.
 
-For ezdxf 1.4.5, use ASCII DXF for R2000 through R2010 solids. Its binary reader can drop the character following an encoded caret in the SAT end marker even when the document audit succeeds. Vellum and acadrust both read these binary records. Converting them with `dxf.binary.to_ascii` before loading them in ezdxf preserves the marker.
+For ezdxf 1.4.5, use ASCII DXF for R2000 through R2010 solids. Its binary reader can drop the character following an encoded caret in the SAT end marker even when the document audit succeeds. Cadaver and acadrust both read these binary records. Converting them with `dxf.binary.to_ascii` before loading them in ezdxf preserves the marker.
 
 ## Associative networks
 

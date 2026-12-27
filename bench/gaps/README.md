@@ -32,4 +32,4 @@ Every run agrees on triangle count, reported edge counts and the checksum. For e
 
 ## Search cost
 
-A long seam can pass right beside a point even when both endpoints are far away. Vellum groups edges by length and stores their bounding boxes expanded by the repair limit in grids of different resolutions. A query looks in one cell per occupied resolution and projects the point onto candidate segments. Ties use the original edge search order. With bounded cell occupancy and a fixed number of resolutions, candidate work is linear in the number of exposed edges. Heavy overlap can still make it quadratic.
+A long seam can pass right beside a point even when both endpoints are far away. Cadaver groups edges by length and stores their bounding boxes expanded by the repair limit in grids of different resolutions. A query looks in one cell per occupied resolution and projects the point onto candidate segments. Ties use the original edge search order. With bounded cell occupancy and a fixed number of resolutions, candidate work is linear in the number of exposed edges. Heavy overlap can still make it quadratic.

@@ -1,4 +1,4 @@
-# vellum
+# cadaver
 
 The headless AutoCAD agents love, written in Blood. It opens a DWG or DXF drawing, reads it, changes it, plots it and saves it, with no window.
 
@@ -10,7 +10,7 @@ Change the documentation in the same pull request when a decision changes.
 
 | Path | Holds |
 | --- | --- |
-| `app` | `vellum`, the command a person or an agent types |
+| `app` | `cadaver`, the command a person or an agent types |
 | `pkg/bits` | bits, checksums and compression |
 | `pkg/model` | the drawing in memory |
 | `pkg/dwg`, `pkg/dxf` | the two file formats, read and written |
@@ -44,7 +44,7 @@ Change the documentation in the same pull request when a decision changes.
 
 | Repository | How it connects |
 | --- | --- |
-| arc | writes machines as text, and will use Vellum to read and write drawings |
+| arc | writes machines as text, and will use Cadaver to read and write drawings |
 | [archee-studio](https://github.com/Archee-Studio/archee-studio) | the app, which will open drawings with it |
 | [homebrew-tap](https://github.com/Archee-Studio/homebrew-tap) | will install it |
 | [linesman](https://github.com/Archee-Studio/linesman) | tests whether agents can draw proper mechanical work |
@@ -53,8 +53,8 @@ Change the documentation in the same pull request when a decision changes.
 
 - Everything is Blood. No C, no Rust. Only `pkg/gpu` makes foreign calls, to the system graphics library, and `app` does not depend on it.
 - Only `app` can touch files in production. The benchmark reads its input before timing. Every package in `pkg` works on bytes it is given, so a bad drawing can do nothing else.
-- A drawing is untrusted. It can be wrong, huge or hostile, and it must never crash Vellum.
-- What Vellum does not understand, it keeps and writes back unchanged.
+- A drawing is untrusted. It can be wrong, huge or hostile, and it must never crash Cadaver.
+- What Cadaver does not understand, it keeps and writes back unchanged.
 - Tests sit beside the code they test, in `name_tests.blood`.
 - No comments in code. The reason for something goes in `docs`.
 - A `.gitkeep` leaves with the first real file in its folder.

@@ -1,6 +1,6 @@
 # Copying nested blocks on Linux
 
-A plan contains N references to the same valve. Each valve contributes one line. Another N unrelated lines live in model space. For 8,192 references, flattening the plan took 14.82 ms in acadrust and 2.39 ms in Vellum.
+A plan contains N references to the same valve. Each valve contributes one line. Another N unrelated lines live in model space. For 8,192 references, flattening the plan took 14.82 ms in acadrust and 2.39 ms in Cadaver.
 
 | Inserts | Rust µs | Blood µs | Rust time / Blood time |
 | ---: | ---: | ---: | ---: |

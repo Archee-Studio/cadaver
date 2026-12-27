@@ -13,7 +13,7 @@ The writer records the feature names first, in order of first use. Each file the
 
 The [48 paired trials](linux.csv) ran on the [Linux benchmark VM](../README.md) in fresh processes with randomized order. Each row above shows the median of eight trials per implementation. The timer covers the R2018 dependency section encoder, including output allocation and Unicode conversion. Input construction, disk I/O and comparison are outside the timer. All pairs produced identical bytes. These measurements cover only the section, not a whole DWG save.
 
-The [Rust writer](https://github.com/hakanaktt/acadrust/blob/198c1e27/src/io/dwg/file_dependencies.rs) scans the feature list during collection and again during lookup. Vellum indexes names as it encounters them. For fixed length names and F features among N files this changes up to O(NF) comparisons into expected O(N) dictionary operations with O(F) extra entries. Writing the output still takes time proportional to its byte count.
+The [Rust writer](https://github.com/hakanaktt/acadrust/blob/198c1e27/src/io/dwg/file_dependencies.rs) scans the feature list during collection and again during lookup. Cadaver indexes names as it encounters them. For fixed length names and F features among N files this changes up to O(NF) comparisons into expected O(N) dictionary operations with O(F) extra entries. Writing the output still takes time proportional to its byte count.
 
 ## Reproduce
 

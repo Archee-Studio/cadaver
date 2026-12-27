@@ -40,7 +40,7 @@ ownership, extended-data edits and a full object graph round trip remain open.
 
 ## Curved edges
 
-Use radians for circular arc angles and ellipse parameters in `HatchEdge`. For a clockwise edge, the stored start and end are measured clockwise from the local major axis. DXF groups 50 and 51 give the radial direction in degrees. For ellipses Vellum converts between this direction and the ellipse parameter using the axis ratio, keeping whole turns. DWG stores the parameters directly.
+Use radians for circular arc angles and ellipse parameters in `HatchEdge`. For a clockwise edge, the stored start and end are measured clockwise from the local major axis. DXF groups 50 and 51 give the radial direction in degrees. For ellipses Cadaver converts between this direction and the ellipse parameter using the axis ratio, keeping whole turns. DWG stores the parameters directly.
 
 ## Exploding a pattern
 
