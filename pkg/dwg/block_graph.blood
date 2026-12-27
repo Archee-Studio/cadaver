@@ -1,0 +1,150 @@
+namespace dwg.writer_ac32
+
+priv struct Expression {
+    kind: str
+    main: Vec<u8>
+    text: Vec<u8>
+    main_bits: u64
+    text_bits: u64
+    refs: Vec<u64>
+}
+
+pub struct BlockGraph {
+    purge: Option<(u64,i16)>
+    source: u64
+    graph: dwg.dynamic.Graph
+    expressions: Vec<Expression>
+    apps: Vec<model.xdata.AppXData>
+}
+
+priv fn connected_nodes(g: dwg.dynamic.Graph) -> bool {
+    let nodes = Map.new<i32,bool>()
+    for n in g.nodes {
+        if nodes.contains(n.id) { return false }
+        nodes.insert(n.id, true)
+    }
+    for edge in g.edges {
+        if !nodes.contains(edge.source) || !nodes.contains(edge.destination) { return false }
+    }
+    true
+}
+
+pub fn export_block_graph(obj: dwg.objects_reader.DwgObjectsResult, source: u64) -> Option<BlockGraph> {
+    let catalog = dwg.dynamic.Catalog.build(obj)
+    let index = catalog.definitions.lookup(source) ?? return .None
+    let g = obj.graphs[index]
+    if g.nodes.len() == 0u64 || !connected_nodes(g) { return .None }
+    let record = obj.store.get_unknown(g.handle) ?? return .None
+    let root = obj.store.get_dictionary(record.owner) ?? return .None
+    if root.owner != source { return .None }
+    let purge: Option<(u64,i16)> = .None
+    for entry in root.entries {
+        if entry.0 == "ACAD_ENHANCEDBLOCK" { continue }
+        if entry.0 != PURGE_KEY { return .None }
+        let expr = obj.definition(entry.1) ?? return .None
+        if expr is .Representation(h, _, version, block) {
+            if block != source { return .None }
+            purge = .Some((h,version))
+        } else { return .None }
+    }
+    let graph = dwg.dynamic.Graph { handle: g.handle, first: g.first, first_copy: g.first_copy,
+        nodes: Vec.new<dwg.dynamic.Node>(), edges: Vec.new<dwg.dynamic.Edge>() }
+    graph.nodes.append_copy(g.nodes)
+    graph.edges.append_copy(g.edges)
+    let expressions = Vec.with_capacity<Expression>(g.nodes.len())
+    for node in g.nodes {
+        let expr = obj.definition(node.expression) ?? return .None
+        let kind = expr.kind()
+        if graph_cpp(kind) == "" { return .None }
+        let wire = dwg.dynamic.encode_definition(expr, .AC1032) ?? return .None
+        let main_bits = wire.main.bit_position()
+        let text_bits = wire.text.bit_position()
+        expressions.push(Expression { kind, main_bits, text_bits, main: wire.main.into_bytes(),
+            text: wire.text.into_bytes(), refs: move wire.references })
+    }
+    let apps = Vec.new<model.xdata.AppXData>()
+    let data = obj.eed(source) ?? return .None
+    for rec in data.records {
+        let name = obj.names.apps.lookup(rec.app) ?? return .None
+        let values = dwg.eed.decode(rec.bytes.view_of(), obj.version >= .AC1021, obj.names) ?? return .None
+        apps.push(model.xdata.AppXData { app_name: name.clone(), values })
+    }
+    .Some(BlockGraph { purge, source, graph, expressions, apps })
+}
+
+priv fn restore_expression(expr: Expression, handle: u64, ids: Map<u64,u64>, members: Map<u64,u64>) -> Option<dwg.dynamic.DefinitionRecord> {
+    let w = bits.stream.BitWriter.new(.AC1032)
+    w.write_bytes(expr.main.view_of())
+    w.write_bytes(expr.text.view_of())
+    let links = expr.main.len() + expr.text.len()
+    for h in expr.refs {
+        let target = ids.lookup(h) ?? (members.lookup(h) ?? h)
+        w.write_handle(4u8, target)
+    }
+    let data = w.into_bytes()
+    let main = bits.stream.BitCursor.slice(0u64, expr.main.len(), .AC1032)
+    main.set_end_bit(expr.main_bits)
+    let text = bits.stream.BitCursor.slice(expr.main.len(), expr.text.len(), .AC1032)
+    text.set_end_bit(expr.text_bits)
+    let refs = bits.stream.BitCursor.slice(links, data.len() - links, .AC1032)
+    let r = bits.stream.MergedBitCursor.three_stream(move main, move text, move refs, .AC1032)
+    let result = dwg.dynamic.definition(mut r, data.view_of(), handle, expr.kind) ?? return .None
+    if r.main.remaining_bits() != 0u64 || r.text.remaining_bits() != 0u64 || r.handle.remaining_bits() != 0u64 { return .None }
+    .Some(move result)
+}
+
+pub fn NamedObjects.import_block_graph(mut a: NamedObjects, mut d: model.doc.CadDocument, graph: BlockGraph,
+    target: u64, members: Map<u64,u64>) fails { Error } {
+    let (exists, high, _) = block_space(a, d, target)?
+    if exists { fail Error { msg: "Target already has a dynamic definition" } }
+    if high > 0xfffffffffffffffdu64 - graph.graph.nodes.len() - (if graph.purge is .Some(_) { 1u64 } else { 0u64 }) { fail Error { msg: "No handles left for block graph" } }
+    let ids = Map.new<u64,u64>()
+    ids.insert(graph.source, target)
+    ids.insert(graph.graph.handle, high + 1u64)
+    let block = dwg.dynamic.Block.new(target, high + 1u64)
+    block.graph.first = graph.graph.first
+    block.graph.first_copy = graph.graph.first_copy
+    block.graph.edges.append_copy(graph.graph.edges)
+    let next = high + 2u64
+    for n in graph.graph.nodes {
+        if n.expression == 0u64 || ids.contains(n.expression) { fail Error { msg: "Invalid block expression handle" } }
+        ids.insert(n.expression, next)
+        let node = n
+        node.expression = next
+        block.graph.nodes.push(node)
+        next = next + 1u64
+    }
+    if graph.purge is .Some(p) {
+        ids.insert(p.0, next)
+        block.purge_preventer = .Some((next, p.1))
+        next = next + 1u64
+    }
+    let index = 0u64
+    for expr in graph.expressions {
+        let node = block.graph.nodes[index]
+        let item = restore_expression(expr, node.expression, ids, members) ?? fail Error { msg: "Cannot relocate dynamic expression" }
+        block.expressions.push(move item)
+        index = index + 1u64
+    }
+    for app in graph.apps {
+        for pair in a.xdata {
+            if pair.0 == target && dwg.objects_reader.ascii_upper(pair.1.app_name) == dwg.objects_reader.ascii_upper(app.app_name) {
+                fail Error { msg: "Target already has extended data for this application" }
+            }
+        }
+    }
+    for app in graph.apps {
+        let copy = duplicate_app(app)
+        let i = 0u64
+        while i < copy.values.len() {
+            if copy.values[i] is .DatabaseHandle(h) {
+                let value = ids.lookup(h) ?? (members.lookup(h) ?? h)
+                copy.values[i] = .DatabaseHandle(value)
+            }
+            i = i + 1u64
+        }
+        a.xdata.push((target, move copy))
+    }
+    d.handseed = next
+    a.dynamic_blocks.push(move block)
+}

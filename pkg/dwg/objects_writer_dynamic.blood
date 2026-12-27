@@ -1,5 +1,8 @@
 namespace dwg.writer_ac32
 
+const PURGE_KEY: str = "AcDbDynamicBlockRoundTripPurgePreventer"
+const PURGE_CLASS: str = "ACDB_DYNAMICBLOCKPURGEPREVENTER_VERSION"
+
 priv struct GraphClasses {
     names: Vec<str> = Vec.new<str>()
     count: Vec<u64> = Vec.new<u64>()
@@ -19,6 +22,7 @@ priv fn graph_classes(a: NamedObjects) -> GraphClasses {
     let classes = GraphClasses {}
     for item in a.dynamic_blocks {
         classes.add("ACAD_EVALUATION_GRAPH")
+        if item.purge_preventer is .Some(_) { classes.add(PURGE_CLASS.clone()) }
         for expression in item.expressions { classes.add(expression.kind()) }
     }
     for h in a.histories {
@@ -36,6 +40,7 @@ priv fn last_class(a: NamedObjects) -> i16 {
 }
 
 priv fn graph_cpp(name: str) -> str {
+    if name == PURGE_CLASS { return "AcDbDynamicBlockPurgePreventer" }
     if name == "ACSH_HISTORY_CLASS" { return "AcDbShHistory" }
     if name == "ACSH_BOX_CLASS" { return "AcDbShBox" }
     if name == "ACSH_WEDGE_CLASS" { return "AcDbShWedge" }
@@ -55,6 +60,12 @@ priv fn graph_cpp(name: str) -> str {
     if name == "ACSH_SUBENT_COLOR_CLASS" { return "AcDbShSubentColor" }
     if name == "ACSH_SUBENT_MATERIAL_CLASS" { return "AcDbShSubentMaterial" }
     if name == "ACAD_EVALUATION_GRAPH" { return "AcDbEvalGraph" }
+    if name == "BLOCKGRIPLOCATIONCOMPONENT" { return "AcDbBlockGripExpr" }
+    if name == "ACDB_DYNAMICBLOCKPROXYNODE" { return "AcDbDynamicBlockProxyNode" }
+    if name == "BLOCKANGULARCONSTRAINTPARAMETER" { return "AcDbBlockAngularConstraintParameter" }
+    if name == "BLOCKRADIALCONSTRAINTPARAMETER" { return "AcDbBlockRadialConstraintParameter" }
+    if name == "BLOCKDIAMETRICCONSTRAINTPARAMETER" { return "AcDbBlockDiametricConstraintParameter" }
+    if name == "BLOCKPROPERTIESTABLE" { return "AcDbBlockPropertiesTable" }
     if name == "BLOCKALIGNMENTPARAMETER" { return "AcDbBlockAlignmentParameter" }
     if name == "BLOCKALIGNMENTGRIP" { return "AcDbBlockAlignmentGrip" }
     if name == "BLOCKBASEPOINTPARAMETER" { return "AcDbBlockBasepointParameter" }
@@ -100,6 +111,7 @@ priv struct GraphBody {
     code: i16
     owner: u64
     graph: bool
+    block: Option<u64> = .None
     hard: bool = false
     data: dwg.dynamic.Encoded
 }
@@ -107,7 +119,7 @@ priv struct GraphBody {
 priv struct DynamicPlan {
     first: u64 = 0u64
     directories: Map<u64,u64> = Map.new<u64,u64>()
-    links: Vec<(u64,u64)> = Vec.new<(u64,u64)>()
+    links: Vec<(u64,u64,bool)> = Vec.new<(u64,u64,bool)>()
     offsets: Map<u64,u64> = Map.new<u64,u64>()
     bodies: Vec<GraphBody> = Vec.new<GraphBody>()
 }
@@ -132,17 +144,24 @@ priv fn prepare_dynamic(a: NamedObjects, blocks: model.blocks.Plan, ids: Map<u64
             .Some(i) => i, .None => fail Error { msg: "Dynamic block is missing" }
         }
         if plan.directories.contains(item.block) || ids.contains(item.block) { fail Error { msg: "Duplicate dynamic definition" } }
-        if g.nodes.len() == 0u64 || g.nodes.len() != item.expressions.len() || g.order() is .None {
+        if g.nodes.len() == 0u64 || g.nodes.len() != item.expressions.len() || !connected_nodes(g) {
             fail Error { msg: "Invalid dynamic block graph" }
         }
         let directory = plan.links.len()
         let index = plan.reserve(g.handle, ids, blocks)?
         plan.directories.insert(item.block, directory)
-        plan.links.push((owner, index))
+        plan.links.push((owner, index, item.purge_preventer is .Some(_)))
         let body = match dwg.dynamic.encode_graph(g) {
             .Some(v) => move v, .None => fail Error { msg: "Invalid evaluation graph" }
         }
         plan.bodies.push(GraphBody { code: first, owner: directory, graph: true, data: move body })
+        if item.purge_preventer is .Some(p) {
+            let _ = plan.reserve(p.0, ids, blocks)?
+            let w = dwg.dynamic.Encoded { main: bits.stream.BitWriter.new(.AC1032), text: bits.stream.BitWriter.new(.AC1032), references: Vec.new<u64>() }
+            w.main.write_bit_short(p.1)
+            let code = first + (classes.index.lookup(PURGE_CLASS) ?? 0u64).to_i16()
+            plan.bodies.push(GraphBody { code, owner: directory, graph: true, block: .Some(owner), data: move w })
+        }
         let nodes = Map.new<u64,i32>()
         for node in g.nodes { nodes.insert(node.expression, node.id) }
         for expr in item.expressions {
@@ -156,10 +175,14 @@ priv fn prepare_dynamic(a: NamedObjects, blocks: model.blocks.Plan, ids: Map<u64
                     grip.element.code == 91i16
                 }
                 .Action(action) => action.element.code == 91i16,
-                _ => fail Error { msg: "Expected a parameter, grip or action" }
+                .Component(_, _, component) => match component {
+                    .Expression(_, _, _, cell, _, _) => cell.code == 91i16,
+                    _ => fail Error { msg: "Invalid dynamic expression component" }
+                },
+                _ => fail Error { msg: "Expected a dynamic expression" }
             }
-            if graph_cpp(kind) == "" || nodes.lookup(h) != .Some(expr.identity().1) {
-                fail Error { msg: "Unsupported expression or mismatched dynamic node" }
+            if graph_cpp(kind) == "" || !nodes.contains(h) {
+                fail Error { msg: "Unsupported expression or missing dynamic node" }
             }
             let data = match dwg.dynamic.encode_definition(expr, .AC1032) {
                 .Some(v) => move v, .None => fail Error { msg: "Invalid expression fields" }
@@ -180,7 +203,14 @@ priv fn emit_dynamic(mut os: ObjectStream32, plan: DynamicPlan, blocks: u64, ids
     let first = plan.first + plan.links.len()
     let h = plan.first
     for link in plan.links {
-        field_dictionary(mut os, h, blocks + 3u64 * link.0, "ACAD_ENHANCEDBLOCK", first + link.1)
+        let b = ObjBuilder32.new()
+        ob_common_non_entity(mut b, OBJ_DICTIONARY, h, blocks + 3u64 * link.0)
+        b.main.write_bit_long(if link.2 { 2i32 } else { 1i32 })
+        b.main.write_bit_short(1i16)
+        b.main.write_byte(1u8)
+        dictionary_entry(mut b, "ACAD_ENHANCEDBLOCK", first + link.1)
+        if link.2 { dictionary_entry(mut b, PURGE_KEY, first + link.1 + 1u64) }
+        os.emit(h, move b)
         h = h + 1u64
     }
     for body in plan.bodies {
@@ -190,6 +220,7 @@ priv fn emit_dynamic(mut os: ObjectStream32, plan: DynamicPlan, blocks: u64, ids
         else { ob_common_non_entity(mut b, body.code, h, owner) }
         append_stream(mut b.main, body.data.main)
         append_stream(mut b.text, body.data.text)
+        if body.block is .Some(index) { b.handle.write_handle(REF_SOFT_PTR, blocks + 3u64 * index) }
         let i = 0u64
         for old in body.data.references {
             let target = ids.lookup(old) ?? 0u64
