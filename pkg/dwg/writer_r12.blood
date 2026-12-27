@@ -139,12 +139,12 @@ struct TableLocator {
     address: u32 = 0u32
 }
 
-@derive(Copy)
 struct HandleGen {
     next: u64 = 1u64
     paper: bool = false
     spaced: bool = true
     linetype: i16 = -1i16
+    data: Vec<u8> = Vec.new<u8>()
 }
 
 struct LayerEntry {
@@ -617,6 +617,74 @@ fn is_non_default_normal(nx: f64, ny: f64, nz: f64) -> bool {
     nx != 0.0 || ny != 0.0 || nz != 1.0
 }
 
+priv fn packed(d: model.doc.CadDocument, tables: R12TablesOut, handle: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if handle == 0u64 { return move out }
+    let at = d.attached.find(handle) ?? return move out
+    for app in d.attached.items[at].apps {
+        let index = tables.appids.len()
+        for i in 0u64..tables.appids.len() {
+            if std.text.eq_ignore_ascii_case(tables.appids[i], sanitize_r12_name(app.app_name)) { index = i }
+        }
+        if index == tables.appids.len() { continue }
+        out.push(1u8)
+        push_i16_le(mut out, index.to_i16())
+        for value in app.values { pack(tables, value, mut out) }
+    }
+    if out.len() > 16384u64 { out.clear() }
+    move out
+}
+
+priv fn pack(tables: R12TablesOut, value: model.xdata.Value, mut out: Vec<u8>) {
+    match value {
+        .Str(text) => {
+            let coded = encode_cif_escapes(text)
+            if coded.len() <= 255u64 { eed_text(mut out, coded) }
+        }
+        .ControlBrace(open) => eed_brace(mut out, !open)
+        .LayerName(name) => {
+            let index = 0u64
+            for i in 0u64..tables.layers.len() {
+                if std.text.eq_ignore_ascii_case(tables.layers[i].name, sanitize_r12_name(name)) { index = i }
+            }
+            out.push(3u8)
+            push_i16_le(mut out, index.to_i16())
+        }
+        .BinaryChunk(bytes) => {
+            if bytes.len() <= 255u64 {
+                out.push(4u8)
+                out.push(bytes.len().to_u8())
+                append_bytes(mut out, bytes.view_of())
+            }
+        }
+        .DatabaseHandle(h) => {
+            out.push(5u8)
+            push_handle_bytes(mut out, h)
+        }
+        .Real3(p) => pack_point(10u8, p, mut out)
+        .WorldPosition(p) => pack_point(11u8, p, mut out)
+        .WorldDisplacement(p) => pack_point(12u8, p, mut out)
+        .WorldDirection(p) => pack_point(13u8, p, mut out)
+        .Real(n) => eed_real(mut out, n)
+        .Distance(n) => { out.push(41u8); push_f64_le(mut out, n) }
+        .ScaleFactor(n) => { out.push(42u8); push_f64_le(mut out, n) }
+        .Int16(n) => eed_short(mut out, n)
+        .Int32(n) => {
+            out.push(71u8)
+            for k in 0i32..4i32 { out.push(((n >> (8i32 * k)) & 255i32).to_u8()) }
+        }
+    }
+}
+
+priv fn push_handle_bytes(mut out: Vec<u8>, h: u64) {
+    for i in 0u64..8u64 { out.push(((h >> ((7u64 - i) * 8u64)) & 255u64).to_u8()) }
+}
+
+priv fn pack_point(code: u8, p: model.types.Vec3, mut out: Vec<u8>) {
+    out.push(code)
+    push_xyz(mut out, p.x, p.y, p.z)
+}
+
 fn begin_entity(
     kind: u8,
     flag_extra: u8,
@@ -634,13 +702,15 @@ fn begin_entity(
     let has_color: bool = color_aci != 256i16 && color_aci >= 0i16 && color_aci <= 255i16
     let has_elev: bool = !is3d && elevation != 0.0
     let paper: bool = (hg.spaced && (ent_flags & 1u16) != 0u16) || hg.paper
+    let data = std.mem.take(mut hg.data)
     if has_color {
         flag = flag | 0x01u8
     }
     if has_elev {
         flag = flag | 0x04u8
     }
-    if paper {
+    let extra: u8 = (if paper { 1u8 } else { 0u8 }) | (if data.is_empty() { 0u8 } else { 2u8 })
+    if extra != 0u8 {
         flag = flag | 0x40u8
     }
     if thickness != 0.0 { flag = flag | 8u8 }
@@ -650,8 +720,12 @@ fn begin_entity(
     push_u16_le(mut rec, 0u16)
     push_i16_le(mut rec, layer_idx)
     push_u16_le(mut rec, options)
-    if paper {
-        rec.push(1u8)
+    if extra != 0u8 {
+        rec.push(extra)
+    }
+    if !data.is_empty() {
+        push_u16_le(mut rec, data.len().to_u16())
+        append_bytes(mut rec, data.view_of())
     }
     if has_color {
         rec.push(color_aci.to_u8())
@@ -1199,6 +1273,7 @@ fn encode_entities(
         let owner = model.blocks.entity_owner(d, kind, idx)
         hg.paper = scope == 0u64 && model.blocks.in_paper_space(s.sheet, owner)
         hg.linetype = linetype_index(d, ext, tables, d.entity_handle_at(ord))
+        hg.data = packed(d, tables, d.entity_handle_at(ord))
 
         if kind == model.entities.KIND_LINE {
             let layer_idx: i16 = map_layer_idx(tables, d.lines.view_of().layer[idx])
