@@ -16,7 +16,7 @@ Only early output files were ever audited, in AutoCAD 2027 before the 0.0.1 rele
 - DWG output can leave out table styles, visual styles, multileader styles, section and detail view styles, and some extended data, records and fields of the source. They are counted.
 - R2000 to R2007 DWG output also leaves out tables, solids, OLE objects, lights, underlays, point clouds, proxies and other records that only the R2018 writer encodes.
 - R12 has no true colour, lineweight, transparency or linetype scale and only one paper layout. Newer entities become simpler ones or are lost. [Drawing formats](files.md#saving-and-converting) lists each.
-- DXF output does not count its losses in full. DXF to DXF can drop dictionaries, visual styles, scales, table styles and data tables without a warning.
+- DXF to DXF can drop dictionaries and the visual styles, scales, table styles, data tables and other objects in them. They are counted. DWG to DXF does not count its losses in full.
 
 **Reading and editing**
 
