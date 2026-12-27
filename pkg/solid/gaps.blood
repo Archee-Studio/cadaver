@@ -1,0 +1,165 @@
+namespace solid.split
+
+pub struct GapRepair {
+    pub surface: Surface
+    pub open_edges_before: u64
+    pub open_edges_after: u64
+    pub edges_bridged: u64
+    pub holes_filled: u64
+}
+
+@derive(Copy)
+struct GapEdge {
+    a: u64
+    b: u64
+    corner: u64
+    inward: model.types.Vec3
+}
+
+fn scaled(p: model.types.Vec3, t: f64) -> model.types.Vec3 {
+    model.types.Vec3 { x: p.x*t, y: p.y*t, z: p.z*t }
+}
+
+priv fn inward(s: Surface, i: u64) -> model.types.Vec3 {
+    let p = s.positions[i]
+    let along = sub(s.positions[next(i)], p)
+    let len = dot(along, along)
+    if len <= 0.0 { return model.types.Vec3 {} }
+    let v = sub(s.positions[next(next(i))], p)
+    unit(sub(v, scaled(along, dot(along, v)/len)))
+}
+
+fn gap_edges(s: Surface) -> Vec<GapEdge> {
+    let n = s.positions.len()
+    let ids = Map.with_capacity<Position, u64>(n/3u64)
+    let vertices = Vec.with_capacity<u64>(n)
+    for p in s.positions {
+        let key = Position { x: std.f64.to_bits(p.x), y: std.f64.to_bits(p.y), z: std.f64.to_bits(p.z) }
+        if ids.lookup(key) is .Some(k) { vertices.push(k) }
+        else {
+            let k = vertices.len()
+            ids.insert(key, k)
+            vertices.push(k)
+        }
+    }
+    let uses = Map.with_capacity<Pair, u64>(n/2u64)
+    let i = 0u64
+    while i < n {
+        let a = vertices[i]
+        let b = vertices[next(i)]
+        let key = Pair { low: std.num.min(a, b), high: std.num.max(a, b) }
+        let count = uses.lookup(key) ?? 0u64
+        uses.insert(key, count+1u64)
+        i = i+1u64
+    }
+    let open = Vec.new<GapEdge>()
+    i = 0u64
+    while i < n {
+        let a = vertices[i]
+        let b = vertices[next(i)]
+        let key = Pair { low: std.num.min(a, b), high: std.num.max(a, b) }
+        if (uses.lookup(key) ?? 0u64) == 1u64 {
+            open.push(GapEdge { a, b, corner: i, inward: inward(s, i) })
+        }
+        i = i+1u64
+    }
+    open
+}
+
+priv fn patch_hole(mut s: Surface, edges: Vec<GapEdge>, path: Vec<u64>, limit: f64) -> bool {
+    let n = path.len()
+    if n < 3u64 || n > 1024u64 { return false }
+    let ring = Vec.with_capacity<u64>(n)
+    let center = model.types.Vec3 {}
+    for j in path {
+        let id = edges[j].b
+        ring.push(id)
+        center = add(center, s.positions[id])
+    }
+    center = scaled(center, 1.0/n.to_f64())
+    let outside = 0u64
+    for j in path {
+        let edge = edges[j]
+        if dot(sub(center, s.positions[edge.a]), edge.inward) <= 0.0 { outside = outside+1u64 }
+    }
+    if outside*2u64 <= n { return false }
+    let faces = Vec.with_capacity<[u64; 3]>(n-2u64)
+    while n > 3u64 {
+        let best = 0u64
+        let shortest = 1e300
+        let i = 0u64
+        while i < n {
+            let v = sub(s.positions[ring[(i+n-1u64)%n]], s.positions[ring[(i+1u64)%n]])
+            let length = std.f64.sqrt(dot(v, v))
+            if length < shortest { shortest = length; best = i }
+            i = i+1u64
+        }
+        if shortest > limit { return false }
+        faces.push([ring[(best+n-1u64)%n], ring[best], ring[(best+1u64)%n]])
+        i = best
+        while i+1u64 < n {
+            ring[i] = ring[i+1u64]
+            i = i+1u64
+        }
+        n = n-1u64
+    }
+    faces.push([ring[0u64], ring[1u64], ring[2u64]])
+    for face in faces {
+        let a = s.positions[face[0u64]]
+        let b = s.positions[face[1u64]]
+        let c = s.positions[face[2u64]]
+        let g = cross(sub(b, a), sub(c, a))
+        let normal = if dot(g, g) > 1e-30 { unit(g) } else { model.types.Vec3.z_axis() }
+        s.add(a, normal)
+        s.add(b, normal)
+        s.add(c, normal)
+    }
+    true
+}
+
+priv fn fill_holes(mut s: Surface, open: Vec<GapEdge>, limit: f64) -> u64 {
+    let back = Map.new<u64, Vec<u64>>()
+    let heads = Vec.new<u64>()
+    let taken = Vec.with_capacity<bool>(open.len())
+    let i = 0u64
+    for edge in open {
+        if !back.contains(edge.b) { heads.push(edge.b) }
+        back.push_entry(move edge.b, move i)
+        taken.push(false)
+        i = i+1u64
+    }
+    heads.sort_u64()
+    let filled = 0u64
+    let path = Vec.new<u64>()
+    for first in heads {
+        while true {
+            let current = first
+            path.clear()
+            while back.get_view(current) is .Some(list) {
+                let id = for j in list { if !taken[j] { break j } } else { open.len() }
+                if id == open.len() { break }
+                taken[id] = true
+                path.push(id)
+                current = open[id].a
+                if current == first { break }
+            }
+            if path.len() == 0u64 { break }
+            if current == first && patch_hole(mut s, open, path, limit) { filled = filled+1u64 }
+        }
+    }
+    filled
+}
+
+pub fn close_gaps(positions: [model.types.Vec3], normals: [model.types.Vec3], limit: f64) -> GapRepair {
+    let s = weld(positions, normals, 0.0, false)
+    let open = gap_edges(s)
+    let before = open.len()
+    let holes = 0u64
+    let bridged = 0u64
+    if before > 0u64 && limit > 0.0 && std.f64.is_finite(limit) {
+        holes = fill_holes(mut s, open, limit)
+        if holes > 0u64 { open = gap_edges(s) }
+        bridged = bridge_gaps(mut s, open, limit)
+    }
+    GapRepair { surface: move s, open_edges_before: before, open_edges_after: open.len()-bridged, holes_filled: holes, edges_bridged: bridged }
+}
