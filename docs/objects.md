@@ -266,6 +266,10 @@ For hatches the editable fields are pattern lines, pattern scale and base point.
 
 ## Layouts and page setups
 
+For DXF read a layout or page setup with `objects.get_layout` or `objects.get_plot_settings` and take an owned copy. Pass the changed value to `replace_layout` or `replace_plot_settings` on the extended drawing. Keep the layout name, tab order, standalone page name, model space flag and references. The two paper size fields accept the same change. A conflicting pair is rejected.
+
+Use `dxf.ext.patch_objects` for the selected handles. The extended writer also preserves custom fields on existing records. Layouts collect viewport handles in drawing order by their owning block. The extended writer retains each paper space block and its layout link.
+
 `NamedObjects.model_layout` and `paper_layout` configure the two tabs in a fresh R2018 drawing. Set the paper tab name, coordinate system, limits and extents on the layout. Its `settings` hold the embedded page setup, including paper size, margins, plot window, scale factor and paper image origin. The layout's existing `plot_flags` field holds the layout flags. `settings.plot_flags` holds the separate plot settings flags. Use `NamedObjects.plots` for named page setups.
 
 `DwgObjectsResult.decode(handle)` returns an owned `.Layout` or `.Plot` for editing with `ObjectEdit.Layout` or `ObjectEdit.Plot`. The editor keeps tab order, names, model-space identity, viewport lists, UCS and plot references fixed. Set the paper size through `settings.paper_size` or the equivalent `Layout.paper_size`. Conflicting changes fail. A fresh drawing rejects external viewport, UCS, view and visual style references it cannot bind.
