@@ -50,6 +50,8 @@ SPLINE and HELIX share flags; group 70 records method, frame visibility and knot
 
 ## Editing and geometry calls
 
+`model.geometry.of(doc, kind, row)` and `of_extended(entities, kind, row)` give one `Geometry` for a line, point, ray, construction line, circle, arc, ellipse, SOLID, 3DFACE, polyline, TEXT, attribute, shape or tolerance. The same calls ask each about `length`, `area`, `sweep`, `start_point`, `end_point`, `midpoint`, `centroid`, `point_at`, `direction`, `angles`, `bounds`, `closest_point`, `distance`, `intersection` and `vertices`. Answers are world coordinates and radians, and a question that means nothing for a kind gives `.None`. Polyline length and bounds follow the bulges. Text, shape and tolerance boxes are estimates, since no font is read.
+
 `edit.spatial.rotate3d` and `mirror3d` turn lines, points, circles, arcs, solids, 3D faces, rays and construction lines given handles and radians, and return the count; `reference_angle` measures a signed turn about an axis. `rotate_drawing` and `mirror_drawing` include extended entities and block attributes, and change nothing while listing `refused` handles if any selection is unsupported: 3DSOLID, REGION, BODY, SURFACE, raw and proxy records, embedded-MTEXT attributes and unknown handles. `mirror3d` refuses the same way. Positions match acadrust 0.6.9 bit for bit under a fixed matrix; values through sine, cosine or arctangent can differ in the last digits.
 
 Mirrors keep TEXT and MTEXT readable unless you pass `model.entities.MirrorOptions` to `edit.cad_ops.mirror_with_options` or `edit.spatial.mirror3d_with_options`; set `mirror_text` from MIRRTEXT and `text_width` for a measured label.
