@@ -8,6 +8,7 @@ const BINARY_SENTINEL: [u8; 22] = [
 
 @derive(Copy)
 priv struct DxfPair {
+    page: dxf.codepage.CodePage = .Utf8
     valid: bool = false
     code: i64 = 0i64
     pair_start: u64 = 0u64
@@ -27,6 +28,7 @@ struct LayerCache {
 }
 
 priv struct DxfCursor {
+    page: dxf.codepage.CodePage = .Utf8
     at: u64 = 0u64
     len: u64 = 0u64
     is_binary: bool = false
@@ -293,7 +295,9 @@ fn next_pair(src: [u8], mut cur: DxfCursor) -> DxfPair {
         return cur.peek
     }
     if cur.is_binary {
-        return read_binary_pair(src, mut cur)
+        let pair = read_binary_pair(src, mut cur)
+        pair.page = cur.page
+        return pair
     }
     let n: u64 = cur.len
     if cur.at >= n {
@@ -308,7 +312,7 @@ fn next_pair(src: [u8], mut cur: DxfCursor) -> DxfPair {
     let val_start: u64 = cur.at
     let val_end: u64 = std.bytes.next_line(src, mut cur.at)
     DxfPair {
-        valid: true, code, pair_start,
+        valid: true, code, pair_start, page: cur.page,
         val_start, val_end,
         has_num: false, fval: 0.0, ival: 0i64,
     }
@@ -331,7 +335,7 @@ priv fn header_pair(src: [u8], mut cur: DxfCursor) -> DxfPair {
     DxfPair {}
 }
 
-priv fn text_offset(src: [u8]) -> u64 {
+fn text_offset(src: [u8]) -> u64 {
     if src.len() >= 3u64 && src[0u64] == 239u8 && src[1u64] == 187u8 && src[2u64] == 191u8 { return 3u64 }
     0u64
 }
@@ -397,12 +401,12 @@ fn bytes_to_str(bs: [u8]) -> str {
 
 @inline
 fn pair_str_raw(src: [u8], p: DxfPair) -> str {
-    bytes_to_str(src[p.val_start..p.val_end])
+    text_bytes(src[p.val_start..p.val_end], p.page)
 }
 
 @inline
 fn pair_str_trimmed(src: [u8], p: DxfPair) -> str {
-    bytes_to_str(model.types.trim_ascii(src[p.val_start..p.val_end]))
+    text_bytes(model.types.trim_ascii(src[p.val_start..p.val_end]), p.page)
 }
 
 @inline
@@ -424,7 +428,7 @@ fn resolve_layer(src: [u8], p: DxfPair, mut cache: LayerCache, mut tables: model
             return lid.id
         }
     }
-    let name: str = bits.cjk.decoded(move bytes_to_str(src[s..e]))
+    let name: str = bits.cjk.decoded(move text_bytes(src[s..e], p.page))
     let id: u32 = model.tables.Tables.intern_layer_name(mut tables, name).id
     cache.start = s
     cache.end = e
@@ -697,11 +701,11 @@ fn parse_tables(src: [u8], mut cur: DxfCursor, mut doc: model.doc.CadDocument) {
             } else if model.types.bytes_eq(tv, KW_ENDTAB) {
                 cur_table = TBL_NONE
             } else if model.types.bytes_eq(tv, "UCS") {
-                cur.at = dxf.ext.ucs_record(src, cur.at, cur.len, mut doc.tables)
+                cur.at = dxf.ext.ucs_record(src, cur.at, cur.len, cur.page, mut doc.tables)
             } else if model.types.bytes_eq(tv, "VPORT") {
-                cur.at = dxf.ext.vport_record(src, cur.at, cur.len, mut doc.tables)
+                cur.at = dxf.ext.vport_record(src, cur.at, cur.len, cur.page, mut doc.tables)
             } else if model.types.bytes_eq(tv, "VIEW") {
-                cur.at = dxf.ext.view_record(src, cur.at, cur.len, mut doc.tables)
+                cur.at = dxf.ext.view_record(src, cur.at, cur.len, cur.page, mut doc.tables)
             } else if cur_table == TBL_LAYER && model.types.bytes_eq(tv, KW_LAYER) {
                 parse_table_layer(src, mut cur, mut doc)
             } else if cur_table == TBL_LTYPE && model.types.bytes_eq(tv, KW_LTYPE) {
@@ -1119,7 +1123,7 @@ fn parse_mtext(
         else if c == 370i64 { row.line_weight = pair_i64(src, p).to_i16() }
         else if c == 60i64 { row.flags = pair_i64(src, p).to_u16() }
     }
-    row.value = buf.to_str() ?? ""
+    row.value = text_bytes(buf.view_of(), cur.page)
     dxf.text.finish(mut row)
     row.span_end = end_off.to_u32()
     dxf.text.decode(mut row.value, cur.is_binary)
@@ -1595,6 +1599,40 @@ fn parse_entities(src: [u8], mut cur: DxfCursor, mut doc: model.doc.CadDocument)
     }
 }
 
+@inline
+fn text_bytes(bytes: [u8], page: dxf.codepage.CodePage) -> str {
+    if page == .Utf8 { return bytes_to_str(bytes) }
+    dxf.codepage.decode_bytes_cp(bytes, page)
+}
+
+fn source_page(src: [u8]) -> dxf.codepage.CodePage {
+    let cur = file_cursor(src)
+    let first = header_pair(src, mut cur)
+    if !first.valid || first.code != 0i64 || !pair_trimmed_eq(src, first, KW_SECTION) { return .Utf8 }
+    let section = header_pair(src, mut cur)
+    if !section.valid || section.code != 2i64 || !pair_trimmed_eq(src, section, KW_HEADER) { return .Utf8 }
+    let legacy = false
+    let page: Option<dxf.codepage.CodePage> = .None
+    while true {
+        let p = next_pair(src, mut cur)
+        if !p.valid || p.code == 0i64 { break }
+        if p.code != 9i64 { continue }
+        if pair_trimmed_eq(src, p, KW_ACADVER) {
+            let value = next_pair(src, mut cur)
+            if !value.valid { break }
+            let ver = model.types.DxfVersion.parse_bytes(model.types.trim_ascii(src[value.val_start..value.val_end]))
+            if ver >= .AC1021 { return .Utf8 }
+            legacy = ver != .Unknown
+        } else if model.types.bytes_eq(model.types.trim_ascii(src[p.val_start..p.val_end]), "$$DWGCODEPAGE") {
+            let value = next_pair(src, mut cur)
+            if !value.valid { break }
+            if value.code == 3i64 { page = .Some(dxf.codepage.parse_dxf_codepage(pair_str_trimmed(src, value))) }
+        }
+        if legacy && page is .Some(cp) { return cp }
+    }
+    page ?? (if legacy { .Ansi1252 } else { .Utf8 })
+}
+
 pub fn read_dxf_bytes(src: [u8]) -> model.doc.CadDocument {
     let doc = read_stored_bytes(src)
     recompose_annotations(src, mut doc)
@@ -1609,6 +1647,7 @@ pub fn read_stored_bytes(src: [u8]) -> model.doc.CadDocument {
     let _ = model.tables.Tables.intern_layer_name(mut doc.tables, "0")
 
     let cur = file_cursor(src)
+    cur.page = source_page(src)
 
     while true {
         let p: DxfPair = next_pair(src, mut cur)
