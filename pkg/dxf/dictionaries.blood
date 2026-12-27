@@ -1,0 +1,109 @@
+namespace dxf.ext
+
+@derive(Copy)
+priv enum DictionaryKind { Ordinary, Default, Variable, Placeholder }
+
+priv fn parse_dictionary(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, kind: DictionaryKind) {
+    let d = model.objects.Dictionary.new(0u64,0u64)
+    if kind is .Default { d.default_handle = .Some(0u64) }
+    let item = kind is .Variable || kind is .Placeholder
+    let xd = model.xdata.ExtendedData.new()
+    let has_xd = false
+    let link = ExtensionLink {}
+    let reactors = false
+    let extra = std.bytes.Bytes.new()
+    let pending = false
+    let key = ""
+    let schema = 0u8
+    let value = ""
+    while true {
+        let p = next_pair(src,mut cur)
+        let c = p.code
+        if !p.valid { break }
+        if c == 0i64 { unread_pair(mut cur,p); break }
+        if c == 102i64 && link.depth == 0u64 { reactors = eq_kw(pair_bytes(src,p),"{ACAD_REACTORS") }
+        if extension_pair(mut link,src,p) {
+            if reactors && link.depth == 1u64 && c == 330i64 { d.reactors.push(pair_handle(src,p)) }
+            if !reactors && !link.dictionary { extra.push_bytes(src[p.pair_start..cur.at]) }
+            continue
+        }
+        if record_xdata_pair(mut xd,mut has_xd,c,src[p.val_start..p.val_end]) { continue }
+        if c == 5i64 { d.handle = pair_handle(src,p) }
+        else if c == 330i64 { d.owner = pair_handle(src,p) }
+        else if c == 100i64 {
+            let name = pair_bytes(src,p)
+            if !eq_kw(name,"AcDbDictionary") && !eq_kw(name,"AcDbDictionaryWithDefault")
+                && !eq_kw(name,"DictionaryVariables") && !eq_kw(name,"AcDbPlaceHolder") { extra.push_bytes(src[p.pair_start..cur.at]) }
+        }
+        else if kind is .Variable && c == 280i64 { schema = pair_i64(src,p).to_u8() }
+        else if kind is .Variable && c == 1i64 { value = pair_raw_str(src,p) }
+        else if kind is .Default && c == 340i64 && !pending { d.default_handle = .Some(pair_handle(src,p)) }
+        else if !item && c == 280i64 { d.hard_owner = pair_i64(src,p) != 0i64 }
+        else if !item && c == 281i64 { d.duplicate_cloning = pair_i64(src,p).to_i16() }
+        else if !item && c == 3i64 { key = pair_raw_str(src,p); pending = true }
+        else if pending && (c == 350i64 || c == 360i64) {
+            if c == 360i64 && kind is .Ordinary { d.set_entry_hard_owner(key,true) }
+            d.entries.push((key.clone(),pair_handle(src,p)))
+            pending = false
+        }
+        else { extra.push_bytes(src[p.pair_start..cur.at]) }
+    }
+    let h = d.handle
+    if extra.len() != 0u64 { doc.dictionary_extra.insert(h,extra.into_vec()) }
+    if link.handle != 0u64 { doc.extensions.insert(h,link.handle) }
+    if item {
+        let body: model.objects.MemberValue = if kind is .Variable { .Variable(schema,move value) } else { .Placeholder }
+        let _ = doc.objects.insert_member(model.objects.Member { handle:h,owner:d.owner,reactors:move d.reactors,extension:link.handle,value:move body })
+    } else {
+        d.extension = link.handle
+        let _ = doc.objects.insert_dictionary(move d)
+    }
+    flush_xdata(mut doc,h,has_xd,move xd)
+}
+
+priv fn dictionary_header(mut out: std.bytes.Bytes, name: str, h: u64, owner: u64, extension: u64, reactors: [u64]) {
+    w_str(mut out,0i64,name)
+    w_hex(mut out,5i64,h)
+    if reactors.len() > 0u64 {
+        w_str(mut out,102i64,"{ACAD_REACTORS")
+        for r in reactors { w_hex(mut out,330i64,r) }
+        w_str(mut out,102i64,"}")
+    }
+    if extension != 0u64 {
+        w_str(mut out,102i64,"{ACAD_XDICTIONARY")
+        w_hex(mut out,360i64,extension)
+        w_str(mut out,102i64,"}")
+    }
+    w_hex(mut out,330i64,owner)
+}
+
+priv fn dictionary_tail(ext: ExtendedDxfDoc, h: u64, mut out: std.bytes.Bytes) {
+    if ext.dictionary_extra.lookup(h) is .Some(bytes) { out.push_bytes(bytes.view_of()) }
+    w_xdata(ext,h,mut out)
+}
+
+priv fn write_dictionary(ext: ExtendedDxfDoc, d: model.objects.Dictionary, mut out: std.bytes.Bytes) {
+    let name = if d.default_handle is .Some(_) { "ACDBDICTIONARYWDFLT" } else { "DICTIONARY" }
+    dictionary_header(mut out,name,d.handle,d.owner,d.extension,d.reactors.view_of())
+    w_str(mut out,100i64,"AcDbDictionary")
+    if d.default_handle is .None { w_i64(mut out,280i64,if d.hard_owner { 1i64 } else { 0i64 }) }
+    if ext.header.version == .Unknown || ext.header.version >= .AC1015 { w_i64(mut out,281i64,d.duplicate_cloning.to_i64()) }
+    for e in d.entries {
+        w_str(mut out,3i64,e.0)
+        w_hex(mut out,if d.is_entry_hard_owner(e.0) { 360i64 } else { 350i64 },e.1)
+    }
+}
+
+priv fn write_members(ext: ExtendedDxfDoc, mut out: std.bytes.Bytes) {
+    for m in ext.objects.members.values_view() {
+        let name = if m.value is .Placeholder { "ACDBPLACEHOLDER" } else { "DICTIONARYVAR" }
+        if m.reactors.len() == 0u64 && m.owner != 0u64 { dictionary_header(mut out,name,m.handle,m.owner,m.extension,[m.owner]) }
+        else { dictionary_header(mut out,name,m.handle,m.owner,m.extension,m.reactors.view_of()) }
+        if m.value is .Variable(schema,value) {
+            w_str(mut out,100i64,"DictionaryVariables")
+            w_i64(mut out,280i64,schema.to_i64())
+            w_str(mut out,1i64,value)
+        } else if ext.header.version != .Unknown && ext.header.version < .AC1015 { w_str(mut out,100i64,"AcDbPlaceHolder") }
+        dictionary_tail(ext,m.handle,mut out)
+    }
+}
