@@ -430,6 +430,14 @@ Call `doc.set_xrecord_value(handle, index, value)` to replace an entry by its ze
 
 `model.objects.xrecord_value_type(code)` gives the shared DWG and DXF value type. The first 280 group holds the cloning flags. Later 280 groups are byte values. Groups 330 through 369 populate the ordered reference list. During a patch, unedited entries retain their original spelling in a text DXF, including omitted point coordinates.
 
+### Class registrations
+
+Read `doc.classes` from an extended DXF document or call `catalog.class_registry()` on a DWG object catalog. The registry preserves declaration order and class numbers. Use `by_number` for a proxy reference, `by_name` for a DXF name, or `get_exact(dxf, cpp)` when two registrations share a name. DXF names ignore ASCII case. C++ class names are case sensitive.
+
+`model.classes.Registry.add_or_update` changes the count of a matching name. `add_exact` keeps a second C++ class under that name. Both return the assigned number or `.None` if the available class numbers run out. `push_preserving` imports an existing number. `update_defaults` adds missing built-in classes. `retain_legacy` keeps the older DWG class set and renumbers it from 500.
+
+The DXF writer emits proxy classes in reference order, updates proxy ordinals and includes unreferenced source declarations. DWG class entries expose the schema version, maintenance version and two reserved fields. Use `dwg.sections.write_classes_section(registry, version, maintenance, page)` for a complete DWG class section, including its sentinels and CRC. `read_classes_page` accepts the same version and code page. Versions before R2004 omit the instance count and schema fields.
+
 ### DXF proxy objects and registered classes
 
 Call `toolset()` on a DWG class or proxy class, or `doc.object_toolset(handle)` on an extended DXF document. The C++ class and registering application distinguish toolsets that share a DXF name. `model.classes.toolset_of(dxf, cpp, app)` also accepts a name alone when both metadata fields are empty. An unknown class returns `.None`.
