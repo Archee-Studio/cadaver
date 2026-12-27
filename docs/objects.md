@@ -382,9 +382,23 @@ Changing a display string replaces that cell’s old contents and cached field i
 
 ### Save selected DXF object edits
 
-Read the original bytes with `dxf.ext.read_dxf_extended`, make edits on that document, then call `dxf.ext.patch_objects(original, doc, handles)`. Pass each changed application object handle once, in any order. The result keeps all unselected bytes, including geometry, class numbers and unknown objects. Binary input keeps its original group code width.
+Read the original bytes with `dxf.ext.read_dxf_extended`, make edits on that document, then call `dxf.ext.patch_objects(original, doc, handles)`. Pass each changed application object or XRecord handle once, in any order. The result keeps all unselected bytes, including geometry, class numbers and unknown objects. Binary input keeps its original group code width.
 
-The patch checks each selected source record against the version first read. A missing, stale or repeated record rejects the whole patch. Reopen the result before starting the next transaction. Use `patch_fields` for fields and `patch_map_data` for Map rows. A material edit that also changes an `ADVMATERIAL` XRecord requires a full save.
+The patch checks each selected source record against the version first read. A missing, stale or repeated record rejects the whole patch. Reopen the result before starting the next transaction. Use `patch_fields` for fields and `patch_map_data` for Map rows. If `replace_material` changes an `ADVMATERIAL` XRecord, selecting the material also patches that record.
+
+### DXF draw order and groups
+
+Use `doc.objects.get_sortentstable(handle)` to read `(sort_key, entity_handle)` pairs. To change the stacking order, pass the table handle and a list of its entity handles to `doc.set_draw_order(handle, members)`. List every member once, from back to front. The method redistributes the existing sort keys. Entities outside the list keep their positions. Repeated members or ambiguous keys reject the change.
+
+Call `doc.replace_group(move group)` to set the description, unnamed flag or selectable flag on an existing group. Keep its name, owner and ordered member handles unchanged. Save both edits in one call to `dxf.ext.patch_objects` with the table and group handles. The patch retains the original dictionary links, reactor groups and other drawing records.
+
+A new sort table in `write_dxf_extended` takes explicit keys. Choose unique keys and provide the owner dictionary, block record and entity references.
+
+### DXF XRecord values
+
+Call `doc.set_xrecord_value(handle, index, value)` to replace an entry by its zero-based position. Keep its type and use one `.Point3D(x,y,z)` entry for a coordinate group. Strings may contain tabs, line breaks and carets. A binary chunk can hold up to 127 bytes. Handles and incomplete records are read-only.
+
+`model.objects.xrecord_value_type(code)` gives the shared DWG and DXF value type. The first 280 group holds the cloning flags. Later 280 groups are byte values. Groups 330 through 369 populate the ordered reference list. During a patch, unedited entries retain their original spelling in a text DXF, including omitted point coordinates.
 
 ### DXF proxy objects and registered classes
 
