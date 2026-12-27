@@ -289,3 +289,11 @@ Pass `dwg.delta.ObjectEdit.Property(owner,change)` to `patch_objects` with the o
 Use `write_dwg_ac32_properties(d,ext,move tree,move scales)` for a new R2018 drawing with properties on layers, viewports and subdivision meshes. Give each host a distinct nonzero input handle. Add each record to `tree.records` and its owner, key and record handle to `tree.extensions`. The writer remaps references to entities, layers, viewports, meshes, scales and linetypes.
 
 For a layer override, use `model.objects.override_section(value)` with `record.set_viewport_override` and use `model.objects.property_name(model.objects.override_kind(value))` as the key. For mesh coordinates and viewport scales, the corresponding record kinds are `.MeshTextureCoordinates` and `.AnnotationScale`.
+
+## Inverted clips
+
+A spatial filter stores the polygon that remains visible in `boundary`. For an inverted clip, put the original rectangle or polygon that should be hidden in `inverted`. The caller supplies both lists in filter coordinates. An empty `inverted` means an ordinary clip.
+
+The reader accepts an inversion only while its stored comparison list matches the filter boundary within one billionth of the largest absolute coordinate, with a minimum tolerance of one billionth. A stale record leaves the ordinary clip in effect.
+
+New R2018 drawings place both lists under the filter's own `ACAD_XREC_ROUNDTRIP` entry. A source edit through `ObjectEdit.SpatialFilter` updates that entry and the filter together. Clearing `inverted` removes both lists, keeps any other data and retains the record handle even when the record becomes empty. Adding an inversion to an existing drawing requires that entry to exist.
