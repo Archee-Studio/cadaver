@@ -215,3 +215,11 @@ For hatches the editable fields are pattern lines, pattern scale and base point.
 `NamedObjects.model_layout` and `paper_layout` configure the two tabs in a fresh R2018 drawing. Set the paper tab name, coordinate system, limits and extents on the layout. Its `settings` hold the embedded page setup, including paper size, margins, plot window, scale factor and paper image origin. The layout's existing `plot_flags` field holds the layout flags. `settings.plot_flags` holds the separate plot settings flags. Use `NamedObjects.plots` for named page setups.
 
 `DwgObjectsResult.decode(handle)` returns an owned `.Layout` or `.Plot` for editing with `ObjectEdit.Layout` or `ObjectEdit.Plot`. The editor keeps tab order, names, model-space identity, viewport lists, UCS and plot references fixed. Set the paper size through `settings.paper_size` or the equivalent `Layout.paper_size`. Conflicting changes fail. A fresh drawing rejects external viewport, UCS, view and visual style references it cannot bind.
+
+## Dictionary members and display order
+
+The object store resolves group and XRecord names after reading the dictionaries. If several dictionaries list a group, the lowest dictionary handle supplies its name. The unnamed flag stays independent. XRecords use the last key in UTF-8 byte order.
+
+`ObjectEdit.Group`, `.Scale`, `.Image` and `.Sort` accept the corresponding records from `DwgObjectsResult.decode`. Group membership stays fixed. Set the first item of a draw order entry to change its sort key, keeping its entity handle in the second item. Use `.Underlay` for PDF, DWF and DGN paths and pages. `.Variable` changes a dictionary variable's text while retaining its schema.
+
+`NamedObjects.raster_variables` writes drawing-wide frame mode, quality and image units. `ObjectEdit.RasterVariables` and `.Wipeout` update these display settings in existing drawings.
