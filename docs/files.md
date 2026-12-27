@@ -18,6 +18,10 @@
 
 `dwg.preview.read` accepts a complete DWG byte slice. The full reader also exposes `CadDocument.preview`. R2000, R2004, R2007 and R2018 writers preserve this image and update its absolute offset. Editing the drawing does not regenerate the thumbnail. Clear the field to remove a stale image.
 
+## Summary information
+
+`CadDocument.summary_info` stores the eight built-in DWG text properties and an ordered list of custom name and value pairs. Repeated names keep their order. R2004 uses the drawing code page and Unicode escapes. R2007 and R2018 use UTF-16. A save writes at most 65,535 nonempty pairs. Each string has a 16-bit length including its terminator. Summary timestamps are not restored.
+
 ## File dependencies
 
 The DWG reader exposes `AcDb:FileDepList` as `CadDocument.file_dependencies`. R2004, R2007 and R2018 saves keep the feature name, filename, stored path, identifiers, timestamp in seconds since 1980, byte count, graphics flag and reference count. An empty identifier means the file did not supply one. Paths are metadata. Opening the drawing does not open the files they name.
