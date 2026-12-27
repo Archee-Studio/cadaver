@@ -17,9 +17,13 @@ priv struct Carry {
     apps: Map<str, u64> = Map.new<str, u64>()
     names: dwg.eed.Names = dwg.eed.Names {}
     created: Vec<(u64, u64, u64)> = Vec.new<(u64, u64, u64)>()
+    copied: Map<u64, bool> = Map.new<u64, bool>()
+    casts: Map<u64, u64> = Map.new<u64, u64>()
+    recasts: Vec<(dwg.dynamic.Encoded, Vec<u8>, u64)> = Vec.new<(dwg.dynamic.Encoded, Vec<u8>, u64)>()
     patches: Vec<Patch> = Vec.new<Patch>()
     patched: Map<u64, u64> = Map.new<u64, u64>()
     keep: Map<u64, bool> = Map.new<u64, bool>()
+    columned: Map<u64, bool> = Map.new<u64, bool>()
     seed: u64
     raw: bool = false
 }
@@ -200,12 +204,45 @@ priv fn worth(a: model.attached.Attached, h: u64, mut keep: Map<u64, bool>, dept
     if a.items[at].body is .Stored(_) { found = raw }
     if a.items[at].body is .Scale(_) { found = true }
     if a.items[at].body is .Variable(_, _) { found = true }
+    if a.items[at].body is .Wipeout(_) { found = true }
+    if a.items[at].body is .Group(_) { found = true }
     if a.items[at].body is .Dictionary(d) {
         found = d.entries.is_empty()
         for e in d.entries { if worth(a, e.1, mut keep, depth + 1u64, raw) { found = true } }
     }
     keep.insert(h, found)
     found
+}
+
+priv fn Carry.recast_all(mut c: Carry, a: model.attached.Attached, from: model.types.DxfVersion, to: bits.version.Version) {
+    for i in 0u64..a.items.len() {
+        if !(a.items[i].body is .Stored) { continue }
+        let made = dwg.objects_reader.recast(a, i, from, to) ?? continue
+        c.casts.insert(a.items[i].handle, c.recasts.len())
+        c.keep.insert(a.items[i].handle, true)
+        c.recasts.push(move made)
+    }
+}
+
+priv fn emit_recast(mut out: ObjectStream32, made: (dwg.dynamic.Encoded, Vec<u8>, u64), code: i16, h: u64, owner: u64, extension: u64, reactors: [u64]) {
+    let b = out.builder()
+    ob_common_reactors(mut b, code, h, owner, extension, reactors)
+    append_stream(mut b.main, made.0.main)
+    append_stream(mut b.text, made.0.text)
+    for i in 0u64..made.0.references.len() { b.handle.write_handle(made.1[i], made.0.references[i]) }
+    out.emit(h, move b)
+}
+
+priv fn emit_group(mut out: ObjectStream32, g: model.objects.Group, h: u64, owner: u64, extension: u64, reactors: [u64], members: [u64]) {
+    let b = out.builder()
+    ob_common_reactors(mut b, 72i16, h, owner, extension, reactors)
+    if b.version < .AC1021 { b.main.write_variable_text(g.description) }
+    else { b.text.write_variable_text(g.description) }
+    b.main.write_bit_short(if g.unnamed { 1i16 } else { 0i16 })
+    b.main.write_bit_short(if g.selectable { 1i16 } else { 0i16 })
+    b.main.write_bit_long(members.len().to_i32())
+    for member in members { b.handle.write_handle(REF_HARD_PTR, member) }
+    out.emit(h, move b)
 }
 
 priv fn Carry.claim(mut c: Carry, source: u64) -> u64 {
@@ -336,6 +373,13 @@ priv fn emit_variable(mut out: ObjectStream32, schema: u8, value: str, code: i16
     out.emit(h, move b)
 }
 
+priv fn emit_frame(mut out: ObjectStream32, frame: i16, code: i16, h: u64, owner: u64) {
+    let b = out.builder()
+    ob_common_reactors(mut b, code, h, owner, 0u64, [owner])
+    b.main.write_bit_short(frame)
+    out.emit(h, move b)
+}
+
 priv fn emit_attached_dictionary(mut out: ObjectStream32, d: model.objects.Dictionary, h: u64, owner: u64, extension: u64, entries: [(str, u64)]) {
     let b = out.builder()
     ob_common_reactors(mut b, OBJ_DICTIONARY, h, owner, extension, [owner])
@@ -369,12 +413,83 @@ priv fn proxy_round_trip(app: model.xdata.AppXData) -> bool {
     false
 }
 
+priv fn version_mark(app: model.xdata.AppXData) -> bool {
+    for value in app.values {
+        if value is .Str(s) && s == "AcDbSavedByObjectVersion" { return true }
+    }
+    false
+}
+
+priv fn column_values(layout: model.entities.MTextLayout, heights: [f64]) -> Vec<model.xdata.Value> {
+    let manual = layout.column_type == 2i16 && !layout.auto_height
+    let stated = if layout.column_count > 0i16 { layout.column_count.to_i32() } else { 0i32 }
+    let count = if manual { std.num.min(heights.len(), 32767u64).to_i32().to_i16() } else { stated.to_i16() }
+    let values = Vec.new<model.xdata.Value>()
+    values.push(.Str("ACAD_MTEXT_COLUMN_INFO_BEGIN"))
+    let shorts = [(75i16, layout.column_type), (79i16, if layout.auto_height { 1i16 } else { 0i16 }), (76i16, count), (78i16, if layout.flow_reversed { 1i16 } else { 0i16 })]
+    for pair in shorts {
+        values.push(.Int16(pair.0))
+        values.push(.Int16(pair.1))
+    }
+    values.push(.Int16(48i16))
+    values.push(.Real(layout.column_width))
+    values.push(.Int16(49i16))
+    values.push(.Real(layout.column_gutter))
+    values.push(.Int16(50i16))
+    values.push(.Int16(if manual { count } else { 0i16 }))
+    let i = 0u64
+    while manual && i < count.to_i32().to_u64() {
+        values.push(.Real(heights[i]))
+        i = i + 1u64
+    }
+    values.push(.Str("ACAD_MTEXT_COLUMN_INFO_END"))
+    values
+}
+
+priv fn holds_columns(values: [model.xdata.Value]) -> bool {
+    for value in values {
+        if value is .Str(s) && s == "ACAD_MTEXT_COLUMN_INFO_BEGIN" { return true }
+    }
+    false
+}
+
+priv fn Carry.columns(mut c: Carry, d: model.doc.CadDocument, version: bits.version.Version, page: u16, ordinals: [u64], names: [u64]) {
+    if version < .AC1021 || version >= .AC1032 { return }
+    let v = d.mtexts.view_of()
+    let i = 0u64
+    while i < ordinals.len() {
+        let ord = i
+        i = i + 1u64
+        if ordinals[ord] == 0u64 || d.order_kind[ord] != model.entities.KIND_MTEXT { continue }
+        let row = d.order_index[ord].to_u64()
+        if v.layout[row].column_type == 0i16 { continue }
+        let values = Vec.new<model.xdata.Value>()
+        let source = d.entity_handle_at(ord)
+        if source != 0u64 && d.attached.find(source) is .Some(at) {
+            for app in d.attached.items[at].apps {
+                if std.text.upper(app.app_name) != "ACAD" { continue }
+                for value in app.values { values.push(value.clone()) }
+            }
+        }
+        if holds_columns(values.view_of()) { continue }
+        for value in column_values(v.layout[row], v.heights[row].view_of()) { values.push(value.clone()) }
+        let app = model.xdata.AppXData { app_name: "ACAD", values: move values }
+        let bytes = c.encoded(app, version, page) ?? continue
+        let h = named(names, ordinals[ord])
+        c.entities.insert(h, true)
+        let patch = c.patch(h)
+        c.patches[patch].eed.push((named(names, H_APPID_ACAD), move bytes, true))
+        c.columned.insert(h, true)
+    }
+}
+
 priv fn Carry.decorate(mut c: Carry, item: model.attached.Item, h: u64, version: bits.version.Version, page: u16, same: bool) {
-    if item.body is .Stored(_) { return }
+    if c.copied.contains(item.handle) { return }
     for app in item.apps {
         let key = std.text.upper(app.app_name)
         let target = c.apps.lookup(key) ?? continue
-        if !same && key == "ACAD" && proxy_round_trip(app) { continue }
+        if !same && key == "ACAD" && (proxy_round_trip(app) || version >= .AC1024 && version_mark(app)) { continue }
+        if key == "ACAD" && c.columned.contains(h) { continue }
         let bytes = c.encoded(app, version, page) ?? continue
         let at = c.patch(h)
         c.patches[at].eed.push((target, move bytes, key != "ACAD"))
@@ -386,6 +501,108 @@ priv fn Carry.decorate(mut c: Carry, item: model.attached.Item, h: u64, version:
     }
 }
 
+fn NamedObjects.hold_styles(mut a: NamedObjects, d: model.doc.CadDocument, ext: model.entities_ext.ExtendedEntities, blocks: model.blocks.Plan, version: bits.version.Version) {
+    let held = ext.styles
+    if !held.scales.is_empty() {
+        let seen = Map.new<str, bool>()
+        let handles = Map.new<u64, bool>()
+        a.scales.clear()
+        for row in held.scales {
+            let key = model.blocks.block_key(row.0)
+            if row.0 == "" || row.0.len() > 32766u64 || seen.contains(key) || handles.contains(row.1.handle) || !valid_scale(row.1) { continue }
+            seen.insert(move key, true)
+            handles.insert(row.1.handle, true)
+            a.scales.push(model.entities_ext.copy_view_scale(row.1))
+            a.scale_keys.push(row.0.clone())
+        }
+        for v in ext.view_scales {
+            if handles.contains(v.handle) { continue }
+            a.scales.push(model.entities_ext.copy_view_scale(v))
+            a.scale_keys.push(v.name.clone())
+        }
+    }
+    if !held.leaders.is_empty() {
+        let fonts = Map.new<u64, bool>()
+        for row in d.tables.text_styles.values_view() { if row.handle != 0u64 { fonts.insert(row.handle, true) } }
+        let lines = Map.new<u64, bool>()
+        for row in d.tables.line_types.values_view() { if row.handle != 0u64 { lines.insert(row.handle, true) } }
+        let seen = Map.new<str, bool>()
+        let styles = Vec.new<model.objects.MLeaderStyle>()
+        for v in held.leaders {
+            let key = model.blocks.block_key(v.name)
+            if v.name == "" || v.name.len() > 32766u64 || seen.contains(key) { continue }
+            let copy = v.duplicate()
+            copy.class_version = 2i16
+            if !fonts.contains(copy.text_style_handle) { copy.text_style_handle = 0u64 }
+            if !lines.contains(copy.line_type_handle) { copy.line_type_handle = 0u64 }
+            if arrow_handle(blocks, 1u64, copy.arrowhead_handle, "") == 0u64 { copy.arrowhead_handle = 0u64 }
+            if arrow_handle(blocks, 1u64, copy.block_handle, "") == 0u64 { copy.block_handle = 0u64 }
+            if !model.objects.valid_leader_style(copy) { continue }
+            seen.insert(move key, true)
+            styles.push(move copy)
+        }
+        if !styles.is_empty() { a.mleader_styles = move styles }
+    }
+    if !held.tables.is_empty() {
+        let fonts = Map.new<u64, bool>()
+        for row in d.tables.text_styles.values_view() { if row.handle != 0u64 { fonts.insert(row.handle, true) } }
+        let lines = Map.new<u64, bool>()
+        for row in d.tables.line_types.values_view() { if row.handle != 0u64 { lines.insert(row.handle, true) } }
+        let seen = Map.new<str, bool>()
+        for source in held.tables {
+            let key = model.blocks.block_key(source.settings.name)
+            if source.settings.name == "" || source.settings.name.len() > 32766u64 || seen.contains(key) { continue }
+            let t = source.modern()
+            if t.settings.flow_direction != 1i16 { t.settings.flow_direction = 0i16 }
+            match std.mem.take(mut t.base) {
+                .Some(base) => {
+                    bind_cell(mut base.style, fonts, lines)
+                    t.base = .Some(move base)
+                }
+                .None => {}
+            }
+            for i in 0u64..t.overrides.len() { bind_cell(mut t.overrides[i].1.style, fonts, lines) }
+            seen.insert(move key, true)
+            a.native_table_styles.push(move t)
+        }
+        if !a.native_table_styles.is_empty() { a.table_styles.clear() }
+    }
+    if version >= .AC1021 {
+        let seen = Map.new<str, bool>()
+        for row in held.visuals {
+            let key = model.blocks.block_key(row.1.settings.name)
+            if row.1.settings.name == "" || seen.contains(key) { continue }
+            seen.insert(move key, true)
+            a.stored_visuals.push((row.0, copied_visual(row.1, version < .AC1024)))
+        }
+    }
+}
+
+priv fn bind_cell(mut cell: model.cells.CellStyle, fonts: Map<u64, bool>, lines: Map<u64, bool>) {
+    if !fonts.contains(cell.content.text_style) { cell.content.text_style = 0u64 }
+    cell.borders.retain(|edge| edge.mask != 0i32)
+    for i in 0u64..cell.borders.len() {
+        if i >= 6u64 { break }
+        if !lines.contains(cell.borders[i].line_type) { cell.borders[i].line_type = 0u64 }
+    }
+}
+
+priv fn copied_visual(v: model.objects.VisualStyle, older: bool) -> model.objects.VisualStyle {
+    let s = v.settings
+    let properties = Vec.with_capacity<model.objects.VisualProperty>(v.properties.len())
+    let held = if older { v.legacy() } else { v.modern() }
+    for p in move held { properties.push(move p) }
+    model.objects.VisualStyle {
+        settings: model.objects.VisualSettings {
+            name: s.name.clone(), description: s.description.clone(), style_type: s.style_type,
+            face_lighting_model: s.face_lighting_model, face_lighting_quality: s.face_lighting_quality,
+            face_color_mode: s.face_color_mode, face_modifier: s.face_modifier, edge_model: s.edge_model, edge_style: s.edge_style,
+        },
+        extended_lighting_model: v.extended_lighting_model, internal_use_only: v.internal_use_only, restored: v.restored,
+        properties,
+    }
+}
+
 priv fn carry_attached(
     mut data: Vec<u8>, mut entries: Vec<dwg.sections.HandleEntry>, d: model.doc.CadDocument,
     version: bits.version.Version, page: u16, ordinals: [u64], origins: [(u64, u64)], names: [u64],
@@ -393,8 +610,9 @@ priv fn carry_attached(
     mut extra: Vec<model.attached.Stored>,
 ) -> u64 {
     let a = d.attached
-    if a.items.is_empty() { return seed }
+    if a.items.is_empty() && (d.mtexts.len() == 0u64 || version < .AC1021 || version >= .AC1032) { return seed }
     let c = Carry { seed, raw: version >= .AC1018 && version == dwg.convert.to_bits_ver(d.version) }
+    if !c.raw && dwg.convert.to_bits_ver(d.version) >= .AC1015 { c.recast_all(a, d.version, version) }
     let i = 0u64
     while i < entries.len() {
         c.slots.insert(entries[i].handle, i)
@@ -491,6 +709,19 @@ priv fn carry_attached(
             if !more.is_empty() { merges.push((own, source, move more)) }
         }
     }
+    for item in a.items {
+        if item.body is .Host || item.body is .Dictionary || item.extension == 0u64 { continue }
+        let h = c.moved.lookup(item.handle) ?? continue
+        let slot = c.slots.lookup(h) ?? continue
+        let bounds = record_bounds(data.view_of(), entries[slot].offset, measured)
+        let shape = record_shape(data[bounds.0..bounds.0 + bounds.1], bounds.2, version, false) ?? continue
+        if shape.extension != 0u64 { continue }
+        let target = c.adopt(a, item.extension, h)
+        if target != 0u64 {
+            let at = c.patch(h)
+            c.patches[at].extension = target
+        }
+    }
     i = 0u64
     while i < c.created.len() {
         let (at, _, owner) = c.created[i]
@@ -552,12 +783,26 @@ priv fn carry_attached(
                     })
                 }
             }
-            emit_stored(mut side, found, code, made.1)
+            if c.casts.lookup(item.handle) is .Some(at) {
+                let reactors = Vec.with_capacity<u64>(item.reactors.len())
+                for r in item.reactors { if c.moved.lookup(r) is .Some(target) { reactors.push(target) } }
+                let extension = c.moved.lookup(item.extension) ?? 0u64
+                let owner = if c.recasts[at].2 == item.owner { made.2 } else { c.moved.lookup(c.recasts[at].2) ?? made.2 }
+                emit_recast(mut side, c.recasts[at], code, made.1, owner, extension, reactors.view_of())
+            } else {
+                emit_stored(mut side, found, code, made.1)
+                c.copied.insert(item.handle, true)
+            }
             continue
         }
         if item.body is .Scale(scale) {
             let code = class_number(mut numbers, mut last, mut extra, "SCALE", "AcDbScale", 1153i16)
             emit_scale(mut side, scale, code, made.1, made.2)
+            continue
+        }
+        if item.body is .Wipeout(frame) {
+            let code = class_number(mut numbers, mut last, mut extra, "WIPEOUTVARIABLES", "AcDbWipeoutVariables", 0i16)
+            emit_frame(mut side, frame, code, made.1, made.2)
             continue
         }
         if item.body is .Variable(schema, value) {
@@ -566,6 +811,19 @@ priv fn carry_attached(
             continue
         }
         let extension = if item.extension == 0u64 { 0u64 } else { c.moved.lookup(item.extension) ?? 0u64 }
+        if item.body is .Group(g) {
+            let members = Vec.with_capacity<u64>(g.entity_handles.len())
+            for old in g.entity_handles {
+                let target = c.moved.lookup(old) ?? continue
+                if !c.slots.contains(target) { continue }
+                members.push(target)
+                let at = c.patch(target)
+                c.patches[at].reactors.push(made.1)
+            }
+            let reactors = Vec.with_capacity<u64>(item.reactors.len())
+            for r in item.reactors { if c.moved.lookup(r) is .Some(target) { reactors.push(target) } }
+            emit_group(mut side, g, made.1, made.2, extension, reactors.view_of(), members.view_of())
+        }
         if item.body is .Record(r) { emit_attached_record(mut side, r, made.1, made.2, extension, c.moved) }
         if item.body is .Dictionary(found) {
             let members = Vec.new<(str, u64)>()
@@ -587,6 +845,7 @@ priv fn carry_attached(
         entries[merge.0].offset = data.len() + start
     }
 
+    c.columns(d, version, page, ordinals, names)
     for item in a.items {
         let h = c.moved.lookup(item.handle) ?? continue
         c.decorate(item, h, version, page, version == dwg.convert.to_bits_ver(d.version))

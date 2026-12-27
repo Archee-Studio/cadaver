@@ -1,0 +1,192 @@
+namespace gpu
+
+const LIMIT: u32 = 16384u32
+
+@derive(Copy)
+pub struct Config {
+    pub samples: u32 = 4u32
+    pub background: [f32; 4] = [0.12941177f32, 0.15686275f32, 0.1882353f32, 1.0f32]
+    pub format: Format = .Screen
+    pub px_per_mm: f32 = 8.0f32
+}
+
+pub struct Image {
+    pub width: u32
+    pub height: u32
+    pub pixels: Vec<u8>
+}
+
+@derive(Copy)
+priv struct Slot {
+    buffer: Buffer
+    capacity: u64
+    count: u64 = 0u64
+}
+
+@derive(Copy)
+priv struct Shown {
+    texture: Texture
+    vertices: Buffer
+    count: u64
+}
+
+pub struct Renderer {
+    priv config: Config
+    priv camera: Buffer
+    priv pipelines: [Pipeline; 5]
+    priv strokes: Slot
+    priv fills: Slot
+    priv surfaces: Slot
+    priv glyphs: Slot
+    priv atlas: Option<Texture> = .None
+    priv pictures: Vec<Shown> = Vec.new<Shown>()
+    priv width: u32 = 0u32
+    priv height: u32 = 0u32
+    priv depth: Texture
+    priv multisample: Option<Texture> = .None
+    priv range: Depth = Depth {}
+    pub selection: plot.render.Selection = plot.render.Selection {}
+}
+
+priv fn linear(c: f32) -> f32 {
+    if c <= 0.04045f32 { c / 12.92f32 } else { std.f64.pow(((c + 0.055f32) / 1.055f32).to_f64(), 2.4f32.to_f64()).to_f32() }
+}
+
+fn Config.clear(c: Config) -> [f32; 4] {
+    if !(c.format is .Screen) { return c.background }
+    [linear(c.background[0u64]), linear(c.background[1u64]), linear(c.background[2u64]), c.background[3u64]]
+}
+
+priv fn Slot.new(size: u64) -> Slot needs { Device } fails { Error } {
+    Slot { buffer: Device.buffer(size)?, capacity: size }
+}
+
+priv fn Slot.fill(mut s: Slot, bytes: [u8], stride: u64) needs { Device } fails { Error } {
+    let size = std.num.max(bytes.len(), stride)
+    if size > s.capacity {
+        let larger = Device.buffer(size)?
+        Device.free(.Buffer(s.buffer))
+        s.buffer = larger
+        s.capacity = size
+    }
+    if bytes.len() > 0u64 { Device.write(s.buffer, bytes) }
+    s.count = bytes.len() / stride
+}
+
+pub fn Renderer.new(config: Config) -> Renderer needs { Device } fails { Error } {
+    let samples = if config.samples >= 4u32 { 4u32 } else { 1u32 }
+    let used = config
+    used.samples = samples
+    Renderer {
+        config: used,
+        camera: Device.buffer(CAMERA_BYTES)?,
+        pipelines: [
+            Device.pipeline(.Picture, used.format, samples)?,
+            Device.pipeline(.Fill, used.format, samples)?,
+            Device.pipeline(.Surface, used.format, samples)?,
+            Device.pipeline(.Stroke, used.format, samples)?,
+            Device.pipeline(.Glyph, used.format, samples)?,
+        ],
+        strokes: Slot.new(STROKE_STRIDE)?,
+        fills: Slot.new(FILL_STRIDE)?,
+        surfaces: Slot.new(SURFACE_STRIDE)?,
+        glyphs: Slot.new(GLYPH_STRIDE * 6u64)?,
+        depth: Device.texture(.Depth, 1u32, 1u32, samples)?,
+    }
+}
+
+pub fn Renderer.resize(mut r: Renderer, width: u32, height: u32) needs { Device } fails { Error } {
+    if width > LIMIT || height > LIMIT { fail .TooLarge }
+    r.width = std.num.max(width, 1u32)
+    r.height = std.num.max(height, 1u32)
+    let depth = Device.texture(.Depth, r.width, r.height, r.config.samples)?
+    Device.free(.Texture(r.depth))
+    r.depth = depth
+    if r.multisample is .Some(old) { Device.free(.Texture(old)) }
+    r.multisample = .None
+    if r.config.samples > 1u32 {
+        r.multisample = .Some(Device.texture(r.config.format, r.width, r.height, r.config.samples)?)
+    }
+}
+
+priv fn Renderer.drop_pictures(mut r: Renderer) needs { Device } {
+    for p in r.pictures {
+        Device.free(.Texture(p.texture))
+        Device.free(.Buffer(p.vertices))
+    }
+    r.pictures.clear()
+}
+
+pub fn Renderer.load(mut r: Renderer, batch: Batch) needs { Device } fails { Error } {
+    r.range = Depth.of(batch.bounds)
+    r.strokes.fill(batch.strokes.view_of(), STROKE_STRIDE)?
+    r.surfaces.fill(batch.surfaces.view_of(), SURFACE_STRIDE)?
+    r.fills.fill(batch.fills.view_of(), FILL_STRIDE)?
+    r.glyphs.fill(batch.glyphs.view_of(), GLYPH_STRIDE)?
+    if r.glyphs.count > 0u64 && batch.atlas.side > 0u64 {
+        let side = batch.atlas.side.to_u32()
+        let texture = Device.texture(.Gray, side, side, 1u32)?
+        Device.upload(texture, side, side, batch.atlas.pixels.view_of(), batch.atlas.side)
+        if r.atlas is .Some(old) { Device.free(.Texture(old)) }
+        r.atlas = .Some(texture)
+    }
+    r.drop_pictures()
+    for picture in batch.pictures {
+        if picture.width > LIMIT || picture.height > LIMIT { continue }
+        let texture = Device.texture(.Plain, picture.width, picture.height, 1u32)?
+        Device.upload(texture, picture.width, picture.height, picture.pixels.view_of(), picture.width.to_u64() * 4u64)
+        let vertices = Device.buffer(picture.vertices.len())?
+        Device.write(vertices, picture.vertices.view_of())
+        r.pictures.push(Shown { texture, vertices, count: picture.count })
+    }
+}
+
+pub fn Renderer.prepare(mut r: Renderer, d: model.doc.CadDocument, scene: plot.render.Scene) needs { Device } fails { Error } {
+    let batch = Batch.of(d, scene, r.selection, r.config.background)
+    r.load(batch)?
+}
+
+pub fn Renderer.render(mut r: Renderer, target: Texture, view: View) needs { Device } fails { Error } {
+    Device.write(r.camera, view.uniform(r.width, r.height, r.config.px_per_mm, r.range).view_of())
+    let draws = Vec.new<Draw>()
+    for p in r.pictures {
+        draws.push(Draw { shade: .Picture, pipeline: r.pipelines[0u64], data: p.vertices, texture: .Some(p.texture), count: p.count })
+    }
+    if r.fills.count > 0u64 {
+        draws.push(Draw { shade: .Fill, pipeline: r.pipelines[1u64], data: r.fills.buffer, count: r.fills.count })
+    }
+    if r.surfaces.count > 0u64 {
+        draws.push(Draw { shade: .Surface, pipeline: r.pipelines[2u64], data: r.surfaces.buffer, count: 3u64, instances: r.surfaces.count })
+    }
+    if r.strokes.count > 0u64 {
+        draws.push(Draw { shade: .Stroke, pipeline: r.pipelines[3u64], data: r.strokes.buffer, count: 6u64, instances: r.strokes.count })
+    }
+    if r.glyphs.count > 0u64 && r.atlas is .Some(atlas) {
+        draws.push(Draw { shade: .Glyph, pipeline: r.pipelines[4u64], data: r.glyphs.buffer, texture: .Some(atlas), count: r.glyphs.count })
+    }
+    Device.draw(Frame {
+        target, multisample: r.multisample, depth: r.depth, camera: r.camera,
+        clear: r.config.clear(), draws: move draws,
+    })?
+}
+
+pub fn Renderer.image(mut r: Renderer, view: View, width: u32, height: u32) -> Image needs { Device } fails { Error } {
+    r.resize(width, height)?
+    let target = Device.texture(r.config.format, r.width, r.height, 1u32)?
+    defer Device.free(.Texture(target))
+    r.render(target, view)?
+    Image { width: r.width, height: r.height, pixels: Device.pixels(target, r.width, r.height)? }
+}
+
+pub fn Renderer.close(move r: Renderer) needs { Device } {
+    r.drop_pictures()
+    Device.free(.Buffer(r.camera))
+    for p in r.pipelines { Device.free(.Pipeline(p)) }
+    Device.free(.Buffer(r.strokes.buffer))
+    Device.free(.Buffer(r.fills.buffer))
+    Device.free(.Buffer(r.surfaces.buffer))
+    Device.free(.Buffer(r.glyphs.buffer))
+    Device.free(.Texture(r.depth))
+    if r.atlas is .Some(t) { Device.free(.Texture(t)) }
+    if r.multisample is .Some(t) { Device.free(.Texture(t)) }
+}

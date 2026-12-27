@@ -46,6 +46,7 @@ pub struct Layer {
     pub plot_style: str = ""
     pub transparency: Option<i32> = .None
     pub color_book: str = ""
+    pub xref: u64 = 0u64
 }
 
 pub struct LineElement {
@@ -103,6 +104,22 @@ pub struct Tables {
     pub vports: std.arena.Arena<VPortId, VPort>
     pub ucs: std.arena.Arena<UcsId, Ucs>
     pub app_ids: std.arena.Arena<AppIdId, AppId>
+    pub vx: Vec<Vx> = Vec.new<Vx>()
+    pub current_vx: u64 = 0u64
+}
+
+pub const VX_ON: u16 = 1u16
+pub const VX_DEPENDENT: u16 = 16u16
+pub const VX_RESOLVED: u16 = 32u16
+pub const VX_REFERENCE: u16 = 64u16
+
+pub struct Vx {
+    pub handle: u64 = 0u64
+    pub name: str = ""
+    pub flags: u16 = 0u16
+    pub xref: u64 = 0u64
+    pub viewport: u64 = 0u64
+    pub previous: u64 = 0u64
 }
 
 pub fn Tables.new() -> Tables {
@@ -126,17 +143,48 @@ pub fn Tables.empty() -> Tables {
     }
 }
 
+pub fn normalize_name(name: str) -> str {
+    let source = std.bytes.of_str(name)
+    let plain = 0u64
+    while plain < source.len() && source[plain] < 128u8 { plain = plain + 1u64 }
+    if plain == source.len() { return std.text.ascii_upper_str(name) }
+    let out = std.bytes.Bytes.with_capacity(source.len())
+    let i = 0u64
+    while i < source.len() {
+        if source[i] < 128u8 {
+            out.push_byte(std.text.ascii_upper(source[i]))
+            i = i + 1u64
+            continue
+        }
+        let end = i + 1u64
+        while end < source.len() && source[end] >= 128u8 && source[end] < 192u8 { end = end + 1u64 }
+        let one = std.text.from_utf8_slice(source.view_of()[i..end]) ?? ""
+        let raised = std.text.upper(one)
+        let bytes = std.bytes.of_str(raised)
+        let scalars = 0u64
+        let narrow = false
+        for b in bytes {
+            if b < 128u8 || b >= 192u8 { scalars = scalars + 1u64 }
+            if b < 128u8 { narrow = true }
+        }
+        if scalars == 1u64 && !narrow { out.push_str(raised) } else { out.push_str(one) }
+        i = end
+    }
+    out.to_str() ?? name.clone()
+}
+
 pub fn Tables.intern_layer_name(mut t: Tables, name: str) -> LayerId {
-    if t.layer_by_name.lookup(name) is .Some(existing) {
+    let key = normalize_name(name)
+    if t.layer_by_name.lookup(key) is .Some(existing) {
         return existing
     }
     let id: LayerId = t.layers.alloc(Layer { name: name.clone() })
-    t.layer_by_name.insert(name.clone(), id)
+    t.layer_by_name.insert(move key, id)
     id
 }
 
 pub fn Tables.upsert_layer(mut t: Tables, move layer: Layer) -> LayerId {
-    let key: str = layer.name.clone()
+    let key: str = normalize_name(layer.name)
     if t.layer_by_name.lookup(key) is .Some(existing) {
         t.layers.set_at(existing, move layer)
         return existing
@@ -144,6 +192,62 @@ pub fn Tables.upsert_layer(mut t: Tables, move layer: Layer) -> LayerId {
     let id: LayerId = t.layers.alloc(move layer)
     t.layer_by_name.insert(move key, id)
     id
+}
+
+pub fn Tables.claim(mut t: Tables, id: u32, handle: u64) -> u64 {
+    let key = LayerId { id }
+    if t.layers.get_view(key) is .Some(layer) {
+        if layer.handle != 0u64 { return layer.handle }
+        let owned: Layer = layer.to_owned()
+        owned.handle = handle
+        t.layers.set_at(key, move owned)
+        return handle
+    }
+    0u64
+}
+
+pub fn Layer.freeze(mut layer: Layer) { layer.flags = layer.flags | 1u16 }
+
+pub fn Layer.thaw(mut layer: Layer) { layer.flags = layer.flags & 0xFFFEu16 }
+
+pub fn Layer.lock(mut layer: Layer) { layer.flags = layer.flags | 4u16 }
+
+pub fn Layer.unlock(mut layer: Layer) { layer.flags = layer.flags & 0xFFFBu16 }
+
+pub fn Layer.turn_off(mut layer: Layer) { layer.is_on = false }
+
+pub fn Layer.turn_on(mut layer: Layer) { layer.is_on = true }
+
+pub fn Tables.has_stale_keys(t: Tables) -> bool {
+    for i in 0u64..t.layers.len() {
+        if t.layers.get_view(LayerId { id: i.to_u32() }) is .Some(layer) {
+            let held = t.layer_by_name.lookup(normalize_name(layer.name)) ?? return true
+            let other = if t.layers.get_view(held) is .Some(row) { normalize_name(row.name) } else { "" }
+            if other != normalize_name(layer.name) { return true }
+        }
+    }
+    false
+}
+
+pub fn Tables.resync_keys(mut t: Tables) -> Vec<(str, str)> {
+    let previous = Vec.new<str>()
+    for _ in 0u64..t.layers.len() { previous.push("") }
+    for entry in t.layer_by_name.entries() {
+        let at = entry.1.id.to_u64()
+        if at < previous.len() { previous[at] = entry.0.clone() }
+    }
+    let renames = Vec.new<(str, str)>()
+    let next = Map.new<str, LayerId>()
+    for i in 0u64..t.layers.len() {
+        let id = LayerId { id: i.to_u32() }
+        if t.layers.get_view(id) is .Some(layer) {
+            let key = normalize_name(layer.name)
+            if previous[i] != "" && previous[i] != key { renames.push((previous[i].clone(), layer.name.clone())) }
+            if next.lookup(key) is .None { next.insert(move key, id) }
+        }
+    }
+    t.layer_by_name = move next
+    renames
 }
 
 pub fn Tables.layer_name(t: Tables, id: u32) -> str {
@@ -154,8 +258,24 @@ pub fn Tables.layer_name(t: Tables, id: u32) -> str {
     "0"
 }
 
+pub fn frozen_layers(t: Tables, handles: [u64]) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    if handles.len() == 0u64 { return move out }
+    for i in 0u64..t.layers.len() {
+        let layer = t.layers.get_view(LayerId { id: i.to_u32() }) ?? continue
+        if layer.handle == 0u64 { continue }
+        for h in handles {
+            if h == layer.handle {
+                out.push(i.to_u32())
+                break
+            }
+        }
+    }
+    move out
+}
+
 pub fn Tables.find_layer(t: Tables, name: str) -> Option<LayerId> {
-    t.layer_by_name.lookup(name)
+    t.layer_by_name.lookup(normalize_name(name))
 }
 
 @inline

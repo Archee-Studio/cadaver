@@ -43,6 +43,32 @@ priv fn collector_text(scan: DwgScan, handle: u64) -> Option<u64> {
     .None
 }
 
+priv fn child_node(scan: DwgScan, node: u64, own: i32, key: i32) -> Option<u64> {
+    let children = style_children(scan, node, own) ?? return .None
+    for child in children { if child.0 == key { return record_index(scan, child.1) } }
+    .None
+}
+
+priv fn kind_holds(scan: DwgScan, key: u32, style: u64) -> bool {
+    let kind = if key == 0x0F00B43Bu32 { 317i32 } else if key == 0x0F00B43Cu32 { 318i32 } else { return false }
+    let labels = style_collection(scan, 3i32) ?? return false
+    let first = child_node(scan, labels, 3i32, kind) ?? return false
+    let collection = child_node(scan, first, kind, key.to_i32()) ?? return false
+    let children = style_children(scan, collection, key.to_i32()) ?? return false
+    for child in children { if child.1 == style { return true } }
+    false
+}
+
+priv fn names_text_style(scan: DwgScan, e: LabelEntity) -> bool {
+    for (code, h) in e.references {
+        if code != 5u8 || h == 0u64 { continue }
+        if record_index(scan, h) is .Some(index) {
+            if scan.records[index].dxf_name == "AECC_LABEL_TEXT_STYLE" { return true }
+        }
+    }
+    false
+}
+
 priv fn text_position(scan: DwgScan, e: LabelEntity, i: u64) -> Option<LabelRevision> {
     let segment = e.class == "AECC_PARCEL_SEGMENT_LABEL" || e.class == "AECC_GENERAL_SEGMENT_LABEL"
     if segment && e.group.labels.len() != 1u64 { return .None }
@@ -55,14 +81,9 @@ priv fn text_position(scan: DwgScan, e: LabelEntity, i: u64) -> Option<LabelRevi
     }
     let network = e.network_anchor()
     if !segment && network is .None { return .None }
+    if names_text_style(scan, e) { return .Some(.Text) }
     let last = 0u64
-    for (code, h) in e.references {
-        if code != 5u8 || h == 0u64 { continue }
-        last = h
-        if record_index(scan, h) is .Some(index) {
-            if scan.records[index].dxf_name == "AECC_LABEL_TEXT_STYLE" { return .Some(.Text) }
-        }
-    }
+    for (code, h) in e.references { if code == 5u8 && h != 0u64 { last = h } }
     if segment {
         let target = collector_text(scan, last) ?? return .None
         return .Some(.Insert(e.references.len(), false, target))
@@ -142,8 +163,128 @@ pub fn drag_label(data: [u8], handle: u64, index: u64, point: model.types.Vec3) 
     edit_label(data, handle, index, .Some(point), "")?
 }
 
+priv fn override_kind(value: StyleValue) -> Option<u8> {
+    match value {
+        .Number(_) => .Some(2u8)
+        .Byte(_) => .Some(3u8)
+        .Vector(_) => .Some(9u8)
+        .Integer(_) => .Some(13u8)
+        .Reference(held) => if held == 0u64 { Option<u8>.Some(16u8) } else { .None }
+        .Text(_) => .Some(24u8)
+        _ => .None
+    }
+}
+
+priv fn carried_property(label: GroupLabel, p: LabelProperty) -> bool {
+    for blocks in label.overrides {
+        for block in blocks {
+            for held in block.properties {
+                if held.id == p.id && held.set == p.set && held.value == p.value { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn network_overrides(label: GroupLabel, overrides: [Vec<Vec<LabelProperty>>]) -> Option<Vec<Vec<LabelBlock>>> {
+    let out = Vec.new<Vec<LabelBlock>>()
+    for override_blocks in overrides {
+        let blocks = Vec.new<LabelBlock>()
+        for list in override_blocks {
+            if list.len() == 0u64 || list.len() > 31u64 { return .None }
+            let properties = Vec.new<LabelProperty>()
+            for p in list {
+                if p.id != 44u8 && p.id != 42u8 && !carried_property(label, p) { return .None }
+                properties.push(LabelProperty { id: p.id, set: p.set, kind: override_kind(p.value) ?? return .None, value: p.value.clone() })
+            }
+            blocks.push(LabelBlock { words: (0i32, 0i32), bits: 0u8, code: (list.len() * 8u64).to_u8(), properties: move properties })
+        }
+        if blocks.len() > 0u64 { out.push(move blocks) }
+    }
+    .Some(move out)
+}
+
+pub fn set_network_label(data: [u8], handle: u64, overrides: [Vec<Vec<LabelProperty>>]) -> Vec<u8> fails { Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail Error { msg: "Label edits require R2018" } }
+    let scan = scan_dwg_aec(data)?
+    let index = record_index(scan, handle) ?? fail Error { msg: "Missing label group" }
+    let e = scan.label_entity(index) ?? fail Error { msg: "Invalid label group" }
+    if !network_label(e.class) || e.group.labels.len() != 1u64 { fail Error { msg: "Expected one network label" } }
+    let text = false
+    for override_blocks in overrides {
+        for list in override_blocks {
+            for p in list { if p.id == 44u8 { text = true } }
+        }
+    }
+    let edit = LabelRevision.Text
+    if text && !names_text_style(scan, e) { edit = text_position(scan, e, 0u64) ?? fail Error { msg: "No text style for the override" } }
+    let held = network_overrides(e.group.labels[0u64], overrides) ?? fail Error { msg: "Unsupported override property" }
+    e.group.labels[0u64].overrides = move held
+    let record = revised_labels(scan, index, e.group, edit) ?? fail Error { msg: "Unsupported override layout" }
+    write_grade(data, handle, move record)?
+}
+
 pub fn set_label_text(data: [u8], handle: u64, index: u64, text: str) -> Vec<u8> fails { Error } {
     edit_label(data, handle, index, .None, text)?
+}
+
+priv fn key_value_at(mut group: LabelGroup, key: u64) -> Option<(u64, u64)> {
+    let held = group.labels[0u64].nodes[0u64].keys[key].value
+    let value = if held is .Number(x) { x } else { return .None }
+    if value == 0.0 || value == 1.0 { return .None }
+    let before = (group.encode() ?? return .None).into_bytes()
+    group.labels[0u64].nodes[0u64].keys[key].value = .Number(std.f64.from_bits(std.f64.to_bits(value) ^ 0xFFFFFFFFFFFFFFFFu64))
+    let after = (group.encode() ?? return .None).into_bytes()
+    group.labels[0u64].nodes[0u64].keys[key].value = .Number(value)
+    for i in 0u64..before.len() {
+        let changed = before[i] ^ after[i]
+        if changed == 0u8 { continue }
+        let bit = 0u64
+        while (changed & (0x80u8 >> bit.to_u8())) == 0u8 { bit = bit + 1u64 }
+        return .Some((i * 8u64 + bit, key))
+    }
+    .None
+}
+
+pub fn set_offset_elevation_label(data: [u8], handle: u64, offset: f64, elevation: f64) -> Vec<u8> fails { Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail Error { msg: "Label edits require R2018" } }
+    let scan = scan_dwg_aec(data)?
+    let index = record_index(scan, handle) ?? fail Error { msg: "Missing Civil record" }
+    let row = scan.records[index]
+    if row.dxf_name != "AECC_OFFSET_ELEVATION_LABEL" { fail Error { msg: "Expected an offset elevation label" } }
+    let group = stored_labels(scan, index) ?? fail Error { msg: "Invalid label group" }
+    if !offset_form(group) { fail Error { msg: "Unsupported offset elevation label" } }
+    let rec = read_object_record_at(scan.object_bytes.view_of(), row.span_start.to_u64(), scan.version)
+    if !rec.ok || !native_start(mut rec.mr, scan.object_bytes.view_of(), row, scan.version) { fail Error { msg: "Invalid label group" } }
+    let start = rec.mr.main.bit_position()
+    let writes = Vec.new<dwg.delta.BitWrite>()
+    for i in 0u64..2u64 {
+        let (at, key) = key_value_at(mut group, i) ?? fail Error { msg: "The label does not store a full value" }
+        let value = if group.labels[0u64].nodes[0u64].keys[key].key == 0x0201D009u32 { offset } else { elevation }
+        writes.push(dwg.delta.BitWrite { at: start + at, width: 64u32, value: std.u64.swap_bytes(std.f64.to_bits(value)) })
+    }
+    let record = Vec.with_capacity<u8>((row.span_end - row.span_start).to_u64())
+    for byte in scan.object_bytes[row.span_start.to_u64()..row.span_end.to_u64()] { record.push(byte) }
+    let revised = try {
+        dwg.delta.revise_record(record.view_of(), scan.version, handle, Map.new<u64, bool>(), false, writes.view_of())?
+    } catch { dwg.delta.Error { msg } => fail Error { msg } }
+    write_grade(data, handle, move revised)?
+}
+
+pub fn remove_section_label(data: [u8], handle: u64, index: u64) -> Vec<u8> fails { Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail Error { msg: "Label edits require R2018" } }
+    let scan = scan_dwg_aec(data)?
+    let row = record_index(scan, handle) ?? fail Error { msg: "Missing label group" }
+    let e = scan.label_entity(row) ?? fail Error { msg: "Invalid label group" }
+    let slots = section_slots(e.class)
+    if slots == 0u64 || e.class == "AECC_SECTION_GRADEBREAK_LABEL_GROUP" { fail Error { msg: "Expected a section label group" } }
+    let count = e.group.labels.len()
+    if index >= count { fail Error { msg: "Missing label" } }
+    let extra = if e.class == "AECC_SECTION_MINOR_OFFSET_LABEL_GROUP" { 1u64 } else { 0u64 }
+    if e.references.len() != 5u64 + slots * count + extra { fail Error { msg: "Unsupported label layout" } }
+    try { let _ = e.group.labels.remove(index)? } catch { std.NotFound { .. } => fail Error { msg: "Missing label" } }
+    let record = revised_labels(scan, row, e.group, .Drop(5u64 + slots * index, slots)) ?? fail Error { msg: "Unsupported label record" }
+    write_grade(data, handle, move record)?
 }
 
 pub fn set_label_collector(data: [u8], handle: u64, style: u64) -> Vec<u8> fails { Error } {
@@ -151,13 +292,18 @@ pub fn set_label_collector(data: [u8], handle: u64, style: u64) -> Vec<u8> fails
     let scan = scan_dwg_aec(data)?
     let index = record_index(scan, handle) ?? fail Error { msg: "Missing label group" }
     let target = record_index(scan, style) ?? fail Error { msg: "Missing collector" }
-    if scan.records[target].dxf_name != "AECC_LABEL_COLLECTOR_STYLE" { fail Error { msg: "Expected collector style" } }
     let name = scan.records[index].dxf_name
+    let corridor = name == "AECC_SECTION_CORRIDOR_POINT_LABEL_GROUP"
+    if scan.records[target].dxf_name != "AECC_LABEL_COLLECTOR_STYLE" &&
+        !(corridor && scan.records[target].is_object && scan.records[target].dxf_name.starts_with("AECC_")) {
+        fail Error { msg: "Expected collector style" }
+    }
+    let network = network_label(name)
     let segment = name == "AECC_PARCEL_SEGMENT_LABEL" || name == "AECC_GENERAL_SEGMENT_LABEL"
     let station = name == "AECC_STATION_OFFSET_LABEL"
     let single = element_anchor(name) && name != "AECC_ALIGNMENT_INDEXED_PI_LABEL"
     let listed = name == "AECC_SAMPLELINE_LABELING" || name == "AECC_STATION_ELEVATION_LABEL"
-    if !segment && !station && !single && !listed && name != "AECC_OFFSET_ELEVATION_LABEL" && name != "AECC_SECTION_GRADEBREAK_LABEL_GROUP" &&
+    if !segment && !station && !single && !listed && !network && name != "AECC_OFFSET_ELEVATION_LABEL" && name != "AECC_SECTION_GRADEBREAK_LABEL_GROUP" &&
         name != "AECC_SECTION_CORRIDOR_POINT_LABEL_GROUP" && !vertical_group(name) && !(name.ends_with("BAND_LABELGROUP") && label_class(name) is .Some(_)) {
         fail Error { msg: "Unsupported collector reference" }
     }
@@ -170,10 +316,26 @@ pub fn set_label_collector(data: [u8], handle: u64, style: u64) -> Vec<u8> fails
             fail Error { msg: "Unsupported alignment label layout" }
         }
     }
+    if corridor {
+        let e = scan.label_entity(index) ?? fail Error { msg: "Invalid label references" }
+        if e.references.len() != 5u64 + section_slots(name) * e.group.labels.len() || e.references[3u64].0 != 5u8 {
+            fail Error { msg: "Unsupported label layout" }
+        }
+    }
+    if name == "AECC_OFFSET_ELEVATION_LABEL" {
+        let e = scan.label_entity(index) ?? fail Error { msg: "Invalid label references" }
+        if !offset_form(group) || e.references.len() < 4u64 || e.references[3u64].1 == 0u64 {
+            fail Error { msg: "Unsupported offset elevation label" }
+        }
+    }
     if listed {
         let e = scan.label_entity(index) ?? fail Error { msg: "Invalid label references" }
         let count = if name == "AECC_STATION_ELEVATION_LABEL" { 8u64 } else { 4u64 + 2u64 * e.group.labels.len() }
         if e.references.len() != count { fail Error { msg: "Unsupported label layout" } }
+    }
+    if network {
+        if group.labels.len() != 1u64 || group.settings.keys.len() != 1u64 { fail Error { msg: "Expected one network label" } }
+        if !kind_holds(scan, group.settings.keys[0u64].key, style) { fail Error { msg: "Style does not belong to this collection" } }
     }
     let slot = if segment { 8u64 } else { 3u64 }
     let record = revised_labels(scan, index, group, .Collector(style, slot)) ?? fail Error { msg: "Invalid style slot" }
@@ -237,4 +399,22 @@ pub fn set_segment_overrides(data: [u8], handle: u64, move blocks: Vec<Vec<Label
     e.group.labels[0u64].overrides = move blocks
     let record = revised_labels(scan, index, e.group, edit) ?? fail Error { msg: "Unsupported segment overrides" }
     write_grade(data, handle, move record)?
+}
+
+pub fn set_label_anchor_option(data: [u8], handle: u64, option: i32) -> Vec<u8> fails { Error } {
+    let scan = scan_dwg_aec(data)?
+    let index = record_index(scan, handle) ?? fail Error { msg: "Missing label group" }
+    let group = scan.label_group(index) ?? fail Error { msg: "Invalid label group" }
+    group.settings.words.1 = option
+    patch_label_group(data, handle, group)?
+}
+
+pub fn set_label_dimension_anchor(data: [u8], handle: u64, option: i32, value: f64) -> Vec<u8> fails { Error } {
+    if !std.f64.is_finite(value) { fail Error { msg: "The anchor value must be finite" } }
+    let scan = scan_dwg_aec(data)?
+    let index = record_index(scan, handle) ?? fail Error { msg: "Missing label group" }
+    let group = scan.label_group(index) ?? fail Error { msg: "Invalid label group" }
+    group.settings.words.1 = option
+    group.settings.doubles[0u64] = value
+    patch_label_group(data, handle, group)?
 }

@@ -1,0 +1,293 @@
+namespace gpu
+
+@repr(transparent)
+@derive(Copy)
+struct Obj { priv raw: u64 }
+
+@repr(C)
+@derive(Copy)
+struct Triple { x: u64, y: u64, z: u64 }
+
+@repr(C)
+@derive(Copy)
+struct Region { x: u64, y: u64, z: u64, w: u64, h: u64, d: u64 }
+
+@repr(C)
+@derive(Copy)
+struct Ink { r: f64, g: f64, b: f64, a: f64 }
+
+@repr(transparent)
+@derive(Copy)
+struct Sel { priv raw: u64 }
+
+pub extern service Mtl {
+    fn device() -> Option<Obj> = "MTLCreateSystemDefaultDevice"
+    fn push() -> u64 = "objc_autoreleasePoolPush"
+    fn pop(pool: u64) = "objc_autoreleasePoolPop"
+    fn release(o: Obj) = "objc_release"
+    fn store(to: Obj, @ptr from: [u8], size: u64) = "memcpy"
+    fn fetch(@ptr mut to: [u8], from: Obj, size: u64) = "memmove"
+    fn class(name: std.ffi.CStr) -> Obj = "objc_getClass"
+    fn selector(name: std.ffi.CStr) -> Sel = "sel_registerName"
+    fn get(o: Obj, s: Sel) -> Obj = "objc_msgSend"
+    fn find(o: Obj, s: Sel) -> Option<Obj> = "objc_msgSend"
+    fn count(o: Obj, s: Sel) -> u64 = "objc_msgSend"
+    fn run(o: Obj, s: Sel) = "objc_msgSend"
+    fn utf8(o: Obj, s: Sel) -> Option<std.ffi.CStr> = "objc_msgSend"
+    fn text(o: Obj, s: Sel, c: std.ffi.CStr) -> Obj = "objc_msgSend"
+    fn make(o: Obj, s: Sel, from: Obj) -> Option<Obj> = "objc_msgSend"
+    fn set(o: Obj, s: Sel, to: Obj) = "objc_msgSend"
+    fn put(o: Obj, s: Sel, value: u64) = "objc_msgSend"
+    fn turn(o: Obj, s: Sel, on: bool) = "objc_msgSend"
+    fn item(o: Obj, s: Sel, i: u64) -> Obj = "objc_msgSend"
+    fn attach(o: Obj, s: Sel, to: Obj, i: u64) = "objc_msgSend"
+    fn bind(o: Obj, s: Sel, to: Obj, offset: u64, i: u64) = "objc_msgSend"
+    fn library(o: Obj, s: Sel, source: Obj, options: u64, mut error: Option<Obj>) -> Option<Obj> = "objc_msgSend"
+    fn pipeline(o: Obj, s: Sel, from: Obj, mut error: Option<Obj>) -> Option<Obj> = "objc_msgSend"
+    fn buffer(o: Obj, s: Sel, size: u64, options: u64) -> Option<Obj> = "objc_msgSend"
+    fn describe(o: Obj, s: Sel, format: u64, width: u64, height: u64, mips: bool) -> Obj = "objc_msgSend"
+    fn replace(o: Obj, s: Sel, move area: Region, level: u64, @ptr bytes: [u8], row: u64) = "objc_msgSend"
+    fn color(o: Obj, s: Sel, move ink: Ink) = "objc_msgSend"
+    fn depth(o: Obj, s: Sel, value: f64) = "objc_msgSend"
+    fn draw(o: Obj, s: Sel, kind: u64, first: u64, count: u64, instances: u64) = "objc_msgSend"
+    fn copy(o: Obj, s: Sel, from: Obj, slice: u64, level: u64, move origin: Triple, move size: Triple, to: Obj, offset: u64, row: u64, image: u64) = "objc_msgSend"
+}
+
+priv fn sel(name: std.ffi.CStr) -> Sel needs { Mtl } { Mtl.selector(name) }
+
+priv fn fresh(class: std.ffi.CStr) -> Obj needs { Mtl } { Mtl.get(Mtl.class(class), sel(c"new")) }
+
+@derive(Copy)
+priv struct Session {
+    device: Obj
+    queue: Obj
+    library: Obj
+    keeping: Obj
+    skipping: Obj
+    sampler: Obj
+}
+
+priv fn said(e: Option<Obj>) -> str needs { Mtl } {
+    if e is .Some(error) && Mtl.find(error, sel(c"localizedDescription")) is .Some(text) && Mtl.utf8(text, sel(c"UTF8String")) is .Some(c) {
+        return try { c.to_str()? } catch { std.Malformed { .. } => "unreadable Metal error" }
+    }
+    "no reason given"
+}
+
+priv fn name(s: str) -> Obj needs { Mtl } fails { Error } {
+    provide { std.mem.Arena } {
+        let c = try { std.ffi.CStr.from_str(s)? } catch { std.Malformed { .. } => fail .Failed { msg: "name holds a NUL byte" } }
+        Mtl.text(Mtl.class(c"NSString"), sel(c"stringWithUTF8String:"), c)
+    }
+}
+
+priv fn format(f: Format) -> u64 {
+    match f {
+        .Screen => 71u64
+        .Plain => 70u64
+        .Gray => 10u64
+        .Depth => 252u64
+    }
+}
+
+priv fn depth_state(device: Obj, write: bool) -> Obj needs { Mtl } fails { Error } {
+    let d = fresh(c"MTLDepthStencilDescriptor")
+    defer Mtl.release(d)
+    Mtl.put(d, sel(c"setDepthCompareFunction:"), 3u64)
+    Mtl.turn(d, sel(c"setDepthWriteEnabled:"), write)
+    Mtl.make(device, sel(c"newDepthStencilStateWithDescriptor:"), d) ?? fail .NoDevice
+}
+
+priv fn open() -> Session needs { Mtl } fails { Error } {
+    let device = Mtl.device() ?? fail .NoDevice
+    let pool = Mtl.push()
+    defer Mtl.pop(pool)
+    let queue = Mtl.find(device, sel(c"newCommandQueue")) ?? fail .NoDevice
+    let source = name(SOURCE)?
+    let error: Option<Obj> = .None
+    let library = Mtl.library(device, sel(c"newLibraryWithSource:options:error:"), source, 0u64, mut error) ?? fail .Refused { msg: said(error) }
+    let keeping = depth_state(device, true)?
+    let skipping = depth_state(device, false)?
+    let d = fresh(c"MTLSamplerDescriptor")
+    defer Mtl.release(d)
+    Mtl.put(d, sel(c"setMinFilter:"), 1u64)
+    Mtl.put(d, sel(c"setMagFilter:"), 1u64)
+    let sampler = Mtl.make(device, sel(c"newSamplerStateWithDescriptor:"), d) ?? fail .NoDevice
+    Session { device, queue, library, keeping, skipping, sampler }
+}
+
+priv fn close(s: Session) needs { Mtl } {
+    Mtl.release(s.sampler)
+    Mtl.release(s.skipping)
+    Mtl.release(s.keeping)
+    Mtl.release(s.library)
+    Mtl.release(s.queue)
+    Mtl.release(s.device)
+}
+
+priv fn entries(shade: Shade) -> (str, str) {
+    match shade {
+        .Picture => ("vs_picture", "fs_picture")
+        .Fill => ("vs_fill", "fs_fill")
+        .Surface => ("vs_surface", "fs_surface")
+        .Stroke => ("vs_main", "fs_main")
+        .Glyph => ("vs_glyph", "fs_glyph")
+    }
+}
+
+priv fn build(s: Session, shade: Shade, target: Format, samples: u32) -> Pipeline needs { Mtl } fails { Error } {
+    let pool = Mtl.push()
+    defer Mtl.pop(pool)
+    let (first, second) = entries(shade)
+    let vertex = Mtl.make(s.library, sel(c"newFunctionWithName:"), name(first)?) ?? fail .Refused { msg: "shader function is missing" }
+    defer Mtl.release(vertex)
+    let fragment = Mtl.make(s.library, sel(c"newFunctionWithName:"), name(second)?) ?? fail .Refused { msg: "shader function is missing" }
+    defer Mtl.release(fragment)
+    let d = fresh(c"MTLRenderPipelineDescriptor")
+    defer Mtl.release(d)
+    Mtl.set(d, sel(c"setVertexFunction:"), vertex)
+    Mtl.set(d, sel(c"setFragmentFunction:"), fragment)
+    let color = Mtl.item(Mtl.get(d, sel(c"colorAttachments")), sel(c"objectAtIndexedSubscript:"), 0u64)
+    Mtl.put(color, sel(c"setPixelFormat:"), format(target))
+    Mtl.turn(color, sel(c"setBlendingEnabled:"), true)
+    Mtl.put(color, sel(c"setSourceRGBBlendFactor:"), 4u64)
+    Mtl.put(color, sel(c"setDestinationRGBBlendFactor:"), 5u64)
+    Mtl.put(color, sel(c"setSourceAlphaBlendFactor:"), 1u64)
+    Mtl.put(color, sel(c"setDestinationAlphaBlendFactor:"), 5u64)
+    Mtl.put(d, sel(c"setDepthAttachmentPixelFormat:"), format(.Depth))
+    Mtl.put(d, sel(c"setSampleCount:"), samples.to_u64())
+    let error: Option<Obj> = .None
+    let state = Mtl.pipeline(s.device, sel(c"newRenderPipelineStateWithDescriptor:error:"), d, mut error) ?? fail .Refused { msg: said(error) }
+    Pipeline { raw: state.raw }
+}
+
+priv fn reserve(s: Session, size: u64) -> Buffer needs { Mtl } fails { Error } {
+    let b = Mtl.buffer(s.device, sel(c"newBufferWithLength:options:"), size, 0u64) ?? fail .TooLarge
+    Buffer { raw: b.raw }
+}
+
+priv fn put(buffer: Buffer, bytes: [u8]) needs { Mtl } {
+    let b = Obj { raw: buffer.raw }
+    if Mtl.find(b, sel(c"contents")) is .Some(at) { Mtl.store(at, bytes, std.num.min(bytes.len(), Mtl.count(b, sel(c"length")))) }
+}
+
+priv fn image(s: Session, f: Format, width: u32, height: u32, samples: u32) -> Texture needs { Mtl } fails { Error } {
+    let pool = Mtl.push()
+    defer Mtl.pop(pool)
+    let d = Mtl.describe(
+        Mtl.class(c"MTLTextureDescriptor"), sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
+        format(f), width.to_u64(), height.to_u64(), false,
+    )
+    if samples > 1u32 {
+        Mtl.put(d, sel(c"setTextureType:"), 4u64)
+        Mtl.put(d, sel(c"setSampleCount:"), samples.to_u64())
+    }
+    if f is .Depth || samples > 1u32 {
+        Mtl.put(d, sel(c"setUsage:"), 4u64)
+        Mtl.put(d, sel(c"setStorageMode:"), 2u64)
+    } else {
+        Mtl.put(d, sel(c"setUsage:"), 5u64)
+    }
+    let t = Mtl.make(s.device, sel(c"newTextureWithDescriptor:"), d) ?? fail .TooLarge
+    Texture { raw: t.raw }
+}
+
+priv fn write_texels(texture: Texture, width: u32, height: u32, bytes: [u8], row: u64) needs { Mtl } {
+    if width == 0u32 || height == 0u32 || bytes.len() < row * height.to_u64() { return }
+    let area = Region { x: 0u64, y: 0u64, z: 0u64, w: width.to_u64(), h: height.to_u64(), d: 1u64 }
+    Mtl.replace(Obj { raw: texture.raw }, sel(c"replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), move area, 0u64, bytes, row)
+}
+
+priv fn finish(commands: Obj) needs { Mtl } fails { Error } {
+    Mtl.run(commands, sel(c"commit"))
+    Mtl.run(commands, sel(c"waitUntilCompleted"))
+    if Mtl.count(commands, sel(c"status")) != 4u64 { fail .Failed { msg: said(Mtl.find(commands, sel(c"error"))) } }
+}
+
+priv fn encode(s: Session, frame: Frame) needs { Mtl } fails { Error } {
+    let pool = Mtl.push()
+    defer Mtl.pop(pool)
+    let pass = Mtl.get(Mtl.class(c"MTLRenderPassDescriptor"), sel(c"renderPassDescriptor"))
+    let color = Mtl.item(Mtl.get(pass, sel(c"colorAttachments")), sel(c"objectAtIndexedSubscript:"), 0u64)
+    if frame.multisample is .Some(many) {
+        Mtl.set(color, sel(c"setTexture:"), Obj { raw: many.raw })
+        Mtl.set(color, sel(c"setResolveTexture:"), Obj { raw: frame.target.raw })
+        Mtl.put(color, sel(c"setStoreAction:"), 2u64)
+    } else {
+        Mtl.set(color, sel(c"setTexture:"), Obj { raw: frame.target.raw })
+        Mtl.put(color, sel(c"setStoreAction:"), 1u64)
+    }
+    Mtl.put(color, sel(c"setLoadAction:"), 2u64)
+    let c = frame.clear
+    Mtl.color(color, sel(c"setClearColor:"), Ink { r: c[0u64].to_f64(), g: c[1u64].to_f64(), b: c[2u64].to_f64(), a: c[3u64].to_f64() })
+    let far = Mtl.get(pass, sel(c"depthAttachment"))
+    Mtl.set(far, sel(c"setTexture:"), Obj { raw: frame.depth.raw })
+    Mtl.put(far, sel(c"setLoadAction:"), 2u64)
+    Mtl.depth(far, sel(c"setClearDepth:"), 1.0)
+    Mtl.put(far, sel(c"setStoreAction:"), 0u64)
+    let commands = Mtl.find(s.queue, sel(c"commandBuffer")) ?? fail .Failed { msg: "no command buffer" }
+    let e = Mtl.make(commands, sel(c"renderCommandEncoderWithDescriptor:"), pass) ?? fail .Failed { msg: "no render encoder" }
+    Mtl.put(e, sel(c"setFrontFacingWinding:"), 1u64)
+    let camera = Obj { raw: frame.camera.raw }
+    Mtl.bind(e, sel(c"setVertexBuffer:offset:atIndex:"), camera, 0u64, 1u64)
+    Mtl.bind(e, sel(c"setFragmentBuffer:offset:atIndex:"), camera, 0u64, 1u64)
+    for draw in frame.draws {
+        Mtl.set(e, sel(c"setRenderPipelineState:"), Obj { raw: draw.pipeline.raw })
+        Mtl.set(e, sel(c"setDepthStencilState:"), if draw.shade is .Picture | .Glyph { s.skipping } else { s.keeping })
+        let data = Obj { raw: draw.data.raw }
+        Mtl.bind(e, sel(c"setVertexBuffer:offset:atIndex:"), data, 0u64, 0u64)
+        Mtl.bind(e, sel(c"setFragmentBuffer:offset:atIndex:"), data, 0u64, 0u64)
+        if draw.texture is .Some(t) {
+            Mtl.attach(e, sel(c"setFragmentTexture:atIndex:"), Obj { raw: t.raw }, 0u64)
+            Mtl.attach(e, sel(c"setFragmentSamplerState:atIndex:"), s.sampler, 0u64)
+        }
+        Mtl.draw(e, sel(c"drawPrimitives:vertexStart:vertexCount:instanceCount:"), 3u64, 0u64, draw.count, draw.instances)
+    }
+    Mtl.run(e, sel(c"endEncoding"))
+    finish(commands)?
+}
+
+priv fn read(s: Session, texture: Texture, width: u32, height: u32) -> Vec<u8> needs { Mtl } fails { Error } {
+    let pool = Mtl.push()
+    defer Mtl.pop(pool)
+    let row = width.to_u64() * 4u64
+    let size = row * height.to_u64()
+    let buffer = Mtl.buffer(s.device, sel(c"newBufferWithLength:options:"), size, 0u64) ?? fail .TooLarge
+    defer Mtl.release(buffer)
+    let commands = Mtl.find(s.queue, sel(c"commandBuffer")) ?? fail .Failed { msg: "no command buffer" }
+    let e = Mtl.find(commands, sel(c"blitCommandEncoder")) ?? fail .Failed { msg: "no blit encoder" }
+    let origin = Triple { x: 0u64, y: 0u64, z: 0u64 }
+    let extent = Triple { x: width.to_u64(), y: height.to_u64(), z: 1u64 }
+    Mtl.copy(
+        e, sel(c"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"),
+        Obj { raw: texture.raw }, 0u64, 0u64, move origin, move extent, buffer, 0u64, row, size,
+    )
+    Mtl.run(e, sel(c"endEncoding"))
+    finish(commands)?
+    let out = Vec.filled<u8>(size, 0u8)
+    let at = Mtl.find(buffer, sel(c"contents")) ?? fail .Failed { msg: "buffer has no memory" }
+    Mtl.fetch(mut out, at, size)
+    move out
+}
+
+priv fn discard(object: Object) needs { Mtl } {
+    let raw = match object {
+        .Buffer(b) => b.raw
+        .Texture(t) => t.raw
+        .Pipeline(p) => p.raw
+    }
+    Mtl.release(Obj { raw })
+}
+
+pub layer Device.Metal: Device needs { Mtl } fails { Error } {
+    let session: Session = open()?
+    defer close(session)
+    fn pipeline(shade: Shade, format: Format, samples: u32) -> Pipeline fails { Error } { build(session, shade, format, samples)? }
+    fn buffer(size: u64) -> Buffer fails { Error } { reserve(session, size)? }
+    fn write(buffer: Buffer, bytes: [u8]) { put(buffer, bytes) }
+    fn texture(format: Format, width: u32, height: u32, samples: u32) -> Texture fails { Error } { image(session, format, width, height, samples)? }
+    fn upload(texture: Texture, width: u32, height: u32, bytes: [u8], row: u64) { write_texels(texture, width, height, bytes, row) }
+    fn draw(frame: Frame) fails { Error } { encode(session, frame)? }
+    fn pixels(texture: Texture, width: u32, height: u32) -> Vec<u8> fails { Error } { read(session, texture, width, height)? }
+    fn free(object: Object) { discard(object) }
+}

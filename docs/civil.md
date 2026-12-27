@@ -67,9 +67,13 @@ Support varies by object and version. External terrain files and arbitrary corri
 
 Names are unique in a collection ignoring ASCII case; a refused copy returns `None` and changes nothing.
 
+A stored drawing that lacks a style tree an add function needs gets the default one first, the records the reference library writes: the point tree (style tree, point styles, COGO class node, settings and the default label styles) for point support, then the alignment collection with the node of siteless alignments, the surface collection and the profile collection with its extension. A tree that exists is never rewritten, and a drawing with a Civil tree that has no style tree is refused.
+
 ## Alignments
 
 `civil.designs` keeps element IDs, links, anchors, station equations and design speeds; match to solved alignments by handle. `AlignmentDesign.display_station` applies the last station equation; `station_to_xy` and `station_offset` take raw stations. `model.aec.civil.station_of_point(segments, start, point)` finds the nearest station.
+
+`scan.track(index)` reads every design element of a stored alignment, floating and free ones included; the track answers `lines()` (solved polylines, broken where an element cannot be solved), `pieces()` (line, curve and spiral runs with signed curvature), `points()` (geometry points along the first run) and `hidden()` (masked station ranges).
 
 `dwg.civil_surface.add_alignment` solves a linked design for queries: fixed lines and three-point arcs, and free arcs or spiral-curve-spiral groups trimmed between two lines. Spiral codes 256 to 262 are clothoid, sine half-wave, Japanese cubic, Bloss, cubic parabola, sinusoidal and biquadratic. Angles are radians; a standalone spiral's `a` is the start and `b` the direction. `write_alignment` emits centerline, utility or rail bodies with geometry stamp and timing tables, rejecting broken links and unfittable curves; custom keys and best-fit records are not written.
 

@@ -1,0 +1,1027 @@
+namespace dwg.grading
+
+const LEFT: i32 = 769i32
+const RIGHT: i32 = 768i32
+const RING: i32 = 65584i32
+const READ: i32 = 2048i32
+
+struct Inner {
+    nodes: Vec<model.types.Vec3> = Vec.new<model.types.Vec3>()
+    edges: Vec<(i32, i32, i32, i32)> = Vec.new<(i32, i32, i32, i32)>()
+    entries: Vec<(i32, i32)> = Vec.new<(i32, i32)>()
+}
+
+@derive(Copy)
+struct Split { at: model.types.Vec3, chainage: f64, key: i32, element: i32, face: i32 }
+
+struct Graded {
+    keys: [i32; 2] = [0i32; 2]
+    group: i32 = 0i32
+    element: i32 = 0i32
+    daylight: i32 = 0i32
+    start_edge: i32 = 0i32
+    end_edge: i32 = 0i32
+    face: i32 = 0i32
+    renamed: Option<(i32, i32)> = .None
+    inward: bool = false
+    footprint: i32 = 0i32
+    word: i32 = 0i32
+    quads: Vec<[model.types.Vec3; 4]> = Vec.new<[model.types.Vec3; 4]>()
+    corners: Vec<dwg.grade_solid.Corner> = Vec.new<dwg.grade_solid.Corner>()
+    inner: Inner = Inner {}
+    start: f64 = 0.0
+    length: f64 = 0.0
+    split: Option<Split> = .None
+    before: Order = Order {}
+}
+
+@derive(Copy)
+priv struct Cut { start: Option<u64>, lo: u64, end: u64, beyond: model.types.Vec3, from: f64 }
+
+@derive(Copy)
+priv struct Touch { edge: i32, node: i32, on: Option<bool> }
+
+priv struct Foot {
+    ids: Vec<i32> = Vec.new<i32>()
+    points: Vec<model.types.Vec3> = Vec.new<model.types.Vec3>()
+    day: Vec<model.types.Vec3> = Vec.new<model.types.Vec3>()
+    closed: bool = false
+    left: bool = false
+    inside: i32 = 0i32
+    outside: i32 = 0i32
+    two_faced: bool = false
+    ccw: bool = false
+    inward: bool = false
+    real_ring: u64 = 0u64
+    ends_on: [Option<u64>; 2] = [Option<u64>.None, Option<u64>.None]
+    cut: Option<Cut> = .None
+    crossing: Option<(model.types.Vec3, f64)> = .None
+}
+
+priv struct Places {
+    day_ids: Vec<i32> = Vec.new<i32>()
+    range_start: Option<i32> = .None
+    range_node: Option<i32> = .None
+    start_hint: i32 = 0i32
+    end_hint: i32 = 0i32
+}
+
+fn refuse(msg: str) -> dwg.aec.Error { dwg.aec.Error { msg: msg.clone() } }
+
+priv fn flat(p: model.types.Vec3, q: model.types.Vec3) -> f64 {
+    std.f64.hypot(q.x - p.x, q.y - p.y)
+}
+
+priv fn toward(p: model.types.Vec3, q: model.types.Vec3) -> (f64, f64) {
+    let k = flat(p, q)
+    ((q.x - p.x) / k, (q.y - p.y) / k)
+}
+
+priv fn along(from: model.types.Vec3, to: model.types.Vec3, u: (f64, f64)) -> f64 {
+    (to.x - from.x) * u.0 + (to.y - from.y) * u.1
+}
+
+priv fn Foot.at(f: Foot, j: u64) -> model.types.Vec3 { f.points[j % f.points.len()] }
+
+priv fn Foot.segments(f: Foot) -> u64 {
+    if f.closed { f.points.len() } else { f.points.len() - 1u64 }
+}
+
+priv fn Foot.dir(f: Foot, j: u64) -> (f64, f64) { toward(f.at(j), f.at(j + 1u64)) }
+
+priv fn Foot.turn(f: Foot, i: u64) -> f64 {
+    let n = f.segments()
+    let a = f.dir((i + n - 1u64) % n)
+    let b = f.dir(i)
+    a.0 * b.1 - a.1 * b.0
+}
+
+priv fn Foot.outer(f: Foot, i: u64) -> bool { (f.turn(i) > 0.0) != f.left }
+
+priv fn Foot.run(f: Foot, from: model.types.Vec3, j: u64, by: f64) -> model.types.Vec3 {
+    let u = f.dir(j)
+    let rise = (f.at(j + 1u64).z - f.at(j).z) / flat(f.at(j), f.at(j + 1u64))
+    model.types.Vec3 { x: from.x + by * u.0, y: from.y + by * u.1, z: from.z + by * rise }
+}
+
+priv fn Lists.meeting(c: Lists, edge: i32, node: i32) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0u64..c.edges.len() {
+        if c.edges[i].id == edge { continue }
+        for v in c.edges[i].vertices {
+            if v.node == node {
+                out.push(i)
+                break
+            }
+        }
+    }
+    move out
+}
+
+priv fn Lists.footprint(c: Lists, at: u64, edge: i32, left: bool) -> Foot fails { dwg.aec.Error } {
+    let e = c.edges[at]
+    let count = e.vertices.len()
+    let closed = (e.flags & 1i32) != 0i32
+    let need = if closed { 3u64 } else { 2u64 }
+    if count < need { fail refuse("The footprint is not a lone feature line of straight segments") }
+    let inside = e.vertices[0u64].left
+    let outside = e.vertices[0u64].right
+    let ring = if closed { count } else { count - 1u64 }
+    let out = Foot { closed, left, inside, outside, real_ring: ring }
+    for v in e.vertices { out.ids.push(v.node) }
+    let ends = [out.ids[0u64], out.ids[count - 1u64]]
+    for i in 0u64..count {
+        let end = !closed && (i == 0u64 || i + 1u64 == count)
+        if !end && c.meeting(edge, out.ids[i]).len() != 0u64 {
+            fail refuse("The footprint's points meet other edges")
+        }
+    }
+    let touches = [false, false]
+    for side in 0u64..2u64 {
+        let met = c.meeting(edge, ends[side])
+        if met.len() > 1u64 { fail refuse("The footprint's points meet other edges") }
+        if met.len() == 1u64 {
+            out.ends_on[side] = .Some(met[0u64])
+            touches[side] = true
+        }
+    }
+    let lone = e.vertices[0u64].kind == 0i32 && (closed || e.vertices[count - 1u64].kind == 2i32)
+    for i in 1u64..ring {
+        let x = e.vertices[i]
+        if !(x.kind == 0i32 && (x.flags & -49i32) == 2i32 || closed && (x.flags & -241i32) == 2i32 && x.node == e.vertices[count - 1u64].node) { lone = false }
+    }
+    for i in 0u64..ring {
+        if e.vertices[i].left != inside || e.vertices[i].right != outside { lone = false }
+    }
+    if !closed && inside != outside && !(touches[0u64] && touches[1u64]) { lone = false }
+    if (e.flags & -2049i32) != (RING | (if closed { 1i32 } else { 0i32 })) { lone = false }
+    if (e.vertices[0u64].flags & -49i32) != (if touches[0u64] { 2i32 } else { 130i32 }) { lone = false }
+    for list in e.lists { if list.len() != 0u64 { lone = false } }
+    if !lone { fail refuse("The footprint is not a lone feature line of straight segments") }
+    out.two_faced = !closed && inside != outside
+    for id in out.ids { out.points.push(c.point(id) ?? fail refuse("A footprint node is missing")) }
+    move out
+}
+
+priv fn Foot.part(mut f: Foot, from: f64, to: f64) -> bool fails { dwg.aec.Error } {
+    let count = f.points.len()
+    let chain = Vec.with_capacity<f64>(count)
+    chain.push(0.0)
+    for j in 1u64..count { chain.push(chain[j - 1u64] + flat(f.points[j - 1u64], f.points[j])) }
+    let length = chain[count - 1u64]
+    if f.closed || f.left || !(0.0 <= from && from < to && to < length) {
+        fail refuse("A grading along part of its footprint is written on the right of an open one, ending before the footprint's end")
+    }
+    let found = [0u64, 0u64]
+    let held = [model.types.Vec3 {}, model.types.Vec3 {}]
+    let wanted = [from, to]
+    for k in 0u64..2u64 {
+        if k == 0u64 && !(from > 0.0) { continue }
+        let c = wanted[k]
+        let hit = false
+        for j in 0u64..count - 1u64 {
+            if chain[j] < c && c < chain[j + 1u64] {
+                let p = f.points[j]
+                let q = f.points[j + 1u64]
+                let t = (c - chain[j]) / (chain[j + 1u64] - chain[j])
+                found[k] = j
+                held[k] = model.types.Vec3 { x: p.x + t * (q.x - p.x), y: p.y + t * (q.y - p.y), z: p.z + t * (q.z - p.z) }
+                hit = true
+                break
+            }
+        }
+        if !hit { fail refuse("A grading's range ends at a point of its footprint") }
+    }
+    let start = Option<u64>.None
+    if from > 0.0 { start = .Some(found[0u64]) }
+    let end = found[1u64]
+    let lo = if start is .Some(j) { j + 1u64 } else { 0u64 }
+    let planned = Vec.new<model.types.Vec3>()
+    if from > 0.0 { planned.push(held[0u64]) }
+    for j in lo..end + 1u64 { planned.push(f.points[j]) }
+    planned.push(held[1u64])
+    f.cut = .Some(Cut { start, lo, end, beyond: f.points[end + 1u64], from })
+    f.points = move planned
+    true
+}
+
+priv fn Foot.daylight(mut f: Foot, g: dwg.aec.GradeToDistance) -> bool fails { dwg.aec.Error } {
+    let size = g.daylight.len()
+    if f.closed && size >= 2u64 {
+        let a = g.daylight[0u64]
+        let b = g.daylight[size - 1u64]
+        if a.x == b.x && a.y == b.y && a.z == b.z { size = size - 1u64 }
+    }
+    for i in 0u64..size { f.day.push(g.daylight[i]) }
+    if f.day.len() == 0u64 { fail refuse("The daylight has no points") }
+    for p in f.day {
+        if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) || !std.f64.is_finite(p.z) { fail refuse("The daylight's points must be distinct finite points") }
+    }
+    for i in 1u64..f.day.len() {
+        if f.day[i - 1u64].x == f.day[i].x && f.day[i - 1u64].y == f.day[i].y { fail refuse("The daylight's points must be distinct finite points") }
+    }
+    let count = f.points.len()
+    if !f.closed && count == 2u64 && f.day.len() == 3u64 {
+        let a = f.points[0u64]
+        let b = f.points[1u64]
+        let m = f.day[1u64]
+        let k = flat(a, m) / flat(a, b)
+        if k > 1e-9 && k < 1.0 - 1e-9 && std.f64.abs(flat(a, m) + flat(m, b) - flat(a, b)) <= 1e-6 { f.crossing = .Some((m, flat(a, m))) }
+    }
+    if count == 2u64 && f.day.len() != 2u64 && f.crossing is .None {
+        fail refuse("The daylight of a footprint of two points has two points, three when it crosses the target")
+    }
+    if f.crossing is .Some(_) && (!f.left || g.second_anchor is .None || g.range is .Some(_)) {
+        fail refuse("A grading crossing its target is written on the left of its footprint, its second face's marker given")
+    }
+    let touching = f.ends_on[0u64] is .Some(_) || f.ends_on[1u64] is .Some(_)
+    if touching && (f.cut is .Some(_) || f.crossing is .Some(_)) {
+        fail refuse("A grading along part of its footprint, or crossing its target, is written on a footprint ending on no other edge")
+    }
+    true
+}
+
+priv fn Lists.lies(c: Lists, i: u64, k: u64, from: u64, p: model.types.Vec3, day: model.types.Vec3) -> bool {
+    let q = c.point(c.edges[i].vertices[k].node) ?? return false
+    let ux = q.x - p.x
+    let uy = q.y - p.y
+    let wx = day.x - p.x
+    let wy = day.y - p.y
+    let square = ux * ux + uy * uy
+    let t = (ux * wx + uy * wy) / square
+    c.edges[i].vertices[from].bulge is .None && std.f64.abs(ux * wy - uy * wx) <= 1e-6 * std.f64.max(std.f64.sqrt(square), 1.0) && t > 1e-9 && t < 1.0 - 1e-9
+}
+
+priv fn Lists.seat(c: Lists, edge: i32, node: i32) -> Option<(u64, u64, u64, bool)> {
+    let i = c.edge(edge) ?? return .None
+    let ring = c.edges[i].vertices.len()
+    for at in 0u64..ring {
+        if c.edges[i].vertices[at].node == node { return .Some((i, at, ring, (c.edges[i].flags & 1i32) != 0i32)) }
+    }
+    .None
+}
+
+priv fn Lists.touch(c: Lists, f: Foot, end: u64, day: model.types.Vec3) -> Option<Touch> {
+    let found = f.ends_on[end] ?? return .None
+    let id = c.edges[found].id
+    let node = f.ids[if end == 0u64 { 0u64 } else { f.points.len() - 1u64 }]
+    let (e, i, ring, shut) = c.seat(id, node) ?? return .None
+    let p = c.point(c.edges[e].vertices[i].node) ?? return .None
+    let prev = Option<u64>.None
+    if i > 0u64 { prev = .Some(i - 1u64) } else if shut { prev = .Some(ring - 1u64) }
+    let next = Option<u64>.None
+    if i + 1u64 < ring { next = .Some(i + 1u64) } else if shut { next = .Some(0u64) }
+    let on = Option<bool>.None
+    if next is .Some(k) { if c.lies(e, k, i, p, day) { on = .Some(true) } }
+    if on is .None { if prev is .Some(k) { if c.lies(e, k, k, p, day) { on = .Some(false) } } }
+    .Some(Touch { edge: id, node, on })
+}
+
+priv fn sweep(p: model.types.Vec3, q1: model.types.Vec3, q2: model.types.Vec3) -> f64 {
+    let ax = q1.x - p.x
+    let ay = q1.y - p.y
+    let bx = q2.x - p.x
+    let by = q2.y - p.y
+    std.f64.atan2(ax * by - ay * bx, ax * bx + ay * by)
+}
+
+priv fn Inner.push(mut n: Inner, corner: Inner) {
+    let k = n.nodes.len().to_i32()
+    let later = n.edges.len() != 0u64
+    for p in corner.nodes { n.nodes.push(p) }
+    let i = 0u64
+    for e in corner.edges {
+        if n.edges.len() != 0u64 {
+            let last = n.edges[n.edges.len() - 1u64]
+            n.edges[n.edges.len() - 1u64] = (last.0 | 48i32, last.1, last.2, last.3)
+        }
+        n.edges.push((if later && i == 0u64 { e.0 | 128i32 } else { e.0 }, e.1 + k, e.2 + k, e.3))
+        i = i + 1u64
+    }
+    for entry in corner.entries { n.entries.push((entry.0 + k, entry.1)) }
+}
+
+priv fn line_graph(a: model.types.Vec3, b: model.types.Vec3, flags: i32) -> Inner {
+    let out = Inner {}
+    out.nodes.push(a)
+    out.nodes.push(b)
+    out.edges.push((flags, 1i32, 2i32, 10i32))
+    out.entries.push((1i32, 0i32))
+    move out
+}
+
+priv fn Foot.arc_graph(f: Foot, p: model.types.Vec3, q1: model.types.Vec3, q2: model.types.Vec3) -> Inner {
+    let out = Inner {}
+    if f.left {
+        out.nodes.push(q1)
+        out.nodes.push(p)
+        out.nodes.push(q2)
+        out.edges.push((50i32, 1i32, 2i32, 10i32))
+        out.edges.push((130i32, 3i32, 2i32, 8388618i32))
+        out.entries.push((1i32, 0i32))
+    } else {
+        out.nodes.push(p)
+        out.nodes.push(q1)
+        out.nodes.push(q2)
+        out.edges.push((50i32, 1i32, 2i32, 10i32))
+        out.edges.push((8388610i32, 1i32, 3i32, 10i32))
+        out.entries.push((1i32, rank(p, q1, q2)))
+    }
+    move out
+}
+
+priv fn Foot.corners(f: Foot, cut_fill: bool, mut out: Graded) -> bool fails { dwg.aec.Error } {
+    let mismatch = "The daylight's points do not match the footprint's corners"
+    let crossed = "The daylight's offsets cross before a corner"
+    let size = f.day.len()
+    let count = f.points.len()
+    let segments = f.segments()
+    let graphs = Vec.new<Inner>()
+    let next = if f.crossing is .Some(_) { 2u64 } else { 1u64 }
+    let end = if f.closed && !f.outer(0u64) { size } else { size - 1u64 }
+    for i in 1u64..(if f.closed { count } else { count - 1u64 }) {
+        let p = f.at(i)
+        if std.f64.abs(f.turn(i)) < 1e-9 { fail refuse("The footprint does not turn at a middle point") }
+        if f.outer(i) {
+            if !(next + 1u64 < end) || next + 1u64 >= size { fail refuse(mismatch) }
+            let q1 = f.day[next]
+            let q2 = f.day[next + 1u64]
+            let turned = if cut_fill {
+                let before = f.day[next - 1u64]
+                let after = if next + 2u64 < size { f.day[next + 2u64] } else { f.day[0u64] }
+                let ux = q1.x - before.x
+                let uy = q1.y - before.y
+                let vx = after.x - q2.x
+                let vy = after.y - q2.y
+                std.f64.atan2(ux * vy - uy * vx, ux * vx + uy * vy)
+            } else { sweep(p, q1, q2) }
+            next = next + 2u64
+            graphs.push(f.arc_graph(p, q1, q2))
+            out.corners.push(.Arc(p, q1, q2, turned))
+        } else {
+            if next >= end || next >= size { fail refuse(mismatch) }
+            let m = f.day[next]
+            let before = f.day[next - 1u64]
+            let after = if next + 1u64 < size { f.day[next + 1u64] } else { f.day[0u64] }
+            next = next + 1u64
+            if along(before, m, f.dir(i - 1u64)) <= 0.0 || along(m, after, f.dir(i)) <= 0.0 { fail refuse(crossed) }
+            graphs.push(if f.left { line_graph(m, p, 2i32) } else { line_graph(p, m, 2i32) })
+            out.corners.push(.Miter(m))
+        }
+    }
+    if next != end { fail refuse(mismatch) }
+    let inner = Inner {}
+    let a = f.at(0u64)
+    let skip = 0u64
+    if f.closed && f.left && f.ccw && graphs.len() != 0u64 {
+        inner.push(graphs[0u64])
+        skip = 1u64
+    }
+    let d = f.day[0u64]
+    let c = f.day[size - 1u64]
+    if f.closed && f.outer(0u64) {
+        let q1 = c
+        let q2 = d
+        let back = inner.nodes.len().to_i32() + (if f.left { 1i32 } else { 2i32 })
+        inner.push(if f.left { line_graph(a, q2, 2i32) } else { line_graph(q2, a, 2i32) })
+        for i in skip..graphs.len() { inner.push(graphs[i]) }
+        if inner.edges.len() != 0u64 {
+            let last = inner.edges[inner.edges.len() - 1u64]
+            inner.edges[inner.edges.len() - 1u64] = (last.0 | 48i32, last.1, last.2, last.3)
+        }
+        inner.nodes.push(q1)
+        let tip = inner.nodes.len().to_i32()
+        inner.edges.push(if f.left { (130i32, tip, back, 8388618i32) } else { (8388610i32, back, tip, 10i32) })
+        out.corners.push(.Arc(a, q1, q2, sweep(a, q1, q2)))
+    } else if f.closed {
+        let m = d
+        let after = if size > 1u64 { f.day[1u64] } else { m }
+        if along(c, m, f.dir(segments - 1u64)) <= 0.0 || along(m, after, f.dir(0u64)) <= 0.0 { fail refuse(crossed) }
+        inner.push(if f.left { line_graph(a, m, 2i32) } else { line_graph(m, a, 2i32) })
+        for i in skip..graphs.len() { inner.push(graphs[i]) }
+        out.corners.push(.Miter(m))
+    } else {
+        for i in skip..graphs.len() { inner.push(graphs[i]) }
+    }
+    out.inner = move inner
+    true
+}
+
+priv fn Foot.quads(f: Foot, mut out: Graded) -> bool fails { dwg.aec.Error } {
+    let segments = f.segments()
+    let size = f.day.len()
+    let turns = out.corners.len()
+    for j in 0u64..segments {
+        let p = f.at(j)
+        let q = f.at(j + 1u64)
+        let u = f.dir(j)
+        let span = flat(p, q)
+        let before = Option<u64>.None
+        if j > 0u64 { if j - 1u64 < turns { before = .Some(j - 1u64) } }
+        else if f.closed && turns != 0u64 { before = .Some(turns - 1u64) }
+        let after = Option<u64>.None
+        if j < turns && (f.closed || j + 1u64 < segments) { after = .Some(j) }
+        let from = Option<model.types.Vec3>.None
+        let to = Option<model.types.Vec3>.None
+        let trim = Option<model.types.Vec3>.None
+        if before is .Some(k) {
+            match out.corners[k] {
+                .Arc(_, _, q2, _) => { from = .Some(q2) }
+                .Miter(m) => { trim = .Some(m) }
+            }
+        } else { from = .Some(f.day[0u64]) }
+        if after is .Some(k) {
+            if out.corners[k] is .Arc(_, q1, _, _) { to = .Some(q1) }
+        } else { to = .Some(f.day[size - 1u64]) }
+        let a = model.types.Vec3 {}
+        let b = model.types.Vec3 {}
+        if from is .Some(x) {
+            a = x
+            b = to ?? f.run(x, j, span)
+        } else if to is .Some(y) {
+            a = f.run(y, j, -span)
+            b = y
+        } else {
+            let m = trim ?? fail refuse("The daylight's points do not match the footprint's corners")
+            a = f.run(m, j, along(m, p, u))
+            b = f.run(a, j, span)
+        }
+        out.quads.push([p, q, b, a])
+    }
+    true
+}
+
+priv fn Lists.number(mut c: Lists, f: Foot, g: dwg.aec.GradeToDistance, mut out: Graded) {
+    let renaming = f.closed || f.two_faced
+    out.face = c.next_face + (if renaming { 1i32 } else { 0i32 })
+    if renaming { out.renamed = .Some((f.inside, c.next_face)) }
+    out.before = c.order()
+    if out.renamed is .Some(pair) { out.before.rename(pair.0, pair.1) }
+    out.keys = [c.next_key, c.next_key + 1i32]
+    out.group = c.next_element
+    out.element = c.next_element + 1i32
+    out.daylight = c.next_edge
+    out.start_edge = if f.closed { 0i32 } else { c.next_edge + 1i32 }
+    out.end_edge = if f.closed { 0i32 } else { c.next_edge + 2i32 }
+    out.word = if g.left { LEFT } else { RIGHT }
+    out.inward = f.inward
+    let segments = f.segments()
+    let length = 0.0
+    for j in 0u64..segments { length = length + flat(f.at(j), f.at(j + 1u64)) }
+    let d = f.day[0u64]
+    let a = f.at(0u64)
+    out.length = length
+    if f.cut is .Some(x) {
+        out.length = length + x.from
+        out.start = x.from
+    } else if !f.closed {
+        let p = f.at(0u64)
+        let q = f.at(1u64)
+        let ux = q.x - p.x
+        let uy = q.y - p.y
+        let value = ((d.x - p.x) * ux + (d.y - p.y) * uy) / (ux * ux + uy * uy) * std.f64.hypot(ux, uy) + 0.0
+        out.start = if std.f64.abs(value) < 1e-6 { value } else { 0.0 }
+    } else if !f.outer(0u64) { out.start = along(a, d, f.dir(0u64)) }
+    if f.crossing is .Some(x) {
+        out.split = .Some(Split { at: x.0, chainage: x.1, key: c.next_key + 2i32, element: c.next_element + 2i32, face: out.face + 1i32 })
+    }
+}
+
+priv fn key_entry(key: i32, form: i32, index: f64, left: bool) -> Key {
+    let w = bits.stream.BitWriter.new(.AC1032)
+    w.write_bit_long(key)
+    w.write_bit_long(form)
+    w.write_bit_double(index)
+    w.write_byte(128u8)
+    w.write_bit(false)
+    w.write_bit(left)
+    w.write_3bits(2u8)
+    w.write_3bits(5u8)
+    w.write_bit(false)
+    w.write_bit_long(key)
+    w.write_bit_long(0i32)
+    w.write_bit_long(0i32)
+    Key { key, form, bits: bools(w) }
+}
+
+priv fn Lists.enter(mut c: Lists, f: Foot, n: Graded) -> Places {
+    let out = Places { start_hint: c.next_node, end_hint: c.next_node + f.day.len().to_i32() - 1i32 }
+    let splits = if n.split is .Some(_) { 1i32 } else { 0i32 }
+    let first = 0.0
+    let last = (f.segments().to_i32() + splits).to_f64()
+    if f.cut is .Some(x) {
+        let held = 0u64
+        if x.start is .Some(j) { held = j + 1u64 }
+        first = held.to_f64()
+        last = (x.end + 1u64 + (if x.start is .Some(_) { 1u64 } else { 0u64 })).to_f64()
+    }
+    c.keys.push(key_entry(n.keys[0u64], 22i32, first, f.left))
+    c.keys.push(key_entry(n.keys[1u64], 22i32, last, f.left))
+    if n.split is .Some(s) { c.keys.push(key_entry(s.key, 24i32, 1.0, f.left)) }
+    c.next_key = c.next_key + 2i32 + splits
+    c.sort_keys()
+    c.elements.push(Element { id: n.group, kind: 2i32 })
+    c.elements.push(Element { id: n.element, kind: 1i32 })
+    if n.split is .Some(s) { c.elements.push(Element { id: s.element, kind: 1i32 }) }
+    c.next_element = c.next_element + 2i32 + splits
+    c.sort_elements()
+    let node = c.next_node
+    if f.cut is .Some(x) {
+        if x.start is .Some(_) {
+            out.range_start = .Some(node)
+            let p = f.at(0u64)
+            c.nodes.push(Node { id: node, x: p.x, y: p.y, z: p.z })
+            node = node + 1i32
+        }
+        out.range_node = .Some(node)
+        let p = f.at(f.points.len() - 1u64)
+        c.nodes.push(Node { id: node, x: p.x, y: p.y, z: p.z })
+        node = node + 1i32
+    }
+    for p in f.day {
+        out.day_ids.push(node)
+        c.nodes.push(Node { id: node, x: p.x, y: p.y, z: p.z })
+        node = node + 1i32
+    }
+    c.next_node = node
+    c.sort_nodes()
+    c.chain()
+    move out
+}
+
+priv fn Lists.age(mut c: Lists, footprint: i32, session: bool, ends: [i32]) {
+    for i in 0u64..c.edges.len() {
+        let id = c.edges[i].id
+        if (c.edges[i].flags & READ) != 0i32 || (session && id == footprint) { continue }
+        c.edges[i].flags = c.edges[i].flags | READ
+        let n = c.edges[i].vertices.len()
+        if n == 0u64 { continue }
+        let flags = c.edges[i].vertices[n - 1u64].flags & -9i32
+        if (c.edges[i].flags & 1i32) != 0i32 && (flags == 17760290i32 || flags == 34i32) { flags = flags | 16i32 }
+        c.edges[i].vertices[n - 1u64].flags = flags
+        let first = c.edges[i].vertices[0u64].flags
+        let ending = false
+        for x in ends { if x == id { ending = true } }
+        if ending && (first == 34i32 || first == 50i32) { c.edges[i].vertices[0u64].flags = 114i32 }
+        else if first == 34i32 { c.edges[i].vertices[0u64].flags = first | 16i32 }
+        else if first == 18i32 { c.edges[i].vertices[0u64].flags = 50i32 }
+    }
+}
+
+priv fn Lists.mark_footprint(mut c: Lists, at: u64, f: Foot, n: Graded, places: Places, sides: (i32, i32)) fails { dwg.aec.Error } {
+    let l = sides.0
+    let r = sides.1
+    let ring = f.segments()
+    let low = 0u64
+    let high = f.real_ring
+    if f.cut is .Some(x) {
+        low = x.lo
+        high = x.end + 1u64
+    }
+    for i in 0u64..f.real_ring {
+        let x = c.edges[at].vertices[i]
+        if i >= low && i < high {
+            x.left = l
+            x.right = r
+        }
+        x.flags = x.flags | 48i32
+        c.edges[at].vertices[i] = x
+    }
+    if f.closed {
+        let x = c.edges[at].vertices[ring - 1u64]
+        x.flags = x.flags & -193i32
+        if !f.inward && !f.ccw { x.flags = x.flags | 64i32 }
+        c.edges[at].vertices[ring - 1u64] = x
+    }
+    let keys = Vec.new<i32>()
+    keys.push(n.keys[0u64])
+    keys.push(n.keys[1u64])
+    if n.split is .Some(s) {
+        c.edges[at].vertices.insert(1u64, Vertex { kind: 0i32, flags: 1072i32, node: places.day_ids[1u64], left: s.face, right: sides.1 })
+            ?? fail refuse("The footprint has no first point")
+        keys.insert(1u64, s.key) ?? fail refuse("The footprint has no first point")
+    }
+    c.edges[at].lists[0u64] = move keys
+    let group = Vec.new<i32>()
+    group.push(n.group)
+    c.edges[at].lists[1u64] = move group
+    if places.range_node is .Some(node) {
+        if f.cut is .Some(x) {
+            c.edges[at].vertices.insert(x.end + 1u64, Vertex { kind: 0i32, flags: 1072i32, node, left: f.outside, right: f.outside })
+                ?? fail refuse("The range does not fit the footprint")
+            if places.range_start is .Some(begin) {
+                if x.start is .Some(j) {
+                    c.edges[at].vertices.insert(j + 1u64, Vertex { kind: 0i32, flags: 1072i32, node: begin, left: l, right: r })
+                        ?? fail refuse("The range does not fit the footprint")
+                }
+            }
+        }
+    }
+}
+
+priv fn beside(x: Vertex, from: i32, to: i32) -> Vertex {
+    let out = x
+    if out.left == from { out.left = to }
+    else if out.right == from { out.right = to }
+    out
+}
+
+priv fn Lists.mark_touched(mut c: Lists, t: Touch, id: i32, graded: i32, face: i32) fails { dwg.aec.Error } {
+    let (e, i, ring, _) = c.seat(t.edge, t.node) ?? fail refuse("A touched edge lost the footprint's point")
+    if t.on is .Some(forward) {
+        if forward {
+            let v = c.edges[e].vertices[i]
+            let y = Vertex { kind: 0i32, flags: 3184i32, node: id, left: v.left, right: v.right }
+            let x = beside(v, graded, face)
+            x.flags = x.flags | 8192i32
+            c.edges[e].vertices[i] = x
+            c.edges[e].vertices.insert(i + 1u64, y) ?? fail refuse("A touched edge does not take the point")
+        } else {
+            let k = if i > 0u64 { i - 1u64 } else { ring - 1u64 }
+            let v = c.edges[e].vertices[k]
+            let x = beside(Vertex { kind: 0i32, flags: 11312i32, node: id, left: v.left, right: v.right }, graded, face)
+            c.edges[e].vertices[i].flags = c.edges[e].vertices[i].flags | 64i32
+            c.edges[e].vertices.insert(if i > 0u64 { i } else { ring }, x) ?? fail refuse("A touched edge does not take the point")
+        }
+    } else {
+        c.edges[e].vertices[i].flags = c.edges[e].vertices[i].flags | 64i32
+    }
+}
+
+priv fn Lists.across(c: Lists, t: Touch, graded: i32, beyond: i32) -> i32 {
+    let (e, i, ring, _) = c.seat(t.edge, t.node) ?? return beyond
+    let forward = t.on ?? return beyond
+    let x = c.edges[e].vertices[if forward { i } else if i > 0u64 { i - 1u64 } else { ring - 1u64 }]
+    if x.left == graded { x.right } else { x.left }
+}
+
+@derive(Copy)
+priv struct Trace { from: i32, into: i32, face: i32 }
+
+priv fn Lists.retrace(c: Lists, t: Touch, second: bool, places: Places) -> Option<Trace> {
+    let (e, i, ring, shut) = c.seat(t.edge, t.node) ?? return .None
+    let k = if i > 0u64 { i - 1u64 } else if shut { ring - 1u64 } else { return .None }
+    let into = t.node
+    if t.on is .Some(forward) { if !forward { into = if second { places.end_hint } else { places.start_hint } } }
+    .Some(Trace { from: c.edges[e].vertices[k].node, into, face: c.edges[e].vertices[k].left })
+}
+
+priv struct Sides {
+    face: i32
+    behind: i32
+    beyond: i32
+    graded: i32
+    across: [i32; 2] = [0i32; 2]
+    retraced: Option<Trace> = .None
+    touched: [Option<Touch>; 2] = [Option<Touch>.None, Option<Touch>.None]
+}
+
+priv fn pair(face: i32, other: i32, face_left: bool) -> (i32, i32) {
+    if face_left { (face, other) } else { (other, face) }
+}
+
+@derive(Copy)
+priv struct Point { kind: i32, flags: i32, node: i32, bulge: Option<f64> = .None }
+
+priv fn new_edge(id: i32, points: [Point], sides: (i32, i32), closed: bool, element: i32) -> Edge {
+    let out = Edge { id, flags: RING | (if closed { 1i32 } else { 0i32 }) }
+    for i in 0u64..points.len() {
+        let p = points[i]
+        let open_end = i + 1u64 == points.len() && !closed
+        out.vertices.push(Vertex {
+            kind: p.kind, flags: p.flags, node: p.node,
+            left: if open_end { 0i32 } else { sides.0 }, right: if open_end { 0i32 } else { sides.1 }, bulge: p.bulge,
+        })
+    }
+    for k in 0u64..4u64 {
+        let list = Vec.new<i32>()
+        if k == 2u64 { list.push(element) }
+        out.lists.push(move list)
+    }
+    move out
+}
+
+priv fn line_points(flags: i32, a: i32, b: i32) -> [Point; 2] {
+    [Point { kind: 0i32, flags, node: a }, Point { kind: 2i32, flags: 10i32, node: b }]
+}
+
+priv fn Lists.draw(mut c: Lists, f: Foot, mut n: Graded, places: Places, s: Sides) fails { dwg.aec.Error } {
+    let ids = places.day_ids.view_of()
+    let size = ids.len()
+    let start_node = ids[0u64]
+    let end_node = ids[size - 1u64]
+    let touching = f.ends_on[0u64] is .Some(_) || f.ends_on[1u64] is .Some(_)
+    let d_on = false
+    if s.touched[0u64] is .Some(t) { d_on = t.on is .Some(_) }
+    let c_on = false
+    if s.touched[1u64] is .Some(t) { c_on = t.on is .Some(_) }
+    let closes_day = d_on && c_on
+    let closes_start = !closes_day && c_on
+    let closes_end = !closes_day && !c_on
+    let traced = Option<i32>.None
+    if s.retraced is .Some(x) { traced = .Some(x.face) }
+    let day_sides = pair(s.face, s.beyond, !f.left)
+    let day_first = if closes_day && touching {
+        if traced == .Some(day_sides.0) { 18i32 } else { 34i32 }
+    } else if d_on { 50i32 } else { 178i32 }
+    let day = Vec.new<Point>()
+    day.push(Point { kind: 0i32, flags: day_first, node: start_node })
+    if n.split is .Some(_) { day.push(Point { kind: 0i32, flags: 50i32, node: ids[1u64] }) }
+    let at = 1u64
+    let turns = f.points.len() - 2u64 + (if f.closed { 1u64 } else { 0u64 })
+    for k in 0u64..std.num.min(turns, n.corners.len()) {
+        let id = if at < size { ids[at] } else { 0i32 }
+        at = at + 1u64
+        match n.corners[k] {
+            .Miter(_) => { day.push(Point { kind: 0i32, flags: 50i32, node: id }) }
+            .Arc(_, _, _, turned) => {
+                day.push(Point { kind: 1i32, flags: 17760306i32, node: id, bulge: .Some(std.f64.tan(turned / 4.0)) })
+                let next = if at < size { ids[at] } else { 0i32 }
+                at = at + 1u64
+                day.push(Point { kind: 0i32, flags: 50i32, node: next })
+            }
+        }
+    }
+    let mark = if !f.inward { 0i32 } else if f.left { 128i32 } else { 64i32 }
+    if f.closed && n.corners.len() != 0u64 {
+        match n.corners[n.corners.len() - 1u64] {
+            .Arc(_, _, _, turned) => { day.push(Point { kind: 1i32, flags: 17760290i32 | mark, node: end_node, bulge: .Some(std.f64.tan(turned / 4.0)) }) }
+            .Miter(_) => {
+                if day[day.len() - 1u64].kind == 0i32 { day[day.len() - 1u64].flags = 34i32 | mark }
+            }
+        }
+    } else { day.push(Point { kind: 2i32, flags: 10i32, node: end_node }) }
+    let a_node = places.range_start ?? f.ids[0u64]
+    let b_node = 0i32
+    if f.cut is .Some(x) { b_node = places.range_node ?? f.ids[x.end] }
+    else {
+        a_node = f.ids[0u64]
+        b_node = f.ids[f.points.len() - 1u64]
+    }
+    let drawn = Vec.new<Edge>()
+    drawn.push(new_edge(n.daylight, day.view_of(), day_sides, f.closed, n.element))
+    if !f.closed {
+        let start_sides = pair(s.face, s.beyond, !f.left)
+        if d_on { start_sides = (if start_sides.0 == s.beyond { s.across[0u64] } else { start_sides.0 }, if start_sides.1 == s.beyond { s.across[0u64] } else { start_sides.1 }) }
+        let start_flags = if d_on { 4098i32 } else if touching && closes_start {
+            if traced == .Some(start_sides.0) { 18i32 } else { 34i32 }
+        } else { 50i32 }
+        let start_points = line_points(start_flags, a_node, start_node)
+        drawn.push(new_edge(n.start_edge, start_points, start_sides, false, n.element))
+        let end_sides = pair(s.face, s.beyond, f.left)
+        if c_on { end_sides = (if end_sides.0 == s.beyond { s.across[1u64] } else { end_sides.0 }, if end_sides.1 == s.beyond { s.across[1u64] } else { end_sides.1 }) }
+        let end_flags = if c_on { 4098i32 } else if touching && closes_end {
+            if traced == .Some(end_sides.0) { 18i32 } else { 34i32 }
+        } else if places.range_start is .Some(_) { 18i32 } else { 34i32 }
+        let end_points = line_points(end_flags, b_node, end_node)
+        drawn.push(new_edge(n.end_edge, end_points, end_sides, false, n.element))
+    }
+    if n.split is .Some(x) {
+        let v = drawn[0u64].vertices[1u64]
+        let sides = pair(x.face, s.beyond, !f.left)
+        v.left = sides.0
+        v.right = sides.1
+        drawn[0u64].vertices[1u64] = v
+        drawn[0u64].lists[2u64].push(x.element)
+        let w = drawn[2u64].vertices[0u64]
+        let other = pair(x.face, f.outside, f.left)
+        w.left = other.0
+        w.right = other.1
+        drawn[2u64].vertices[0u64] = w
+        let list = Vec.new<i32>()
+        list.push(x.element)
+        drawn[2u64].lists[2u64] = move list
+    }
+    c.next_edge = c.next_edge + drawn.len().to_i32()
+    for item in move drawn { c.edges.push(move item) }
+    c.sort_edges()
+    c.trace(f, mut n, places, s, a_node, b_node, closes_day, closes_start)?
+}
+
+priv fn entry(face: i32, sides: (i32, i32), node: i32, at: model.types.Vec3, on: model.types.Vec3, back: model.types.Vec3) -> (i32, i32) {
+    (node, if face == sides.1 { rank(at, on, back) } else { rank(at, back, on) })
+}
+
+priv fn single(face: i32, flags: i32, move loops: Vec<(i32, i32)>) -> Face {
+    Face { id: face, id2: face, flags, loops }
+}
+
+priv fn one(item: (i32, i32)) -> Vec<(i32, i32)> {
+    let out = Vec.new<(i32, i32)>()
+    out.push(item)
+    move out
+}
+
+priv fn two(a: (i32, i32), b: (i32, i32)) -> Vec<(i32, i32)> {
+    let out = one(a)
+    out.push(b)
+    move out
+}
+
+priv fn Lists.trace(mut c: Lists, f: Foot, mut n: Graded, places: Places, s: Sides, a_node: i32, b_node: i32, closes_day: bool, closes_start: bool) fails { dwg.aec.Error } {
+    let missing = "The footprint's face is missing"
+    let ids = places.day_ids.view_of()
+    let start_node = ids[0u64]
+    let end_node = ids[ids.len() - 1u64]
+    let island = c.face(f.outside) ?? fail refuse(missing)
+    let kept_island = false
+    if f.cut is .Some(x) { kept_island = x.start is .Some(_) }
+    let touching = f.ends_on[0u64] is .Some(_) || f.ends_on[1u64] is .Some(_)
+    if !kept_island && !touching {
+        let found = Option<u64>.None
+        for i in 0u64..c.faces[island].loops.len() {
+            let l = c.faces[island].loops[i]
+            if l.0 == a_node && (l.1 == 0i32 || f.closed) {
+                found = .Some(i)
+                break
+            }
+        }
+        let at = found ?? fail refuse("The footprint's face does not enter at its start")
+        let _ = c.faces[island].loops.remove(at) ?? fail refuse(missing)
+    }
+    let a = f.at(0u64)
+    let d = f.day[0u64]
+    let cc = f.day[f.day.len() - 1u64]
+    let footprint_sides = pair(s.face, s.behind, f.left)
+    let day_sides = pair(s.face, s.beyond, !f.left)
+    let size = f.day.len()
+    if f.closed {
+        let segments = f.segments()
+        let z = d.z
+        let first_dir = f.dir(0u64)
+        let last_dir = f.dir(segments - 1u64)
+        let back_of_day = if f.outer(0u64) { model.types.Vec3 { x: d.x - first_dir.0, y: d.y - first_dir.1, z } } else { cc }
+        let on_to_start = if f.outer(0u64) { model.types.Vec3 { x: cc.x + last_dir.0, y: cc.y + last_dir.1, z } } else { d }
+        let back_of_end = if size > 1u64 { f.day[size - 2u64] } else { d }
+        let after_day = f.day[if size > 1u64 { 1u64 } else { 0u64 }]
+        let inside_new = s.beyond
+        if !f.inward { inside_new = s.behind }
+        let old_at = c.face(f.inside) ?? fail refuse("The footprint's inside face is missing")
+        let old = c.faces.remove(old_at) ?? fail refuse("The footprint's inside face is missing")
+        let inner_loops = Vec.new<(i32, i32)>()
+        let grading_loops = Vec.new<(i32, i32)>()
+        let island_entry = (0i32, 0i32)
+        if f.inward {
+            if f.ccw {
+                inner_loops = one(entry(inside_new, day_sides, start_node, d, after_day, back_of_day))
+                grading_loops = two(entry(s.face, footprint_sides, a_node, a, f.at(1u64), f.at(segments - 1u64)),
+                    entry(s.face, day_sides, end_node, cc, on_to_start, back_of_end))
+            } else {
+                inner_loops = one(entry(inside_new, day_sides, end_node, cc, on_to_start, back_of_end))
+                grading_loops = two(entry(s.face, footprint_sides, b_node, f.at(segments - 1u64), a, f.at(segments - 2u64)),
+                    entry(s.face, day_sides, start_node, d, after_day, back_of_day))
+            }
+            island_entry = entry(f.outside, footprint_sides, a_node, a, f.at(1u64), f.at(segments - 1u64))
+        } else {
+            for l in old.loops { inner_loops.push(l) }
+            grading_loops = if f.ccw {
+                two(entry(s.face, day_sides, start_node, d, after_day, back_of_day),
+                    entry(s.face, footprint_sides, a_node, a, f.at(1u64), f.at(segments - 1u64)))
+            } else {
+                two(entry(s.face, day_sides, end_node, cc, on_to_start, back_of_end),
+                    entry(s.face, footprint_sides, a_node, a, f.at(1u64), f.at(segments - 1u64)))
+            }
+            island_entry = entry(f.outside, day_sides, start_node, d, after_day, back_of_day)
+        }
+        let at = c.face(f.outside) ?? fail refuse(missing)
+        c.faces[at].loops.push(island_entry)
+        c.faces.push(single(inside_new, old.flags | 8i32, move inner_loops))
+        c.faces.push(single(s.face, 14i32, move grading_loops))
+        c.next_face = c.next_face + 2i32
+    } else {
+        let c_end = f.day[size - 1u64]
+        let b_end = f.at(f.points.len() - 1u64)
+        let previous = f.day[if size > 1u64 { size - 2u64 } else { 0u64 }]
+        let on = 0i32
+        if f.cut is .Some(x) { on = rank(b_end, c_end, x.beyond) }
+        let chosen = if f.left { (end_node, rank(c_end, b_end, previous)) }
+            else { (b_node, rank(b_end, c_end, f.at(f.points.len() - 2u64)) + on) }
+        if !kept_island && !touching {
+            c.faces[island].loops.push(if f.left { (a_node, rank(a, f.at(1u64), d)) } else { (end_node, rank(c_end, b_end, previous)) })
+        }
+        if touching {
+            let second = if size > 1u64 { ids[1u64] } else { start_node }
+            let before_last = if size > 1u64 { ids[ids.len() - 2u64] } else { end_node }
+            let from = 0i32
+            let to = 0i32
+            if closes_day {
+                from = if f.left { start_node } else { end_node }
+                to = if f.left { second } else { before_last }
+            } else if closes_start {
+                from = if f.left { a_node } else { start_node }
+                to = if f.left { start_node } else { a_node }
+            } else {
+                from = if f.left { end_node } else { b_node }
+                to = if f.left { b_node } else { end_node }
+            }
+            let unread = "A touched footprint's face entry does not read"
+            chosen = c.leaving(from, to) ?? fail refuse(unread)
+            let trace = s.retraced ?? fail refuse("The touched edge's segment into the footprint does not read")
+            if trace.face != s.beyond && trace.face != s.behind { fail refuse("The touched edge's face beside the footprint is not the footprint's") }
+            let next = c.turn(trace.from, trace.into) ?? fail refuse("The face beside a touched edge has no entry after the touched segment")
+            let inside_new = if f.two_faced { if f.left { s.beyond } else { s.behind } } else { f.outside }
+            let other = Option<(i32, i32)>.None
+            if f.two_faced && s.beyond == inside_new && s.beyond != trace.face {
+                other = .Some(c.leaving(to, from) ?? fail refuse(unread))
+            }
+            for i in 0u64..c.faces.len() {
+                let id = c.faces[i].id
+                let found = if id == trace.face { Option<(i32, i32)>.Some(next) } else if id == s.beyond { other } else { Option<(i32, i32)>.None }
+                if found is .Some(l) {
+                    if c.faces[i].loops.len() != 1u64 { fail refuse("A face beside a touched footprint has islands") }
+                    c.faces[i].loops = one(l)
+                }
+            }
+        }
+        if n.split is .Some(x) {
+            c.faces.push(single(s.face, 14i32, one((a_node, rank(a, d, f.at(1u64))))))
+            c.faces.push(single(x.face, 14i32, one(chosen)))
+        } else {
+            c.faces.push(single(s.face, 14i32, one(chosen)))
+        }
+        c.next_face = c.next_face + 1i32 + (if n.split is .Some(_) { 1i32 } else { 0i32 }) + (if f.two_faced { 1i32 } else { 0i32 })
+    }
+    c.sort_faces()
+}
+
+fn Lists.grade(mut c: Lists, edge: i32, g: dwg.aec.GradeToDistance, session: bool, ends: [i32]) -> Graded fails { dwg.aec.Error } {
+    c.trim()
+    let at = c.edge(edge) ?? fail refuse("The container keeps no edge of the feature line")
+    let f = c.footprint(at, edge, g.left)?
+    let cut_fill = g.target is .Elevation(_, _, _) || g.target is .Surface(_, _, _)
+    if !f.closed && f.points.len() > 2u64 {
+        for p in f.points { if p.z != f.points[0u64].z { fail refuse("The footprint is not level") } }
+    }
+    if g.range is .Some(r) { let _ = f.part(r.0, r.1)? }
+    for j in 0u64..f.segments() {
+        if flat(f.at(j), f.at(j + 1u64)) <= 0.0 { fail refuse("A footprint segment has no length") }
+    }
+    let _ = f.daylight(g)?
+    let n = Graded { footprint: edge }
+    let touched = [c.touch(f, 0u64, f.day[0u64]), c.touch(f, 1u64, f.day[f.day.len() - 1u64])]
+    if !f.closed && f.points.len() > 2u64 && !cut_fill {
+        for p in f.day { if p.z != f.day[0u64].z { fail refuse("The daylight's points are not at one elevation") } }
+    }
+    let area = 1.0f64
+    if f.closed {
+        area = 0.0f64
+        for j in 0u64..f.segments() {
+            let p = f.at(j)
+            let q = f.at(j + 1u64)
+            area = area + (p.x * q.y - q.x * p.y)
+        }
+    }
+    if area == 0.0 { fail refuse("A closed footprint encloses no area") }
+    f.ccw = area > 0.0
+    if !f.ccw {
+        let held = f.inside
+        f.inside = f.outside
+        f.outside = held
+    }
+    f.inward = f.closed && f.left == f.ccw
+    let _ = f.corners(cut_fill, mut n)?
+    let _ = f.quads(mut n)?
+    if !std.f64.is_finite(g.anchor.x) || !std.f64.is_finite(g.anchor.y) || !std.f64.is_finite(g.anchor.z) {
+        fail refuse("The grading's anchor must be a finite point")
+    }
+    c.number(f, g, mut n)
+    let places = c.enter(f, n)
+    let inside_new = f.outside
+    if n.renamed is .Some(pair_of) { inside_new = pair_of.1 }
+    let behind = if f.inward || !f.closed { f.outside } else { inside_new }
+    let beyond = if f.inward { inside_new } else { f.outside }
+    let graded = if f.two_faced && f.left { f.inside } else { f.outside }
+    if f.two_faced {
+        behind = if f.left { f.outside } else { inside_new }
+        beyond = if f.left { inside_new } else { f.outside }
+        for i in 0u64..c.edges.len() {
+            for k in 0u64..c.edges[i].vertices.len() {
+                let v = c.edges[i].vertices[k]
+                if v.left == f.inside { v.left = inside_new }
+                if v.right == f.inside { v.right = inside_new }
+                c.edges[i].vertices[k] = v
+            }
+        }
+        if c.face(f.inside) is .Some(i) {
+            c.faces[i].id = inside_new
+            c.faces[i].id2 = inside_new
+        }
+    }
+    let graded_now = if f.two_faced && graded == f.inside { inside_new } else { graded }
+    let s = Sides { face: n.face, behind, beyond, graded: graded_now, touched }
+    for k in 0u64..2u64 {
+        if touched[k] is .Some(t) { s.across[k] = c.across(t, graded_now, beyond) }
+    }
+    let second = f.ends_on[1u64] is .Some(_)
+    if touched[if second { 1u64 } else { 0u64 }] is .Some(t) { s.retraced = c.retrace(t, second, places) }
+    c.age(edge, session, ends)
+    let footprint_sides = pair(n.face, behind, f.left)
+    let own = c.edge(edge) ?? fail refuse("The container keeps no edge of the feature line")
+    c.mark_footprint(own, f, n, places, footprint_sides)?
+    let day = [places.day_ids[0u64], places.day_ids[places.day_ids.len() - 1u64]]
+    for k in 0u64..2u64 {
+        if touched[k] is .Some(t) { c.mark_touched(t, day[k], graded_now, n.face)? }
+    }
+    c.draw(f, mut n, places, s)?
+    move n
+}

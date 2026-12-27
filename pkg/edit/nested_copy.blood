@@ -1,0 +1,222 @@
+namespace edit.document
+
+@derive(Copy, Eq)
+pub enum NestedCopyMode {
+    Insert,
+    Bind,
+}
+
+pub struct NestedCopyNames {
+    pub layers: Map<str, str> = Map.new<str, str>()
+    pub line_types: Map<str, str> = Map.new<str, str>()
+}
+
+priv fn split_external(name: str) -> Option<(str, str)> {
+    let found = try { Option.Some(std.text.rsplit_once(name, "|")?) } catch { std.NotFound { .. } => Option<std.text.Pair>.None }
+    let pair = found ?? return .None
+    .Some((pair.before.clone(), pair.after.clone()))
+}
+
+priv fn destinations(names: Vec<str>, mode: NestedCopyMode) -> Map<str, str> {
+    let used = Map.new<str, bool>()
+    let keys = Vec.new<str>()
+    let by_key = Map.new<str, str>()
+    for name in names {
+        let key = std.text.ascii_upper_str(name)
+        used.insert(key.clone(), true)
+        if !by_key.contains(key) {
+            by_key.insert(key.clone(), name.clone())
+            keys.push(key.clone())
+        }
+    }
+    keys.sort()
+    let result = Map.new<str, str>()
+    for key in keys {
+        let original = match by_key.lookup(key) {
+            .Some(held) => held.clone(),
+            .None => continue,
+        }
+        let (prefix, local) = split_external(original) ?? continue
+        if prefix.contains("|") { continue }
+        let destination = if mode == .Insert { local.clone() } else {
+            let index = 0u64
+            let name = "$prefix$$0$$$local"
+            while used.contains(std.text.ascii_upper_str(name)) {
+                index = index + 1u64
+                name = "$prefix$$$index$$$local"
+            }
+            name
+        }
+        used.insert(std.text.ascii_upper_str(destination), true)
+        result.insert(key.clone(), destination)
+    }
+    move result
+}
+
+pub fn nested_copy_symbol_names(d: model.doc.CadDocument, mode: NestedCopyMode) -> NestedCopyNames {
+    let layers = Vec.new<str>()
+    for i in 0u64..d.tables.layers.len() {
+        if d.tables.layers.get_view(model.tables.LayerId { id: i.to_u32() }) is .Some(layer) { layers.push(layer.name.clone()) }
+    }
+    let lines = Vec.new<str>()
+    for i in 0u64..d.tables.line_types.len() {
+        if d.tables.line_types.get_view(model.tables.LineTypeId { id: i.to_u32() }) is .Some(line) { lines.push(line.name.clone()) }
+    }
+    NestedCopyNames { layers: destinations(layers, mode), line_types: destinations(lines, mode) }
+}
+
+priv fn line_type_at(d: model.doc.CadDocument, name: str) -> Option<model.tables.LineTypeId> {
+    let wanted = model.tables.normalize_name(name)
+    for i in 0u64..d.tables.line_types.len() {
+        let id = model.tables.LineTypeId { id: i.to_u32() }
+        if d.tables.line_types.get_view(id) is .Some(line) {
+            if model.tables.normalize_name(line.name) == wanted { return .Some(id) }
+        }
+    }
+    .None
+}
+
+priv struct LocalLine {
+    name: str
+    handle: u64 = 0u64
+    copy: Option<model.tables.LineTypeId> = .None
+}
+
+priv fn local_line(d: model.doc.CadDocument, names: NestedCopyNames, source: str) -> Option<LocalLine> {
+    if !source.contains("|") {
+        let handle = 0u64
+        if line_type_at(d, source) is .Some(id) {
+            if d.tables.line_types.get_view(id) is .Some(line) { handle = line.handle }
+        }
+        return .Some(move LocalLine { name: source.clone(), handle })
+    }
+    let destination = match names.line_types.lookup(std.text.ascii_upper_str(source)) {
+        .Some(held) => held.clone(),
+        .None => return .None,
+    }
+    if line_type_at(d, destination) is .Some(id) {
+        if d.tables.line_types.get_view(id) is .Some(line) {
+            return .Some(move LocalLine { name: line.name.clone(), handle: line.handle })
+        }
+    }
+    let id = line_type_at(d, source) ?? return .None
+    if d.tables.line_types.get_view(id) is .Some(line) {
+        for element in line.elements {
+            if element.flags != 0i16 || element.style != 0u64 { return .None }
+        }
+    }
+    .Some(move LocalLine { name: destination, copy: .Some(id) })
+}
+
+priv fn add_line(mut d: model.doc.CadDocument, mut line: LocalLine) {
+    let id = line.copy ?? return
+    let elements = Vec.new<model.tables.LineElement>()
+    let description = ""
+    let flags = 0u16
+    if d.tables.line_types.get_view(id) is .Some(held) {
+        for element in held.elements { elements.push(element.clone()) }
+        description = held.description.clone()
+        flags = held.flags & 65519u16
+    }
+    line.handle = allocate_handle(mut d)
+    let _ = d.tables.line_types.alloc(model.tables.LineType { elements: move elements, handle: line.handle, name: line.name.clone(), description: move description, flags })
+    line.copy = .None
+}
+
+priv fn localize_layer(mut d: model.doc.CadDocument, names: NestedCopyNames, source: model.tables.LayerId) -> Option<model.tables.LayerId> {
+    let name = d.tables.layer_name(source.id)
+    let destination = match names.layers.lookup(std.text.ascii_upper_str(name)) {
+        .Some(held) => held.clone(),
+        .None => return .None,
+    }
+    if d.tables.find_layer(destination) is .Some(existing) { return .Some(existing) }
+    let held = d.tables.layers.get_view(source) ?? return .None
+    if held.material_handle != 0u64 || held.plot_style != "" { return .None }
+    let (prefix, _) = split_external(name) ?? return .None
+    let wanted = held.line_type.clone()
+    let prefixed = "$prefix|$wanted"
+    if !wanted.contains("|") && line_type_at(d, prefixed) is .Some(_) { wanted = prefixed }
+    let line = local_line(d, names, wanted) ?? return .None
+    add_line(mut d, mut line)
+    let layer = d.tables.layers.get_view(source) ?? return .None
+    let row = model.tables.Layer {
+        handle: allocate_handle(mut d), owner: layer.owner, name: destination.clone(), color_aci: layer.color_aci, color_rgb: layer.color_rgb,
+        line_type_handle: line.handle, line_type: line.name.clone(), line_weight: layer.line_weight, flags: layer.flags & 65519u16,
+        is_on: layer.is_on, is_plottable: layer.is_plottable, transparency: layer.transparency, color_book: layer.color_book.clone(),
+    }
+    .Some(d.tables.upsert_layer(move row))
+}
+
+pub fn localize_nested_copy_symbols(mut d: model.doc.CadDocument, names: NestedCopyNames) -> u64 {
+    let retained = 0u64
+    for ord in 0u64..d.order_kind.len() {
+        let kind = d.order_kind[ord]
+        let i = d.order_index[ord].to_u64()
+        let source = model.entities.entity_layer(d, kind, i) ?? continue
+        if !d.tables.layer_name(source).contains("|") { continue }
+        if kind == model.entities.KIND_TEXT || kind == model.entities.KIND_MTEXT || kind == model.entities.KIND_INSERT || kind == model.entities.KIND_RAW {
+            retained = retained + 1u64
+            continue
+        }
+        match localize_layer(mut d, names, model.tables.LayerId { id: source }) {
+            .Some(layer) => model.entities.set_entity_layer(mut d, kind, i, layer.id),
+            .None => retained = retained + 1u64,
+        }
+    }
+    retained
+}
+
+priv fn default_color(c: model.objects.MaterialColor) -> bool {
+    c.flag == 0u8 && c.factor == 1.0 && c.rgb is .None
+}
+
+priv fn default_map(m: model.objects.MaterialMap) -> bool {
+    m.blend == 1.0 && m.projection == 2u8 && m.tiling == 1u8 && m.auto_transform == 1u8 && m.source == 0u8 && m.file == "" && m.texture is .None
+}
+
+pub fn implicit_material(d: model.doc.CadDocument, handle: u64, material: model.objects.Material) -> bool {
+    if extension_dictionary_handle(d, handle) is .Some(dictionary) {
+        if extension_dictionary_handle(d, dictionary) is .Some(_) { return false }
+        let at = d.attached.find(dictionary) ?? return false
+        match d.attached.items[at].body {
+            .Dictionary(held) => {
+                for entry in held.entries {
+                    let name = std.text.ascii_upper_str(entry.0)
+                    if name != "BUMPTILE" && name != "DIFFUSETILE" && name != "OPACITYTILE" && name != "REFLECTIONTILE" && name != "REFRACTIONTILE" && name != "SPECULARTILE" { return false }
+                }
+            }
+            _ => return false,
+        }
+    }
+    material.description == "" && default_color(material.ambient) && default_color(material.diffuse) && default_color(material.specular) &&
+        default_map(material.diffuse_map) && default_map(material.specular_map) && default_map(material.reflection_map) &&
+        default_map(material.opacity_map) && default_map(material.bump_map) && default_map(material.refraction_map) &&
+        material.gloss == 0.5 && material.opacity == 1.0 && material.refraction_index == 1.0 && material.translucence == 0.0 &&
+        material.self_illumination == 0.0 && material.reflectivity == 0.0 && material.illumination_model == 0i32 &&
+        material.channel_flags == 127i32 && material.mode == 0i32 && material.assets == model.objects.MaterialAssets {}
+}
+
+priv fn named_handle(d: model.doc.CadDocument, key: str, handle: u64) -> bool {
+    for entry in d.named_dictionaries {
+        if entry.1 == handle && std.text.ascii_upper_str(entry.0) == key { return true }
+    }
+    false
+}
+
+pub fn normalize_imported_layer_defaults(d: model.doc.CadDocument, source: model.tables.Layer, global: Option<model.objects.Material>) -> model.tables.Layer {
+    let material = source.material_handle
+    if material != 0u64 {
+        if named_handle(d, "ACAD_MATERIAL:BYLAYER", material) {
+            material = 0u64
+        } else if named_handle(d, "ACAD_MATERIAL:GLOBAL", material) {
+            if global is .Some(held) {
+                if implicit_material(d, source.material_handle, held) { material = 0u64 }
+            }
+        }
+    }
+    let plot_style = if std.text.ascii_upper_str(source.plot_style) == "NORMAL" { "" } else { source.plot_style.clone() }
+    let row = source.clone()
+    row.material_handle = material
+    row.plot_style = move plot_style
+    move row
+}

@@ -67,6 +67,10 @@ priv fn row_style(v: model.objects.TableStyle, id: i32, name: str) -> NamedCellS
     NamedCellStyle { id,kind:if id >= 3i32 { 2i32 } else { 1i32 },name:name.clone(),style:move s }
 }
 
+pub fn TableStyle.base_row(t: TableStyle, id: i32) -> CellStyle {
+    row_style(t.settings, id, "").style
+}
+
 pub fn TableStyle.from_settings(move v: model.objects.TableStyle) -> TableStyle {
     let rows = Vec.new<(i32,NamedCellStyle)>()
     rows.push((1i32,row_style(v,1i32,"_TITLE")))
@@ -75,6 +79,58 @@ pub fn TableStyle.from_settings(move v: model.objects.TableStyle) -> TableStyle 
     let base = row_style(v,4i32,"Table")
     TableStyle { marker:101i32,settings:move v,base:.Some(move base),overrides:move rows,
         legacy_rows:Vec.new<NamedCellStyle>(),cell_map:Vec.new<NamedCellStyle>() }
+}
+
+priv fn duplicate_named(v: NamedCellStyle) -> NamedCellStyle {
+    NamedCellStyle { id:v.id,kind:v.kind,name:v.name.clone(),style:duplicate_cell(v.style) }
+}
+
+priv fn take_row(mut cell: NamedCellStyle, row: NamedCellStyle) {
+    cell.style.content = duplicate_cell(row.style).content
+    cell.style.content.block_scale = 1.0
+    cell.style.fill_enabled = row.style.fill_enabled
+    cell.style.background = if row.style.fill_enabled { cell_color(row.style.background) } else { bits.stream.CmColor.none() }
+    let borders = Vec.new<Border>()
+    for b in row.style.borders {
+        borders.push(Border { mask:b.mask,weight:b.weight,color:cell_color(b.color),visible:!b.visible,double_spacing:row.style.content.height })
+    }
+    cell.style.borders = move borders
+}
+
+pub fn TableStyle.modern(t: TableStyle) -> TableStyle {
+    let out = TableStyle.from_settings(t.settings.duplicate())
+    out.version = t.version
+    if t.marker != 0i32 { out.marker = t.marker }
+    if t.base is .Some(base) { out.base = .Some(duplicate_named(base)) }
+    if !t.overrides.is_empty() {
+        out.overrides.clear()
+        let seen = Map.new<str, bool>()
+        let ids = Map.new<i32, bool>()
+        for pair in t.overrides {
+            let key = model.blocks.block_key(pair.1.name)
+            if pair.1.id <= 0i32 || pair.1.id != pair.0 || pair.1.name == "" || ids.contains(pair.0) || seen.contains(key) || out.overrides.len() >= 64u64 { continue }
+            ids.insert(pair.0, true)
+            seen.insert(move key, true)
+            out.overrides.push((pair.0, duplicate_named(pair.1)))
+        }
+    } else {
+        for row in t.legacy_rows {
+            for i in 0u64..out.overrides.len() {
+                if out.overrides[i].0 == row.id { take_row(mut out.overrides[i].1, row) }
+            }
+        }
+    }
+    match std.mem.take(mut out.base) {
+        .Some(base) => {
+            if base.style.data_flags == 0i16 { base.style.data_flags = 1i16 }
+            out.base = .Some(move base)
+        }
+        .None => {}
+    }
+    for i in 0u64..out.overrides.len() {
+        if out.overrides[i].1.style.data_flags == 0i16 { out.overrides[i].1.style.data_flags = 1i16 }
+    }
+    out
 }
 
 priv fn cell_color(c: bits.stream.CmColor) -> bits.stream.CmColor {
@@ -241,5 +297,109 @@ pub fn TableStyle.ensure_cell_styles(mut t: TableStyle) {
         cell.style.horizontal_spacing = spacing
         cell.style.vertical_spacing = spacing
         t.overrides.push((id,move cell))
+    }
+}
+
+priv fn apply_to_row(mut row: CellStyle, cell: CellStyle) {
+    row.content.data_type = cell.content.data_type
+    row.content.unit_type = cell.content.unit_type
+    row.content.format = cell.content.format.clone()
+    row.content.rotation = cell.content.rotation
+    row.content.alignment = cell.content.alignment
+    row.content.color = cell_color(cell.content.color)
+    row.content.text_style = cell.content.text_style
+    row.content.height = cell.content.height
+    row.fill_enabled = !cell.background.is_none
+    if row.fill_enabled { row.background = cell_color(cell.background) }
+    for b in cell.borders {
+        let edge = Border { mask: b.mask, flags: b.flags, kind: b.kind, color: cell_color(b.color), weight: b.weight,
+            line_type: b.line_type, visible: !b.visible, double_spacing: b.double_spacing }
+        put_border(mut row, move edge)
+    }
+}
+
+priv fn put_border(mut s: CellStyle, move edge: Border) {
+    let i = 0u64
+    while i < s.borders.len() {
+        if s.borders[i].mask == edge.mask { s.borders[i] = move edge; return }
+        i = i + 1u64
+    }
+    s.borders.push(move edge)
+}
+
+pub fn TableStyle.sync_rows_from_cell_styles(mut t: TableStyle) {
+    let i = 0u64
+    while i < t.overrides.len() {
+        let id = if model.objects.eq_ignore_ascii_case(t.overrides[i].1.name, "_TITLE") { 1i32 }
+            else if model.objects.eq_ignore_ascii_case(t.overrides[i].1.name, "_HEADER") { 2i32 }
+            else if model.objects.eq_ignore_ascii_case(t.overrides[i].1.name, "_DATA") { 3i32 }
+            else { i = i + 1u64; continue }
+        if id == 3i32 {
+            if t.overrides[i].1.style.margins() is .Some(m) {
+                t.settings.horiz_cell_margin = m.0
+                t.settings.vert_cell_margin = m.1
+            }
+        }
+        let cell = duplicate_cell(t.overrides[i].1.style)
+        let found = false
+        let j = 0u64
+        while j < t.legacy_rows.len() {
+            if t.legacy_rows[j].id == id { apply_to_row(mut t.legacy_rows[j].style, cell); found = true }
+            j = j + 1u64
+        }
+        if !found {
+            let row = row_style(t.settings, id, t.overrides[i].1.name)
+            apply_to_row(mut row.style, cell)
+            t.legacy_rows.push(move row)
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn TableStyle.set_text_height(mut t: TableStyle, height: f64) {
+    for i in 0u64..t.legacy_rows.len() { t.legacy_rows[i].style.content.height = height }
+    for i in 0u64..t.overrides.len() { if row_name(t.overrides[i].1.name) { t.overrides[i].1.style.content.height = height } }
+}
+
+pub fn TableStyle.set_text_style(mut t: TableStyle, handle: u64) {
+    for i in 0u64..t.legacy_rows.len() { t.legacy_rows[i].style.content.text_style = handle }
+    for i in 0u64..t.overrides.len() { if row_name(t.overrides[i].1.name) { t.overrides[i].1.style.content.text_style = handle } }
+}
+
+pub fn TableStyle.set_text_color(mut t: TableStyle, color: bits.stream.CmColor) {
+    for i in 0u64..t.legacy_rows.len() { t.legacy_rows[i].style.content.color = cell_color(color) }
+    for i in 0u64..t.overrides.len() { if row_name(t.overrides[i].1.name) { t.overrides[i].1.style.content.color = cell_color(color) } }
+}
+
+pub fn TableStyle.set_fill_color(mut t: TableStyle, color: bits.stream.CmColor) {
+    for i in 0u64..t.legacy_rows.len() { t.legacy_rows[i].style.background = cell_color(color) }
+    for i in 0u64..t.overrides.len() { if row_name(t.overrides[i].1.name) { t.overrides[i].1.style.background = cell_color(color) } }
+}
+
+pub fn TableStyle.set_fill_enabled(mut t: TableStyle, enabled: bool) {
+    for i in 0u64..t.legacy_rows.len() { t.legacy_rows[i].style.fill_enabled = enabled }
+    for i in 0u64..t.overrides.len() { if row_name(t.overrides[i].1.name) { t.overrides[i].1.style.fill_enabled = enabled } }
+}
+
+pub fn NamedCellStyle.set_all_borders(mut v: NamedCellStyle, edge: Border) {
+    for mask in [1i32, 2i32, 4i32, 8i32, 16i32, 32i32] {
+        put_border(mut v.style, Border { mask, flags: edge.flags, kind: edge.kind, color: cell_color(edge.color), weight: edge.weight,
+            line_type: edge.line_type, visible: edge.visible, double_spacing: edge.double_spacing })
+    }
+}
+
+pub fn TableStyle.has_row(t: TableStyle, id: i32) -> bool {
+    if id == 1i32 { return !t.settings.title_suppressed && (t.settings.flags & 1i32) == 0i32 }
+    if id == 2i32 { return !t.settings.header_suppressed && (t.settings.flags & 2i32) == 0i32 }
+    id == 3i32
+}
+
+pub fn TableStyle.set_row_visible(mut t: TableStyle, id: i32, visible: bool) {
+    if id == 1i32 {
+        t.settings.title_suppressed = !visible
+        t.settings.flags = if visible { t.settings.flags & -2i32 } else { t.settings.flags | 1i32 }
+    } else if id == 2i32 {
+        t.settings.header_suppressed = !visible
+        t.settings.flags = if visible { t.settings.flags & -3i32 } else { t.settings.flags | 2i32 }
     }
 }

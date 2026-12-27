@@ -1,0 +1,1215 @@
+namespace solid.acis_brep
+
+priv struct Shards {
+    points: Vec<model.types.Vec3> = Vec.new<model.types.Vec3>()
+    normals: Vec<model.types.Vec3> = Vec.new<model.types.Vec3>()
+}
+
+priv struct Field {
+    kind: u8
+    index: u64
+    su: f64 = 1.0
+    sv: f64 = 1.0
+    mu: f64 = 0.0
+    mv: f64 = 0.0
+    mean: model.types.Vec3 = model.types.Vec3.zero()
+    along_u: model.types.Vec3 = model.types.Vec3.zero()
+    along_v: model.types.Vec3 = model.types.Vec3.zero()
+    samples: Vec<(f64, f64, model.types.Vec3)> = Vec.new<(f64, f64, model.types.Vec3)>()
+    swap: bool = false
+    turn: f64 = 1.0
+}
+
+priv struct Trim {
+    parameters: Vec<Vec<(f64, f64)>> = Vec.new<Vec<(f64, f64)>>()
+    boundaries: Vec<Vec<model.types.Vec3>> = Vec.new<Vec<model.types.Vec3>>()
+}
+
+priv struct Mesh2 {
+    parameters: Vec<(f64, f64)> = Vec.new<(f64, f64)>()
+    sources: Vec<Option<model.types.Vec3>> = Vec.new<Option<model.types.Vec3>>()
+    triangles: Vec<[u64; 3]> = Vec.new<[u64; 3]>()
+}
+
+priv fn blend4(degree: u64, knots: [f64], control: [(f64, f64, f64, f64)], parameter: f64) -> (f64, f64, f64, f64) {
+    if control.is_empty() || knots.len() < 2u64 { return (0.0, 0.0, 0.0, 1.0) }
+    let p = std.num.min(degree, control.len() - 1u64)
+    let first = if p < knots.len() { knots[p] } else { 0.0 }
+    let last = if knots.len() >= p + 1u64 && knots.len() - p - 1u64 < knots.len() { knots[knots.len() - p - 1u64] } else { first }
+    let t = std.f64.max(std.f64.min(first, last), std.f64.min(parameter, std.f64.max(first, last)))
+    let span = p
+    while span + 1u64 < knots.len() && knots[span + 1u64] <= t && span + 1u64 < control.len() { span = span + 1u64 }
+    span = std.num.max(std.num.min(span, control.len() - 1u64), p)
+    let work = Vec.with_capacity<(f64, f64, f64, f64)>(p + 1u64)
+    for offset in 0u64..p + 1u64 { work.push(control[std.num.min(span - p + offset, control.len() - 1u64)]) }
+    for round in 1u64..p + 1u64 {
+        let index = p
+        while index >= round {
+            let k = span - p + index
+            let upper = if k + p - round + 1u64 < knots.len() { knots[k + p - round + 1u64] } else { 0.0 }
+            let lower = if k < knots.len() { knots[k] } else { 0.0 }
+            let width = upper - lower
+            let w = if std.f64.abs(width) > 1.0e-12 { (t - lower) / width } else { 0.0 }
+            let a = work[index - 1u64]
+            let b = work[index]
+            work[index] = ((1.0 - w) * a.0 + w * b.0, (1.0 - w) * a.1 + w * b.1, (1.0 - w) * a.2 + w * b.2, (1.0 - w) * a.3 + w * b.3)
+            index = index - 1u64
+        }
+    }
+    work[p]
+}
+
+priv fn cartesian(p: (f64, f64, f64, f64)) -> model.types.Vec3 {
+    let w = if std.f64.abs(p.3) > 1.0e-12 { p.3 } else { 1.0 }
+    model.types.Vec3 { x: p.0 / w, y: p.1 / w, z: p.2 / w }
+}
+
+priv fn knot_low(knots: [f64], degree: u64) -> f64 {
+    if degree < knots.len() { knots[degree] } else { 0.0 }
+}
+
+priv fn knot_high(knots: [f64], degree: u64) -> f64 {
+    if knots.len() >= degree + 1u64 { knots[knots.len() - degree - 1u64] } else if knots.is_empty() { 0.0 } else { knots[0u64] }
+}
+
+priv fn patch_point(p: SplinePatch, u: f64, v: f64) -> model.types.Vec3 {
+    let columns = std.num.max(p.count_u, 1u64)
+    let rows = std.num.max(p.count_v, 1u64)
+    let curve = Vec.with_capacity<(f64, f64, f64, f64)>(rows)
+    let control = p.control.view_of()
+    for row in 0u64..rows {
+        let from = row * columns
+        if from + columns > control.len() { break }
+        curve.push(blend4(p.degree_u, p.u_knots.view_of(), control[from..from + columns], u))
+    }
+    cartesian(blend4(p.degree_v, p.v_knots.view_of(), curve.view_of(), v))
+}
+
+priv fn turned_point(r: Revolution, u: f64, v: f64, swap: bool, turn: f64) -> model.types.Vec3 {
+    let along = if swap { v } else { u }
+    let angle = if swap { u } else { v }
+    let knots = r.knots.view_of()
+    let t = std.f64.max(knot_low(knots, r.degree), std.f64.min(along, knot_high(knots, r.degree)))
+    let axis = v3_norm(r.axis, model.types.Vec3.z_axis())
+    let point = v3_sub(cartesian(blend4(r.degree, knots, r.control.view_of(), t)), r.root)
+    let (sin, cos) = std.f64.sin_cos(angle * turn)
+    let rotated = v3_add(v3_add(v3_scale(point, cos), v3_scale(v3_cross(axis, point), sin)), v3_scale(axis, v3_dot(axis, point) * (1.0 - cos)))
+    v3_add(rotated, r.root)
+}
+
+priv fn affine_at(f: Field, u: f64, v: f64) -> model.types.Vec3 {
+    v3_add(v3_add(f.mean, v3_scale(f.along_u, u - f.mu)), v3_scale(f.along_v, v - f.mv))
+}
+
+priv fn field_point(b: BrepSolid, f: Field, tf: BrepTransform, a: f64, c: f64) -> model.types.Vec3 {
+    let u = a / f.su
+    let v = c / f.sv
+    if f.kind == 0u8 {
+        if b.splines[f.index].patch is .Some(p) { return apply_tf_point(tf, patch_point(p, u, v)) }
+        return model.types.Vec3.zero()
+    }
+    if f.kind == 2u8 {
+        if b.splines[f.index].revolution is .Some(r) { return apply_tf_point(tf, turned_point(r, u, v, f.swap, f.turn)) }
+        return model.types.Vec3.zero()
+    }
+    let sum = model.types.Vec3.zero()
+    let weight = 0.0
+    for s in f.samples {
+        let du = s.0 - u
+        let dv = s.1 - v
+        let distance = du * du + dv * dv
+        if distance <= 1.0e-24 { return v3_add(affine_at(f, u, v), s.2) }
+        let w = 1.0 / distance
+        sum = v3_add(sum, v3_scale(s.2, w))
+        weight = weight + w
+    }
+    if weight > 0.0 { v3_add(affine_at(f, u, v), v3_scale(sum, 1.0 / weight)) } else { affine_at(f, u, v) }
+}
+
+priv fn edge_run(b: BrepSolid, edge: BrepEdge, tf: BrepTransform, segs: u32) -> Vec<model.types.Vec3> {
+    let pts = Vec.new<model.types.Vec3>()
+    let sampled = false
+    if edge.curve_idx >= 0i64 && edge.curve_idx.to_u64() < b.curves.len() {
+        let curve = b.curves[edge.curve_idx.to_u64()]
+        match curve.kind {
+            .Ellipse => { sampled = sample_ellipse(mut pts, b, edge, true, curve, tf, segs) }
+            .IntCurve => {
+                if curve.spline > 0u64 && curve.spline <= b.intcurves.len() {
+                    sampled = sample_intcurve(b.intcurves[curve.spline - 1u64], edge, true, curve.reversed, tf, segs, mut pts)
+                }
+            }
+            _ => {}
+        }
+    }
+    if !sampled && edge.start_vertex >= 0i64 && edge.start_vertex.to_u64() < b.vertices.len() {
+        pts.push(apply_tf_point(tf, b.vertices[edge.start_vertex.to_u64()].position))
+    }
+    if edge.end_vertex >= 0i64 && edge.end_vertex.to_u64() < b.vertices.len() {
+        pts.push(apply_tf_point(tf, b.vertices[edge.end_vertex.to_u64()].position))
+    }
+    pts
+}
+
+priv fn uv_samples(c: PCurve, segments: u64) -> Vec<(f64, f64)> {
+    let out = Vec.new<(f64, f64)>()
+    let knots = c.knots.view_of()
+    let start = knot_low(knots, c.degree)
+    let end = knot_high(knots, c.degree)
+    if end <= start { return out }
+    let control = Vec.with_capacity<(f64, f64, f64, f64)>(c.control.len())
+    for p in c.control { control.push((p.0, p.1, 0.0, p.2)) }
+    let n = std.num.max(segments, 1u64)
+    for index in 0u64..n + 1u64 {
+        let step = if c.reversed { n - index } else { index }
+        let at = cartesian(blend4(c.degree, knots, control.view_of(), start + (end - start) * (step.to_f64() / n.to_f64())))
+        out.push((at.x + c.offset_u, at.y + c.offset_v))
+    }
+    out
+}
+
+priv fn uv_gap(a: (f64, f64), b: (f64, f64)) -> f64 {
+    std.f64.max(std.f64.abs(a.0 - b.0), std.f64.abs(a.1 - b.1))
+}
+
+priv fn total_gap(ends: [(f64, f64, f64, f64)], flips: [bool]) -> f64 {
+    let sum = 0.0
+    let n = flips.len()
+    for index in 0u64..n {
+        let next = (index + 1u64) % n
+        let here = ends[index]
+        let there = ends[next]
+        let from = if flips[index] { (here.0, here.1) } else { (here.2, here.3) }
+        let to = if flips[next] { (there.2, there.3) } else { (there.0, there.1) }
+        sum = sum + uv_gap(from, to)
+    }
+    sum
+}
+
+priv fn chained(ends: [(f64, f64, f64, f64)], first: bool) -> Vec<bool> {
+    let flips = Vec.new<bool>()
+    flips.push(first)
+    for index in 1u64..ends.len() {
+        let before = ends[index - 1u64]
+        let previous = if flips[index - 1u64] { (before.0, before.1) } else { (before.2, before.3) }
+        let here = ends[index]
+        flips.push(uv_gap((here.2, here.3), previous) < uv_gap((here.0, here.1), previous))
+    }
+    flips
+}
+
+priv fn segment_flips(ends: [(f64, f64, f64, f64)], move by_sense: Vec<bool>, scale: f64) -> Vec<bool> {
+    let sense_gap = total_gap(ends, by_sense.view_of())
+    if ends.len() < 3u64 || sense_gap <= scale * 1.0e-9 { return by_sense }
+    let forward = chained(ends, false)
+    let backward = chained(ends, true)
+    let best = if total_gap(ends, forward.view_of()) <= total_gap(ends, backward.view_of()) { forward } else { backward }
+    if total_gap(ends, best.view_of()) < sense_gap { best } else { by_sense }
+}
+
+priv fn face_trim(b: BrepSolid, face: BrepFace, tf: BrepTransform, segs: u32) -> Option<Trim> {
+    let trim = Trim {}
+    for li in face.loops {
+        if li < 0i64 || li.to_u64() >= b.loops.len() { return .None }
+        let uvs = Vec.new<Vec<(f64, f64)>>()
+        let runs = Vec.new<Vec<model.types.Vec3>>()
+        let ends = Vec.new<(f64, f64, f64, f64)>()
+        let by_sense = Vec.new<bool>()
+        let scale = 1.0
+        for ci in b.loops[li.to_u64()].coedges {
+            if ci < 0i64 || ci.to_u64() >= b.coedges.len() { return .None }
+            let ce = b.coedges[ci.to_u64()]
+            if ce.edge_idx < 0i64 || ce.edge_idx.to_u64() >= b.edges.len() || ce.pcurve == 0u64 || ce.pcurve > b.pcurves.len() { return .None }
+            let run = edge_run(b, b.edges[ce.edge_idx.to_u64()], tf, segs)
+            if run.len() < 2u64 { return .None }
+            let uv = uv_samples(b.pcurves[ce.pcurve - 1u64], run.len() - 1u64)
+            if uv.len() < 2u64 || uv.len() != run.len() { return .None }
+            if !ce.sense {
+                let back = Vec.with_capacity<model.types.Vec3>(run.len())
+                for i in 0u64..run.len() { back.push(run[run.len() - 1u64 - i]) }
+                run = move back
+            }
+            for p in uv { scale = std.f64.max(scale, std.f64.max(std.f64.abs(p.0), std.f64.abs(p.1))) }
+            let head = uv[0u64]
+            let tail = uv[uv.len() - 1u64]
+            ends.push((head.0, head.1, tail.0, tail.1))
+            by_sense.push(!ce.sense)
+            uvs.push(move uv)
+            runs.push(move run)
+        }
+        if uvs.is_empty() { return .None }
+        let flips = segment_flips(ends.view_of(), move by_sense, scale)
+        let ring = Vec.new<(f64, f64)>()
+        let points = Vec.new<model.types.Vec3>()
+        for s in 0u64..uvs.len() {
+            let n = uvs[s].len()
+            for i in 0u64..n {
+                let at = if flips[s] { n - 1u64 - i } else { i }
+                let uv = uvs[s][at]
+                if i == 0u64 && !ring.is_empty() && uv_gap(ring[ring.len() - 1u64], uv) <= 1.0e-8 { continue }
+                ring.push(uv)
+                points.push(runs[s][i])
+            }
+        }
+        if ring.len() >= 2u64 && uv_gap(ring[0u64], ring[ring.len() - 1u64]) <= 1.0e-8 {
+            let _ = ring.pop() ?? (0.0, 0.0)
+            let _ = points.pop() ?? model.types.Vec3.zero()
+        }
+        if ring.len() < 3u64 || ring.len() != points.len() { return .None }
+        for uv in ring { if !std.f64.is_finite(uv.0) || !std.f64.is_finite(uv.1) { return .None } }
+        trim.parameters.push(move ring)
+        trim.boundaries.push(move points)
+    }
+    if trim.parameters.is_empty() { return .None }
+    .Some(move trim)
+}
+
+priv fn ring_extent(ring: [(f64, f64)]) -> f64 {
+    let sum = 0.0
+    for i in 0u64..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1u64) % ring.len()]
+        sum = sum + a.0 * b.1 - b.0 * a.1
+    }
+    std.f64.abs(sum)
+}
+
+priv fn ring_holds(ring: [(f64, f64)], point: (f64, f64)) -> bool {
+    let inside = false
+    for i in 0u64..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1u64) % ring.len()]
+        if (a.1 > point.1) != (b.1 > point.1) && point.0 < (b.0 - a.0) * (point.1 - a.1) / (b.1 - a.1) + a.0 {
+            inside = !inside
+        }
+    }
+    inside
+}
+
+priv fn regions(loops: [Vec<(f64, f64)>]) -> Vec<Vec<u64>> {
+    let none = loops.len()
+    let areas = Vec.new<f64>()
+    for ring in loops { areas.push(ring_extent(ring.view_of())) }
+    let parents = Vec.new<u64>()
+    for index in 0u64..loops.len() {
+        let parent = none
+        for other in 0u64..loops.len() {
+            if areas[other] > areas[index] && ring_holds(loops[other].view_of(), loops[index][0u64])
+                && (parent == none || areas[other] < areas[parent]) { parent = other }
+        }
+        parents.push(parent)
+    }
+    let out = Vec.new<Vec<u64>>()
+    for index in 0u64..loops.len() {
+        let depth = 0u64
+        let parent = parents[index]
+        while parent != none && depth <= none {
+            depth = depth + 1u64
+            parent = parents[parent]
+        }
+        if depth % 2u64 != 0u64 { continue }
+        let group = Vec.new<u64>()
+        group.push(index)
+        for child in 0u64..loops.len() { if parents[child] == index { group.push(child) } }
+        out.push(move group)
+    }
+    out
+}
+
+priv fn orient2(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+priv fn edge_id(a: u64, b: u64) -> u64 {
+    if a < b { a * 4294967296u64 + b } else { b * 4294967296u64 + a }
+}
+
+priv fn wind(mut mesh: Mesh2) {
+    for i in 0u64..mesh.triangles.len() {
+        let t = mesh.triangles[i]
+        if orient2(mesh.parameters[t[0u64]], mesh.parameters[t[1u64]], mesh.parameters[t[2u64]]) < 0.0 {
+            mesh.triangles[i] = [t[0u64], t[2u64], t[1u64]]
+        }
+    }
+}
+
+priv fn link_edge(mut links: Map<u64, (u64, u64, u64)>, key: u64, triangle: u64) {
+    let held = links.lookup(key) ?? (0u64, 0u64, 0u64)
+    let first = if held.0 == 0u64 { triangle } else { held.1 }
+    let second = if held.0 == 1u64 { triangle } else { held.2 }
+    links.insert(key, (held.0 + 1u64, first, second))
+}
+
+priv fn unlink_edge(mut links: Map<u64, (u64, u64, u64)>, key: u64, triangle: u64) {
+    let held = links.lookup(key) ?? return
+    if held.0 == 0u64 { return }
+    if held.1 == triangle { links.insert(key, (held.0 - 1u64, held.2, held.2)) }
+    else if held.0 >= 2u64 && held.2 == triangle { links.insert(key, (held.0 - 1u64, held.1, held.1)) }
+}
+
+priv fn delaunay(mut mesh: Mesh2, boundary: Set<u64>) {
+    if mesh.triangles.len() < 2u64 { return }
+    let budget = mesh.triangles.len() * 16u64
+    let flips = 0u64
+    while true {
+        let links = Map.new<u64, (u64, u64, u64)>()
+        let keys = Vec.new<u64>()
+        for i in 0u64..mesh.triangles.len() {
+            let t = mesh.triangles[i]
+            for s in 0u64..3u64 {
+                let key = edge_id(t[s], t[(s + 1u64) % 3u64])
+                if !links.contains(key) { keys.push(key) }
+                link_edge(mut links, key, i)
+            }
+        }
+        keys.sort()
+        let flipped = false
+        for key in keys {
+            if flips >= budget { return }
+            if boundary.contains(key) { continue }
+            let held = links.lookup(key) ?? continue
+            if held.0 != 2u64 { continue }
+            let t1 = held.1
+            let t2 = held.2
+            let one = mesh.triangles[t1]
+            let two = mesh.triangles[t2]
+            let u = key / 4294967296u64
+            let v = key % 4294967296u64
+            let s1 = 3u64
+            for s in 0u64..3u64 {
+                let x = one[s]
+                let y = one[(s + 1u64) % 3u64]
+                if (x == u && y == v) || (x == v && y == u) { s1 = s; break }
+            }
+            if s1 == 3u64 { continue }
+            let a = one[s1]
+            let b = one[(s1 + 1u64) % 3u64]
+            let c = one[(s1 + 2u64) % 3u64]
+            let s2 = 3u64
+            for s in 0u64..3u64 { if two[s] == b && two[(s + 1u64) % 3u64] == a { s2 = s; break } }
+            if s2 == 3u64 { continue }
+            let d = two[(s2 + 2u64) % 3u64]
+            if c == d || (links.lookup(edge_id(c, d)) ?? (0u64, 0u64, 0u64)).0 != 0u64 { continue }
+            let pa = mesh.parameters[a]
+            let pb = mesh.parameters[b]
+            let pc = mesh.parameters[c]
+            let pd = mesh.parameters[d]
+            let ax = pa.0 - pd.0
+            let ay = pa.1 - pd.1
+            let bx = pb.0 - pd.0
+            let by = pb.1 - pd.1
+            let cx = pc.0 - pd.0
+            let cy = pc.1 - pd.1
+            let scale = std.f64.max(std.f64.max(std.f64.max(std.f64.abs(ax), std.f64.abs(ay)), std.f64.max(std.f64.abs(bx), std.f64.abs(by))), std.f64.max(std.f64.abs(cx), std.f64.abs(cy)))
+            if scale <= 1.0e-12 { continue }
+            let az = ax * ax + ay * ay
+            let bz = bx * bx + by * by
+            let cz = cx * cx + cy * cy
+            let det = ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)
+            let flat_area = 1.0e-12 * scale * scale
+            if orient2(pa, pd, pc) <= flat_area || orient2(pb, pc, pd) <= flat_area { continue }
+            if det <= 1.0e-10 * scale * scale * scale * scale { continue }
+            for s in 0u64..3u64 {
+                unlink_edge(mut links, edge_id(one[s], one[(s + 1u64) % 3u64]), t1)
+                unlink_edge(mut links, edge_id(two[s], two[(s + 1u64) % 3u64]), t2)
+            }
+            mesh.triangles[t1] = [a, d, c]
+            mesh.triangles[t2] = [b, c, d]
+            for s in 0u64..3u64 {
+                link_edge(mut links, edge_id(mesh.triangles[t1][s], mesh.triangles[t1][(s + 1u64) % 3u64]), t1)
+                link_edge(mut links, edge_id(mesh.triangles[t2][s], mesh.triangles[t2][(s + 1u64) % 3u64]), t2)
+            }
+            flips = flips + 1u64
+            flipped = true
+        }
+        if !flipped { break }
+    }
+}
+
+priv fn on_run(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> bool {
+    let dx = b.0 - a.0
+    let dy = b.1 - a.1
+    let length = dx * dx + dy * dy
+    if length <= 0.0 { return false }
+    let t = ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / length
+    let cross = (p.0 - a.0) * dy - (p.1 - a.1) * dx
+    t > 1.0e-12 && t < 1.0 - 1.0e-12 && std.f64.abs(cross) <= 1.0e-9 * length
+}
+
+priv fn dropped_between(mesh: Mesh2, rings: [(u64, u64)], a: u64, b: u64, mut used: Vec<bool>) -> Vec<u64> {
+    let run = Vec.new<u64>()
+    for ring in rings {
+        let (start, len) = ring
+        if a < start || a >= start + len { continue }
+        if b < start || b >= start + len { return run }
+        let ia = a - start
+        let ib = b - start
+        for side in 0u64..2u64 {
+            let step = if side == 0u64 { 1u64 } else { len - 1u64 }
+            run.clear()
+            let position = (ia + step) % len
+            while position != ib && run.len() < len {
+                let index = start + position
+                if used[index] || !on_run(mesh.parameters[index], mesh.parameters[a], mesh.parameters[b]) {
+                    run.clear()
+                    break
+                }
+                run.push(index)
+                position = (position + step) % len
+            }
+            if !run.is_empty() && position == ib {
+                for index in run { used[index] = true }
+                return run
+            }
+        }
+        run.clear()
+        return run
+    }
+    run
+}
+
+priv fn restore_ring_points(mut mesh: Mesh2, rings: [(u64, u64)]) {
+    let used = Vec.new<bool>()
+    for _ in 0u64..mesh.parameters.len() { used.push(false) }
+    for t in mesh.triangles { for s in 0u64..3u64 { used[t[s]] = true } }
+    let whole = true
+    for u in used { if !u { whole = false } }
+    if whole { return }
+    let result = Vec.new<[u64; 3]>()
+    for n in 0u64..mesh.triangles.len() {
+        let t = mesh.triangles[n]
+        let first = dropped_between(mesh, rings, t[0u64], t[1u64], mut used)
+        let second = dropped_between(mesh, rings, t[1u64], t[2u64], mut used)
+        let third = dropped_between(mesh, rings, t[2u64], t[0u64], mut used)
+        let sides = (if first.is_empty() { 0u64 } else { 1u64 }) + (if second.is_empty() { 0u64 } else { 1u64 })
+            + (if third.is_empty() { 0u64 } else { 1u64 })
+        if sides == 0u64 { result.push(t); continue }
+        let polygon = Vec.new<u64>()
+        polygon.push(t[0u64])
+        for i in first { polygon.push(i) }
+        polygon.push(t[1u64])
+        for i in second { polygon.push(i) }
+        polygon.push(t[2u64])
+        for i in third { polygon.push(i) }
+        if sides == 1u64 {
+            let apex = if !first.is_empty() { t[2u64] } else if !second.is_empty() { t[0u64] } else { t[1u64] }
+            for i in 0u64..polygon.len() {
+                let a = polygon[i]
+                let b = polygon[(i + 1u64) % polygon.len()]
+                if a != apex && b != apex { result.push([apex, a, b]) }
+            }
+            continue
+        }
+        let a = mesh.parameters[t[0u64]]
+        let b = mesh.parameters[t[1u64]]
+        let c = mesh.parameters[t[2u64]]
+        let centre = mesh.parameters.len()
+        mesh.parameters.push(((a.0 + b.0 + c.0) / 3.0, (a.1 + b.1 + c.1) / 3.0))
+        mesh.sources.push(.None)
+        for i in 0u64..polygon.len() { result.push([centre, polygon[i], polygon[(i + 1u64) % polygon.len()]]) }
+    }
+    mesh.triangles = move result
+}
+
+priv fn parameter_mesh(
+    b: BrepSolid, field: Field, tf: BrepTransform, loops: [Vec<(f64, f64)>], sources: [Vec<model.types.Vec3>], tolerance: f64,
+) -> Option<Mesh2> {
+    let outer: Option<u64> = .None
+    let most = 0.0
+    for i in 0u64..loops.len() {
+        if loops[i].len() < 3u64 { continue }
+        let area = ring_extent(loops[i].view_of())
+        if outer is .None || area >= most { outer = .Some(i); most = area }
+    }
+    let first = outer ?? return .None
+    let mesh = Mesh2 {}
+    let flat_points = Vec.new<model.types.Vec3>()
+    let starts = Vec.new<u64>()
+    let boundary = Set.new<u64>()
+    let rings = Vec.new<(u64, u64)>()
+    let order = Vec.new<u64>()
+    order.push(first)
+    for i in 0u64..loops.len() { if i != first { order.push(i) } }
+    for index in order {
+        let n = loops[index].len()
+        if n < 3u64 { continue }
+        let start = mesh.parameters.len()
+        starts.push(start)
+        rings.push((start, n))
+        for offset in 0u64..n {
+            let uv = loops[index][offset]
+            flat_points.push(model.types.Vec3 { x: uv.0, y: uv.1, z: 0.0 })
+            mesh.parameters.push(uv)
+            if index < sources.len() && offset < sources[index].len() { mesh.sources.push(.Some(sources[index][offset])) }
+            else { mesh.sources.push(.None) }
+        }
+        for offset in 0u64..n { let _ = boundary.insert(edge_id(start + offset, start + (offset + 1u64) % n)) }
+    }
+    let faces = model.tin.triangulate_xy(flat_points.view_of(), starts.view_of()) ?? return .None
+    for t in faces {
+        let a = mesh.parameters[t[0u64]]
+        let p = mesh.parameters[t[1u64]]
+        let c = mesh.parameters[t[2u64]]
+        let u = std.f64.max(std.f64.abs(p.0 - a.0), std.f64.abs(c.0 - a.0))
+        let v = std.f64.max(std.f64.abs(p.1 - a.1), std.f64.abs(c.1 - a.1))
+        let wide = std.f64.max(u, v)
+        if std.f64.abs(orient2(a, p, c)) > 1.0e-12 * wide * wide { mesh.triangles.push(t) }
+    }
+    if mesh.triangles.is_empty() { return .None }
+    restore_ring_points(mut mesh, rings.view_of())
+    wind(mut mesh)
+    delaunay(mut mesh, boundary)
+    let limit = std.f64.max(std.f64.abs(tolerance), 1.0e-6)
+    for _ in 0u64..16u64 {
+        let split = Vec.new<u64>()
+        let marked = Set.new<u64>()
+        for t in mesh.triangles {
+            let world = [model.types.Vec3.zero(), model.types.Vec3.zero(), model.types.Vec3.zero()]
+            for s in 0u64..3u64 {
+                let uv = mesh.parameters[t[s]]
+                world[s] = field_point(b, field, tf, uv.0, uv.1)
+            }
+            let longest: Option<u64> = .None
+            let reach = 0.0
+            for side in 0u64..3u64 {
+                let i = t[side]
+                let j = t[(side + 1u64) % 3u64]
+                let key = edge_id(i, j)
+                if boundary.contains(key) { continue }
+                let p = mesh.parameters[i]
+                let q = mesh.parameters[j]
+                let curved = field_point(b, field, tf, (p.0 + q.0) * 0.5, (p.1 + q.1) * 0.5)
+                let other = world[(side + 1u64) % 3u64]
+                let chord = v3_scale(v3_add(world[side], other), 0.5)
+                let error = v3_len(v3_sub(curved, chord))
+                let va = v3_sub(curved, world[side])
+                let vb = v3_sub(other, curved)
+                let denom = v3_len(va) * v3_len(vb)
+                let turn = if denom <= 1.0e-12 { 0.0 } else { std.f64.acos(std.f64.max(-1.0, std.f64.min(1.0, v3_dot(va, vb) / denom))) }
+                if (error > limit || (error > 1.0e-4 && turn > 0.25)) && marked.insert(key) { split.push(key) }
+                let du = q.0 - p.0
+                let dv = q.1 - p.1
+                let length = du * du + dv * dv
+                if longest is .None || length > reach { longest = .Some(key); reach = length }
+            }
+            let a = mesh.parameters[t[0u64]]
+            let c = mesh.parameters[t[1u64]]
+            let d = mesh.parameters[t[2u64]]
+            let middle = field_point(b, field, tf, (a.0 + c.0 + d.0) / 3.0, (a.1 + c.1 + d.1) / 3.0)
+            let centroid = v3_scale(v3_add(v3_add(world[0u64], world[1u64]), world[2u64]), 1.0 / 3.0)
+            if v3_len(v3_sub(middle, centroid)) > limit {
+                if longest is .Some(key) && marked.insert(key) { split.push(key) }
+            }
+        }
+        if split.is_empty() || mesh.parameters.len() + split.len() > 16384u64 { break }
+        let midpoints = Map.new<u64, u64>()
+        for key in split {
+            let p = mesh.parameters[key / 4294967296u64]
+            let q = mesh.parameters[key % 4294967296u64]
+            midpoints.insert(key, mesh.parameters.len())
+            mesh.parameters.push(((p.0 + q.0) * 0.5, (p.1 + q.1) * 0.5))
+            mesh.sources.push(.None)
+        }
+        let refined = Vec.with_capacity<[u64; 3]>(mesh.triangles.len() * 2u64)
+        let none = U64_MAX
+        for t in mesh.triangles {
+            let a = t[0u64]
+            let c = t[1u64]
+            let d = t[2u64]
+            let ab = midpoints.lookup(edge_id(a, c)) ?? none
+            let bc = midpoints.lookup(edge_id(c, d)) ?? none
+            let ca = midpoints.lookup(edge_id(d, a)) ?? none
+            if ab == none && bc == none && ca == none { refined.push(t) }
+            else if bc == none && ca == none { refined.push([a, ab, d]); refined.push([ab, c, d]) }
+            else if ab == none && ca == none { refined.push([c, bc, a]); refined.push([bc, d, a]) }
+            else if ab == none && bc == none { refined.push([d, ca, c]); refined.push([ca, a, c]) }
+            else if ca == none { refined.push([c, bc, ab]); refined.push([a, ab, d]); refined.push([ab, bc, d]) }
+            else if ab == none { refined.push([d, ca, bc]); refined.push([ca, a, c]); refined.push([ca, c, bc]) }
+            else if bc == none { refined.push([a, ab, ca]); refined.push([ab, c, d]); refined.push([ab, d, ca]) }
+            else { refined.push([a, ab, ca]); refined.push([ab, c, bc]); refined.push([ca, bc, d]); refined.push([ab, bc, ca]) }
+        }
+        mesh.triangles = move refined
+        wind(mut mesh)
+        delaunay(mut mesh, boundary)
+    }
+    .Some(move mesh)
+}
+
+priv fn median(mut values: Vec<f64>) -> Option<f64> {
+    let kept = Vec.new<f64>()
+    for v in values {
+        if !std.f64.is_finite(v) || v <= 0.0 { continue }
+        kept.push(v)
+        let i = kept.len() - 1u64
+        while i > 0u64 && kept[i - 1u64] > v {
+            kept[i] = kept[i - 1u64]
+            i = i - 1u64
+        }
+        kept[i] = v
+    }
+    if kept.is_empty() { return .None }
+    .Some(kept[kept.len() / 2u64])
+}
+
+priv fn length_mesh(
+    b: BrepSolid, mut field: Field, tf: BrepTransform, loops: [Vec<(f64, f64)>], sources: [Vec<model.types.Vec3>], tolerance: f64,
+) -> Option<Mesh2> {
+    let low_u = std.f64.MAX
+    let low_v = std.f64.MAX
+    let high_u = -std.f64.MAX
+    let high_v = -std.f64.MAX
+    for ring in loops {
+        for uv in ring {
+            low_u = std.f64.min(low_u, uv.0); low_v = std.f64.min(low_v, uv.1)
+            high_u = std.f64.max(high_u, uv.0); high_v = std.f64.max(high_v, uv.1)
+        }
+    }
+    let span_u = high_u - low_u
+    let span_v = high_v - low_v
+    let across = Vec.new<f64>()
+    let up = Vec.new<f64>()
+    if span_u > 0.0 && span_v > 0.0 && std.f64.is_finite(span_u) && std.f64.is_finite(span_v) {
+        let hu = span_u * 1.0e-3
+        let hv = span_v * 1.0e-3
+        for i in 0u64..5u64 {
+            for j in 0u64..5u64 {
+                let u = low_u + span_u * (i.to_f64() + 0.5) / 5.0
+                let v = low_v + span_v * (j.to_f64() + 0.5) / 5.0
+                across.push(v3_len(v3_sub(field_point(b, field, tf, u + hu, v), field_point(b, field, tf, u - hu, v))) / (2.0 * hu))
+                up.push(v3_len(v3_sub(field_point(b, field, tf, u, v + hv), field_point(b, field, tf, u, v - hv))) / (2.0 * hv))
+            }
+        }
+    }
+    let su = median(mut across)
+    let sv = median(mut up)
+    if su is .None || sv is .None { return parameter_mesh(b, field, tf, loops, sources, tolerance) }
+    let fu = su ?? 1.0
+    let fv = sv ?? 1.0
+    let scaled = Vec.new<Vec<(f64, f64)>>()
+    for ring in loops {
+        let out = Vec.with_capacity<(f64, f64)>(ring.len())
+        for uv in ring { out.push((uv.0 * fu, uv.1 * fv)) }
+        scaled.push(move out)
+    }
+    field.su = fu
+    field.sv = fv
+    let made = parameter_mesh(b, field, tf, scaled.view_of(), sources, tolerance)
+    field.su = 1.0
+    field.sv = 1.0
+    let mesh = made ?? return .None
+    for i in 0u64..mesh.parameters.len() {
+        let uv = mesh.parameters[i]
+        mesh.parameters[i] = (uv.0 / fu, uv.1 / fv)
+    }
+    .Some(move mesh)
+}
+
+priv fn shard(mut out: Shards, a: model.types.Vec3, b: model.types.Vec3, c: model.types.Vec3, na: model.types.Vec3, nb: model.types.Vec3, nc: model.types.Vec3) {
+    if v3_len(v3_cross(v3_sub(b, a), v3_sub(c, a))) * 0.5 <= 1.0e-14 { return }
+    out.points.push(a); out.points.push(b); out.points.push(c)
+    out.normals.push(na); out.normals.push(nb); out.normals.push(nc)
+}
+
+priv fn sampled_tolerance(points: [model.types.Vec3]) -> f64 {
+    if points.is_empty() { return 1.0e-4 }
+    let box = model.types.BBox3.empty()
+    for p in points { model.types.BBox3.expand_pt(mut box, p.x, p.y, p.z) }
+    let diagonal = v3_len(model.types.Vec3 { x: box.max_x - box.min_x, y: box.max_y - box.min_y, z: box.max_z - box.min_z })
+    if std.f64.is_finite(diagonal) && diagonal > 1.0e-9 { std.f64.max(diagonal * 0.002, 1.0e-4) } else { 1.0e-4 }
+}
+
+priv fn patch_normal(p: SplinePatch, u: f64, v: f64, face: BrepFace, tf: BrepTransform) -> model.types.Vec3 {
+    let u0 = knot_low(p.u_knots.view_of(), p.degree_u)
+    let u1 = knot_high(p.u_knots.view_of(), p.degree_u)
+    let v0 = knot_low(p.v_knots.view_of(), p.degree_v)
+    let v1 = knot_high(p.v_knots.view_of(), p.degree_v)
+    let su = std.f64.max((u1 - u0) * 1.0e-4, 1.0e-7)
+    let sv = std.f64.max((v1 - v0) * 1.0e-4, 1.0e-7)
+    let du = v3_sub(patch_point(p, std.f64.min(u + su, u1), v), patch_point(p, std.f64.max(u - su, u0), v))
+    let dv = v3_sub(patch_point(p, u, std.f64.min(v + sv, v1)), patch_point(p, u, std.f64.max(v - sv, v0)))
+    let normal = v3_norm(normal_at_pose(placement(tf), v3_cross(du, dv)), model.types.Vec3.z_axis())
+    if face.sense { normal } else { v3_scale(normal, -1.0) }
+}
+
+priv fn grid_flat(p: SplinePatch, u0: f64, u1: f64, v0: f64, v1: f64, divisions: u64, tolerance: f64) -> bool {
+    let n = divisions.to_f64()
+    for row in 0u64..divisions {
+        for column in 0u64..divisions {
+            let ua = u0 + (u1 - u0) * (column.to_f64() / n)
+            let ub = u0 + (u1 - u0) * ((column + 1u64).to_f64() / n)
+            let va = v0 + (v1 - v0) * (row.to_f64() / n)
+            let vb = v0 + (v1 - v0) * ((row + 1u64).to_f64() / n)
+            let sum = v3_add(v3_add(patch_point(p, ua, va), patch_point(p, ub, va)), v3_add(patch_point(p, ub, vb), patch_point(p, ua, vb)))
+            let middle = patch_point(p, (ua + ub) * 0.5, (va + vb) * 0.5)
+            if v3_len(v3_sub(middle, v3_scale(sum, 0.25))) > tolerance { return false }
+        }
+    }
+    true
+}
+
+priv fn whole_patch(p: SplinePatch, face: BrepFace, tf: BrepTransform, mut out: Shards) {
+    let u0 = knot_low(p.u_knots.view_of(), p.degree_u)
+    let u1 = knot_high(p.u_knots.view_of(), p.degree_u)
+    let v0 = knot_low(p.v_knots.view_of(), p.degree_v)
+    let v1 = knot_high(p.v_knots.view_of(), p.degree_v)
+    if u1 <= u0 || v1 <= v0 { return }
+    let corners = Vec.with_capacity<model.types.Vec3>(p.control.len())
+    for c in p.control { corners.push(apply_tf_point(tf, cartesian(c))) }
+    let tolerance = sampled_tolerance(corners.view_of())
+    let divisions = 4u64
+    while divisions < 64u64 && !grid_flat(p, u0, u1, v0, v1, divisions, tolerance) { divisions = divisions * 2u64 }
+    let n = divisions.to_f64()
+    for row in 0u64..divisions {
+        for column in 0u64..divisions {
+            let ua = u0 + (u1 - u0) * (column.to_f64() / n)
+            let ub = u0 + (u1 - u0) * ((column + 1u64).to_f64() / n)
+            let va = v0 + (v1 - v0) * (row.to_f64() / n)
+            let vb = v0 + (v1 - v0) * ((row + 1u64).to_f64() / n)
+            let a = apply_tf_point(tf, patch_point(p, ua, va))
+            let b = apply_tf_point(tf, patch_point(p, ub, va))
+            let c = apply_tf_point(tf, patch_point(p, ub, vb))
+            let d = apply_tf_point(tf, patch_point(p, ua, vb))
+            let na = patch_normal(p, ua, va, face, tf)
+            let nc = patch_normal(p, ub, vb, face, tf)
+            shard(mut out, a, b, c, na, patch_normal(p, ub, va, face, tf), nc)
+            shard(mut out, a, c, d, na, nc, patch_normal(p, ua, vb, face, tf))
+        }
+    }
+}
+
+priv fn trimmed_patch(b: BrepSolid, p: SplinePatch, index: u64, face: BrepFace, tf: BrepTransform, trim: Trim, mut out: Shards) {
+    let u0 = knot_low(p.u_knots.view_of(), p.degree_u)
+    let u1 = knot_high(p.u_knots.view_of(), p.degree_u)
+    let v0 = knot_low(p.v_knots.view_of(), p.degree_v)
+    let v1 = knot_high(p.v_knots.view_of(), p.degree_v)
+    let usable = u1 > u0 && v1 > v0
+    let all = Vec.new<model.types.Vec3>()
+    for ring in trim.parameters {
+        for uv in ring {
+            if uv.0 < u0 - 1.0e-7 || uv.0 > u1 + 1.0e-7 || uv.1 < v0 - 1.0e-7 || uv.1 > v1 + 1.0e-7 { usable = false }
+        }
+    }
+    if !usable {
+        whole_patch(p, face, tf, mut out)
+        return
+    }
+    for ring in trim.boundaries { for q in ring { all.push(q) } }
+    let tolerance = sampled_tolerance(all.view_of())
+    let field = Field { kind: 0u8, index }
+    for group in regions(trim.parameters.view_of()) {
+        let rings = Vec.new<Vec<(f64, f64)>>()
+        let edges = Vec.new<Vec<model.types.Vec3>>()
+        for at in group {
+            let ring = Vec.new<(f64, f64)>()
+            for uv in trim.parameters[at] { ring.push(uv) }
+            rings.push(move ring)
+            let run = Vec.new<model.types.Vec3>()
+            for q in trim.boundaries[at] { run.push(q) }
+            edges.push(move run)
+        }
+        let mesh = length_mesh(b, mut field, tf, rings.view_of(), edges.view_of(), tolerance) ?? continue
+        for t in mesh.triangles {
+            let points = [model.types.Vec3.zero(), model.types.Vec3.zero(), model.types.Vec3.zero()]
+            let normals = [model.types.Vec3.zero(), model.types.Vec3.zero(), model.types.Vec3.zero()]
+            for s in 0u64..3u64 {
+                let uv = mesh.parameters[t[s]]
+                points[s] = mesh.sources[t[s]] ?? field_point(b, field, tf, uv.0, uv.1)
+                normals[s] = patch_normal(p, uv.0, uv.1, face, tf)
+            }
+            shard(mut out, points[0u64], points[1u64], points[2u64], normals[0u64], normals[1u64], normals[2u64])
+        }
+    }
+}
+
+priv fn newell(points: [model.types.Vec3]) -> model.types.Vec3 {
+    let x = 0.0
+    let y = 0.0
+    let z = 0.0
+    for i in 0u64..points.len() {
+        let c = points[i]
+        let n = points[(i + 1u64) % points.len()]
+        x = x + (c.y - n.y) * (c.z + n.z)
+        y = y + (c.z - n.z) * (c.x + n.x)
+        z = z + (c.x - n.x) * (c.y + n.y)
+    }
+    model.types.Vec3 { x, y, z }
+}
+
+priv fn plane_side(normal: model.types.Vec3) -> model.types.Vec3 {
+    let hint = if std.f64.abs(normal.x) < 0.9 { model.types.Vec3 { x: 1.0, y: 0.0, z: 0.0 } } else { model.types.Vec3 { x: 0.0, y: 1.0, z: 0.0 } }
+    v3_norm(v3_cross(normal, hint), model.types.Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+}
+
+priv fn fit_boundary(mut field: Field, parameters: [Vec<(f64, f64)>], boundaries: [Vec<model.types.Vec3>]) {
+    let count = 0u64
+    let sum = model.types.Vec3.zero()
+    for r in 0u64..parameters.len() {
+        for i in 0u64..parameters[r].len() {
+            count = count + 1u64
+            field.mu = field.mu + parameters[r][i].0
+            field.mv = field.mv + parameters[r][i].1
+            sum = v3_add(sum, boundaries[r][i])
+        }
+    }
+    let n = std.num.max(count, 1u64).to_f64()
+    field.mu = field.mu / n
+    field.mv = field.mv / n
+    field.mean = v3_scale(sum, 1.0 / n)
+    let suu = 0.0
+    let suv = 0.0
+    let svv = 0.0
+    let su = model.types.Vec3.zero()
+    let sv = model.types.Vec3.zero()
+    for r in 0u64..parameters.len() {
+        for i in 0u64..parameters[r].len() {
+            let du = parameters[r][i].0 - field.mu
+            let dv = parameters[r][i].1 - field.mv
+            let dp = v3_sub(boundaries[r][i], field.mean)
+            suu = suu + du * du
+            suv = suv + du * dv
+            svv = svv + dv * dv
+            su = v3_add(su, v3_scale(dp, du))
+            sv = v3_add(sv, v3_scale(dp, dv))
+        }
+    }
+    let det = suu * svv - suv * suv
+    let scale = std.f64.max(suu + svv, 1.0e-300)
+    if std.f64.abs(det) > 1.0e-12 * scale * scale {
+        field.along_u = v3_scale(v3_sub(v3_scale(su, svv), v3_scale(sv, suv)), 1.0 / det)
+        field.along_v = v3_scale(v3_sub(v3_scale(sv, suu), v3_scale(su, suv)), 1.0 / det)
+    }
+    for r in 0u64..parameters.len() {
+        for i in 0u64..parameters[r].len() {
+            let uv = parameters[r][i]
+            field.samples.push((uv.0, uv.1, v3_sub(boundaries[r][i], affine_at(field, uv.0, uv.1))))
+        }
+    }
+}
+
+priv fn revolved_field(b: BrepSolid, index: u64, tf: BrepTransform, trim: Trim, tolerance: f64, extent: f64) -> Option<Field> {
+    let field = Field { kind: 2u8, index }
+    let best: Option<(f64, bool, f64)> = .None
+    for case in 0u64..4u64 {
+        field.swap = case >= 2u64
+        field.turn = if case % 2u64 == 0u64 { 1.0 } else { -1.0 }
+        let error = 0.0
+        for r in 0u64..trim.parameters.len() {
+            for i in 0u64..trim.parameters[r].len() {
+                let uv = trim.parameters[r][i]
+                error = std.f64.max(error, v3_len(v3_sub(field_point(b, field, tf, uv.0, uv.1), trim.boundaries[r][i])))
+            }
+        }
+        if best is .None || error < (best ?? (0.0, false, 1.0)).0 { best = .Some((error, field.swap, field.turn)) }
+    }
+    let (error, swap, turn) = best ?? return .None
+    if !(error <= std.f64.max(tolerance * 8.0, extent * 0.02)) { return .None }
+    field.swap = swap
+    field.turn = turn
+    .Some(move field)
+}
+
+priv fn boundary_filled(b: BrepSolid, index: u64, face: BrepFace, tf: BrepTransform, segs: u32, loops: [Vec<model.types.Vec3>], mut out: Shards) {
+    let outer: Option<u64> = .None
+    let most = 0.0
+    let box = model.types.BBox3.empty()
+    for i in 0u64..loops.len() {
+        if loops[i].len() < 3u64 { continue }
+        for p in loops[i] { model.types.BBox3.expand_pt(mut box, p.x, p.y, p.z) }
+        let area = v3_len(newell(loops[i].view_of())) * 0.5
+        if outer is .None || area >= most { outer = .Some(i); most = area }
+    }
+    let first = outer ?? return
+    let normal = newell(loops[first].view_of())
+    if v3_len(normal) <= 1.0e-12 { return }
+    let reference = v3_norm(normal, model.types.Vec3.z_axis())
+    let extent = v3_len(model.types.Vec3 { x: box.max_x - box.min_x, y: box.max_y - box.min_y, z: box.max_z - box.min_z })
+    let tolerance = sampled_tolerance(loops[first].view_of())
+    let trim = face_trim(b, face, tf, segs)
+    let exact: Option<Field> = .None
+    if b.splines[index].revolution is .Some(_) {
+        if trim is .Some(found) { exact = revolved_field(b, index, tf, found, tolerance, extent) }
+    }
+    let used = if trim is .Some(found) { found } else {
+        let made = Trim {}
+        let east = plane_side(reference)
+        let north = v3_cross(reference, east)
+        for ring in loops {
+            if ring.len() < 3u64 { continue }
+            let uvs = Vec.new<(f64, f64)>()
+            let points = Vec.new<model.types.Vec3>()
+            for p in ring { uvs.push((v3_dot(p, east), v3_dot(p, north))); points.push(p) }
+            made.parameters.push(move uvs)
+            made.boundaries.push(move points)
+        }
+        made
+    }
+    let field = if exact is .Some(f) { f } else {
+        let fitted = Field { kind: 1u8, index }
+        fit_boundary(mut fitted, used.parameters.view_of(), used.boundaries.view_of())
+        fitted
+    }
+    let mesh = length_mesh(b, mut field, tf, used.parameters.view_of(), used.boundaries.view_of(), tolerance) ?? return
+    let low = std.f64.MAX
+    let high = -std.f64.MAX
+    for uv in mesh.parameters {
+        low = std.f64.min(low, std.f64.min(uv.0, uv.1))
+        high = std.f64.max(high, std.f64.max(uv.0, uv.1))
+    }
+    let step = std.f64.max(std.f64.abs(high - low) * 1.0e-4, 1.0e-9)
+    let points = Vec.new<model.types.Vec3>()
+    let normals = Vec.new<model.types.Vec3>()
+    let agreement = 0.0
+    for t in mesh.triangles {
+        let corners = [model.types.Vec3.zero(), model.types.Vec3.zero(), model.types.Vec3.zero()]
+        for s in 0u64..3u64 {
+            let uv = mesh.parameters[t[s]]
+            corners[s] = mesh.sources[t[s]] ?? field_point(b, field, tf, uv.0, uv.1)
+        }
+        let geometric = v3_cross(v3_sub(corners[1u64], corners[0u64]), v3_sub(corners[2u64], corners[0u64]))
+        let fallback = v3_norm(geometric, reference)
+        for s in 0u64..3u64 {
+            let uv = mesh.parameters[t[s]]
+            let du = v3_sub(field_point(b, field, tf, uv.0 + step, uv.1), field_point(b, field, tf, uv.0 - step, uv.1))
+            let dv = v3_sub(field_point(b, field, tf, uv.0, uv.1 + step), field_point(b, field, tf, uv.0, uv.1 - step))
+            let n = v3_norm(v3_cross(du, dv), fallback)
+            agreement = agreement + v3_dot(n, reference) * v3_len(geometric)
+            points.push(corners[s])
+            normals.push(n)
+        }
+    }
+    let sign = if agreement < 0.0 { -1.0 } else { 1.0 }
+    for i in 0u64..points.len() {
+        out.points.push(points[i])
+        out.normals.push(v3_scale(normals[i], sign))
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Spot {
+    x: u64
+    y: u64
+    z: u64
+}
+
+priv fn spots(points: [model.types.Vec3]) -> Vec<u64> {
+    let seen = Map.new<Spot, u64>()
+    let out = Vec.with_capacity<u64>(points.len())
+    for p in points {
+        let key = Spot { x: std.f64.to_bits(p.x), y: std.f64.to_bits(p.y), z: std.f64.to_bits(p.z) }
+        if seen.lookup(key) is .Some(id) { out.push(id) }
+        else {
+            let id = seen.len()
+            seen.insert(key, id)
+            out.push(id)
+        }
+    }
+    out
+}
+
+priv fn chain(mut heads: Map<u64, u64>, mut links: Vec<(u64, u64)>, key: u64, triangle: u64) {
+    let next = heads.lookup(key) ?? U64_MAX
+    heads.insert(key, links.len())
+    links.push((triangle, next))
+}
+
+priv fn facing(points: [model.types.Vec3], i: u64) -> model.types.Vec3 {
+    v3_cross(v3_sub(points[i * 3u64 + 1u64], points[i * 3u64]), v3_sub(points[i * 3u64 + 2u64], points[i * 3u64]))
+}
+
+priv fn swapped(mut out: Shards, i: u64) {
+    let a = i * 3u64 + 1u64
+    let b = i * 3u64 + 2u64
+    let p = out.points[a]
+    out.points[a] = out.points[b]
+    out.points[b] = p
+    let n = out.normals[a]
+    out.normals[a] = out.normals[b]
+    out.normals[b] = n
+}
+
+priv fn orient_patchwork(mut out: Shards) {
+    let count = out.points.len() / 3u64
+    if count == 0u64 { return }
+    let ids = spots(out.points.view_of())
+    let heads = Map.new<u64, u64>()
+    let links = Vec.new<(u64, u64)>()
+    for i in 0u64..count {
+        for side in 0u64..3u64 {
+            let a = ids[i * 3u64 + side]
+            let b = ids[i * 3u64 + (side + 1u64) % 3u64]
+            chain(mut heads, mut links, a * 4294967296u64 + b, i)
+        }
+    }
+    let state = Vec.new<u8>()
+    for _ in 0u64..count { state.push(0u8) }
+    let flips = Vec.new<bool>()
+    for _ in 0u64..count { flips.push(false) }
+    for seed in 0u64..count {
+        if state[seed] != 0u8 { continue }
+        state[seed] = 1u8
+        let patch = Vec.new<u64>()
+        patch.push(seed)
+        let cursor = 0u64
+        while cursor < patch.len() {
+            let current = patch[cursor]
+            cursor = cursor + 1u64
+            let flipped = state[current] == 2u8
+            for side in 0u64..3u64 {
+                let a = ids[current * 3u64 + side]
+                let b = ids[current * 3u64 + (side + 1u64) % 3u64]
+                if flipped { let held = a; a = b; b = held }
+                for way in 0u64..2u64 {
+                    let key = if way == 0u64 { b * 4294967296u64 + a } else { a * 4294967296u64 + b }
+                    let at = heads.lookup(key) ?? U64_MAX
+                    while at != U64_MAX {
+                        let (other, next) = links[at]
+                        if other != current && state[other] == 0u8 {
+                            state[other] = if way == 0u64 { 1u8 } else { 2u8 }
+                            patch.push(other)
+                        }
+                        at = next
+                    }
+                }
+            }
+        }
+        let score = 0.0
+        for i in patch {
+            let value = v3_dot(facing(out.points.view_of(), i), v3_add(v3_add(out.normals[i * 3u64], out.normals[i * 3u64 + 1u64]), out.normals[i * 3u64 + 2u64]))
+            score = score + if state[i] == 2u8 { -value } else { value }
+        }
+        for i in patch { flips[i] = (state[i] == 2u8) != (score < 0.0) }
+    }
+    for i in 0u64..count { if flips[i] { swapped(mut out, i) } }
+    let near = spots(out.points.view_of())
+    let edges = Map.new<u64, u64>()
+    let entries = Vec.new<(u64, u64)>()
+    for i in 0u64..count {
+        for side in 0u64..3u64 { chain(mut edges, mut entries, edge_id(near[i * 3u64 + side], near[i * 3u64 + (side + 1u64) % 3u64]), i) }
+    }
+    for i in 0u64..count {
+        let raw = facing(out.points.view_of(), i)
+        if v3_len(raw) <= 0.000000000001 { continue }
+        let own = v3_norm(raw, raw)
+        let opposed = false
+        for s in 0u64..3u64 { if v3_dot(out.normals[i * 3u64 + s], own) < 0.0 { opposed = true } }
+        if !opposed { continue }
+        let around = model.types.Vec3.zero()
+        for side in 0u64..3u64 {
+            let at = edges.lookup(edge_id(near[i * 3u64 + side], near[i * 3u64 + (side + 1u64) % 3u64])) ?? U64_MAX
+            while at != U64_MAX {
+                let (other, next) = entries[at]
+                if other != i {
+                    let n = facing(out.points.view_of(), other)
+                    if v3_len(n) > 0.000000000001 { around = v3_add(around, v3_norm(n, n)) }
+                }
+                at = next
+            }
+        }
+        if v3_dot(around, around) > 1.0e-24 && v3_dot(around, own) <= 0.0 { continue }
+        for s in 0u64..3u64 { if v3_dot(out.normals[i * 3u64 + s], own) < 0.0 { out.normals[i * 3u64 + s] = own } }
+    }
+}
+
+priv fn tessellate_spline_face(mut m: solid.mesh.Buffer, b: BrepSolid, face: BrepFace, surf: BrepSurface, tf: BrepTransform, segs: u32) {
+    if surf.spline == 0u64 || surf.spline > b.splines.len() { return }
+    let index = surf.spline - 1u64
+    let out = Shards {}
+    if b.splines[index].patch is .Some(p) {
+        if face_trim(b, face, tf, segs) is .Some(trim) { trimmed_patch(b, p, index, face, tf, trim, mut out) }
+        else { whole_patch(p, face, tf, mut out) }
+    } else {
+        let loops = Vec.new<Vec<model.types.Vec3>>()
+        for li in face.loops {
+            let ring = dedup_polygon(sample_loop_points(b, li, tf, segs).view_of())
+            if !ring.is_empty() { loops.push(move ring) }
+        }
+        boundary_filled(b, index, face, tf, segs, loops.view_of(), mut out)
+    }
+    orient_patchwork(mut out)
+    let i = 0u64
+    while i + 2u64 < out.points.len() {
+        let base = m.verts.len().to_u32()
+        for s in 0u64..3u64 {
+            let p = out.points[i + s]
+            let n = out.normals[i + s]
+            m.verts.push(move solid.mesh.Vert {
+                x: p.x.to_f32(), y: p.y.to_f32(), z: p.z.to_f32(),
+                nx: n.x.to_f32(), ny: n.y.to_f32(), nz: n.z.to_f32(),
+            })
+            model.types.BBox3.expand_pt(mut m.bounds, p.x, p.y, p.z)
+            m.indices.push(base + s.to_u32())
+        }
+        i = i + 3u64
+    }
+}
+
+priv fn mesh_corner(m: solid.mesh.Buffer, i: u64) -> model.types.Vec3 {
+    let v = m.verts.view_of()
+    let k = m.indices[i].to_u64()
+    model.types.Vec3 { x: v.x[k].to_f64(), y: v.y[k].to_f64(), z: v.z[k].to_f64() }
+}
+
+priv fn ray_crosses(origin: model.types.Vec3, direction: model.types.Vec3, a: model.types.Vec3, b: model.types.Vec3, c: model.types.Vec3) -> bool {
+    let e1 = v3_sub(b, a)
+    let e2 = v3_sub(c, a)
+    let p = v3_cross(direction, e2)
+    let det = v3_dot(e1, p)
+    if std.f64.abs(det) < 1.0e-14 * v3_len(e1) * v3_len(e2) { return false }
+    let inverse = 1.0 / det
+    let s = v3_sub(origin, a)
+    let u = v3_dot(s, p) * inverse
+    if !(u >= 0.0 && u <= 1.0) { return false }
+    let q = v3_cross(s, e1)
+    let v = v3_dot(direction, q) * inverse
+    if v < 0.0 || u + v > 1.0 { return false }
+    v3_dot(e2, q) * inverse > 0.0
+}
+
+priv fn turn_outward(mut m: solid.mesh.Buffer, faces: u64) {
+    let count = m.indices.len() / 3u64
+    if count < 4u64 || faces < 2u64 { return }
+    let box = model.types.BBox3.empty()
+    for i in 0u64..count * 3u64 {
+        let p = mesh_corner(m, i)
+        model.types.BBox3.expand_pt(mut box, p.x, p.y, p.z)
+    }
+    let diagonal = v3_len(model.types.Vec3 { x: box.max_x - box.min_x, y: box.max_y - box.min_y, z: box.max_z - box.min_z })
+    if !(diagonal > 0.0) { return }
+    let largest = Vec.new<(f64, u64)>()
+    for i in 0u64..count {
+        let a = mesh_corner(m, i * 3u64)
+        let area = v3_len(v3_cross(v3_sub(mesh_corner(m, i * 3u64 + 1u64), a), v3_sub(mesh_corner(m, i * 3u64 + 2u64), a)))
+        if !(area > 0.0) || (largest.len() >= 24u64 && area <= largest[23u64].0) { continue }
+        if largest.len() < 24u64 { largest.push((area, i)) } else { largest[23u64] = (area, i) }
+        let at = largest.len() - 1u64
+        while at > 0u64 && largest[at - 1u64].0 < largest[at].0 {
+            let held = largest[at - 1u64]
+            largest[at - 1u64] = largest[at]
+            largest[at] = held
+            at = at - 1u64
+        }
+    }
+    let tilt = model.types.Vec3 { x: 0.0123, y: 0.0071, z: 0.0167 }
+    let inward = 0u64
+    let outward = 0u64
+    for entry in largest {
+        let i = entry.1
+        let a = mesh_corner(m, i * 3u64)
+        let b = mesh_corner(m, i * 3u64 + 1u64)
+        let c = mesh_corner(m, i * 3u64 + 2u64)
+        let raw = v3_cross(v3_sub(b, a), v3_sub(c, a))
+        if v3_len(raw) <= 0.000000000001 { continue }
+        let normal = v3_norm(raw, raw)
+        let direction = v3_norm(v3_add(normal, tilt), normal)
+        let origin = v3_add(v3_scale(v3_add(v3_add(a, b), c), 1.0 / 3.0), v3_scale(normal, diagonal * 1.0e-7))
+        let hits = 0u64
+        for other in 0u64..count {
+            if other == i { continue }
+            if ray_crosses(origin, direction, mesh_corner(m, other * 3u64), mesh_corner(m, other * 3u64 + 1u64), mesh_corner(m, other * 3u64 + 2u64)) {
+                hits = hits + 1u64
+            }
+        }
+        if hits % 2u64 == 1u64 { inward = inward + 1u64 } else { outward = outward + 1u64 }
+    }
+    if inward < 3u64 || inward <= outward * 2u64 { return }
+    m.invert()
+}

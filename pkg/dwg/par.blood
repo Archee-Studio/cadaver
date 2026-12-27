@@ -951,6 +951,11 @@ struct EntityCommon {
     flags: u16
     lt_kind: u8 = 0u8
     lt_record: u64 = 0u64
+    book_record: u64 = 0u64
+    plot_kind: u8 = 0u8
+    plot_record: u64 = 0u64
+    preview_start: u64 = 0u64
+    preview_len: u64 = 0u64
     lt_scale: f64 = 1.0
     transparency: u32 = 0u32
 }
@@ -962,6 +967,8 @@ fn read_common_entity_data(
 ) -> EntityCommon {
     let handle: u64 = read_common_data(mut mr, data, ver)
 
+    let preview_start = 0u64
+    let preview_len = 0u64
     let has_graphic: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
     if has_graphic {
         let gsize_i64: i64 = if is_r2010_plus(ver) {
@@ -973,6 +980,8 @@ fn read_common_entity_data(
             let rem_bytes: u64 = bits.stream.BitCursor.remaining_bits(mr.main) / 8u64
             let gsize: u64 = gsize_i64.to_u64()
             if gsize <= rem_bytes {
+                preview_start = mr.main.bit_position()
+                preview_len = gsize
                 skip_bytes(mut mr.main, data, gsize)
             } else {
                 mr.main.has_error = true
@@ -1033,8 +1042,9 @@ fn read_common_entity_data(
         let cm: bits.stream.CmColor = bits.stream.MergedBitCursor.read_cm_color(mut mr, data)
         bits.stream.EncColor { word: 0u16, color: cm }
     }
+    let book_record = 0u64
     if is_r2004_plus(ver) && enc.has_book {
-        let _cb_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        book_record = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
     }
 
     let lt_scale: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
@@ -1069,7 +1079,7 @@ fn read_common_entity_data(
             color_rgb: color_rgb,
             line_weight: -1i16,
             flags: flags,
-            lt_kind, lt_record, lt_scale, transparency,
+            lt_kind, lt_record, lt_scale, transparency, book_record, preview_start, preview_len,
         }
     }
 
@@ -1085,10 +1095,12 @@ fn read_common_entity_data(
 
     let binding = dwg.reader.read_binding(mut mr, data, ver)
 
+    let plot_kind = 0u8
+    let plot_record = 0u64
     if is_r2000_plus(ver) {
-        let ps_flags: u8 = bits.stream.BitCursor.read_2bits(mut mr.main, data)
-        if ps_flags == 3u8 {
-            let _ps_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        plot_kind = bits.stream.BitCursor.read_2bits(mut mr.main, data)
+        if plot_kind == 3u8 {
+            plot_record = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
         }
     }
 
@@ -1124,7 +1136,7 @@ fn read_common_entity_data(
         color_rgb: color_rgb,
         line_weight: line_weight,
         flags: flags,
-        lt_kind, lt_record, lt_scale, transparency,
+        lt_kind, lt_record, lt_scale, transparency, book_record, plot_kind, plot_record, preview_start, preview_len,
     }
 }
 
@@ -1187,7 +1199,8 @@ fn decode_layer_entry(
     let color_rgb: i32 = if cm.has_rgb { (cm.rgb & 0x00FFFFFFu32).to_i32() } else { -1i32 }
     let layer_name: str = if name.len() == 0u64 { "0" } else { name }
 
-    let (pattern, material) = dwg.reader.layer_pattern(mut mr, data, ver)
+    let (pattern, material, plot, xref) = dwg.reader.layer_pattern(mut mr, data, ver)
+    if plot != 0u64 { doc.appearance.set_plot(common.handle, 3i64, plot) }
     let lid: model.tables.LayerId = model.tables.Tables.upsert_layer(
         mut doc.tables,
         model.tables.Layer {
@@ -1202,6 +1215,7 @@ fn decode_layer_entry(
             flags: flags,
             is_on: !off,
             is_plottable: plottable,
+            xref,
         },
     )
     if common.handle != 0u64 {
@@ -1320,7 +1334,12 @@ fn decode_entity_into_shard(
     let mr: bits.stream.MergedBitCursor = rec.mr
     let ec: EntityCommon = read_common_entity_data(mut mr, objects, ver)
     if ec.binding.mode != 0u8 || ec.binding.shadow != 0u8 { shard.appearance.values.insert(ec.handle, ec.binding) }
-    shard.appearance.set_stored(ec.handle, ec.lt_kind, ec.lt_record, ec.lt_scale, ec.transparency)
+    shard.appearance.set_stored(ec.handle, ec.lt_kind, ec.lt_record, ec.lt_scale, ec.transparency, ec.book_record, ec.plot_kind, ec.plot_record)
+    if ec.preview_len >= 8u64 && ec.handle != 0u64 {
+        let preview = mr.main
+        preview.set_bit_position(objects, ec.preview_start)
+        shard.appearance.previews.insert(ec.handle, dwg.objects_reader.read_bytes_vec(mut preview, objects, ec.preview_len))
+    }
     ec.owner_handle = spaces.owner(ec.entity_mode, ec.owner_handle)
     let layer_id: u32 = resolve_layer_id_flat(layer_keys, layer_vals, ec.layer_handle, default_layer_id)
     let span_start: u32 = rec.span_start
@@ -2337,14 +2356,17 @@ pub fn read_parallel_limited(data: [u8], num_shards: u64, limits: dwg.headers.Li
     doc.fingerprint_guid = hdr.vars.fingerprintguid.clone()
     doc.version_guid = hdr.vars.versionguid.clone()
     doc.drafting = hdr.vars.drafting()
+    doc.drafting.kept = std.mem.replace(mut hdr.vars.extra_vars, Map.new<str, model.header.Value>())
     dwg.template.restore(mut doc,sec.template.view_of(),sec.code_page)
     let control = dwg.reader.Spaces {}
     let entries = Vec.new<u64>()
     let default_layer_id: u32 = model.tables.Tables.intern_layer_name(mut doc.tables, "0").id
 
     let layer_handle_map: Map<u64, u32> = Map.new<u64, u32>()
+    let layer_offsets = Vec.new<u64>()
     let style_data = Vec.new<dwg.reader.StyleData>()
     let style_handle_map: Map<u64, str> = Map.new<u64, str>()
+    let lists = Vec.new<model.doc.Members>()
     let objects_slice: [u8] = objects_vec.view_of()
     dwg.reader.keep_identities(hdr, objects_slice, nod_offset, sec.version, sec.code_page, handles.view_of().handle, handles.view_of().offset, mut doc)
 
@@ -2356,6 +2378,7 @@ pub fn read_parallel_limited(data: [u8], num_shards: u64, limits: dwg.headers.Li
                 let rec: ObjectRecord = read_record_page(objects_slice, off, sec.version, sec.code_page)
                 if rec.ok {
                     decode_layer_entry(mut rec.mr, objects_slice, sec.version, mut doc, mut layer_handle_map)
+                    layer_offsets.push(off)
                 }
             } else if tc == OBJ_BLOCK_CONTROL {
                 let rec = read_record_page(objects_slice, off, sec.version, sec.code_page)
@@ -2366,7 +2389,10 @@ pub fn read_parallel_limited(data: [u8], num_shards: u64, limits: dwg.headers.Li
             } else if tc == OBJ_BLOCK_HEADER {
                 let rec: ObjectRecord = read_record_page(objects_slice, off, sec.version, sec.code_page)
                 if rec.ok {
-                    dwg.reader.decode_block_header_entry(mut rec.mr, objects_slice, sec.version, mut doc)
+                    let owned = Vec.new<u64>()
+                    let before = doc.tables.block_records.len()
+                    let whole = dwg.reader.decode_block_header_entry(mut rec.mr, objects_slice, sec.version, mut doc, mut owned)
+                    dwg.reader.list_block(doc, before, sec.version, whole, move owned, mut lists)
                 }
             } else if tc == OBJ_VPORT {
                 let rec: ObjectRecord = read_record_page(objects_slice, off, sec.version, sec.code_page)
@@ -2407,8 +2433,10 @@ pub fn read_parallel_limited(data: [u8], num_shards: u64, limits: dwg.headers.Li
         }
     }
 
+    dwg.reader.follow_chains(mut lists, objects_slice, sec.version, sec.code_page, handles.view_of().handle, handles.view_of().offset)
     dwg.reader.bind_style_data(mut doc.tables, style_data.view_of(), objects_slice, sec.version)
     dwg.reader.bind_patterns(mut doc.tables)
+    dwg.reader.bind_layer_alpha(mut doc.tables, layer_offsets.view_of(), objects_slice, sec.version, sec.code_page)
     let spaces = dwg.reader.bind_control(mut doc.tables, entries, control)
     let (layer_keys, layer_vals): (Vec<u64>, Vec<u32>) = collect_map_u64_u32(layer_handle_map)
     let (style_keys, style_vals): (Vec<u64>, Vec<str>) = collect_map_u64_str(style_handle_map)
@@ -2501,9 +2529,11 @@ pub fn read_parallel_limited(data: [u8], num_shards: u64, limits: dwg.headers.Li
         merge_shard_into_doc(mut doc, shard)
     }
 
+    doc.adopt_members(lists.view_of())
     model.entities.resolve_block_names(mut doc)
     doc.arrows = move hdr.arrows
     doc.arrows.resolve(doc.tables)
+    doc.drafting.name_symbols(doc.tables)
     doc.appearance.name_from(doc.tables)
     if dwg.objects_reader.needs_vertex_ids(doc, geometry_dependency) {
         let ids = std.sync.Shared.with(shared_dec) { inp =>
@@ -2523,6 +2553,10 @@ pub fn read_parallel_limited(data: [u8], num_shards: u64, limits: dwg.headers.Li
             bytes
         }
     }
+    dwg.objects_reader.books(sec.objects.view_of(), sec.version, handles, mut doc.appearance)
+    dwg.objects_reader.plots(sec.objects.view_of(), sec.version, handles, mut doc.appearance)
+    doc.tables.vx = dwg.objects_reader.vx_table(sec.objects.view_of(), sec.version, handles, hdr.vx_control_handle)
+    doc.tables.current_vx = hdr.vx_handle
     dwg.reader.restore_catalog(move sec,mut doc,has_filters,.Display)
     doc
 }

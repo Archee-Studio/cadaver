@@ -42,9 +42,12 @@ pub struct RecordPlan {
     states: Vec<RecordState> = Vec.new<RecordState>()
     bodies: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
     rows: Map<u64, u64> = Map.new<u64, u64>()
+    classes: Vec<u8> = Vec.new<u8>()
 }
 
 pub fn RecordPlan.new() -> RecordPlan { RecordPlan {} }
+
+fn RecordPlan.replace_classes(mut p: RecordPlan, move section: Vec<u8>) { p.classes = move section }
 
 priv fn RecordPlan.step(mut p: RecordPlan, handle: u64, step: RecordStep, move body: Vec<u8>) -> bool {
     if p.rows.lookup(handle) is .Some(row) {
@@ -83,9 +86,9 @@ pub fn free_handle(data: [u8]) -> u64 fails { Error } {
     next
 }
 
-priv fn class_rows(data: [u8], sections: [RawSection], ver: model.types.DxfVersion) -> Map<i16, bool> fails { Error } {
+priv fn class_rows(data: [u8], sections: [RawSection], ver: model.types.DxfVersion, replaced: [u8]) -> Map<i16, bool> fails { Error } {
     let at = section_named(sections, "AcDb:Classes") ?? fail Error { msg: "the DWG has no class section" }
-    let bytes = extract_section_bytes(data, sections[at])?
+    let bytes = if replaced.is_empty() { extract_section_bytes(data, sections[at])? } else { clone_range(replaced, 0u64, replaced.len()) }
     let out = Map.new<i16, bool>()
     for cls in dwg.sections.read_classes_section(bytes.view_of(), ver, data[0x0Bu64]) {
         out.insert(cls.class_number, cls.item_class_id != 499i16)
@@ -170,6 +173,7 @@ priv struct Links {
     extension: u64 = 0u64
     count_from: u64 = 0u64
     count_to: u64 = 0u64
+    owner_to: u64 = 0u64
     count: u64 = 0u64
     reactors: Vec<(u64, u64, u64)> = Vec.new<(u64, u64, u64)>()
 }
@@ -190,6 +194,7 @@ priv fn links_of(mut f: Frame, ver: model.types.DxfVersion, own: u64, entity: bo
         l.extension = s.extension
         l.count_from = s.count_from
         l.count_to = s.count_to
+        l.owner_to = s.owner_to
         let data = f.payload.view_of()
         let count = bits.stream.BitCursor.slice(0u64, data.len(), f.mr.main.version)
         bits.stream.BitCursor.set_bit_position(mut count, data, s.count_from)
@@ -200,7 +205,9 @@ priv fn links_of(mut f: Frame, ver: model.types.DxfVersion, own: u64, entity: bo
     }
     let data = f.payload.view_of()
     if dwg.reader.read_common_data(mut f.mr, data, ver) != own { fail Error { msg: "a DWG record does not carry its handle" } }
-    l.owner = handle_span(mut f, own)?.2
+    let owner = handle_span(mut f, own)?
+    l.owner = owner.2
+    l.owner_to = owner.1
     l.count_from = f.mr.main.bit_position()
     l.count = safe_count(f.mr.read_bit_long(data), f.mr)
     l.count_to = f.mr.main.bit_position()
@@ -209,6 +216,55 @@ priv fn links_of(mut f: Frame, ver: model.types.DxfVersion, own: u64, entity: bo
     if is_r2013_plus(ver) { let _ = f.mr.read_bit(data) }
     if f.mr.main.has_error { fail Error { msg: "a DWG record has an unreadable header" } }
     move l
+}
+
+priv fn extended(raw: [u8], ver: model.types.DxfVersion, own: u64, entity: bool, xdic: u64) -> (u64, Vec<u8>) fails { Error } {
+    let f = open_record(raw, ver)?
+    let l = links_of(mut f, ver, own, entity)?
+    if l.extension != 0u64 { return (l.extension, Vec.new<u8>()) }
+    let at = f.mr.handle.bit_position()
+    let data = f.payload.view_of()
+    let w = bits.stream.BitWriter.new(dwg.convert.to_bits_ver(ver))
+    copy_bit_range(mut w, data, 0u64, l.count_to)
+    bits.stream.BitWriter.write_bit(mut w, false)
+    copy_bit_range(mut w, data, l.count_to + 1u64, f.handle_start)
+    let handles_at = w.bit_position()
+    copy_bit_range(mut w, data, f.handle_start, at)
+    bits.stream.BitWriter.write_handle(mut w, 3u8, xdic)
+    copy_bit_range(mut w, data, at, handle_end(f.handle_start, data.len() * 8u64))
+    (0u64, seal(move w, ver, handles_at, f.type_end))
+}
+
+pub fn record_with_reactor(record: [u8], ver: model.types.DxfVersion, handle: u64, entity: bool, added: u64) -> Vec<u8> fails { Error } {
+    let f = open_record(record, ver)?
+    let l = links_of(mut f, ver, handle, entity)?
+    let data = f.payload.view_of()
+    let at = if l.reactors.is_empty() { l.owner_to } else { l.reactors[l.reactors.len() - 1u64].1 }
+    let w = bits.stream.BitWriter.new(dwg.convert.to_bits_ver(ver))
+    copy_bit_range(mut w, data, 0u64, l.count_from)
+    bits.stream.BitWriter.write_bit_long(mut w, (l.count + 1u64).to_i32())
+    copy_bit_range(mut w, data, l.count_to, f.handle_start)
+    let handles_at = w.bit_position()
+    copy_bit_range(mut w, data, f.handle_start, at)
+    bits.stream.BitWriter.write_handle(mut w, 4u8, added)
+    copy_bit_range(mut w, data, at, handle_end(f.handle_start, data.len() * 8u64))
+    seal(move w, ver, handles_at, f.type_end)
+}
+
+pub fn record_with_extension(data: [u8], handle: u64, xdic: u64) -> (u64, Vec<u8>) fails { Error } {
+    let file = open_file(data)?
+    let ver = file.ver
+    let oi = file.box.objects
+    let box = move file.box
+    let store = move file.store
+    let sections = move box.sections
+    let none = Vec.new<u8>()
+    let classes = class_rows(data, sections.view_of(), ver, none.view_of())?
+    let offset = store.offsets.lookup(handle) ?? fail Error { msg: "handle ${hex(handle)} is missing from the DWG handle map" }
+    let record = read_record_span_from_pages(data, mut sections[oi], offset, ver)?
+    let f = open_record(record.0.view_of(), ver)?
+    let entity = is_entity(f.code, classes)?
+    extended(record.0.view_of(), ver, handle, entity, xdic)?
 }
 
 priv fn without(raw: [u8], ver: model.types.DxfVersion, own: u64, entity: bool, gone: Map<u64, bool>) -> Vec<u8> fails { Error } {
@@ -370,7 +426,11 @@ pub fn patch_record_plan(data: [u8], plan: RecordPlan) -> Vec<u8> fails { Error 
     let map = move file.map
     let store = move file.store
     let sections = move box.sections
-    let classes = class_rows(data, sections.view_of(), ver)?
+    let classes = class_rows(data, sections.view_of(), ver, plan.classes.view_of())?
+    if !plan.classes.is_empty() {
+        let at = section_named(sections.view_of(), "AcDb:Classes") ?? fail Error { msg: "the DWG has no class section" }
+        replace_section(mut sections, at, plan.classes.view_of())
+    }
     let last = 0u64
     let i = 0u64
     while i < map.entries.len() {

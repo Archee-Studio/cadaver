@@ -1,0 +1,407 @@
+namespace dwg.profile
+
+const SAMPLE_LINE_STYLES_KEY: i32 = 0xCD5i32
+const SECTION_STYLES_KEY: i32 = 0xC18i32
+
+priv fn refuse(msg: str) -> dwg.aec.Error { dwg.aec.Error { msg: msg.clone() } }
+
+priv fn matches_stored(s: dwg.aec.Stored, handle: u64, made: dwg.aec.Body) -> bool {
+    let held = s.body(handle) ?? return false
+    held.main.bit_position() == made.main.bit_position() && held.main.buffer == made.main.buffer
+}
+
+priv fn replace_streams(mut s: dwg.aec.Stored, handle: u64, made: dwg.aec.Body) -> bool {
+    let held = s.body(handle) ?? return false
+    held.main = made.main.clone()
+    held.text = made.text.clone()
+    held.references = made.references.clone()
+    s.put(move held)
+}
+
+priv fn copied_plot(p: model.aec.profile.Plot) -> model.aec.profile.Plot {
+    let out = model.aec.profile.Plot { index: p.index, origin: p.origin, style: p.style, count: p.count }
+    out.extra = p.extra
+    out.flags = p.flags
+    out.values = p.values
+    out.id = p.id
+    out.tail = p.tail
+    out
+}
+
+priv fn line_holder(handle: u64, group: u64) -> model.aec.profile.SampleLine {
+    model.aec.profile.SampleLine {
+        handle, group, station: 0.0, vertices: Vec.new<model.types.Vec2>(), left_count: 0u64,
+        sections: Vec.new<u64>(), views: Vec.new<u64>(), drawings: Vec.new<model.aec.profile.SectionView>(),
+    }
+}
+
+priv fn sampling_of(g: model.aec.profile.SampleGroup) -> model.aec.profile.Sampling {
+    let out = model.aec.profile.Sampling.new(g.handle, g.name)
+    out.line_style = g.line_style
+    out.label_style = g.label_style
+    for p in g.plots { out.plots.push(copied_plot(p)) }
+    for h in g.lines { out.lines.push(line_holder(h, g.handle)) }
+    for pair in g.sources { out.sources.push(move model.aec.profile.Source { surface: pair.1, style: pair.0, name: "", first_section: 0u64 }) }
+    move out
+}
+
+priv fn in_order(count: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(count)
+    for i in 0u64..count { out.push(i) }
+    move out
+}
+
+priv fn written_group_record(s: dwg.aec.Stored, group: u64) -> model.aec.profile.Sampling fails { dwg.aec.Error } {
+    for g in s.scan.profiles.groups {
+        if g.handle != group { continue }
+        let out = sampling_of(g)
+        let order = in_order(out.lines.len())
+        if !matches_stored(s, group, group_body(out, g.alignment, 0u32, order.view_of())) { fail refuse("The group is not one this library writes") }
+        return move out
+    }
+    fail refuse("Not a sample line group")
+}
+
+priv fn group_alignment(s: dwg.aec.Stored, group: u64) -> u64 {
+    for g in s.scan.profiles.groups { if g.handle == group { return g.alignment } }
+    0u64
+}
+
+priv fn group_station(s: dwg.aec.Stored, line: u64) -> Option<f64> {
+    for held in s.scan.profiles.sample_lines { if held.handle == line { return .Some(held.station) } }
+    .None
+}
+
+priv fn alignment_span(s: dwg.aec.Stored, alignment: u64) -> Option<(f64, f64)> {
+    let align = s.scan.civil.alignments.view_of()
+    for i in 0u64..s.scan.civil.alignments.len() {
+        if align.handle[i] == alignment {
+            let start = align.start_station[i]
+            return .Some((start, start + model.aec.civil.total_length(s.scan.civil, i)))
+        }
+    }
+    .None
+}
+
+pub fn add_sample_line_group(data: [u8], alignment: u64, name: str, layer: str) -> dwg.aec.Added fails { dwg.aec.Error } {
+    if name == "" { fail refuse("A sample line group needs a name") }
+    let s = dwg.aec.open_stored(data)?
+    let on = s.layer_named(layer)?
+    let label = s.default_label_style([0x112i32, 0x1002A00Fi32, 30i32]) ?? fail refuse("The drawing has no sample line label style")
+    let line_style = s.default_style(SAMPLE_LINE_STYLES_KEY) ?? fail refuse("The drawing has no sample line styles")
+    let handle = s.allocate()
+    if !dwg.civil_surface.alignment_add_group(mut s, alignment, handle)? { fail refuse("The alignment cannot be written") }
+    let made = model.aec.profile.Sampling.new(handle, name)
+    made.line_style = line_style
+    made.label_style = label
+    if !s.add_entity(group_body(made, alignment, 0u32, []), on) { fail refuse("The group cannot be written") }
+    dwg.aec.Added { drawing: s.finish()?, handle }
+}
+
+priv fn stored_line_body(line: model.aec.profile.SampleLine) -> Option<dwg.aec.Body> {
+    if line.name == "" || line.handle == 0u64 { return .None }
+    let b = dwg.aec.Body.new("AECC_SAMPLE_LINE", line.handle)
+    sample_head(mut b, "AeccImpSampleLine", line.name, 0x40008353i32, 0u32)
+    if !write_swath(mut b.main, line) { return .None }
+    b.main.write_bit_long(line.sections.len().to_i32())
+    b.main.write_bit_long(line.views.len().to_i32())
+    b.main.write_bit(true)
+    b.main.write_bit_long(if line.left_count == 0u64 || line.left_count == line.vertices.len() { 1i32 } else { 0i32 })
+    literal(mut b.main, "101000111111111111111111111111111111110011111111111111111111111111111111100001011111000000100")
+    b.references.write_handle(5u8, 0u64)
+    for _ in line.vertices { b.references.write_handle(4u8, 0u64) }
+    b.references.write_handle(5u8, line.style)
+    b.references.write_handle(5u8, line.group)
+    for h in line.sections { b.references.write_handle(4u8, h) }
+    for h in line.views { b.references.write_handle(4u8, h) }
+    .Some(move b)
+}
+
+priv fn offset_order(side: [model.types.Vec2]) -> Vec<model.types.Vec2> {
+    let out = Vec.new<model.types.Vec2>()
+    for p in side {
+        let next = Vec.with_capacity<model.types.Vec2>(out.len() + 1u64)
+        let placed = false
+        for q in out {
+            if !placed && std.f64.abs(p.x) < std.f64.abs(q.x) { next.push(p); placed = true }
+            next.push(q)
+        }
+        if !placed { next.push(p) }
+        out = move next
+    }
+    move out
+}
+
+pub fn add_sample_line_through(data: [u8], group: u64, name: str, station: f64, vertices: [(f64, f64)], layer: str) -> dwg.aec.Added fails { dwg.aec.Error } {
+    let finite = true
+    let lefts = 0u64
+    for v in vertices {
+        if !std.f64.is_finite(v.0) || !std.f64.is_finite(v.1) || v.1 == 0.0 { finite = false }
+        if v.1 < 0.0 { lefts = lefts + 1u64 }
+    }
+    if name == "" || !std.f64.is_finite(station) || !finite || vertices.len() < 2u64 {
+        fail refuse("A sample line needs a name, a station and two or more vertices off the alignment")
+    }
+    if lefts == 0u64 || lefts == vertices.len() {
+        let nearest = vertices[0u64]
+        for v in vertices { if std.f64.abs(v.1) < std.f64.abs(nearest.1) { nearest = v } }
+        if nearest.0 != station { fail refuse("A one-sided sample line stands at the station of its vertex nearest the alignment") }
+    }
+    let s = dwg.aec.open_stored(data)?
+    let on = s.layer_named(layer)?
+    let made = written_group_record(s, group)?
+    let alignment = group_alignment(s, group)
+    let (start, end) = alignment_span(s, alignment) ?? fail refuse("The group's alignment is missing")
+    if station < start - 1e-9 || station > end + 1e-9 { fail refuse("The station is off the alignment") }
+    if !made.sources.is_empty() { fail refuse("The group samples sources; adding lines to it is not written") }
+    let stations = Vec.with_capacity<f64>(made.lines.len())
+    for line in made.lines { stations.push(group_station(s, line.handle) ?? fail refuse("A line of the group cannot be read")) }
+    let handle = s.allocate()
+    let sides = Vec.new<model.types.Vec2>()
+    for negative in [true, false] {
+        let side = Vec.new<model.types.Vec2>()
+        for v in vertices { if (v.1 < 0.0) == negative { side.push(model.types.Vec2 { x: v.1, y: v.0 - station }) } }
+        for p in offset_order(side.view_of()) { sides.push(p) }
+    }
+    let line = line_holder(handle, group)
+    line.name = name.clone()
+    line.style = made.line_style
+    line.station = station
+    line.vertices = move sides
+    line.left_count = lefts
+    let body = stored_line_body(line) ?? fail refuse("The sample line cannot be encoded")
+    if !s.add_entity(move body, on) { fail refuse("The sample line cannot be written") }
+    let at = 0u64
+    while at < stations.len() && stations[at] <= station { at = at + 1u64 }
+    let next = Vec.with_capacity<model.aec.profile.SampleLine>(made.lines.len() + 1u64)
+    for i in 0u64..made.lines.len() {
+        if i == at { next.push(line_holder(handle, group)) }
+        next.push(line_holder(made.lines[i].handle, group))
+    }
+    if at == made.lines.len() { next.push(line_holder(handle, group)) }
+    made.lines = move next
+    let order = in_order(made.lines.len())
+    if !replace_streams(mut s, group, group_body(made, alignment, 0u32, order.view_of())) { fail refuse("The group cannot be written") }
+    dwg.aec.Added { drawing: s.finish()?, handle }
+}
+
+pub fn add_sample_line(data: [u8], group: u64, name: str, station: f64, left: f64, right: f64, layer: str) -> dwg.aec.Added fails { dwg.aec.Error } {
+    if !(left >= 0.0 && right >= 0.0 && left + right > 0.0) { fail refuse("A sample line needs non-negative offsets") }
+    add_sample_line_through(data, group, name, station, [(station, -left), (station, right)], layer)?
+}
+
+pub fn add_stored_sections(data: [u8], group: u64, surface: u64) -> (Vec<u8>, Vec<u64>) fails { dwg.aec.Error } {
+    let s = dwg.aec.open_stored(data)?
+    let made = written_group_record(s, group)?
+    let alignment = group_alignment(s, group)
+    if s.class_of(surface) != "AECC_TIN_SURFACE" { fail refuse("The source is not a TIN surface") }
+    for source in made.sources { if source.surface == surface { fail refuse("The group samples the surface already") } }
+    let surface_name = ""
+    if s.body(surface) is .Some(b) {
+        if dwg.aec.style_strings(b) is .Some(t) { if t.len() >= 3u64 { surface_name = t[t.len() - 3u64].clone() } }
+    }
+    let style = s.default_style(SECTION_STYLES_KEY) ?? fail refuse("The drawing has no section styles")
+    let added = Vec.new<u64>()
+    for held in made.lines {
+        let found = false
+        for line in s.scan.profiles.sample_lines {
+            if line.handle != held.handle { continue }
+            found = true
+            let before = stored_line_body(line) ?? fail refuse("A line of the group cannot be encoded")
+            if !matches_stored(s, line.handle, before) { fail refuse("A line of the group is not one this library writes") }
+            let on = s.layer_of(line.handle) ?? fail refuse("A line of the group has no layer")
+            let handle = s.allocate()
+            let title = "${made.name} - ${line.name} - ${surface_name}(1)"
+            let section = titled_section(title, line.handle, surface, style, handle)
+            if !s.add_entity(move section, on) { fail refuse("A section cannot be written") }
+            let next = line_holder(line.handle, line.group)
+            next.name = line.name.clone()
+            next.style = line.style
+            next.station = line.station
+            next.vertices = line.vertices.clone()
+            next.left_count = line.left_count
+            for h in line.sections { next.sections.push(h) }
+            next.sections.push(handle)
+            for h in line.views { next.views.push(h) }
+            let body = stored_line_body(next) ?? fail refuse("A line of the group cannot be encoded")
+            if !replace_streams(mut s, line.handle, body) { fail refuse("A line of the group cannot be written") }
+            added.push(handle)
+        }
+        if !found { fail refuse("A line of the group cannot be read") }
+    }
+    made.sources.push(move model.aec.profile.Source { surface, style, name: surface_name, first_section: 0u64 })
+    let order = in_order(made.lines.len())
+    if !replace_streams(mut s, group, group_body(made, alignment, 0u32, order.view_of())) { fail refuse("The group cannot be written") }
+    (s.finish()?, move added)
+}
+
+priv fn titled_section(title: str, line: u64, surface: u64, style: u64, handle: u64) -> dwg.aec.Body {
+    let b = dwg.aec.Body.new("AECC_SECTION", handle)
+    sample_head(mut b, "AeccImpSection", title, 0x40008354i32, 0u32)
+    for v in [0i32, 0i32, 1i32, 0i32, 0i32] { b.main.write_bit_long(v) }
+    b.main.write_bytes([0u8; 16])
+    literal(mut b.main, "1000001011111000000100")
+    b.references.write_handle(5u8, style)
+    b.references.write_handle(5u8, line)
+    b.references.write_handle(4u8, surface)
+    b
+}
+
+priv fn counted_body(body: dwg.aec.Body, class: str, taken: u64, ranks: [u64]) -> Option<bits.stream.BitWriter> {
+    let held = body.main.buffer.clone()
+    if body.main.bit_shift != 0u8 { held.push(body.main.last_byte) }
+    let raw = held.view_of()
+    let total = body.main.bit_position()
+    let r = bits.stream.BitCursor.slice(0u64, raw.len(), .AC1032)
+    let extra = 0u64
+    if class == "AECC_SAMPLE_LINE" {
+        if !head(mut r, raw) || sample(mut r, raw, body.handle) is .None { return .None }
+    } else if class == "AECC_SAMPLE_LINE_GROUP" {
+        if !head(mut r, raw) || bl(mut r, raw) != 0x10025F04i32 || bl(mut r, raw) != 0x40000353i32 { return .None }
+        if word(mut r, raw, 4u64) != 5u32 { return .None }
+        let n = r.read_byte(raw).to_u64()
+        keys(mut r, raw, n)
+        skip(mut r, raw, 155u64)
+    } else {
+        let spans = FrameSpans {}
+        if frame(mut r, raw, body.handle, true, mut spans) is .None { return .None }
+        r = bits.stream.BitCursor.slice(0u64, raw.len(), .AC1032)
+        r.set_bit_position(raw, spans.count_at)
+        extra = 5u64
+    }
+    let begin = r.bit_position()
+    let left = r.read_bit_long(raw) - taken.to_i32()
+    if r.has_error || left < 0i32 { return .None }
+    let after = r.bit_position()
+    let out = bits.stream.BitWriter.new(.AC1032)
+    dwg.delta.copy_bit_range(mut out, raw, 0u64, begin)
+    let first = ((raw[begin >> 3u64] >> (7u8 - (begin & 7u64).to_u8())) & 1u8) != 0u8
+    let at = begin + 1u64
+    let second = ((raw[at >> 3u64] >> (7u8 - (at & 7u64).to_u8())) & 1u8) != 0u8
+    if !first && second && left <= 255i32 {
+        out.write_bit(false)
+        out.write_bit(true)
+        out.write_byte(left.to_u8())
+    } else { out.write_bit_long(left) }
+    let cursor = after
+    for i in 0u64..ranks.len() {
+        let at = after + ranks[i] * extra
+        if at < cursor || at + extra > total { return .None }
+        dwg.delta.copy_bit_range(mut out, raw, cursor, at)
+        cursor = at + extra
+    }
+    dwg.delta.copy_bit_range(mut out, raw, cursor, total)
+    .Some(move out)
+}
+
+priv fn repair_survivor(mut s: dwg.aec.Stored, handle: u64, removed: [u64], reactor: bool) -> bool {
+    let body = s.body(handle) ?? return false
+    let class = s.class_of(handle)
+    let links = body.links()
+    let coded = body.coded()
+    let keep = Vec.with_capacity<bool>(links.len())
+    let taken = 0u64
+    for h in links {
+        let gone = dwg.civil_surface.listed_handle(removed, h)
+        if gone { taken = taken + 1u64 }
+        keep.push(!gone)
+    }
+    if taken == 0u64 { return reactor }
+    let ranks = Vec.new<u64>()
+    let seen = 0u64
+    for i in 0u64..links.len() {
+        if class == "AECC_SAMPLE_LINE_GROUP" || class == "AECC_SAMPLELINE_LABELING" { continue }
+        if i + 2u64 >= links.len() || links[i + 1u64] != 0u64 || links[i + 2u64] != 0u64 { continue }
+        let (code, _) = coded[i]
+        if !keep[i] {
+            keep[i + 1u64] = false
+            keep[i + 2u64] = false
+        }
+        if class == "AECC_GRAPH_SECTION_VIEW" && code == 4u8 && links[i] != 0u64 {
+            if dwg.civil_surface.listed_handle(removed, links[i]) { ranks.push(seen) }
+            seen = seen + 1u64
+        }
+    }
+    if class == "AECC_SAMPLELINE_LABELING" {
+        for i in 0u64..links.len() {
+            if i + 1u64 < links.len() && dwg.civil_surface.listed_handle(removed, links[i]) { keep[i + 1u64] = false }
+        }
+    }
+    body.keep_references(keep.view_of())
+    let recount = class == "AECC_SAMPLE_LINE" || class == "AECC_SAMPLE_LINE_GROUP" || !ranks.is_empty()
+    if recount {
+        let count = if class == "AECC_GRAPH_SECTION_VIEW" { ranks.len() } else { taken }
+        body.main = counted_body(body, class, count, ranks.view_of()) ?? return false
+    }
+    s.put(move body)
+}
+
+priv fn names_any(s: dwg.aec.Stored, handle: u64, removed: [u64]) -> bool {
+    for h in s.links(handle) { if dwg.civil_surface.listed_handle(removed, h) { return true } }
+    for h in s.reactors_of(handle) { if dwg.civil_surface.listed_handle(removed, h) { return true } }
+    false
+}
+
+priv fn erased(mut s: dwg.aec.Stored, removed: [u64], allowed: [str]) -> Vec<u8> fails { dwg.aec.Error } {
+    for h in s.civil_records() {
+        if dwg.civil_surface.listed_handle(removed, h) || !names_any(s, h, removed) { continue }
+        let class = s.class_of(h)
+        if allowed.len() > 0u64 {
+            let known = false
+            for a in allowed { if a == class { known = true } }
+            if !known { fail refuse("A record of $class names the removed family back") }
+        }
+        if !repair_survivor(mut s, h, removed, true) { fail refuse("A record that names the removed record back cannot be written again") }
+    }
+    for h in removed { if !s.remove(h) { fail refuse("A record cannot be removed") } }
+    s.finish()?
+}
+
+priv fn cascade_of(s: dwg.aec.Stored, seed: u64, classes: [str]) -> Vec<u64> {
+    let removed = Vec.new<u64>()
+    removed.push(seed)
+    let grew = true
+    while grew {
+        grew = false
+        for h in s.civil_records() {
+            if dwg.civil_surface.listed_handle(removed.view_of(), h) { continue }
+            let class = s.class_of(h)
+            let wanted = false
+            for c in classes { if c == class { wanted = true } }
+            if wanted && names_any(s, h, removed.view_of()) { removed.push(h); grew = true }
+        }
+    }
+    move removed
+}
+
+pub fn remove_section(data: [u8], section: u64) -> Vec<u8> fails { dwg.aec.Error } {
+    let s = dwg.aec.open_stored(data)?
+    if s.class_of(section) != "AECC_SECTION" { fail refuse("The record is not a section") }
+    erased(mut s, [section], [])?
+}
+
+pub fn remove_section_corridor(data: [u8], section: u64) -> Vec<u8> fails { dwg.aec.Error } {
+    let s = dwg.aec.open_stored(data)?
+    if s.class_of(section) != "AECC_SECTION_CORRIDOR" { fail refuse("The record is not a corridor section") }
+    let removed = Vec.new<u64>()
+    removed.push(section)
+    for h in s.civil_records() {
+        if s.class_of(h) != "AECC_SECTION_GRADEBREAK_LABEL_GROUP" { continue }
+        if dwg.civil_surface.listed_handle(s.links(h).view_of(), section) { removed.push(h) }
+    }
+    erased(mut s, removed.view_of(), [])?
+}
+
+pub fn remove_sample_line(data: [u8], line: u64) -> Vec<u8> fails { dwg.aec.Error } {
+    let s = dwg.aec.open_stored(data)?
+    if s.class_of(line) != "AECC_SAMPLE_LINE" { fail refuse("The record is not a sample line") }
+    let removed = cascade_of(s, line, ["AECC_SECTION", "AECC_SECTION_CORRIDOR", "AECC_GRAPH_SECTION_VIEW", "AECC_SECTIONDATABAND_LABELGROUP", "AECC_SECTION_GRADEBREAK_LABEL_GROUP"])
+    erased(mut s, removed.view_of(), ["AECC_SAMPLE_LINE_GROUP", "AECC_SAMPLELINE_LABELING"])?
+}
+
+pub fn remove_sample_line_group(data: [u8], group: u64) -> Vec<u8> fails { dwg.aec.Error } {
+    let s = dwg.aec.open_stored(data)?
+    if s.class_of(group) != "AECC_SAMPLE_LINE_GROUP" { fail refuse("The record is not a sample line group") }
+    let removed = cascade_of(s, group, ["AECC_SAMPLE_LINE", "AECC_SAMPLELINE_LABELING", "AECC_SECTION", "AECC_SECTION_CORRIDOR"])
+    erased(mut s, removed.view_of(), ["AECC_SAMPLE_LINE_GROUP", "AECC_SAMPLELINE_LABELING"])?
+}

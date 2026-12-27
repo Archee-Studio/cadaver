@@ -28,8 +28,9 @@ priv fn inherit(d: model.doc.CadDocument, parent: SourceRange, leaf: SourceRange
     r.member = leaf.handle
     r.handle = parent.handle
     r.owner = parent.owner
-    r.flags = (leaf.flags & 2u16) | parent.flags
+    r.flags = (leaf.flags & (2u16 | ENDLESS)) | parent.flags
     if r.layer == zero { r.layer = parent.layer }
+    if (r.veil >> 24u32) == 1u32 { r.veil = parent.veil }
     if r.aci == 0i16 && r.rgb < 0i32 {
         r.aci = parent.aci
         r.rgb = parent.rgb
@@ -63,8 +64,8 @@ fn hidden(d: model.doc.CadDocument, style: SourceRange) -> bool {
     false
 }
 
-priv fn unplotted(on: bool, plottable: bool, flags: u16, name: str) -> bool {
-    !on || !plottable || (flags & 1u16) != 0u16 || name == "*ADSK_CONSTRAINTS"
+fn unplotted(on: bool, plottable: bool, flags: u16, name: str) -> bool {
+    !on || !plottable || (flags & 1u16) != 0u16 || name == "*ADSK_CONSTRAINTS" || std.text.eq_ignore_ascii_case(name, "Defpoints")
 }
 
 priv fn on_sheet(sheets: Set<u64>, owner: u64, flags: u16) -> bool {
@@ -77,8 +78,7 @@ priv fn sheets(d: model.doc.CadDocument) -> Set<u64> {
     let i = 0u64
     while i < d.tables.block_records.len() {
         if d.tables.block_records.get_view(model.tables.BlockId { id: i.to_u32() }) is .Some(r) {
-            let key = model.blocks.block_key(r.name)
-            if r.handle != 0u64 && key != "*MODEL_SPACE" && (r.layout != 0u64 || model.blocks.is_paper_name(r.name)) {
+            if r.handle != 0u64 && !std.text.eq_ignore_ascii_case(r.name, "*Model_Space") && (r.layout != 0u64 || model.blocks.is_paper_name(r.name)) {
                 let _ = found.insert(r.handle)
             }
         }
@@ -167,11 +167,13 @@ priv fn project_member(
     }
     let old = resolve_color(source, src.layer, src.aci, src.rgb)
     let color = resolve_color(d, style.layer, style.aci, style.rgb)
+    let shown = if style.member == 0u64 { 256u32 } else { layer_alpha(d, style.veil, style.layer) }
     let first = out.segment_count()
+    let kept = out.bounds
     let i = src.first_segment
     while i < end {
         let rgba = input.seg_rgba[i]
-        let pen = if rgba == old { color } else { rgba }
+        let pen = if (rgba >> 8u32) == (old >> 8u32) { (color & 0xFFFFFF00u32) | (if shown == 256u32 { rgba & 0xFFu32 } else { shown }) } else { rgba }
         let (x0, y0, x1, y1) = input.segment(i)
         if out.collect_representations {
             let (z0, z1) = input.segment_height(i)
@@ -185,21 +187,32 @@ priv fn project_member(
         }
         i = i + 1u64
     }
+    if (style.flags & ENDLESS) != 0u16 { out.bounds = kept }
+    let banded = src.first_triangle
     if style.member != 0u64 {
         let slot = input.types.inside(d, src, style)
         if slot != 0u64 {
             let scale = std.f64.sqrt(std.f64.abs(m.m00 * m.m11 - m.m01 * m.m10))
+            if tri_end > src.first_triangle && input.types.styles[slot - 1u64].lengths.len() >= 2u64 {
+                let rgba = input.tri_rgba[input.tri_idx[src.first_triangle].to_u64()]
+                let pen = if (rgba >> 8u32) == (old >> 8u32) { (color & 0xFFFFFF00u32) | (if shown == 256u32 { rgba & 0xFFu32 } else { shown }) } else { rgba }
+                out.reband(input, src, end, tri_end, m, input.types.styles[slot - 1u64].lengths.view_of(), scale, pen)
+                banded = tri_end
+            }
+            let marked = !input.types.styles[slot - 1u64].marks.is_empty()
+            let points = if marked { out.chain(first, out.segment_count()) } else { Vec.new<model.types.Vec3>() }
             out.dash_from(first, input.types.styles[slot - 1u64].lengths.view_of(), scale)
+            draw_marks(input.types.styles[slot - 1u64], points.view_of(), scale, color, mut out)
         }
     }
     let mirror = out.collect_representations && src.geometry == .Body && tri_end > src.first_triangle && m.determinant() < 0.0
-    i = src.first_triangle
+    i = banded
     while i < tri_end {
         let a = input.tri_idx[i].to_u64()
         let b = input.tri_idx[i + 1u64].to_u64()
         let c = input.tri_idx[i + 2u64].to_u64()
         let rgba = input.tri_rgba[a]
-        let pen = if rgba == old { color } else { rgba }
+        let pen = if (rgba >> 8u32) == (old >> 8u32) { (color & 0xFFFFFF00u32) | (if shown == 256u32 { rgba & 0xFFu32 } else { shown }) } else { rgba }
         if out.collect_representations {
             let p = m.transform_point(input.world_vertex(a))
             let q = m.transform_point(input.world_vertex(b))
@@ -232,7 +245,7 @@ priv fn Scene.rank(mut out: Scene, d: model.doc.CadDocument, pictures: Vec<Pictu
 }
 
 priv fn enter(
-    d: model.doc.CadDocument, pictures: Vec<Picture>, i: u64, target: u64, zero: u32,
+    d: model.doc.CadDocument, input: Scene, pictures: Vec<Picture>, i: u64, target: u64, zero: u32,
     mut active: Vec<bool>, mut stack: Vec<Frame>, mut out: Scene,
 ) {
     let v = d.inserts.view_of()
@@ -252,8 +265,9 @@ priv fn enter(
         pictures[i - d.inserts.len()].pen
     }
     if d.entities_section_start != 0u32 { pen.flags = (pen.flags & 1u16) << 1u16 }
+    if !input.veil.is_empty() { pen.veil = input.veil.lookup(pen.handle) ?? 0u32 }
     if d.tables.layers.get_view(model.tables.LayerId { id: pen.layer }) is .Some(layer) {
-        if !layer.is_on || !layer.is_plottable || (layer.flags & 1u16) != 0u16 { pen.flags = pen.flags | 2u16 }
+        if unplotted(layer.is_on, layer.is_plottable, layer.flags, layer.name) { pen.flags = pen.flags | 2u16 }
     }
     if !stack.is_empty() { pen = inherit(d, stack[stack.len() - 1u64].pen, pen, zero) }
     active[target] = true
@@ -315,7 +329,7 @@ priv fn walk_blocks(d: model.doc.CadDocument, input: Scene, pictures: Vec<Pictur
     }
     let remaining = MAX_EXPANSION
     for root in roots {
-        enter(d, pictures, root, targets[root], zero.id, mut active, mut stack, mut out)
+        enter(d, input, pictures, root, targets[root], zero.id, mut active, mut stack, mut out)
         while !stack.is_empty() {
             if remaining == 0u64 { out.skipped_inserts = out.skipped_inserts + 1u64; return }
             remaining = remaining - 1u64
@@ -360,6 +374,12 @@ priv fn walk_blocks(d: model.doc.CadDocument, input: Scene, pictures: Vec<Pictur
                         let work = if style.geometry == .Face { 7u64 } else { sink.surfaces[style.first_triangle].positions.len()+1u64 }
                         if work > remaining { out.skipped_inserts = out.skipped_inserts+1u64; return }
                         remaining = remaining-work
+                        if sink.tracks() {
+                            sink.chain.clear()
+                            for level in 0u64..stack.len() {
+                                if stack[level].index < d.inserts.len() { sink.chain.push(v.handle[stack[level].index]) }
+                            }
+                        }
                         sink.place(d, style, stack[k].world, true)
                         continue
                     }
@@ -378,7 +398,7 @@ priv fn walk_blocks(d: model.doc.CadDocument, input: Scene, pictures: Vec<Pictur
             if child < plan.references[target].len() {
                 let next = plan.references[target][child]
                 stack[k].child = child + 1u64
-                enter(d, pictures, next, targets[next], zero.id, mut active, mut stack, mut out)
+                enter(d, input, pictures, next, targets[next], zero.id, mut active, mut stack, mut out)
             } else {
                 stack[k].cell = cell + 1u64
                 stack[k].child = 0u64
@@ -462,7 +482,7 @@ pub fn compile_into(d: model.doc.CadDocument, tol: f64, mut out: Scene) {
 }
 
 pub fn compile_extended_into(d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities, tol: f64, mut out: Scene) {
-    if e.wipeouts.len() == 0u64 || out.ranked {
+    if (e.wipeouts.len() == 0u64 && !has_text_masks(d)) || out.ranked {
         compile_placed(d, e, tol, mut out)
         return
     }

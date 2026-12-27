@@ -5,12 +5,44 @@ priv fn put_point(mut w: bits.stream.BitWriter, p: model.types.Vec2) {
     w.write_raw_double(p.y)
 }
 
-priv fn put_element(mut w: bits.stream.BitWriter, e: model.aec.civil.Element, speed: Option<f64>, offset: bool) {
+priv fn put_fit(mut w: bits.stream.BitWriter, fit: model.aec.civil.Fit) {
+    w.write_bit_short(0i16)
+    let n = if fit.points.len() > 32767u64 { 32767i16 } else { fit.points.len().to_i16() }
+    w.write_bit_short(n)
+    w.write_bit_short(n)
+    for i in 0u64..fit.points.len() {
+        let p = fit.points[i]
+        for v in [p.point.x, p.point.y, 1.0, p.offset, p.projection.x, p.projection.y] { w.write_bit_double(v) }
+        if i + 1u64 == fit.points.len() {
+            w.write_bit(false)
+            w.write_bit(true)
+            for k in 0u64..fit.before.len() { w.write_bit(fit.before.byte(k) == 49u8) }
+            w.write_bit_double(fit.radius)
+            for k in 0u64..fit.after.len() { w.write_bit(fit.after.byte(k) == 49u8) }
+            break
+        }
+        w.write_bit(false)
+        w.write_bit(false)
+        w.write_raw_short(-193i16)
+        for _ in 0u8..9u8 { w.write_bit_short(256i16) }
+        w.write_bit_short(i.to_i16())
+        w.write_bit_short(0i16)
+    }
+}
+
+priv fn replayed(design: model.aec.civil.AlignmentDesign, e: model.aec.civil.Element) -> bool {
+    if e.kind != .Arc || design.fit is .None { return false }
+    for other in design.elements { if other.id == e.next { return other.kind == .Reverse } }
+    false
+}
+
+priv fn put_element(mut w: bits.stream.BitWriter, e: model.aec.civil.Element, speed: Option<f64>, offset: bool, fit: bool) {
     let kind = match e.kind {
         .Line => 257i32
         .Arc | .FreeArc => 258i32
         .SpiralCurveSpiral => 260i32
         .ThreeCentered | .Points => 267i32
+        .Reverse => 266i32
         _ => 259i32
     }
     w.write_bit_long(kind)
@@ -24,24 +56,31 @@ priv fn put_element(mut w: bits.stream.BitWriter, e: model.aec.civil.Element, sp
         w.write_bit_double(-1.0)
         w.write_bit_short(1i16)
         w.write_bit_double(-1.0)
-        w.write_bit_long(match e.kind {
+        w.write_bit_long(if fit { 46i32 } else { match e.kind {
             .FreeArc => 29i32
             .Points => 3i32
             .Arc | .Compound => 2i32
-            .SpiralOut | .ThreeCentered => 1i32
+            .SpiralOut | .ThreeCentered | .Reverse => 1i32
             _ => 0i32
-        })
+        } })
         if kind == 258i32 { w.write_bit(false) }
     }
     w.write_bit_long(e.id)
     w.write_bit_long(e.previous)
     w.write_bit_long(e.next)
+    if fit { return }
     if e.kind == .Line || e.kind == .Arc {
         put_point(mut w, e.a)
         if e.kind == .Arc { put_point(mut w, e.mid) }
         put_point(mut w, e.b)
     } else if e.kind == .FreeArc {
         w.write_bit_double(e.radius)
+    } else if e.kind == .Reverse {
+        w.write_bit_long(e.shape)
+        w.write_bit_double(e.length)
+        w.write_bit_double(e.exit_length)
+        w.write_bit_double(e.radius)
+        put_point(mut w, e.b)
     } else if e.kind == .Points {
         let sets = (e.points.len() - 2u64) / 4095u64 + 1u64
         w.write_bit_long(sets.to_i32())
@@ -82,24 +121,26 @@ priv fn put_element(mut w: bits.stream.BitWriter, e: model.aec.civil.Element, sp
     }
 }
 
+priv fn put_anchor(mut w: bits.stream.BitWriter, anchor: model.aec.civil.Anchor) {
+    w.write_bytes(anchor.id)
+    w.write_bit(anchor.flag)
+    w.write_bit_long(anchor.kind)
+    w.write_bit_double(anchor.value)
+    w.write_bit_double(anchor.station)
+    w.write_bit_double(anchor.along)
+    w.write_bit_double(anchor.remaining)
+    w.write_bit_long(anchor.element)
+    w.write_bit_long(anchor.previous)
+    w.write_bit_long(anchor.next)
+    put_point(mut w, anchor.start)
+    put_point(mut w, anchor.end)
+    put_point(mut w, anchor.point)
+}
+
 priv fn put_intervals(mut w: bits.stream.BitWriter, design: model.aec.civil.AlignmentDesign) {
     for n in design.related { w.write_bit_long(n) }
     w.write_bit_long(design.anchors.len().to_i32())
-    for anchor in design.anchors {
-        w.write_bytes(anchor.id)
-        w.write_bit(anchor.flag)
-        w.write_bit_long(anchor.kind)
-        w.write_bit_double(anchor.value)
-        w.write_bit_double(anchor.station)
-        w.write_bit_double(anchor.along)
-        w.write_bit_double(anchor.remaining)
-        w.write_bit_long(anchor.element)
-        w.write_bit_long(anchor.previous)
-        w.write_bit_long(anchor.next)
-        put_point(mut w, anchor.start)
-        put_point(mut w, anchor.end)
-        put_point(mut w, anchor.point)
-    }
+    for anchor in design.anchors { put_anchor(mut w, anchor) }
     w.write_bit_long(design.equations.len().to_i32())
     for eq in design.equations {
         w.write_bit_short(0x04BEi16)
@@ -178,7 +219,9 @@ pub fn write_alignment(mut w: bits.stream.BitWriter, design: model.aec.civil.Ali
     while i < design.elements.len() {
         let e = design.elements[i]
         let speed = if offset || design.speeds.len() == 0u64 { e.speed } else { design.design_speed(solution.ends[i]) }
-        put_element(mut w, e, speed, offset)
+        let fit = replayed(design, e)
+        put_element(mut w, e, speed, offset, fit)
+        if fit { if design.fit is .Some(held) { put_fit(mut w, held) } }
         i = i + 1u64
     }
     put_intervals(mut w, design)

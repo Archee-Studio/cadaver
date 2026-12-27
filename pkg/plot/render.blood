@@ -28,6 +28,7 @@ pub struct SourceRange {
     pub stamp: u64 = 0u64
     pub geometry: Geometry = .Flat
     pub rgb: i32 = -1i32
+    pub veil: u32 = 0u32
     pub member: u64 = 0u64
     pub handle: u64 = 0u64
     pub owner: u64 = 0u64
@@ -56,6 +57,7 @@ struct Representation {
 pub struct Scene {
     depth: Vec<(f32, f32)> = Vec.new<(f32, f32)>()
     face_z: Vec<f32> = Vec.new<f32>()
+    sheet_covers: Vec<Cover> = Vec.new<Cover>()
     pub collect_representations: bool = false
     pictures: Map<u64,Representation> = Map.new<u64,Representation>()
     pub annotation_frames: Map<u64, model.transform.Mat4> = Map.new<u64, model.transform.Mat4>()
@@ -78,6 +80,8 @@ pub struct Scene {
     pub widths_mm: Vec<f64>
     pub paper: bool = false
     pub line_factor: f64 = 1.0
+    pub quick_text: bool = false
+    veil: Map<u64, u32> = Map.new<u64, u32>()
     types: Linetypes = Linetypes {}
     enlarged: Map<u64, f64> = Map.new<u64, f64>()
     pub seg_rgba: Vec<u32>
@@ -121,6 +125,7 @@ pub fn Scene.clear(mut s: Scene) {
     s.sources.clear()
     s.depth.clear()
     s.face_z.clear()
+    s.sheet_covers.clear()
     s.pictures.clear()
     s.sheet = Set.new<u64>()
     s.saw_sheet = false
@@ -181,6 +186,31 @@ pub fn Scene.grow(mut s: Scene, base: (f64, f64), x: f64, y: f64) {
     model.types.BBox3.expand_pt(mut s.bounds, a, b, 0.0)
 }
 
+priv fn side(o: model.types.Vec3, p: model.types.Vec3, q: model.types.Vec3) -> f64 {
+    (p.x - o.x) * (q.y - o.y) - (p.y - o.y) * (q.x - o.x)
+}
+
+priv fn cut(a: model.types.Vec3, b: model.types.Vec3, c: model.types.Vec3, d: model.types.Vec3) -> Option<model.types.Vec3> {
+    let from = side(c, d, a)
+    let to = side(c, d, b)
+    if !(from * to < 0.0 && side(a, b, c) * side(a, b, d) < 0.0) { return .None }
+    let t = from / (from - to)
+    .Some(model.types.Vec3 { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t })
+}
+
+priv fn quad_fill(c: [model.types.Vec3; 4]) -> [[model.types.Vec3; 3]; 2] {
+    if cut(c[0u64], c[1u64], c[3u64], c[2u64]) is .Some(p) { return [[p, c[1u64], c[3u64]], [p, c[2u64], c[0u64]]] }
+    if cut(c[1u64], c[3u64], c[2u64], c[0u64]) is .Some(p) { return [[c[0u64], c[1u64], p], [p, c[3u64], c[2u64]]] }
+    if side(c[1u64], c[2u64], c[0u64]) * side(c[1u64], c[2u64], c[3u64]) <= 0.0 { return [[c[0u64], c[1u64], c[2u64]], [c[1u64], c[3u64], c[2u64]]] }
+    [[c[0u64], c[1u64], c[3u64]], [c[0u64], c[3u64], c[2u64]]]
+}
+
+pub fn Scene.cut_back(mut s: Scene, count: u64) {
+    s.segs.truncate(count)
+    s.seg_rgba.truncate(count)
+    if s.depth.len() > count { s.depth.truncate(count) }
+}
+
 @inline
 pub fn Scene.push_stroke(mut s: Scene, x0: f64, y0: f64, x1: f64, y1: f64, rgba: u32) {
     let _ = s.segs.push(x0, y0, x1, y1)
@@ -226,47 +256,11 @@ fn rgb24_to_rgba(rgb: i32) -> u32 {
 
 pub fn aci_to_rgba(raw_aci: i16) -> u32 {
     let aci: i16 = if raw_aci < 0i16 { 0i16 - raw_aci } else { raw_aci }
-    if aci == 1i16 { return 0xFF0000FFu32 }
-    if aci == 2i16 { return 0xFFFF00FFu32 }
-    if aci == 3i16 { return 0x00FF00FFu32 }
-    if aci == 4i16 { return 0x00FFFFFFu32 }
-    if aci == 5i16 { return 0x0000FFFFu32 }
-    if aci == 6i16 { return 0xFF00FFFFu32 }
-    if aci == 7i16 { return 0xFFFFFFFFu32 }
-    if aci == 8i16 { return 0x808080FFu32 }
-    if aci == 9i16 { return 0xC0C0C0FFu32 }
-    if aci >= 250i16 && aci <= 255i16 {
-        let step: u32 = (aci - 250i16).to_u32()
-        let g: u32 = 51u32 + step * 40u32
-        let gc: u32 = if g > 255u32 { 255u32 } else { g }
-        return pack_rgba(gc, gc, gc)
+    if aci > 255i16 { return 0xFFFFFFFFu32 }
+    match model.aci.aci_to_rgb(aci.to_u8()) {
+        .Some((r, g, b)) => pack_rgba(r.to_u32(), g.to_u32(), b.to_u32())
+        .None => 0xFFFFFFFFu32
     }
-    if aci >= 10i16 && aci <= 249i16 {
-        let idx: u32 = (aci - 10i16).to_u32()
-        let hue_i: u32 = idx / 10u32
-        let row: u32 = idx % 10u32
-        let sector: u32 = hue_i / 4u32
-        let frac: u32 = (hue_i % 4u32) * 64u32
-        let base_r: u32 = if sector == 0u32 || sector == 5u32 { 255u32 }
-            else if sector == 1u32 { 255u32 - frac }
-            else if sector == 4u32 { frac }
-            else { 0u32 }
-        let base_g: u32 = if sector == 1u32 || sector == 2u32 { 255u32 }
-            else if sector == 0u32 { frac }
-            else if sector == 3u32 { 255u32 - frac }
-            else { 0u32 }
-        let base_b: u32 = if sector == 3u32 || sector == 4u32 { 255u32 }
-            else if sector == 2u32 { frac }
-            else if sector == 5u32 { 255u32 - frac }
-            else { 0u32 }
-        let is_pastel: bool = (row & 1u32) == 1u32
-        let scale: u32 = 255u32 - (row / 2u32) * 42u32
-        let r0: u32 = if is_pastel { (base_r + 255u32) / 2u32 } else { base_r }
-        let g0: u32 = if is_pastel { (base_g + 255u32) / 2u32 } else { base_g }
-        let b0: u32 = if is_pastel { (base_b + 255u32) / 2u32 } else { base_b }
-        return pack_rgba((r0 * scale) / 255u32, (g0 * scale) / 255u32, (b0 * scale) / 255u32)
-    }
-    0xFFFFFFFFu32
 }
 
 @inline
@@ -275,15 +269,35 @@ fn source_color(d: model.doc.CadDocument, handle: u64, owner: u64, flags: u16, l
         let implicit = owner == 0u64 && d.entities_section_start == 0u32 && (flags & 1u16) != 0u16
         if implicit || (owner != 0u64 && scene.sheet.contains(owner)) { scene.saw_sheet = true }
     }
+    let veil = if scene.veil.is_empty() { 0u32 } else { scene.veil.lookup(handle) ?? 0u32 }
     if scene.collect_sources {
         scene.sources.push(SourceRange {
             first_segment: scene.segment_count(),
             first_triangle: scene.tri_idx.len(),
-            handle, owner, layer, aci, rgb, weight,
+            handle, owner, layer, aci, rgb, veil, weight,
             flags: if d.entities_section_start == 0u32 { flags } else { (flags & 1u16) << 1u16 },
         })
     }
-    resolve_color(d, layer, aci, rgb)
+    (resolve_color(d, layer, aci, rgb) & 0xFFFFFF00u32) | layer_alpha(d, veil, layer)
+}
+
+pub const ENDLESS: u16 = 4u16
+
+pub fn layer_alpha(d: model.doc.CadDocument, veil: u32, layer: u32) -> u32 {
+    let method = veil >> 24u32
+    if method == 2u32 || method == 3u32 { return veil & 0xFFu32 }
+    if d.tables.layers.get_view(model.tables.LayerId { id: layer }) is .Some(held) && held.transparency is .Some(raw) {
+        let kind = raw.to_u32() >> 24u32
+        if kind == 2u32 || kind == 3u32 { return raw.to_u32() & 0xFFu32 }
+    }
+    255u32
+}
+
+fn Scene.shade(mut s: Scene, held: model.appearance.Bindings) {
+    if held.styles.len() == 0u64 { return }
+    for handle in held.styles.keys_view() {
+        if held.styles.lookup(handle) is .Some(style) && style.transparency != 0u32 { s.veil.insert(handle, style.transparency) }
+    }
 }
 
 @inline
@@ -578,8 +592,11 @@ priv fn face_edge(mut out: Scene, x: f64, y: f64, z: f64, u: f64, v: f64, w: f64
 }
 
 priv fn compile_core(d: model.doc.CadDocument, glyphs: [model.entities_ext.ShapeGlyph], chord_tol: f64, mut out: Scene) {
+    out.quick_text = d.drafting.qtextmode != 0i16
+    out.shade(d.appearance)
     let types = Linetypes.build(d, model.appearance.Bindings {}, glyphs, out.line_factor)
     compile_styled(d, types, chord_tol, plot.sheet.VisualStyleConfig.from_preset(out.visual_style), mut out)
+    stroke_rays(d, mut out)
     out.types = move types
 }
 
@@ -610,7 +627,14 @@ priv fn compile_styled(d: model.doc.CadDocument, types: Linetypes, chord_tol: f6
                     out.push_seg(row.x1 + u * dx, row.y1 + u * dy, row.x1 + v * dx, row.y1 + v * dy, rgba)
                     if out.collect_representations { out.save_depth(row.z1 + u * dz, row.z1 + v * dz) }
                 }
-                draw_marks(types.styles[style], length, row.x1, row.y1, dx, dy, rgba, mut out)
+                draw_marks(
+                    types.styles[style],
+                    [
+                        model.types.Vec3 { x: row.x1.to_owned(), y: row.y1.to_owned(), z: row.z1.to_owned() },
+                        model.types.Vec3 { x: row.x2.to_owned(), y: row.y2.to_owned(), z: row.z2.to_owned() },
+                    ],
+                    1.0, rgba, mut out,
+                )
             } else {
                 out.plain_source()
                 Scene.push_seg(mut out, row.x1, row.y1, row.x2, row.y2, rgba)
@@ -675,12 +699,18 @@ priv fn compile_styled(d: model.doc.CadDocument, types: Linetypes, chord_tol: f6
             let a = first
             let length = 0.0
             let fine = out.fine(chord_tol, lw.owner[i])
+            let spans = Vec.new<Span>()
             while a + 1u64 < end || (closed && a < end) {
                 let b = if a + 1u64 == end { first } else { a + 1u64 }
                 if curve.slot != 0u64 { length = length + bulge_length(vertices.x[a],vertices.y[a],vertices.x[b],vertices.y[b],vertices.bulge[a]) }
+                let from = out.segment_count()
                 plane.bulge(mut out,vertices.x[a],vertices.y[a],vertices.x[b],vertices.y[b],vertices.bulge[a],fine,rgba)
+                if d.drafting.fillmode != 0i16 {
+                    span(from, out.segment_count(), vertices.start_width[a], vertices.end_width[a], lw.const_width[i], mut spans)
+                }
                 a = a + 1u64
             }
+            out.band(curve, types, length, spans.view_of(), rgba)
             out.end_curve(curve, types, length)
         }
         i = i + 1u64
@@ -745,16 +775,29 @@ priv fn compile_styled(d: model.doc.CadDocument, types: Linetypes, chord_tol: f6
                     continue
                 }
                 rgba = visual.fill(rgba)
+            } else if d.drafting.fillmode == 0i16 {
+                face_edge(mut out, x1, y1, corners[0u64].z, x2, y2, corners[1u64].z, rgba)
+                if is_quad {
+                    face_edge(mut out, x2, y2, corners[1u64].z, x4, y4, corners[3u64].z, rgba)
+                    face_edge(mut out, x4, y4, corners[3u64].z, x3, y3, corners[2u64].z, rgba)
+                } else {
+                    face_edge(mut out, x2, y2, corners[1u64].z, x3, y3, corners[2u64].z, rgba)
+                }
+                face_edge(mut out, x3, y3, corners[2u64].z, x1, y1, corners[0u64].z, rgba)
+                i = i + 1u64
+                continue
             }
-            out.push_tri(x1, y1, x2, y2, x3, y3, rgba)
-            out.save_face(corners[0u64].z, corners[1u64].z, corners[2u64].z)
-            if is_quad {
-                if row.is_face3d.to_owned() {
+            if is_quad && !row.is_face3d.to_owned() {
+                for part in quad_fill(corners) {
+                    out.push_tri(part[0u64].x, part[0u64].y, part[1u64].x, part[1u64].y, part[2u64].x, part[2u64].y, rgba)
+                    out.save_face(part[0u64].z, part[1u64].z, part[2u64].z)
+                }
+            } else {
+                out.push_tri(x1, y1, x2, y2, x3, y3, rgba)
+                out.save_face(corners[0u64].z, corners[1u64].z, corners[2u64].z)
+                if is_quad {
                     out.push_tri(x1, y1, x3, y3, x4, y4, rgba)
                     out.save_face(corners[0u64].z, corners[2u64].z, corners[3u64].z)
-                } else {
-                    out.push_tri(x2, y2, x4, y4, x3, y3, rgba)
-                    out.save_face(corners[1u64].z, corners[3u64].z, corners[2u64].z)
                 }
             }
         }
@@ -784,14 +827,55 @@ priv fn compile_styled(d: model.doc.CadDocument, types: Linetypes, chord_tol: f6
     while i < np {
         if d.points.get_view(i) is .Some(row) {
             let rgba: u32 = source_color(d, row.handle, row.owner, row.flags, row.layer, row.color_aci, row.color_rgb, row.line_weight, mut out)
-            let mark = if chord_tol > 0.0 { out.fine(chord_tol, row.owner.to_owned()) * 10.0 } else { 0.5 }
-            let px: f64 = row.x.to_owned()
-            let py: f64 = row.y.to_owned()
-            Scene.push_seg(mut out, px - mark, py, px + mark, py, rgba)
-            Scene.push_seg(mut out, px, py - mark, px, py + mark, rgba)
-            if out.collect_representations { out.elevate(out.segment_count() - 2u64, row.z) }
+            point_glyph(mut out, d.drafting.pdmode, d.drafting.pdsize,
+                model.types.Vec3 { x: row.x.to_owned(), y: row.y.to_owned(), z: row.z.to_owned() },
+                model.types.Vec3 { x: row.nx.to_owned(), y: row.ny.to_owned(), z: row.nz.to_owned() },
+                row.x_axis_angle.to_owned(), rgba)
         }
         i = i + 1u64
+    }
+}
+
+priv fn point_edge(mut out: Scene, at: model.types.Vec3, m: model.transform.Mat3, x0: f64, y0: f64, x1: f64, y1: f64, color: u32) {
+    out.push_seg(at.x + m.m00 * x0 + m.m01 * y0, at.y + m.m10 * x0 + m.m11 * y0,
+        at.x + m.m00 * x1 + m.m01 * y1, at.y + m.m10 * x1 + m.m11 * y1, color)
+    if out.collect_representations {
+        out.save_depth(at.z + m.m20 * x0 + m.m21 * y0, at.z + m.m20 * x1 + m.m21 * y1)
+    }
+}
+
+priv fn point_glyph(mut out: Scene, mode: i16, shown: f64, at: model.types.Vec3, normal: model.types.Vec3, angle_deg: f64, color: u32) {
+    let shape = mode & 7i16
+    let circle = (mode & 32i16) != 0i16
+    let square = (mode & 64i16) != 0i16
+    if shape == 1i16 && !circle && !square { return }
+    let size = if shown <= 1.0e-9 { 1.0 } else { shown }
+    let half = (if size > 1.0e-6 { size } else { 1.0e-6 }) * 0.5
+    let m = model.transform.Mat3.arbitrary_axis(normal).mul(model.transform.Mat3.rotation_z(angle_deg * DEG_TO_RAD))
+    if shape == 0i16 { point_edge(mut out, at, m, 0.0, 0.0, 0.0, 0.0, color) }
+    if shape == 2i16 {
+        point_edge(mut out, at, m, -half, 0.0, half, 0.0, color)
+        point_edge(mut out, at, m, 0.0, -half, 0.0, half, color)
+    }
+    if shape == 3i16 {
+        point_edge(mut out, at, m, -half, -half, half, half, color)
+        point_edge(mut out, at, m, -half, half, half, -half, color)
+    }
+    if shape == 4i16 { point_edge(mut out, at, m, 0.0, -half, 0.0, half, color) }
+    if square {
+        point_edge(mut out, at, m, -half, -half, half, -half, color)
+        point_edge(mut out, at, m, half, -half, half, half, color)
+        point_edge(mut out, at, m, half, half, -half, half, color)
+        point_edge(mut out, at, m, -half, half, -half, -half, color)
+    }
+    if circle {
+        let i = 0u64
+        while i < 16u64 {
+            let (s0, c0) = std.f64.sin_cos(i.to_f64() * 22.5 * DEG_TO_RAD)
+            let (s1, c1) = std.f64.sin_cos((i + 1u64).to_f64() * 22.5 * DEG_TO_RAD)
+            point_edge(mut out, at, m, half * c0, half * s0, half * c1, half * s1, color)
+            i = i + 1u64
+        }
     }
 }
 

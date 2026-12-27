@@ -183,12 +183,21 @@ priv fn guid(mut r: bits.stream.BitCursor, data: [u8]) -> [u8; 16] {
     id
 }
 
-priv fn timing(cursor: bits.stream.BitCursor, data: [u8], mut design: model.aec.civil.AlignmentDesign) {
-    let r = cursor
-    let related = [bl(mut r, data), bl(mut r, data), bl(mut r, data)]
-    for count in related { if count < 0i32 { return } }
-    let count = bl(mut r, data)
-    if count < 0i32 || count.to_u64() > r.remaining_bits() / 529u64 { return }
+priv fn read_masks(mut r: bits.stream.BitCursor, data: [u8], mut masks: Vec<(f64, f64)>) {
+    let n = bl(mut r, data)
+    if n <= 0i32 || n > 64i32 { return }
+    let found = Vec.new<(f64, f64)>()
+    while found.len() < n.to_u64() {
+        let from = bd(mut r, data)
+        let to = bd(mut r, data)
+        if r.has_error || !skip(mut r, data, 257u64) { return }
+        found.push((from, to))
+    }
+    for range in found { masks.push(range) }
+}
+
+priv fn read_anchors(mut r: bits.stream.BitCursor, data: [u8], count: i32) -> Option<Vec<model.aec.civil.Anchor>> {
+    if count < 0i32 || count.to_u64() > r.remaining_bits() / 529u64 { return .None }
     let anchors = Vec.with_capacity<model.aec.civil.Anchor>(count.to_u64())
     while anchors.len() < count.to_u64() {
         anchors.push(model.aec.civil.Anchor {
@@ -197,8 +206,17 @@ priv fn timing(cursor: bits.stream.BitCursor, data: [u8], mut design: model.aec.
             element: bl(mut r, data), previous: bl(mut r, data), next: bl(mut r, data),
             start: read_point(mut r, data), end: read_point(mut r, data), point: read_point(mut r, data),
         })
-        if r.has_error { return }
+        if r.has_error { return .None }
     }
+    .Some(move anchors)
+}
+
+priv fn timing(cursor: bits.stream.BitCursor, data: [u8], mut design: model.aec.civil.AlignmentDesign, mut masks: Vec<(f64, f64)>) {
+    let r = cursor
+    let related = [bl(mut r, data), bl(mut r, data), bl(mut r, data)]
+    for count in related { if count < 0i32 { return } }
+    let count = bl(mut r, data)
+    let anchors = read_anchors(mut r, data, count) ?? return
     let n = bl(mut r, data)
     if n < 0i32 || n > 64i32 { return }
     let equations = Vec.with_capacity<model.aec.civil.StationEquation>(n.to_u64())
@@ -228,31 +246,42 @@ priv fn timing(cursor: bits.stream.BitCursor, data: [u8], mut design: model.aec.
     let _ = bd(mut r, data)
     let bank = bl(mut r, data)
     if bank == 1i32 {
-        if !load_superelevation(mut r, data, mut design) { return }
+        if design.elements.len() == 0u64 {
+            if !raw_crossfalls(mut r, data, mut design) { return }
+        } else if !load_superelevation(mut r, data, mut design) { return }
     } else if bank != 0i32 { return }
     let code = bl(mut r, data)
     if code == 0i32 { code = bl(mut r, data) }
     if code < 1i32 || code > 5i32 { return }
     if code == 2i32 {
-        let offset = offset_block(mut r, data) ?? return
-        design.offset = .Some(move offset)
+        let probe = r
+        if offset_block(mut probe, data) is .Some(offset) {
+            r = probe
+            design.offset = .Some(offset.clone())
+        } else {
+            if design.elements.len() > 0u64 { return }
+            for want in [2i32, 2i32, 2i32, 0i32, 0i32] { if bl(mut r, data) != want { return } }
+        }
     } else if code == 3i32 {
         let trial = r
         design.curb = read_curb(mut trial, data, design.elements.view_of())
         let a = bl(mut r, data)
         let b = bl(mut r, data)
         if a < 1i32 || a > 2i32 || b < 1i32 || b > 2i32 { return }
-    } else if bl(mut r, data) != 2i32 || bl(mut r, data) != 2i32 || bl(mut r, data) != 2i32 { return }
+    } else {
+        if bl(mut r, data) != 2i32 || bl(mut r, data) != 2i32 || bl(mut r, data) != 2i32 { return }
+        let probe = r
+        read_masks(mut probe, data, mut masks)
+    }
     if !r.has_error { design.kind = code }
 }
 
-priv fn alignment_at(cursor: bits.stream.BitCursor, data: [u8], handle: u64, run: u64, associative: bool, mut store: model.aec.civil.Store) -> bool {
-    let r = cursor
-    if !skip(mut r, data, run + 58u64) { return false }
+priv fn alignment_head(mut r: bits.stream.BitCursor, data: [u8], handle: u64, run: u64) -> Option<model.aec.civil.AlignmentDesign> {
+    if !skip(mut r, data, run + 58u64) { return .None }
     let design = model.aec.civil.AlignmentDesign.new(handle)
     design.kind = 0i32
     design.edge = ((r.read_byte(data) & 63u8) << 2u8) | r.read_2bits(data)
-    if !skip(mut r, data, 5u64) { return false }
+    if !skip(mut r, data, 5u64) { return .None }
     design.reference = bl(mut r, data)
     design.fraction = bd(mut r, data)
     design.station = bd(mut r, data)
@@ -261,27 +290,62 @@ priv fn alignment_at(cursor: bits.stream.BitCursor, data: [u8], handle: u64, run
     let _ = r.read_bit(data)
     let _ = bl(mut r, data)
     let count = bl(mut r, data)
-    if count <= 0i32 || count >= 10000i32 || count.to_u64() > r.remaining_bits() / 40u64 { return false }
+    if count <= 0i32 || count >= 10000i32 || count.to_u64() > r.remaining_bits() / 40u64 { return .None }
     while design.elements.len() < count.to_u64() {
-        let e = element(mut r, data, design.elements.len() + 1u64 == count.to_u64()) ?? return false
+        let e = element(mut r, data, design.elements.len() + 1u64 == count.to_u64()) ?? return .None
         design.elements.push(move e)
     }
-    timing(r, data, mut design)
+    .Some(move design)
+}
+
+priv fn alignment_at(cursor: bits.stream.BitCursor, data: [u8], handle: u64, run: u64, associative: bool, mut store: model.aec.civil.Store) -> bool {
+    let r = cursor
+    let design = alignment_head(mut r, data, handle, run) ?? return false
+    let masks = Vec.new<(f64, f64)>()
+    timing(r, data, mut design, mut masks)
     design.associative = associative && design.kind == 2i32
     add_alignment(move design, mut store)
 }
 
-pub fn read_alignment(cursor: bits.stream.BitCursor, data: [u8], handle: u64, mut store: model.aec.civil.Store) -> bool {
-    let r = cursor
-    if !seek(mut r, data, 0x150950542u64, 34u64) { return false }
+priv fn alignment_start(mut r: bits.stream.BitCursor, data: [u8]) -> Option<bool> {
+    if !seek(mut r, data, 0x150950542u64, 34u64) { return .None }
     let associative = (bl(mut r, data) & 0x10000000i32) != 0i32
-    if r.read_3bits(data) != 2u8 || r.read_3bits(data) != 5u8 { return false }
+    if r.read_3bits(data) != 2u8 || r.read_3bits(data) != 5u8 { return .None }
     let n = r.read_byte(data)
     let i = 0u8
     while i < n {
-        if !key(mut r, data) { return false }
+        if !key(mut r, data) { return .None }
         i = i + 1u8
     }
     let _ = bl(mut r, data)
+    .Some(associative)
+}
+
+pub fn read_alignment(cursor: bits.stream.BitCursor, data: [u8], handle: u64, mut store: model.aec.civil.Store) -> bool {
+    let r = cursor
+    let associative = alignment_start(mut r, data) ?? return false
     alignment_at(r, data, handle, 65u64, associative, mut store) || alignment_at(r, data, handle, 73u64, associative, mut store)
+}
+
+priv struct AnchorPlace {
+    at: u64
+    first: u64
+    after: u64
+    count: i32
+}
+
+priv fn anchor_place(cursor: bits.stream.BitCursor, data: [u8]) -> Option<AnchorPlace> {
+    let r = cursor
+    let _ = alignment_start(mut r, data) ?? return .None
+    for run in [65u64, 73u64] {
+        let t = r
+        if alignment_head(mut t, data, 0u64, run) is .None { continue }
+        for _ in [0u8, 1u8, 2u8] { let _ = bl(mut t, data) }
+        let at = t.bit_position()
+        let count = bl(mut t, data)
+        let first = t.bit_position()
+        if read_anchors(mut t, data, count) is .None || t.has_error { return .None }
+        return .Some(AnchorPlace { at, first, after: t.bit_position(), count })
+    }
+    .None
 }
