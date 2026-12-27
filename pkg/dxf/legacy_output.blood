@@ -1,0 +1,123 @@
+namespace dxf.reader
+
+fn legacy_page(v: model.types.DxfVersion) -> bool {
+    v != .Unknown && v < .AC1021
+}
+
+priv fn mapped_bytes(raw: [u8], page: dxf.codepage.CodePage) -> bool {
+    for c in raw {
+        if c >= 128u8 || c == 92u8 || (page == .Dos864 && c == 37u8) { return true }
+    }
+    false
+}
+
+priv fn legacy_width(bytes: [u8], at: u64, db: Option<bits.cjk.MifCodePage>) -> u64 {
+    let c = bytes[at]
+    if c == 92u8 && at + 7u64 <= bytes.len() && bytes[at + 1u64] == 85u8 && bytes[at + 2u64] == 43u8 { return 7u64 }
+    if at + 1u64 < bytes.len() {
+        let next = bytes[at + 1u64]
+        if c == 94u8 && (next == 73u8 || next == 74u8 || next == 77u8 || next == 32u8) { return 2u64 }
+        if c > 128u8 && db is .Some(cp) && bits.cjk.decode_cjk_pair(c, bytes[at + 1u64], cp) is .Some(_) { return 2u64 }
+    }
+    1u64
+}
+
+priv fn continuations(mut dest: std.bytes.Bytes, bytes: [u8], cur: DxfCursor, code: i64, page: dxf.codepage.CodePage) {
+    let db = dxf.codepage.double_page(page)
+    let start = 0u64
+    let i = 0u64
+    while i < bytes.len() {
+        let n = legacy_width(bytes, i, db)
+        if i + n - start > 250u64 {
+            if cur.is_binary { dxf.binary.push_group_code(mut dest, 3i64, cur.single_byte_codes) }
+            else { dest.push_str("3\n") }
+            dest.push_bytes(bytes[start..i])
+            dest.push_byte(if cur.is_binary { 0u8 } else { 10u8 })
+            start = i
+        }
+        i = i + n
+    }
+    if cur.is_binary { dxf.binary.push_group_code(mut dest, code, cur.single_byte_codes) }
+    else { dest.push_str(if code == 3i64 { "3\n" } else { "1\n" }) }
+    dest.push_bytes(bytes[start..bytes.len()])
+}
+
+fn encode_groups(src: [u8], page: dxf.codepage.CodePage, format: Encoding, passthrough: Map<str, bool>, mut dest: std.bytes.Bytes) {
+    if page == .Utf8 { dest.push_bytes(src); return }
+    let cur = DxfCursor { len: src.len(), is_binary: format != .Ascii, single_byte_codes: format == .BinaryR12 }
+    if cur.is_binary && is_binary_dxf(src) { cur.at = 22u64 }
+    let begin = 0u64
+    let mtext = false
+    let skip = false
+    while cur.has_peek || cur.at < cur.len {
+        let p = next_pair(src, mut cur)
+        if !p.valid { break }
+        if p.code == 0i64 {
+            mtext = pair_trimmed_eq(src, p, KW_MTEXT)
+            skip = !passthrough.is_empty() && passthrough.contains(pair_str_trimmed(src, p))
+            continue
+        }
+        if skip || dxf.binary.group_code_value_type(p.code) != .String { continue }
+        if mtext && p.code == 3i64 {
+            let joined = std.bytes.Bytes.new()
+            let part = p
+            while part.valid && part.code == 3i64 {
+                joined.push_bytes(src[part.val_start..part.val_end])
+                part = next_pair(src, mut cur)
+            }
+            if part.valid && part.code == 1i64 {
+                joined.push_bytes(src[part.val_start..part.val_end])
+                let text = joined.to_str() ?? ""
+                if text != "" || joined.len() == 0u64 {
+                    let bytes = dxf.codepage.encode_legacy_string(text, page)
+                    dest.push_bytes(src[begin..p.pair_start])
+                    continuations(mut dest, bytes.view_of(), cur, 1i64, page)
+                    begin = part.val_end
+                }
+            } else if part.valid { push_back(mut cur, part) }
+            continue
+        }
+        let raw = src[p.val_start..p.val_end]
+        if !mapped_bytes(raw, page) { continue }
+        let text = std.text.from_utf8_slice(raw) ?? continue
+        let bytes = dxf.codepage.encode_legacy_string(text, page)
+        if mtext && (p.code == 1i64 || p.code == 3i64) && bytes.len() > 250u64 {
+            dest.push_bytes(src[begin..p.pair_start])
+            continuations(mut dest, bytes.view_of(), cur, p.code, page)
+        } else {
+            dest.push_bytes(src[begin..p.val_start])
+            dest.push_bytes(bytes.view_of())
+        }
+        begin = p.val_end
+    }
+    dest.push_bytes(src[begin..src.len()])
+}
+
+fn encode_document(d: model.doc.CadDocument, move data: std.bytes.Bytes, format: Encoding) -> Vec<u8> {
+    if format != .BinaryR12 && !legacy_page(d.version) { return data.into_vec() }
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let raw = Map.new<str, bool>()
+    if !d.raw_source.is_empty() {
+        raw.insert("ATTRIB", true)
+        raw.insert("SEQEND", true)
+        for item in d.raw_entities { raw.insert(item.type_name.clone(), true) }
+    }
+    encode_groups(data.view_of(), dxf.codepage.parse_dxf_codepage(d.code_page), format, raw, mut out)
+    out.into_vec()
+}
+
+fn rewrite_entity(d: model.doc.CadDocument, ord: u64, format: Encoding, mut out: std.bytes.Bytes) {
+    let owner = if format == .Ascii { 0u64 } else { model.blocks.entity_owner(d, d.order_kind[ord], d.order_index[ord].to_u64()) }
+    if !legacy_page(d.version) || d.order_kind[ord] == model.entities.KIND_RAW {
+        if format != .Ascii { dxf.binary.write_entity_binary(d, ord, 0u64, owner, mut out, format == .BinaryR12) }
+        else { dxf.writer.write_entity_dxf(d, ord, mut out) }
+        return
+    }
+    let data = std.bytes.Bytes.new()
+    if format != .Ascii { dxf.binary.write_entity_binary(d, ord, 0u64, owner, mut data, format == .BinaryR12) }
+    else { dxf.writer.write_entity_dxf(d, ord, mut data) }
+    let raw = Map.new<str, bool>()
+    raw.insert("ATTRIB", true)
+    raw.insert("SEQEND", true)
+    encode_groups(data.view_of(), dxf.codepage.parse_dxf_codepage(d.code_page), format, raw, mut out)
+}
