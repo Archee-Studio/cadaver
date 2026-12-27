@@ -266,6 +266,14 @@ The extended DWG reader loads the R2013 and R2018 AcDs datastore. It binds inlin
 
 When an R2018 solid has SAT text, the writer converts its records to SAB before storing them in AcDs. Binary input stays binary. Use `solid.acis_brep.sat_to_sab` to convert UTF-8 SAT bytes directly. It keeps one decoded record at a time. `solid.acis_brep.write_sab` accepts a parsed model and a flag for ASM BinaryFile4. The tests cover analytic surfaces, coordinates, topology and stream termination. Some spline and procedural subtype conventions remain unverified.
 
+### Editing surfaces
+
+Use `solid3ds.acis_kind` to distinguish 3DSOLID, REGION, BODY and SURFACE. For a surface, `surface_kind` selects the generic, plane, extruded, lofted, revolved, swept or NURBS class. The base record carries U and V isoline counts. Use `surfaces[surface_index]` for the class data.
+
+`model.surfaces.Data` keeps the transforms in row-major order. The readers transpose them on input and the writers reverse that step. A loft has ordered `profiles`, `guides` and an optional `path` with type code zero when absent. An extrusion, sweep or revolution takes its input from the first profile. A profile keeps the native type, bit count and encoded bytes. For a body profile, `binary` selects SAB or SAT. DWG writes whole bytes for embedded curves. DXF lofts retain the exact bit count.
+
+The surface options describe how the shape was built. Editing them leaves the ACIS body unchanged. A save writes the body supplied by the caller.
+
 ### Creating a solid
 
 Use a point and positive dimensions in drawing units. The constructors in `solid.acis_brep` return an editable `AcisModel`. The model header identifies Vellum and uses a fixed date for reproducible output.
