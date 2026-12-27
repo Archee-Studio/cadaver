@@ -90,9 +90,25 @@ A STYLE record carries the primary and big font filenames, text generation flags
 
 The filenames describe resources referenced by the drawing. Reading a drawing does not load fonts from the filesystem.
 
+## Fonts
+
+A plot uses the built-in stroke font unless you name folders of fonts. Repeat `--font-dir PATH` with `render-png`, or with `convert` to SVG, PDF or PNG. Vellum looks in those folders only, not in their subfolders and never in the system on its own. These folders are the usual ones.
+
+| System | Folders |
+| --- | --- |
+| macOS | `/System/Library/Fonts`, `/System/Library/Fonts/Supplemental`, `/Library/Fonts`, `~/Library/Fonts` |
+| Windows | `C:\Windows\Fonts` and the `Fonts` folder of an installed CAD program |
+| Linux | the folders under `/usr/share/fonts/truetype`, and `~/.local/share/fonts` |
+
+Names match without regard to case, from the style's font file, its typeface and the `\f` and `\F` codes of MTEXT. A typeface such as `Arial` matches `arial.ttf`, `Arial Bold.ttf`, `arialbd.ttf` and their italic forms. A name ending in `.shx` matches that file or its `.shp` source. A name that matches no usable file is drawn with the built-in font, and the JSON result lists it once under `missing_fonts`. TrueType outlines in `.ttf` files and compiled or source shape fonts are read. Font collections and OpenType files with PostScript outlines are not.
+
+TrueType text is filled and sized so a capital H is as tall as the text height. Shape fonts are stroked with their own height above the baseline, and a big font supplies the characters the primary font does not have. Very small TrueType text also gets its outline drawn so it stays visible.
+
+From Blood, fill `Drawing.fonts` with `plot.fonts.File` values before plotting. Text in attached external drawings, and attributes holding several lines, still use the built-in font. `edit` does not read fonts.
+
 `plot.mtext.decode_single_line` returns the displayed TEXT or attribute string and its underline and overline ranges. A range starts at a Unicode character index and ends just before the next index outside the stroke. The decoder accepts `%%d`, `%%c`, `%%p`, literal percent signs, one to three decimal digits and toggles `%%u` and `%%o`. Unknown codes stay visible.
 
-MTEXT uses the built-in font advances for both wrapping and drawing. Width, tracking, oblique angle, inline color, stacked fractions and the entity line spacing factor affect the plot. An italic run without an explicit angle uses a 12 degree slant. Font family and bold weight remain stored in the style.
+MTEXT wraps and draws with the advances of the font in use, the built-in font without `--font-dir`. Width, tracking, oblique angle, inline color, stacked fractions and the entity line spacing factor affect the plot. An italic run without an explicit angle uses a 12 degree slant. Font family and bold weight take effect when a font folder holds that face. With fonts, a paragraph without its own codes keeps the indents, margins and tabs of the one before, and tab positions are measured from the edge of the box.
 
 Paragraph codes keep left, centered, right and decimal tab stops. A tab positions the following field using that field’s glyph advances, even when its style changes. With no later stop, the next tab falls on a multiple of four text heights. The `\px` form measures indents, margins and tab positions in text heights for the rest of the label.
 
