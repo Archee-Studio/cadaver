@@ -57,4 +57,6 @@ Dimension links use `model.assoc.Dimension` in place of `dwg.dynamic.Association
 
 Action parameters can embed ACIS bodies. Replace `dwg.dynamic.ActionParameter` with `solid.assoc.ActionParameter`. Use `model.assoc` for `Child`, `CurveValue`, `ParameterTarget` and `ParameterValue`.
 
+Action body types moved from `dwg.dynamic` to `model.assoc`. Change the namespace for `LegacyBody`, `SurfaceAction`, `AnnotationAction`, `Placement`, `ArrayItem`, `Items`, `ArrayAction`.
+
 Constraint groups also use `model.assoc`. The moved types are `Relation`, `Spline`, `Geometry`, `Circular`, `Constraint`, `ConstraintNode`, `ConstraintGroup`.
