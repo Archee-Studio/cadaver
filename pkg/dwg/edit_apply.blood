@@ -31,7 +31,22 @@ pub struct Closer {
     pub target: u64 = 0u64
 }
 
+@derive(Copy)
+pub struct Member {
+    pub source: u64
+    pub target: u64
+    pub insert: u64
+    pub parts: u64
+    pub row: u64
+    pub layer: bool = false
+    pub color: bool = false
+    pub linetype: bool = false
+    pub weight: bool = false
+}
+
 pub struct EditPlan {
+    pub members: Vec<Member> = Vec.new<Member>()
+    pub parts: Vec<model.doc.CadDocument> = Vec.new<model.doc.CadDocument>()
     pub records: Vec<Rewrite> = Vec.new<Rewrite>()
     pub erase: Vec<u64> = Vec.new<u64>()
     pub listings: Vec<Listing> = Vec.new<Listing>()
@@ -39,6 +54,9 @@ pub struct EditPlan {
     pub closers: Vec<Closer> = Vec.new<Closer>()
     pub renames: Map<u64, u64> = Map.new<u64, u64>()
     pub seed: u64 = 0u64
+    pub motion: Motion = Motion {}
+    pub matrix: Option<model.transform.Mat4> = .None
+    pub size: f64 = 1.0
 }
 
 pub fn editable(data: [u8]) -> bool {
@@ -184,10 +202,15 @@ pub fn edit_dwg(data: [u8], doc: model.doc.CadDocument, ext: model.entities_ext.
         if !plan.listings[at].added.is_empty() { added.insert(plan.listings[at].head, at) }
         at = at + 1u64
     }
+    let extensions = Vec.new<Extension>()
     for op in records {
         let offset = store.offsets.lookup(op.source) ?? fail Error { msg: "an entity is missing from the DWG handle map" }
         let record = read_record_span_from_pages(data, mut sections[oi], offset, ver)?
-        let made = try { rewrite_entity(record.0.view_of(), ver, op, doc, ext, found, renames, annotative)? }
+        if op.reshape && op.source == op.target {
+            let extension = extension_of(record.0.view_of(), ver, op.source, annotative)?
+            if extension.handle != 0u64 { extensions.push(extension) }
+        }
+        let made = try { rewrite_entity(record.0.view_of(), ver, op, doc, ext, found, renames, annotative, plan.matrix, plan.size)? }
         catch { Error { msg } => fail Error { msg: "handle ${hex(op.source)}: $msg" } }
         if op.source == op.target { replace_record(data, mut sections[oi], mut store, op.source, offset, record.1, made.view_of())? }
         else {
@@ -195,12 +218,38 @@ pub fn edit_dwg(data: [u8], doc: model.doc.CadDocument, ext: model.entities_ext.
             append_record(mut store, op.target, made.view_of())
         }
     }
+    let orphaned = Vec.new<Extension>()
+    for h in plan.erase {
+        if store.offsets.lookup(h) is .Some(offset) {
+            let record = read_record_span_from_pages(data, mut sections[oi], offset, ver)?
+            let held = extension_of(record.0.view_of(), ver, h, annotative)?
+            if held.handle != 0u64 { orphaned.push(held) }
+        }
+    }
+    for h in owned_objects(data, orphaned.view_of()) {
+        if !dropped.contains(h) && store.offsets.contains(h) { dropped.insert(h, 1u8); erased.push(h) }
+    }
+    for held in annotations(data, extensions.view_of(), plan.motion)? {
+        let offset = store.offsets.lookup(held.handle) ?? fail Error { msg: "an annotation context is missing from the DWG handle map" }
+        let record = read_record_span_from_pages(data, mut sections[oi], offset, ver)?
+        replace_record(data, mut sections[oi], mut store, held.handle, offset, record.1, held.record.view_of())?
+    }
     for piece in plan.pieces {
         let offset = store.offsets.lookup(piece.source) ?? fail Error { msg: "an entity is missing from the DWG handle map" }
         if store.offsets.contains(piece.target) { fail Error { msg: "a new handle is already in use" } }
         let record = read_record_span_from_pages(data, mut sections[oi], offset, ver)?
         let made = make_piece(record.0.view_of(), ver, piece)?
         append_record(mut store, piece.target, made.view_of())
+    }
+    for member in plan.members {
+        let offset = store.offsets.lookup(member.source) ?? fail Error { msg: "a block entity is missing from the DWG handle map" }
+        let other = store.offsets.lookup(member.insert) ?? fail Error { msg: "an entity is missing from the DWG handle map" }
+        if store.offsets.contains(member.target) { fail Error { msg: "a new handle is already in use" } }
+        let record = read_record_span_from_pages(data, mut sections[oi], offset, ver)?
+        let held = read_record_span_from_pages(data, mut sections[oi], other, ver)?
+        if member.parts >= plan.parts.len() { fail Error { msg: "the parts of a block cannot be found" } }
+        let made = make_member(record.0.view_of(), held.0.view_of(), ver, member, plan.parts[member.parts])?
+        append_record(mut store, member.target, made.view_of())
     }
     for owner in owner_order {
         let offset = store.offsets.lookup(owner) ?? fail Error { msg: "a block record is missing from the DWG handle map" }
@@ -234,6 +283,10 @@ pub fn edit_dwg(data: [u8], doc: model.doc.CadDocument, ext: model.entities_ext.
     for piece in plan.pieces {
         let offset = store.moved.lookup(piece.target) ?? fail Error { msg: "a new record was not placed" }
         entries.push(dwg.sections.HandleEntry { handle: piece.target, offset })
+    }
+    for member in plan.members {
+        let offset = store.moved.lookup(member.target) ?? fail Error { msg: "a new record was not placed" }
+        entries.push(dwg.sections.HandleEntry { handle: member.target, offset })
     }
     let table = dwg.sections.write_handles_section(entries.view_of(), 0i64)
     let pages = rebuild_section_pages(sections[hi].section_id, table.view_of(), sections[hi].max_decomp_size)
