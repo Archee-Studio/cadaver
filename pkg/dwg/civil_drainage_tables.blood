@@ -1,0 +1,112 @@
+namespace dwg.aec
+
+priv fn drainage_dictionary(handle: u64, dictionaries: Map<u64, u64>, src: [u8], ver: model.types.DxfVersion) -> Option<model.objects.Dictionary> {
+    let offset = dictionaries.lookup(handle) ?? return .None
+    let rec = read_object_record_at(src, offset, ver)
+    if !rec.ok { return .None }
+    let common = dwg.objects_reader.read_common_non_entity_data(mut rec.mr, src, ver)
+    if common.handle != handle { return .None }
+    .Some(move dwg.objects_reader.read_dictionary_obj(mut rec.mr, src, ver, common, false))
+}
+
+priv fn version_words(mut item: model.civil_network.ComponentVersions, names: [str]) {
+    if names.len() < 3u64 || names[0u64] != "AeccImpEntityComponentVersions" || names[1u64] != "" || names[2u64] != "" { return }
+    let pos = 3u64
+    if names.len() % 4u64 == 0u64 {
+        item.application = .Some(names[3u64].clone())
+        pos = 4u64
+    }
+    if (names.len() - pos) % 4u64 != 0u64 { return }
+    while pos < names.len() {
+        item.versions.push((names[pos].clone(), [names[pos + 1u64].clone(), names[pos + 2u64].clone(), names[pos + 3u64].clone()]))
+        pos = pos + 4u64
+    }
+}
+
+priv fn drainage_tables(mut network: model.civil_network.Store, dictionaries: Map<u64, u64>, rows: [DwgRecord], src: [u8], ver: model.types.DxfVersion) {
+    let table = 0u64
+    let schemas = 0u64
+    let offsets = Map.new<u64, u64>()
+    for row in rows {
+        if row.dxf_name != "AECC_ENTITY_COMPONENT_VERSIONS" && row.dxf_name != "AECC_SCHEMA_BASED_OBJECT" { continue }
+        offsets.insert(row.handle, row.span_start.to_u64())
+        if table != 0u64 || schemas != 0u64 { continue }
+        let r = read_object_record_at(src, row.span_start.to_u64(), ver)
+        if !r.ok { continue }
+        let common = dwg.objects_reader.read_common_non_entity_data(mut r.mr, src, ver)
+        let parent = drainage_dictionary(common.owner_handle, dictionaries, src, ver) ?? continue
+        let root = drainage_dictionary(parent.owner, dictionaries, src, ver) ?? continue
+        if root.owner != 0u64 { continue }
+        table = root.get("AECC_ENTITY_COMPONENT_VERSIONS") ?? 0u64
+        schemas = root.get("AECC_SCHEMA_ROOT") ?? 0u64
+    }
+    if drainage_dictionary(schemas, dictionaries, src, ver) is .Some(d) { network.schemas = move d.entries }
+    if drainage_dictionary(table, dictionaries, src, ver) is .Some(d) {
+        for (name, h) in d.entries {
+            let item = model.civil_network.ComponentVersions { class: name.clone(), record: h }
+            if offsets.lookup(h) is .Some(off) {
+                let r = read_object_record_at(src, off, ver)
+                let names = Vec.new<str>()
+                if r.ok && dwg.objects_reader.common_handle(mut r.mr, src, ver) == h && texts(mut r.mr.text, src, mut names) {
+                    version_words(mut item, names.view_of())
+                }
+            }
+            network.component_versions.push(move item)
+        }
+    }
+}
+
+priv fn table_item(handle: u64, key: str, schema: bool, run: (u64, str), names: [str]) -> Body {
+    let body = Body.new(if schema { "AECC_SCHEMA_BASED_OBJECT" } else { "AECC_ENTITY_COMPONENT_VERSIONS" }, handle)
+    body.key = key.clone()
+    body.main.write_bit_short(if schema { 0x04BEi16 } else { 80i16 })
+    style_run(mut body.main, run.0, run.1)
+    for name in names { body.text.write_variable_text(name) }
+    move body
+}
+
+priv fn install_table(mut objects: dwg.writer_ac32.NamedObjects, rows: [Body]) -> bool {
+    let handles = Map.new<u64, bool>()
+    for b in objects.aec { handles.insert(b.handle, true) }
+    let add = Vec.new<bool>()
+    for row in rows {
+        let found = for b in objects.aec {
+            if b.dxf_name == row.dxf_name && b.key == row.key && b.owner == 0u64 {
+                if b.handle != row.handle { return false }
+                break true
+            }
+        } else { false }
+        add.push(!found)
+        if found { continue }
+        if row.handle == 0u64 || handles.contains(row.handle) { return false }
+        handles.insert(row.handle, true)
+    }
+    let i = 0u64
+    while i < rows.len() {
+        if add[i] { objects.aec.push(rows[i].clone()) }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn install_component_versions(mut objects: dwg.writer_ac32.NamedObjects, handle: u64, kind: model.civil_network.ControlKind) -> bool {
+    let b = match kind {
+        .Pond => table_item(handle, "AeccDbPond", false, aec.stormwater.VERSIONS_POND, aec.stormwater.VERSIONS_POND_TEXT)
+        .Channel => table_item(handle, "AeccDbChannel", false, aec.stormwater.VERSIONS_STORAGE, aec.stormwater.VERSIONS_CHANNEL_TEXT)
+        .UndergroundStorage => table_item(handle, "AeccDbUndergroundStorage", false, aec.stormwater.VERSIONS_STORAGE, aec.stormwater.VERSIONS_STORAGE_TEXT)
+    }
+    install_table(mut objects, [move b])
+}
+
+pub fn install_schema_root(mut objects: dwg.writer_ac32.NamedObjects, first: u64) -> bool {
+    if first == 0u64 || first > 0xFFFFFFFFFFFFFFFCu64 { return false }
+    let mesh = table_item(first, "AeccMeshDataSchema_1_0_0", true, aec.stormwater.SCHEMA_MESH,
+        ["AeccSchemaDataLayout", "_points", "AeccTriangleIndicesSchema", "_triangles"])
+    let record = table_item(first + 1u64, "AeccStageStorageDesignRecordSchema_1_0_0", true, aec.stormwater.SCHEMA_RECORD,
+        ["AeccSchemaDataLayout", "depth", "footprintArea", "voidRatio", "volume", "source"])
+    let tri = table_item(first + 2u64, "AeccTriangleIndicesSchema_1_0_0", true, aec.stormwater.SCHEMA_TRI,
+        ["AeccSchemaDataLayout", "_p0", "_p1", "_p2"])
+    let table = table_item(first + 3u64, "StageStorageDesignTableSchema_1_1_0", true, aec.stormwater.SCHEMA_TABLE,
+        ["AeccSchemaDataLayout", "useOverallVoidRatio", "overallVoidRatio", "interval", "source", "AeccStageStorageDesignRecordSchema", "records", "calculationMethod"])
+    install_table(mut objects, [move mesh, move record, move tri, move table])
+}

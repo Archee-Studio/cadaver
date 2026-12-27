@@ -98,9 +98,11 @@ PDF, DWF and DGN references use separate dictionaries. Each entry identifies the
 
 A placement keeps its insertion point, extrusion direction, three scale factors, rotation, clipping polygon, contrast and fade. Use `clip_inverted` to edit the clipping direction. Angles in the model use degrees. The engine never opens a path from a drawing.
 
-Use `vellum convert drawing.dwg plan.svg svg --underlay survey.dwf` to plot ASCII DWF line records. Repeat the option for more files. SVG, PDF and PNG honor placement, visibility, clipping, monochrome and fade. The compiler shares each decoded file between placements and limits expansion to eight million line or clip edge operations.
+Use `vellum convert drawing.dwg plan.svg svg --underlay survey.dwf --underlay sheet.pdf` to plot ASCII DWF line records and PDF paths. Repeat the option for more files. SVG, PDF and PNG honor placement, visibility, clipping, monochrome and fade. The compiler shares each decoded file between placements and limits expansion to eight million line or clip edge operations.
 
-In Blood, call `Drawing.bind_dwf(path, bytes)` after `Drawing.open_plot`. An exact normalized path takes priority over matching filenames. Unloaded definitions stay unloaded. The reader accepts finite coordinates in `(Line x,y x,y)` records and skips other opcodes. Packaged DWFx files and files without supported lines return an error. Page selection, contrast adjustment, PDF and DGN content remain unsupported.
+In Blood, call `Drawing.bind_underlay(path, bytes)` after `Drawing.open_plot`. An exact normalized path takes priority over matching filenames. Unloaded definitions stay unloaded. The reader accepts finite coordinates in `(Line x,y x,y)` records and skips other opcodes. Packaged DWFx files and files without supported lines return an error. DWF sheet selection, contrast adjustment and DGN content remain unsupported.
+
+For PDFs the definition selects a one-based page in object number order. Missing or nonnumeric page names select the first page. The reader accepts ordinary indirect page objects and raw or Flate-compressed content streams. It uses the local MediaBox origin and draws the page frame. Supported operations include graphics state transforms, line paths, cubic curves with eight steps, rectangles and simple fan fills. Pages share a 64 MiB stream budget and two million path points per supplied file. Text, images, complex fill rules, inherited page boxes and object streams remain unsupported.
 
 ## Drawing views and section lines
 

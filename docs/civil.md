@@ -486,3 +486,11 @@ On a saved R2018 drawing, `set_pipe_section_label` sets the collector and text s
 `dwg.aec.stormwater_body` creates a pond, underground storage or channel with its native 3D preview. Supply at least three finite points. An open outline gains one closing point. Push the returned body into `objects.aec` and read the result through `scan.network.controls`. Each control includes the origin, description, outlines and resolved style.
 
 Use `install_pond_style` with handles for the root, collection and leaf. It joins an existing Civil styles node when present. Pass the leaf handle to the pond constructor. On a saved R2018 file, `set_pond_style` accepts a resolved pond style or zero to clear it. The edit preserves the original preview and body. New style records leave author metadata empty.
+
+### Drainage components and schemas
+
+Attach a `dwg.aec.Drainage` item to a staged pond, storage or channel with `add_control_component`. Supply a distinct handle for each item. The first item creates a hard-owned extension dictionary. Each control can hold one identity, basic analysis, depth-area-volume table, outlet, connection, connector, stage storage table, mesh and volume geometry record. Basic analysis is available for ponds and storage. For a connected drain add `.Connector` first, then `.Connection` with the connector handle. The mesh, stage storage and volume records use fixed native templates. They do not compute hydraulic values from an outline.
+
+`install_schema_root` reserves four consecutive handles for schema layouts. `install_component_versions` takes one handle and a control kind per call. Read the drawing tables from `scan.network.schemas` and `scan.network.component_versions`, and each control's extension dictionary from its `context`.
+
+On saved R2018 files `set_connection_connector` accepts the control's own connector or zero. For staged records `remove_pond(mut objects.aec, handle)` removes the pond and its component family only when no remaining AEC record refers to them.

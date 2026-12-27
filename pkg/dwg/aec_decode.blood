@@ -649,6 +649,11 @@ fn skip_extended_data(mut mr: bits.stream.MergedBitCursor, data: [u8]) {
 }
 
 fn skip_common_entity_data(mut mr: bits.stream.MergedBitCursor, data: [u8], ver: model.types.DxfVersion, mut preview: bits.stream.BitCursor) -> u64 {
+    let ext = 0u64
+    entity_with_extension(mut mr, data, ver, mut preview, mut ext)
+}
+
+priv fn entity_with_extension(mut mr: bits.stream.MergedBitCursor, data: [u8], ver: model.types.DxfVersion, mut preview: bits.stream.BitCursor, mut ext: u64) -> u64 {
     if is_r2000_plus(ver) && !is_r2007_plus(ver) {
         let _size_in_bits: i32 = bits.stream.MergedBitCursor.read_raw_long(mut mr, data)
     }
@@ -698,10 +703,10 @@ fn skip_common_entity_data(mut mr: bits.stream.MergedBitCursor, data: [u8], ver:
     if is_r2004_plus(ver) {
         let no_xdic: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
         if !no_xdic {
-            let _xh: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+            ext = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
         }
     } else {
-        let _xh: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        ext = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
     }
 
     if is_r2013_plus(ver) {
@@ -897,6 +902,7 @@ pub fn scan_dwg_aec(data: [u8]) -> DwgScan fails { Error } {
     let by_number = Map.new<i16, u64>()
     let database: Option<model.cogo.Database> = .None
     let named_properties = false
+    let water_tables = false
     let aec_classes: Vec<ClassEntry> = Vec.new<ClassEntry>()
     let ci: u64 = 0u64
     let cn: u64 = classes.len()
@@ -905,7 +911,8 @@ pub fn scan_dwg_aec(data: [u8]) -> DwgScan fails { Error } {
         ci = ci + 1u64
         if cls.class_number >= 500i16 {
             if classify_dxf_class(cls.dxf_name, cls.cpp_name) is .Some(kind) {
-                if cls.cpp_name == "AecDbPropertySetDef" { named_properties = true }
+                if cls.dxf_name == "AECC_ENTITY_COMPONENT_VERSIONS" || cls.dxf_name == "AECC_SCHEMA_BASED_OBJECT" { water_tables = true }
+                if cls.cpp_name == "AecDbPropertySetDef" || kind == .Pond || kind == .Channel || kind == .UndergroundStorage { named_properties = true }
                 by_number.insert(cls.class_number, aec_classes.len())
                 aec_classes.push(move ClassEntry {
                     cpp_name: cls.cpp_name.clone(),
@@ -949,7 +956,7 @@ pub fn scan_dwg_aec(data: [u8]) -> DwgScan fails { Error } {
         hi = hi + 1u64
 
         let probe: (i16, bool) = read_object_type_at(objects, off, ver)
-        if named_properties && probe.1 && probe.0 == 42i16 { dictionaries.insert(h, off) }
+        if (named_properties || water_tables) && probe.1 && probe.0 == 42i16 { dictionaries.insert(h, off) }
         if !probe.1 || probe.0 < 500i16 {
             continue
         }
@@ -1004,16 +1011,20 @@ pub fn scan_dwg_aec(data: [u8]) -> DwgScan fails { Error } {
                 continue
             }
             let preview = bits.stream.BitCursor.empty(rec.mr.main.version)
+            let ext = 0u64
             let actual = if entry.is_object {
                 dwg.objects_reader.common_handle(mut rec.mr, objects, ver)
             } else {
-                skip_common_entity_data(mut rec.mr, objects, ver, mut preview)
+                entity_with_extension(mut rec.mr, objects, ver, mut preview, mut ext)
             }
             if actual != h || rec.mr.main.has_error || rec.mr.handle.has_error { continue }
             let body = rec.mr.main
             if entry.kind == .Pond || entry.kind == .Channel || entry.kind == .UndergroundStorage {
                 let style = if rec.mr.has_handle && rec.mr.handle.remaining_bits() >= 8u64 { rec.mr.read_handle_resolved(objects) } else { 0u64 }
-                if storm_control(entry.kind, body, preview, objects, h, style) is .Some(control) { network.controls.push(move control) }
+                if storm_control(entry.kind, body, preview, objects, h, style) is .Some(control) {
+                    if ext != 0u64 { control.context = .Some(move model.civil_network.ControlContext { dictionary: ext }) }
+                    network.controls.push(move control)
+                }
                 continue
             }
             if entry.kind == .ParcelSegment {
@@ -1046,6 +1057,8 @@ pub fn scan_dwg_aec(data: [u8]) -> DwgScan fails { Error } {
         }
     }
 
+    if water_tables { drainage_tables(mut network, dictionaries, records.view_of(), objects, ver) }
+    if network.controls.len() != 0u64 { control_contexts(mut network, dictionaries, records.view_of(), objects, ver) }
     dwg.profile.sample_stations(mut profiles)
     if definitions != 0u64 { definition_names(mut properties, dictionaries, definitions, objects, ver) }
     if database is .Some(db) {
