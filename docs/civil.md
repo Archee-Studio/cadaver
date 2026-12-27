@@ -107,6 +107,12 @@ Call `scan.grade_to_distance_of(grading_handle)` for the source feature line, gr
 
 `GradeTarget` uses rise over run for slopes. `Distance(distance, slope)` allows a negative slope. `Relative(height, slope)` uses a signed height and a positive slope. `Elevation(height, cut, fill)` and `Surface(handle, cut, fill)` use positive cut and fill slopes. Use `target.valid()` to check the values before use.
 
+### Grading face solids
+
+`dwg.grade_solid.from_daylight(footprint, closed, design)` builds an ASM BinaryFile4 face solid from a straight-segment footprint and a solved `dwg.aec.GradeToDistance`. Pass the graded portion of the footprint for a partial range. Omit the duplicate closing point on rings. Daylight follows the footprint direction, with one point at each inside miter and two at each outside arc. On a closed outside turn the first daylight point starts the first segment and the last finishes the closing segment. The builder trims planes at miters, inserts cone faces around outside turns and rejects offsets that cross before a miter.
+
+`dwg.grade_solid.build(panels, corners)` takes explicit panels in footprint start, footprint end, daylight end, daylight start order. A panel collapsing at one endpoint becomes a triangle. Supply one `Corner.Miter(point)` or `Corner.Arc(center, start, end, signed_sweep)` between successive panels, including the last-to-first join on a ring. Sweeps are in radians. Each call returns a deterministic modeler stream with an epoch timestamp. It leaves site topology and grading criteria unchanged.
+
 ## Survey figures
 
 Use `scan.survey_network_name(index)`, `scan.survey_figure(index)` and `scan.survey_cache(index)` with indices into `scan.records`. A figure identifies its site by name and its display, style and parcel face by handle. The `vertices` array follows the stored traverse, including its closing repeat. If the geometry layout is unknown, the name and site can still be read. A missing `elevations` means the preview did not contain a supported box.
