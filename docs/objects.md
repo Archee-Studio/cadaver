@@ -223,3 +223,9 @@ The object store resolves group and XRecord names after reading the dictionaries
 `ObjectEdit.Group`, `.Scale`, `.Image` and `.Sort` accept the corresponding records from `DwgObjectsResult.decode`. Group membership stays fixed. Set the first item of a draw order entry to change its sort key, keeping its entity handle in the second item. Use `.Underlay` for PDF, DWF and DGN paths and pages. `.Variable` changes a dictionary variable's text while retaining its schema.
 
 `NamedObjects.raster_variables` writes drawing-wide frame mode, quality and image units. `ObjectEdit.RasterVariables` and `.Wipeout` update these display settings in existing drawings.
+
+## Multileader styles
+
+`MLeaderStyle` keeps line, text and block colors, including color book names. Set source handles on a fresh style for the line type, text style, arrowhead block and content block. The writer resolves them through the drawing's tables and rejects missing targets. A zero line type selects ByBlock and a zero text style selects Standard.
+
+Use `ObjectEdit.MLeaderStyle` with the style from `DwgObjectsResult.decode` to change its appearance and default text. The edit keeps the dictionary name, class version and references. The reader recognizes the shorter styles before R2010 and reads the trailing flag from R2013 onward.

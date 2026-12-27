@@ -195,3 +195,7 @@ DXF line type elements keep signed lengths, text or shape flags, style handles, 
 ## Color-dependent plots
 
 Use `vellum convert plan.dwg sheet.pdf pdf --ctb office.ctb` for a white sheet. Combine `--ctb` with `--viewport` to select a layout. The same pens work with DXF, SVG and PNG. Indexed colors follow the table’s color overrides, grayscale, screening and scaled widths. True colors keep their RGB and object width. PDF uses points and the screen formats use 96 pixels per inch. A zero width is a hairline. The plotter uses round caps for raster strokes. It does not apply named styles, custom end and join settings or fill overrides.
+
+## Solid history
+
+Use `DwgObjectsResult.history` with the history handle of a 3D solid. It follows evaluation edges or legacy parent links. `active`, `order`, `leaves` and `operands` index `steps`. The order visits inputs before their consumer and visits a shared input once. The operand list keeps repeated uses and places a Boolean’s named first operand first. `find` looks up a reachable node ID. Missing inputs, duplicate identifiers and active cycles fail the read. This reads construction history without recomputing the solid.
