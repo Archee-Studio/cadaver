@@ -354,3 +354,5 @@ Look up an entity by handle in `doc.appearance.values` for standard geometry or 
 Modern DXF stores explicit material references in group 347 and shadow flags in group 284. A reference alone does not create a material definition. Use an extended document to retain its source objects.
 
 R2018 saves remap material handles for layers, ordinary entities, extended entities and modeler slots through the same definitions. Use the extended reader and writer to keep those definitions together. A missing explicit target falls back to ByLayer and keeps its shadow flags. The extended writer buffers the geometry stream while assigning handles when extended entities have appearance overrides.
+
+Use `ExtendedDxfDoc.into_geometry(move doc)` when preparing an R2018 drawing. It gathers MATERIAL definitions, including supported extension records, before moving the geometry. The CLI does this for DWG conversion. Going the other way, `dxf.writer.write_dwg_geometry` rebuilds the ACAD_MATERIAL dictionary in modern DXF. ByBlock uses the named ByBlock definition if present. Global and ByBlock without a definition have no explicit DXF target. Group 284 still carries the shadow flags.
