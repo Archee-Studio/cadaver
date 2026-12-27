@@ -1,0 +1,139 @@
+namespace dxf.ext
+
+priv fn data_start(d: ExtendedDxfDoc, h: u64, table: bool) -> Option<(u64,ExtCursor)> {
+    let i = d.app_objects.handles.lookup(h) ?? return .None
+    let obj = d.app_objects.records[i]
+    if obj.proxy { return .None }
+    let j = obj.class_pos ?? return .None
+    let name = d.app_objects.classes[j].dxf
+    if table && name != "DATATABLE" && name != "ACDBDATATABLE" { return .None }
+    if !table && name != "DATALINK" { return .None }
+    let raw = obj.body.view_of()
+    let r = ExtCursor { len:raw.len() }
+    let target = if table { "AcDbDataTable" } else { "AcDbDataLink" }
+    while true {
+        let p = next_pair(raw,mut r)
+        if !p.valid { return .None }
+        if p.code == 100i64 && eq_kw(pair_bytes(raw,p),target) { break }
+    }
+    .Some((i,r))
+}
+
+priv fn data_column(src: [u8], mut r: ExtCursor, rows: u64) -> model.objects.Column fails { InvalidTable } {
+    let code = table_int(src,mut r,92i64)?
+    let name = table_text(src,mut r,2i64)?
+    if code == 1i32 {
+        let vs = Vec.new<i32>()
+        while vs.len() < rows { vs.push(table_int(src,mut r,93i64)?) }
+        return .Integers(move name,move vs)
+    }
+    if code == 2i32 {
+        let vs = Vec.new<f64>()
+        while vs.len() < rows { vs.push(table_real(src,mut r,40i64)?) }
+        return .Reals(move name,move vs)
+    }
+    if code == 3i32 {
+        let vs = Vec.new<str>()
+        while vs.len() < rows { vs.push(table_text(src,mut r,3i64)?) }
+        return .Text(move name,move vs)
+    }
+    if code == 4i32 {
+        let vs = Vec.new<model.types.Vec3>()
+        while vs.len() < rows {
+            let p = table_point(src,mut r,10i64)?
+            vs.push(model.types.Vec3 { x:p.x,y:p.y,z:p.z })
+        }
+        return .Points(move name,move vs)
+    }
+    let group = data_reference(code) ?? fail InvalidTable {}
+    let vs = Vec.new<u64>()
+    while vs.len() < rows { vs.push(table_handle(src,mut r,group)?) }
+    if code == 5i32 { return .References(move name,move vs) }
+    .Links(code,move name,move vs)
+}
+
+priv fn data_reference(code: i32) -> Option<i64> {
+    match code {
+        5i32 => .Some(331i64)
+        6i32 => .Some(360i64)
+        7i32 => .Some(350i64)
+        8i32 => .Some(340i64)
+        9i32 => .Some(330i64)
+        _ => .None
+    }
+}
+
+priv fn data_table_body(raw: [u8], mut r: ExtCursor) -> model.objects.DataTable fails { InvalidTable } {
+    let flags = table_int(raw,mut r,70i64)?.to_i16()
+    let n = table_count(raw,mut r,90i64)?
+    let rows = table_count(raw,mut r,91i64)?
+    if n > 100000u64 || rows > 100000u64 || n * rows > 1000000u64 || n * rows > raw.len() / 3u64 { fail InvalidTable {} }
+    let name = table_text(raw,mut r,1i64)?
+    let columns = Vec.new<model.objects.Column>()
+    while columns.len() < n { columns.push(data_column(raw,mut r,rows)?) }
+    model.objects.DataTable { flags,name,rows:rows.to_u32(),columns:move columns }
+}
+
+pub fn ExtendedDxfDoc.data_table(d: ExtendedDxfDoc, h: u64) -> Option<model.objects.DataTable> {
+    let (i,r) = data_start(d,h,true) ?? return .None
+    try { .Some(data_table_body(d.app_objects.records[i].body.view_of(),mut r)?) } catch { InvalidTable { .. } => .None }
+}
+
+priv fn data_label(mut out: std.bytes.Bytes, kind: i32, name: str) -> bool {
+    if !proxy_line(name) { return false }
+    w_i64(mut out,92i64,kind.to_i64())
+    w_str(mut out,2i64,name)
+    true
+}
+
+priv fn write_column(mut out: std.bytes.Bytes, col: model.objects.Column) -> bool {
+    match col {
+        .Integers(name,vs) => {
+            if !data_label(mut out,1i32,name) { return false }
+            for n in vs { w_i64(mut out,93i64,n.to_i64()) }
+        }
+        .Reals(name,vs) => {
+            if !data_label(mut out,2i32,name) { return false }
+            for n in vs { w_f64(mut out,40i64,n) }
+        }
+        .Text(name,vs) => {
+            if !data_label(mut out,3i32,name) { return false }
+            for s in vs {
+                if !proxy_line(s) { return false }
+                w_str(mut out,3i64,s)
+            }
+        }
+        .Points(name,vs) => {
+            if !data_label(mut out,4i32,name) { return false }
+            for p in vs { w_f64(mut out,10i64,p.x); w_f64(mut out,20i64,p.y); w_f64(mut out,30i64,p.z) }
+        }
+        .References(name,vs) => {
+            if !data_label(mut out,5i32,name) { return false }
+            for h in vs { w_hex(mut out,331i64,h) }
+        }
+        .Links(kind,name,vs) => {
+            let group = data_reference(kind) ?? return false
+            if !data_label(mut out,kind,name) { return false }
+            for h in vs { w_hex(mut out,group,h) }
+        }
+    }
+    true
+}
+
+pub fn ExtendedDxfDoc.replace_data_table(mut d: ExtendedDxfDoc, h: u64, v: model.objects.DataTable) -> bool {
+    let (i,r) = data_start(d,h,true) ?? return false
+    let raw = d.app_objects.records[i].body.view_of()
+    let start = r.at
+    let old = try { data_table_body(raw,mut r)? } catch { InvalidTable { .. } => return false }
+    if old.edit_issue(v) is .Some(_) || !proxy_line(v.name) { return false }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    out.push_bytes(raw[0u64..start])
+    w_i64(mut out,70i64,v.flags.to_i64())
+    w_i64(mut out,90i64,v.columns.len().to_i64())
+    w_i64(mut out,91i64,v.rows.to_i64())
+    w_str(mut out,1i64,v.name)
+    for col in v.columns { if !write_column(mut out,col) { return false } }
+    out.push_bytes(raw[r.at..raw.len()])
+    d.app_objects.records[i].body = out.into_vec()
+    true
+}
