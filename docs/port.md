@@ -50,6 +50,8 @@ With a font folder, TrueType text is sized by cap height, as a CAD program sizes
 
 A referenced image's clip vertices count rows from the top of the image, as wipeouts and captured maps do, and its pixel centres sit on whole numbers. acadrust counts image rows from the bottom.
 
+A plot wraps a periodic spline stored by its control points into its closed curve and draws a spline stored by fit points as the cubic through them, where acadrust reads the periodic knots as clamped and fits its own curve.
+
 Plots leave out what a CAD plot leaves out: invisible entities, layers that are off, frozen or marked not to plot, and the constraint dimensions of dynamic blocks on `*ADSK_CONSTRAINTS`. acadrust keeps non-plotting layers and draws the constraint dimensions.
 
 A plot places a TEXT whose normal points along -Z in object coordinates, as the file stores it, where acadrust reads its point as a world point, and turns and stretches aligned and fit TEXT between their two points. MTEXT holding format codes keeps its attachment point, draws its underlines, follows `\T` tracking and lies in the plane its normal and world X direction give, where acadrust drops the attachment and the underlines, ignores the tracking and reads the direction as an angle in that plane. The width, oblique and mirror settings of a text style are not applied to TEXT a second time, since the entity carries its own. RTEXT reads `%%` codes, hatch loops that cross fill even-odd, and proxy graphics draw more record types than acadrust does. Hidden lines and shading are computed for the plot itself, where acadrust leaves them to its GPU.
