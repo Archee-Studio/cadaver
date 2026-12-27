@@ -124,7 +124,7 @@ The plotter reads cached polylines, filled polygons, center-defined circles and 
 
 `OLEFRAME` shares the payload store with `OLE2FRAME`. The `legacy` flag selects the older wire format. Group 70 carries its flag and 71 its mode. Its raw compound file omits the placement header and trailing quality byte. `solid.acis.extract_presentation` accepts both storage layouts.
 
-OLE2FRAME keeps its compound file in `ExtendedEntities.ole_bytes`. Use the row’s `data_start` and `data_len` to pass one frame to `solid.acis.extract_presentation`. It returns the bytes of a native raster image, a DIB bitmap or a Windows or enhanced metafile when present. The reader never runs the object or follows links. Plotting these pictures requires a separate image or metafile decoder.
+OLE2FRAME keeps its compound file in `ExtendedEntities.ole_bytes`. Use the row’s `data_start` and `data_len` to pass one frame to `solid.acis.extract_presentation`. It returns the bytes of a native raster image, a DIB bitmap or a Windows or enhanced metafile when present. The reader never runs the object or follows links. The plotter draws the frame and maps WMF and EMF rectangles, polylines and filled polygons into it. It skips unknown records and stops at the first invalid record boundary or after 100,000 records. Native raster images and DIBs currently show only the frame.
 
 R2018 and DXF writers update the upper left and lower right corners in a recognized 128-byte header. They preserve the two other corners, extension bytes, stored size and compound sector layout. An unknown envelope passes through unchanged. DWG mode 2 becomes model space when crossing DXF because group 72 is a boolean.
 
