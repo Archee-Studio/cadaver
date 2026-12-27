@@ -29,7 +29,74 @@ priv fn spiral_join(e: model.aec.civil.Element, sweep: f64) -> Option<(model.typ
     .Some((p, finish, end, x, angle))
 }
 
-priv fn corner(a: Road, b: Road, draft: model.aec.civil.CurbDraft) -> Option<model.aec.civil.AlignmentDesign> {
+@derive(Copy)
+priv struct Bend {
+    start: model.types.Vec2
+    end: model.types.Vec2
+    length: f64
+    center: model.types.Vec2
+    radius: f64
+    angle: f64
+    sweep: f64
+}
+
+priv fn Bend.of(a: model.types.Vec2, m: model.types.Vec2, b: model.types.Vec2) -> Option<Bend> {
+    let m0 = model.types.Vec2 { x: 2.0 * (m.x - a.x), y: 2.0 * (m.y - a.y) }
+    let m1 = model.types.Vec2 { x: 2.0 * (b.x - m.x), y: 2.0 * (b.y - m.y) }
+    let den = m0.x * m1.y - m0.y * m1.x
+    if !(std.f64.abs(den) > 1e-12) { return .None }
+    let r0 = (m.x * m.x + m.y * m.y) - (a.x * a.x + a.y * a.y)
+    let r1 = (b.x * b.x + b.y * b.y) - (m.x * m.x + m.y * m.y)
+    let center = model.types.Vec2 { x: (r0 * m1.y - r1 * m0.y) / den, y: (r1 * m0.x - r0 * m1.x) / den }
+    let radius = distance(a, center)
+    if !(radius > 1e-12 && std.f64.is_finite(radius)) { return .None }
+    let a0 = std.f64.atan2(a.y - center.y, a.x - center.x)
+    let am = std.f64.atan2(m.y - center.y, m.x - center.x)
+    let a1 = std.f64.atan2(b.y - center.y, b.x - center.x)
+    let turn = 2.0 * 3.141592653589793
+    let first = std.f64.rem_euclid(am - a0, turn)
+    let second = std.f64.rem_euclid(a1 - am, turn)
+    let s0 = (a.x - center.x) * (m.y - center.y) - (a.y - center.y) * (m.x - center.x)
+    let s1 = (m.x - center.x) * (b.y - center.y) - (m.y - center.y) * (b.x - center.x)
+    if !(s0 * s1 > 0.0) { return .None }
+    let sweep = if s0 > 0.0 { first + second } else { -(std.f64.rem_euclid(a0 - am, turn) + std.f64.rem_euclid(am - a1, turn)) }
+    if !(std.f64.abs(sweep) > 1e-12) { return .None }
+    .Some(Bend { start: a, end: b, length: radius * std.f64.abs(sweep), center, radius, angle: a0, sweep })
+}
+
+priv fn Bend.point(a: Bend, s: f64) -> model.types.Vec2 {
+    let t = a.angle + a.sweep * (s / a.length)
+    model.types.Vec2 { x: a.center.x + a.radius * std.f64.cos(t), y: a.center.y + a.radius * std.f64.sin(t) }
+}
+
+priv fn Bend.offset(a: Bend, offset: f64) -> Option<Bend> {
+    let r = a.radius + if a.sweep > 0.0 { offset } else { -offset }
+    if !(r > 1e-9) { return .None }
+    let t = a.angle + a.sweep
+    .Some(Bend {
+        start: model.types.Vec2 { x: a.center.x + r * std.f64.cos(a.angle), y: a.center.y + r * std.f64.sin(a.angle) },
+        end: model.types.Vec2 { x: a.center.x + r * std.f64.cos(t), y: a.center.y + r * std.f64.sin(t) },
+        length: r * std.f64.abs(a.sweep), center: a.center, radius: r, angle: a.angle, sweep: a.sweep,
+    })
+}
+
+priv fn bend_at(arms: [Bend], point: model.types.Vec2, at_start: bool, offset: f64) -> Option<Bend> {
+    for a in arms { if distance(if at_start { a.start } else { a.end }, point) <= 1e-9 { return a.offset(offset) } }
+    .None
+}
+
+priv fn within(t: f64, length: f64) -> bool { t >= -1e-9 && t <= length + 1e-9 }
+
+priv fn linked(mut d: model.aec.civil.AlignmentDesign, move element: model.aec.civil.Element) {
+    let id = d.elements.len().to_i32() + 1i32
+    element.id = id
+    element.previous = id - 1i32
+    element.next = 0i32
+    if id > 1i32 { d.elements[d.elements.len() - 1u64].next = id }
+    d.elements.push(move element)
+}
+
+priv fn corner(a: Road, b: Road, draft: model.aec.civil.CurbDraft, first_arms: [Bend], second_arms: [Bend]) -> Option<model.aec.civil.AlignmentDesign> {
     if !a.reliable || !b.reliable { return .None }
     let zero = model.types.Vec2 {}
     let la = distance(zero, a.delta)
@@ -81,18 +148,41 @@ priv fn corner(a: Road, b: Road, draft: model.aec.civil.CurbDraft) -> Option<mod
     let after = point.y / sn
     let tin = t - before
     let tout = s + dir * after
-    let stop = tout + dir * draft.overlap_out
-    if tin - draft.overlap_in < -1e-9 || t > la + 1e-9 || tout < -1e-9 || tout > lb + 1e-9 || stop < -1e-9 || stop > lb + 1e-9 { return .None }
+    let along_in = tin - draft.overlap_in
+    let along_out = if draft.forward { s + (after + draft.overlap_out) } else { s - (after + draft.overlap_out) }
+    let b_start = b.start
+    let b_end = advance(b.start, b.delta, 1.0)
+    let entry_arm = bend_at(first_arms, a.start, false, draft.offset_in)
+    if entry_arm is .Some(held) {
+        let moved = held
+        moved.end = advance(a.start, model.types.Vec2 { x: u.y, y: -u.x }, draft.offset_in)
+        entry_arm = .Some(moved)
+    }
+    let exit_arm = bend_at(second_arms, if draft.forward { b_end } else { b_start }, draft.forward, draft.offset_out)
+    if exit_arm is .Some(held) {
+        let moved = held
+        let shifted = advance(if draft.forward { b_end } else { b_start }, model.types.Vec2 { x: v.y, y: -v.x }, draft.offset_out)
+        if draft.forward { moved.start = shifted } else { moved.end = shifted }
+        exit_arm = .Some(moved)
+    }
+    let in_room = if entry_arm is .Some(arm) { arm.length } else { 0.0 }
+    let out_room = if exit_arm is .Some(arm) { arm.length } else { 0.0 }
+    let out_ok = if draft.forward { along_out <= lb + out_room + 1e-9 } else { along_out >= -out_room - 1e-9 }
+    if along_in < -in_room - 1e-9 || along_in > la + 1e-9 || !within(tin, la) || !within(t, la) || !out_ok || !within(tout, lb) { return .None }
+    let over_in = std.f64.max(-along_in, 0.0)
+    let over_out = if draft.forward { std.f64.max(along_out - lb, 0.0) } else { std.f64.max(-along_out, 0.0) }
+    if !(over_in > 1e-9) { entry_arm = .None }
+    if !(over_out > 1e-9) { exit_arm = .None }
     let left = advance(meeting, u, -before)
     let right = advance(meeting, travel, after)
-    let start = advance(left, u, -draft.overlap_in)
-    let end = advance(right, travel, draft.overlap_out)
+    let start = if entry_arm is .Some(arm) { arm.point(arm.length - over_in) } else { advance(left, u, -draft.overlap_in) }
+    let end = if exit_arm is .Some(arm) { arm.point(if draft.forward { over_out } else { arm.length - over_out }) } else { advance(right, travel, draft.overlap_out) }
     let arc_end = draft.overlap_in + length
     let total = arc_end + draft.overlap_out
     let hi = a.station + t - before
     let lo = hi - draft.overlap_in
     let x = project(right, b, v)
-    let y = project(end, b, v)
+    let y = if exit_arm is .Some(_) { b.station + along_out } else { project(end, b, v) }
     let low = if draft.forward { x } else { y }
     let high = if draft.forward { y } else { x }
     let eps = (lo + draft.overlap_in / 1000.0) - lo
@@ -114,6 +204,26 @@ priv fn corner(a: Road, b: Road, draft: model.aec.civil.CurbDraft) -> Option<mod
             own_end: if draft.forward { total - gap } else { arc_end + gap }, meeting: project(meeting, b, v),
         },
     })
+    if entry_arm is .Some(_) || exit_arm is .Some(_) {
+        if entry_arm is .Some(arm) {
+            linked(mut d, model.aec.civil.Element {
+                id: 0i32, kind: .Arc, a: arm.point(arm.length - over_in), mid: arm.point(arm.length - over_in / 2.0), b: arm.end,
+            })
+            linked(mut d, model.aec.civil.Element { id: 0i32, kind: .Line, a: arm.end, b: left })
+        } else {
+            linked(mut d, model.aec.civil.Element { id: 0i32, kind: .Line, a: start, b: left })
+        }
+        linked(mut d, move curve)
+        if exit_arm is .Some(arm) {
+            let near = if draft.forward { arm.start } else { arm.end }
+            let half = arm.point(if draft.forward { over_out / 2.0 } else { arm.length - over_out / 2.0 })
+            linked(mut d, model.aec.civil.Element { id: 0i32, kind: .Line, a: right, b: near })
+            linked(mut d, model.aec.civil.Element { id: 0i32, kind: .Arc, a: near, mid: half, b: end })
+        } else {
+            linked(mut d, model.aec.civil.Element { id: 0i32, kind: .Line, a: right, b: end })
+        }
+        return .Some(move d)
+    }
     let first = if spirals { 4i32 } else { 2i32 }
     let last = if spirals { 6i32 } else { 2i32 }
     d.elements.push(model.aec.civil.Element { id: 1i32, next: first, kind: .Line, a: start, b: left })
@@ -142,15 +252,35 @@ priv fn corner(a: Road, b: Road, draft: model.aec.civil.CurbDraft) -> Option<mod
     .Some(move d)
 }
 
-priv fn curb_design(objects: dwg.writer_ac32.NamedObjects, draft: model.aec.civil.CurbDraft) -> Option<model.aec.civil.AlignmentDesign> {
+priv fn bends(objects: dwg.writer_ac32.NamedObjects, road: u64) -> Vec<Bend> {
+    let out = Vec.new<Bend>()
+    for body in objects.aec {
+        if body.handle != road || body.dxf_name != "AECC_ALIGNMENT" { continue }
+        let store = stored_road(body) ?? break
+        for design in store.designs {
+            for e in design.elements {
+                if e.kind == .Arc {
+                    if Bend.of(e.a, e.mid, e.b) is .Some(arm) { out.push(arm) }
+                }
+            }
+        }
+        break
+    }
+    move out
+}
+
+priv fn curb_design(objects: dwg.writer_ac32.NamedObjects, draft: model.aec.civil.CurbDraft, leads: bool) -> Option<model.aec.civil.AlignmentDesign> {
     if draft.name == "" || draft.handle == 0u64 || draft.incoming == draft.outgoing { return .None }
     if !std.f64.is_finite(draft.offset_in) || !std.f64.is_finite(draft.offset_out) { return .None }
     for n in [draft.overlap_in, draft.overlap_out, draft.radius] { if !std.f64.is_finite(n) || n <= 0.0 { return .None } }
     let incoming = road_lines(objects, draft.incoming) ?? return .None
     let outgoing = road_lines(objects, draft.outgoing) ?? return .None
+    let round = leads && draft.approach is .Tangent
+    let first = if round { bends(objects, draft.incoming) } else { Vec.new<Bend>() }
+    let second = if round { bends(objects, draft.outgoing) } else { Vec.new<Bend>() }
     for a in incoming {
         for b in outgoing {
-            let result = corner(a, b, draft)
+            let result = corner(a, b, draft, first.view_of(), second.view_of())
             if result is .Some(_) { return move result }
         }
     }
@@ -195,7 +325,7 @@ pub fn add_curb_returns(mut objects: dwg.writer_ac32.NamedObjects, root: u64, fi
         let key = model.blocks.block_key(draft.name)
         if names.contains(key) { return false }
         names.insert(move key, true)
-        let d = curb_design(objects, draft) ?? return false
+        let d = curb_design(objects, draft, false) ?? return false
         d.companion = head + 1u64 + children.len()
         let plan = solve(d) ?? return false
         if draft.approach is .Spirals(_, _, _) && !sample_approaches(mut plan) { return false }
