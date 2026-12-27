@@ -148,3 +148,9 @@ For persistent subentity managers, a present `final_flag` selects the associativ
 Action parameters pair a `ParameterClass` with a `solid.assoc.ActionParameter`. The target describes the base, compound or single-dependency record. The value holds class-specific data such as a cached edge curve, a trimming direction or a view label offset. Keep the class, target and value consistent when constructing new records. A detached edge omits its curve. An ASM body uses inline encrypted SAT. If a model cannot be encoded as SAT, the writer marks the body absent. Call `solid.acis_brep.write_sat` before export to catch encoding errors.
 
 The same map exposes array items and modifications, surface actions, annotation links, view representations, center marks and center lines. An array item stores either a direction or a placement matrix. An optional relative matrix is distinct from the transform on the whole array. The annotation reader accepts both the older parameter-based subclass and the R2013 version and dependency fields. Class names in the shared model use uppercase DXF names without the ACDB prefix.
+
+## Group codes
+
+Use `dxf.groups.name(1032i64)` to get `XDataWorldZDisplacement` or `dxf.groups.number("XDataWorldZDisplacement")` to go back. Both return an option. An unnamed code may still carry a value. `dxf.groups.coordinate` identifies its axis (X, Y and Z are 0, 1 and 2) and the group shared by all three components. World position uses group 101 and displacement uses 102.
+
+`dxf.groups.value_type` reports the logical value. For binary encoding use `dxf.binary.group_code_value_type`. Codes 280 through 289 hold bytes in 16-bit fields. Code 105 is a string carrying a DIMSTYLE handle.
