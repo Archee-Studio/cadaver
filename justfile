@@ -18,3 +18,6 @@ install-blood:
     tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
     "$RUNNER_TEMP/blood/blood" pkg fetch
     echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+
+version value:
+    bun run .github/version.ts {{quote(value)}}
