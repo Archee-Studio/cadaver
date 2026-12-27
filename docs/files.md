@@ -338,3 +338,9 @@ A layout uses each viewport’s saved render mode. Wireframe modes draw the soli
 `plot.sheet.VisualStylePreset.from_name` recognizes the 14 standard styles and their alternate spellings. `VisualStyleConfig.from_preset` resolves the face, edge, lighting, opacity and visibility settings. `from_fields` accepts the corresponding custom style fields. The resolved flags describe the requested appearance. Individual export formats support different subsets.
 
 Saved viewport style handles take precedence over numeric render modes when the referenced display settings are available. Model-space SVG, PNG and PDF exports select the active VPORT. Set `scene.use_active_style` to use this selection with `Drawing.compile_into`. The extended reader indexes display settings in `visual_styles` by object handle. The DXF writer retains the source VISUALSTYLE record, including properties outside the plotting subset.
+
+### Entity and layer appearance
+
+Look up an entity by handle in `doc.appearance.values` for standard geometry or `ext.appearance.values` for extended geometry. Entries store a material mode, target handle and shadow flags. A missing entry means ByLayer with normal shadow casting and reception. DWG readers preserve the four material modes in order from zero to three as ByLayer, ByBlock, Global and an explicit handle. Layers expose `material_handle`.
+
+Modern DXF stores explicit material references in group 347 and shadow flags in group 284. A reference alone does not create a material definition. Use an extended document to retain its source objects.
