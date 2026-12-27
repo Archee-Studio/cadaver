@@ -41,64 +41,144 @@ priv fn side_files(path: str, names: [str]) -> Vec<solid.gltf.Resource> needs { 
     out
 }
 
-fn open_model(path: str, kind: str, data: [u8]) -> vellum.engine.Drawing needs { std.sys.Fs } fails { vellum.engine.Error } {
-    let model = try {
+fn read_scene(path: str, kind: str, data: [u8]) -> solid.drawing.Scene needs { std.sys.Fs } fails { vellum.engine.Error } {
+    try {
         if kind == "stl" {
-            solid.drawing.read_stl(data)?
+            solid.drawing.scene_stl(data, stem(path))?
         } else if kind == "fbx" {
-            solid.drawing.read_fbx(data)?
+            solid.drawing.scene_fbx(data)?
         } else if kind == "collada" {
-            solid.drawing.read_collada(data)?
+            solid.drawing.scene_collada(data)?
         } else if kind == "obj" {
             let names = solid.drawing.obj_libraries(data)?
             let files = side_files(path, names.view_of())
-            solid.drawing.read_obj(data, files.view_of())?
+            solid.drawing.scene_obj(data, files.view_of())?
         } else {
             let names = solid.drawing.gltf_files(data)?
             let files = side_files(path, names.view_of())
-            solid.drawing.read_gltf(data, files.view_of())?
+            solid.drawing.scene_gltf(data, files.view_of())?
         }
     } catch {
         solid.drawing.Error { msg } => fail vellum.engine.Error { msg }
     }
+}
+
+fn open_model(path: str, kind: str, data: [u8]) -> vellum.engine.Drawing needs { std.sys.Fs } fails { vellum.engine.Error } {
+    let scene = read_scene(path, kind, data)?
+    let model = try { solid.drawing.scene_to_document(move scene)? }
+    catch { solid.drawing.Error { msg } => fail vellum.engine.Error { msg } }
     vellum.engine.Drawing.from_import(move model)
 }
 
-fn export_kind(format: str) -> bool {
-    format == "stl" || format == "obj" || format == "dae"
+priv fn stem(path: str) -> str {
+    let end = path.len()
+    let dot = end
+    let i = end
+    while i > 0u64 && path.byte(i - 1u64) != 47u8 {
+        i = i - 1u64
+        if dot == end && path.byte(i) == 46u8 { dot = i }
+    }
+    let raw = std.bytes.of_str(path)
+    std.bytes.to_str(raw.view_of()[i..dot]) ?? "scene"
 }
 
-fn write_mesh_file(drw: vellum.engine.Drawing, out_path: str, format: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, vellum.engine.Error } {
-    let scene = drw.export_model()?
+fn export_kind(format: str) -> bool {
+    format == "stl" || format == "obj" || format == "dae" || format == "fbx" || format == "glb" || format == "gltf"
+}
+
+priv fn model_bytes(drw: vellum.engine.Drawing) -> Vec<u8> fails { vellum.engine.Error } {
+    let exported = drw.export_model()?
+    let out = Vec.with_capacity<u8>(exported.glb.len())
+    for b in exported.glb { out.push(b) }
+    out
+}
+
+fn drawing_scene(mut drw: vellum.engine.Drawing) -> solid.drawing.Scene needs { std.sys.Stdio } fails { std.sys.IoError, vellum.engine.Error } {
+    let plan = model.blocks.Plan.from_tables(drw.doc.tables)
+    let names = Vec.new<str>()
+    let slots = Map.new<str, u64>()
+    let members = Vec.new<Vec<u64>>()
+    let flags = Vec.new<u16>()
+    let i = 0u64
+    while i < drw.doc.inserts.len() {
+        let rows = drw.doc.inserts.view_of()
+        flags.push(rows.flags[i])
+        if plan.by_handle.lookup(rows.owner[i]) is .None {
+            let key = model.blocks.block_key(rows.block_name[i])
+            let at = slots.lookup(key) ?? names.len()
+            if at == names.len() {
+                slots.insert(key, at)
+                names.push(rows.block_name[i].clone())
+                members.push(Vec.new<u64>())
+            }
+            members[at].push(i)
+        }
+        i = i + 1u64
+    }
+    if names.len() > 128u64 {
+        std.sys.Stdio.eprintln("warning: more than 128 block names, objects follow layers only")
+        names.clear()
+        members.clear()
+    }
+    for list in members { for row in list { model.entities.set_insert_flags(mut drw.doc.inserts, row, flags[row] | 3u16) } }
+    let loose = model_bytes(drw)?
+    let parts = Vec.new<solid.drawing.BlockView>()
+    let n = 0u64
+    while n < names.len() {
+        for row in members[n] { model.entities.set_insert_flags(mut drw.doc.inserts, row, flags[row]) }
+        parts.push(solid.drawing.BlockView { name: names[n].clone(), glb: model_bytes(drw)? })
+        for row in members[n] { model.entities.set_insert_flags(mut drw.doc.inserts, row, flags[row] | 3u16) }
+        n = n + 1u64
+    }
+    for list in members { for row in list { model.entities.set_insert_flags(mut drw.doc.inserts, row, flags[row]) } }
+    let insunits = drw.doc.drafting.insunits
+    let settings = solid.gltf.Settings { insunits, base: drw.doc.insbase }
+    try { solid.drawing.scene_drawing(loose.view_of(), parts.view_of(), settings.metres(), insunits >= 1i16 && insunits <= 24i16)? }
+    catch { solid.drawing.Error { msg } => fail vellum.engine.Error { msg } }
+}
+
+fn write_mesh_file(move scene: solid.drawing.Scene, out_path: str, format: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, vellum.engine.Error } {
     try {
         if format == "stl" {
-            let bytes = solid.drawing.write_stl(scene.glb.view_of())?
+            let bytes = solid.drawing.write_scene_stl(move scene)?
             let count = bytes.len()
             std.sys.Fs.write(out_path, bytes)?
             return count
         }
         if format == "dae" {
-            let bytes = solid.drawing.write_collada(scene.glb.view_of())?
+            let bytes = solid.drawing.write_scene_collada(move scene)?
             let count = bytes.len()
             std.sys.Fs.write(out_path, bytes)?
             return count
         }
-        let end = out_path.len()
-        let dot = end
-        let i = end
-        while i > 0u64 && out_path.byte(i - 1u64) != 47u8 {
-            i = i - 1u64
-            if dot == end && out_path.byte(i) == 46u8 { dot = i }
+        if format == "fbx" {
+            let bytes = solid.drawing.write_scene_fbx(move scene)?
+            let count = bytes.len()
+            std.sys.Fs.write(out_path, bytes)?
+            return count
         }
-        let raw = std.bytes.of_str(out_path)
-        let stem = std.bytes.to_str(raw.view_of()[i..dot]) ?? "scene"
-        let library = "${stem}.mtl"
-        let target = beside(out_path, library)
-        if target == out_path { fail vellum.engine.Error { msg: "The OBJ output cannot end in .mtl" } }
-        let files = solid.drawing.write_obj(scene.glb.view_of(), library)?
-        let count = files.obj.len()
-        std.sys.Fs.write(target, files.mtl)?
-        std.sys.Fs.write(out_path, files.obj)?
+        if format == "glb" {
+            let bytes = solid.drawing.write_scene_glb(move scene)?
+            let count = bytes.len()
+            std.sys.Fs.write(out_path, bytes)?
+            return count
+        }
+        let extension = if format == "obj" { "mtl" } else { "bin" }
+        let name = stem(out_path)
+        let side = "${name}.${extension}"
+        let target = beside(out_path, side)
+        if target == out_path { fail vellum.engine.Error { msg: "The output name ends like its side file" } }
+        if format == "obj" {
+            let files = solid.drawing.write_scene_obj(move scene, side)?
+            let count = files.obj.len()
+            std.sys.Fs.write(target, files.mtl)?
+            std.sys.Fs.write(out_path, files.obj)?
+            return count
+        }
+        let files = solid.drawing.write_scene_gltf(move scene, side)?
+        let count = files.json.len()
+        std.sys.Fs.write(target, files.bin)?
+        std.sys.Fs.write(out_path, files.json)?
         count
     } catch {
         solid.drawing.Error { msg } => fail vellum.engine.Error { msg }

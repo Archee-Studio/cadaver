@@ -1,0 +1,766 @@
+namespace solid.drawing
+
+pub struct Wavefronts {
+    pub obj: Vec<u8>
+    pub mtl: Vec<u8>
+}
+
+pub struct Assembly {
+    pub json: Vec<u8>
+    pub bin: Vec<u8>
+}
+
+priv fn bytes_of(text: std.bytes.Bytes) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(text.len())
+    for c in text.view_of() { out.push(c) }
+    out
+}
+
+priv fn push_real(mut out: std.bytes.Bytes, value: f64) {
+    if !std.f64.is_finite(value) {
+        out.push_str("0.0")
+        return
+    }
+    let shown = "${value}"
+    let raw = std.bytes.of_str(shown)
+    let n = raw.len()
+    let e = n
+    let dotted = false
+    let i = 0u64
+    while i < n {
+        if raw.view_of()[i] == 101u8 && e == n { e = i }
+        if raw.view_of()[i] == 46u8 { dotted = true }
+        i = i + 1u64
+    }
+    out.push_bytes(raw.view_of()[0u64..e])
+    if !dotted { out.push_str(".0") }
+    out.push_bytes(raw.view_of()[e..n])
+}
+
+priv fn reals(mut out: std.bytes.Bytes, list: [f64], between: u8) {
+    let i = 0u64
+    while i < list.len() {
+        if i > 0u64 { out.push_byte(between) }
+        push_real(mut out, list[i])
+        i = i + 1u64
+    }
+}
+
+priv fn push_json(mut out: std.bytes.Bytes, list: [f64]) {
+    out.push_byte(91u8)
+    reals(mut out, list, 44u8)
+    out.push_byte(93u8)
+}
+
+priv fn push_vector(mut out: std.bytes.Bytes, p: model.types.Vec3, between: u8) {
+    push_real(mut out, p.x)
+    out.push_byte(between)
+    push_real(mut out, p.y)
+    out.push_byte(between)
+    push_real(mut out, p.z)
+}
+
+priv fn unit_clamp(value: f32) -> f64 {
+    if !(value > 0.0f32) { return 0.0 }
+    if value > 1.0f32 { return 1.0 }
+    value.to_f64()
+}
+
+priv fn single_bits(mut out: Vec<u8>, value: f32) {
+    let bits = std.f32.to_bits(value)
+    out.push((bits & 255u32).to_u8())
+    out.push(((bits >> 8u32) & 255u32).to_u8())
+    out.push(((bits >> 16u32) & 255u32).to_u8())
+    out.push(((bits >> 24u32) & 255u32).to_u8())
+}
+
+priv fn narrow(value: f64) -> f32 {
+    if !std.f64.is_finite(value) { return 0.0f32 }
+    value.to_f32()
+}
+
+priv fn word_bits(mut out: Vec<u8>, value: u32) {
+    out.push((value & 255u32).to_u8())
+    out.push(((value >> 8u32) & 255u32).to_u8())
+    out.push(((value >> 16u32) & 255u32).to_u8())
+    out.push(((value >> 24u32) & 255u32).to_u8())
+}
+
+priv struct Buffers {
+    data: Vec<u8>
+    views: std.bytes.Bytes
+    accessors: std.bytes.Bytes
+    view_count: u64
+    accessor_count: u64
+}
+
+fn Buffers.view(mut b: Buffers, start: u64, target: u32) -> u64 {
+    if b.view_count > 0u64 { b.views.push_byte(44u8) }
+    let length = b.data.len() - start
+    b.views.push_str("{\"buffer\":0,\"byteOffset\":${start},\"byteLength\":${length},\"target\":${target}}")
+    b.view_count = b.view_count + 1u64
+    b.view_count - 1u64
+}
+
+fn Buffers.open(mut b: Buffers, view: u64, kind: u64, count: u64, shape: str) -> u64 {
+    if b.accessor_count > 0u64 { b.accessors.push_byte(44u8) }
+    b.accessors.push_str("{\"bufferView\":${view},\"componentType\":${kind},\"count\":${count},\"type\":\"")
+    b.accessors.push_str(shape)
+    b.accessors.push_str("\"")
+    b.accessor_count = b.accessor_count + 1u64
+    b.accessor_count - 1u64
+}
+
+fn Buffers.floats(mut b: Buffers, values: [f32], width: u64, shape: str, bounded: bool) -> u64 {
+    let start = b.data.len()
+    for v in values { single_bits(mut b.data, v) }
+    let view = b.view(start, 34962u32)
+    let index = b.open(view, 5126u64, values.len() / width, shape)
+    if bounded {
+        let low = [0.0f64; 16]
+        let high = [0.0f64; 16]
+        let c = 0u64
+        while c < width {
+            let least = values[c]
+            let most = values[c]
+            let i = c
+            while i < values.len() {
+                if values[i] < least { least = values[i] }
+                if values[i] > most { most = values[i] }
+                i = i + width
+            }
+            low[c] = least.to_f64()
+            high[c] = most.to_f64()
+            c = c + 1u64
+        }
+        b.accessors.push_str(",\"min\":[")
+        push_vector(mut b.accessors, model.types.Vec3 { x: low[0u64], y: low[1u64], z: low[2u64] }, 44u8)
+        b.accessors.push_str("],\"max\":[")
+        push_vector(mut b.accessors, model.types.Vec3 { x: high[0u64], y: high[1u64], z: high[2u64] }, 44u8)
+        b.accessors.push_byte(93u8)
+    }
+    b.accessors.push_byte(125u8)
+    index
+}
+
+fn Buffers.indices(mut b: Buffers, triangles: [u32]) -> u64 {
+    let start = b.data.len()
+    for v in triangles { word_bits(mut b.data, v) }
+    let view = b.view(start, 34963u32)
+    let index = b.open(view, 5125u64, triangles.len(), "SCALAR")
+    b.accessors.push_byte(125u8)
+    index
+}
+
+priv struct Extent {
+    any: bool
+    low: model.types.Vec3
+    high: model.types.Vec3
+}
+
+fn Scene.extent(scene: Scene) -> Extent {
+    let out = Extent { any: false, low: model.types.Vec3 {}, high: model.types.Vec3 {} }
+    let axes = axis_change(scene.z_up, true)
+    let to_mm = scene.unit * 1000.0
+    for node in scene.placing() {
+        let m = scene.nodes[node].mesh.to_u64()
+        let full = multiply(axes, scene.world(node))
+        for group in scene.meshes[m].groups {
+            for index in group.triangles {
+                let q = point(full, scene.meshes[m].positions[index.to_u64()])
+                let p = model.types.Vec3 { x: q.x * to_mm, y: q.y * to_mm, z: q.z * to_mm }
+                if !finite(p) { continue }
+                if !out.any {
+                    out.any = true
+                    out.low = p
+                    out.high = p
+                } else {
+                    out.low = model.types.Vec3 { x: std.f64.min(out.low.x, p.x), y: std.f64.min(out.low.y, p.y), z: std.f64.min(out.low.z, p.z) }
+                    out.high = model.types.Vec3 { x: std.f64.max(out.high.x, p.x), y: std.f64.max(out.high.y, p.y), z: std.f64.max(out.high.z, p.z) }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn gltf_build(move source: Scene, uri: str) -> Assembly fails { Error } {
+    let scene = move source
+    let count = scene.placed_triangles()?
+    let extent = scene.extent()
+    scene.convert(1.0, false)
+    let b = Buffers { data: Vec.new<u8>(), views: std.bytes.Bytes.new(), accessors: std.bytes.Bytes.new(), view_count: 0u64, accessor_count: 0u64 }
+    let materials = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < scene.materials.len() {
+        if i > 0u64 { materials.push_byte(44u8) }
+        materials.push_str("{\"name\":")
+        model.json.push_string(mut materials, scene.materials[i].name)
+        materials.push_str(",\"pbrMetallicRoughness\":{\"baseColorFactor\":[")
+        let color = scene.materials[i].color
+        reals(mut materials, [unit_clamp(color[0u64]), unit_clamp(color[1u64]), unit_clamp(color[2u64]), unit_clamp(color[3u64])], 44u8)
+        materials.push_str("],\"metallicFactor\":")
+        push_real(mut materials, unit_clamp(scene.materials[i].metallic))
+        materials.push_str(",\"roughnessFactor\":")
+        push_real(mut materials, unit_clamp(scene.materials[i].roughness))
+        materials.push_byte(125u8)
+        if color[3u64] < 1.0f32 { materials.push_str(",\"alphaMode\":\"BLEND\"") }
+        if scene.materials[i].double_sided { materials.push_str(",\"doubleSided\":true") }
+        if scene.materials[i].extras != "" {
+            materials.push_str(",\"extras\":")
+            materials.push_str(scene.materials[i].extras)
+        }
+        materials.push_byte(125u8)
+        i = i + 1u64
+    }
+    let meshes = std.bytes.Bytes.new()
+    let slots = Vec.with_capacity<i64>(scene.meshes.len())
+    let used = 0i64
+    let m = 0u64
+    while m < scene.meshes.len() {
+        if SceneMesh.triangle_count(scene.meshes[m]) == 0u64 || scene.meshes[m].positions.len() == 0u64 {
+            slots.push(-1i64)
+            m = m + 1u64
+            continue
+        }
+        let size = scene.meshes[m].positions.len()
+        let positions = Vec.with_capacity<f32>(size * 3u64)
+        for p in scene.meshes[m].positions {
+            positions.push(narrow(p.x))
+            positions.push(narrow(p.y))
+            positions.push(narrow(p.z))
+        }
+        let position = b.floats(positions.view_of(), 3u64, "VEC3", true)
+        let normal: Option<u64> = .None
+        if scene.meshes[m].normals.len() == size {
+            let values = Vec.with_capacity<f32>(size * 3u64)
+            for n in scene.meshes[m].normals {
+                values.push(n.x)
+                values.push(n.y)
+                values.push(n.z)
+            }
+            normal = .Some(b.floats(values.view_of(), 3u64, "VEC3", false))
+        }
+        let uv: Option<u64> = .None
+        if scene.meshes[m].uvs.len() == size {
+            let values = Vec.with_capacity<f32>(size * 2u64)
+            for t in scene.meshes[m].uvs {
+                values.push(t.u)
+                values.push(1.0f32 - t.v)
+            }
+            uv = .Some(b.floats(values.view_of(), 2u64, "VEC2", false))
+        }
+        if used > 0i64 { meshes.push_byte(44u8) }
+        meshes.push_str("{\"name\":")
+        model.json.push_string(mut meshes, scene.meshes[m].name)
+        meshes.push_str(",\"primitives\":[")
+        let first = true
+        for group in scene.meshes[m].groups {
+            if group.triangles.len() == 0u64 { continue }
+            let indices = b.indices(group.triangles.view_of())
+            if !first { meshes.push_byte(44u8) }
+            first = false
+            meshes.push_str("{\"attributes\":{\"POSITION\":${position}")
+            if normal is .Some(n) { meshes.push_str(",\"NORMAL\":${n}") }
+            if uv is .Some(t) { meshes.push_str(",\"TEXCOORD_0\":${t}") }
+            meshes.push_str("},\"indices\":${indices},\"mode\":4")
+            if group.material >= 0i64 { meshes.push_str(",\"material\":${group.material}") }
+            meshes.push_byte(125u8)
+        }
+        meshes.push_str("]}")
+        slots.push(used)
+        used = used + 1i64
+        m = m + 1u64
+    }
+    let children = Map.new<u64, Vec<u64>>()
+    let roots = Vec.new<u64>()
+    i = 0u64
+    while i < scene.nodes.len() {
+        let parent = scene.nodes[i].parent
+        if parent >= 0i64 && parent.to_u64() < scene.nodes.len() && parent.to_u64() != i { children.push_entry(parent.to_u64(), i) }
+        else { roots.push(i) }
+        i = i + 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("{\"asset\":{\"version\":\"2.0\",\"generator\":\"Vellum ${model.release.VERSION}\",\"extras\":{\"sourceUnit\":")
+    model.json.push_string(mut out, scene.source_unit)
+    out.push_str(",\"unitSource\":")
+    model.json.push_string(mut out, scene.unit_source)
+    out.push_str(",\"triangles\":${count}")
+    if extent.any {
+        out.push_str(",\"bboxMm\":{\"min\":[")
+        push_vector(mut out, extent.low, 44u8)
+        out.push_str("],\"max\":[")
+        push_vector(mut out, extent.high, 44u8)
+        out.push_str("]}")
+    }
+    out.push_str("}},\"scene\":0,\"scenes\":[{")
+    if roots.len() > 0u64 {
+        out.push_str("\"nodes\":[")
+        let k = 0u64
+        while k < roots.len() {
+            if k > 0u64 { out.push_byte(44u8) }
+            out.push_u64(roots[k])
+            k = k + 1u64
+        }
+        out.push_byte(93u8)
+    }
+    out.push_str("}]")
+    if scene.nodes.len() > 0u64 {
+        out.push_str(",\"nodes\":[")
+        i = 0u64
+        while i < scene.nodes.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            out.push_str("{\"name\":")
+            model.json.push_string(mut out, scene.nodes[i].name)
+            let local = scene.nodes[i].local
+            let still = identity()
+            let same = true
+            let k = 0u64
+            while k < 16u64 {
+                if local[k] != still[k] { same = false }
+                if !std.f64.is_finite(local[k]) { local[k] = 0.0 }
+                k = k + 1u64
+            }
+            if !same {
+                out.push_str(",\"matrix\":")
+                push_json(mut out, local)
+            }
+            let mesh = scene.nodes[i].mesh
+            if mesh >= 0i64 && mesh.to_u64() < slots.len() && slots[mesh.to_u64()] >= 0i64 {
+                let slot = slots[mesh.to_u64()]
+                out.push_str(",\"mesh\":${slot}")
+            }
+            if children.get_view(i) is .Some(list) {
+                out.push_str(",\"children\":[")
+                let first = true
+                for child in list {
+                    if !first { out.push_byte(44u8) }
+                    first = false
+                    out.push_u64(child)
+                }
+                out.push_byte(93u8)
+            }
+            out.push_byte(125u8)
+            i = i + 1u64
+        }
+        out.push_byte(93u8)
+    }
+    if used > 0i64 {
+        out.push_str(",\"meshes\":[")
+        out.push_bytes(meshes.view_of())
+        out.push_byte(93u8)
+    }
+    if scene.materials.len() > 0u64 {
+        out.push_str(",\"materials\":[")
+        out.push_bytes(materials.view_of())
+        out.push_byte(93u8)
+    }
+    if b.accessor_count > 0u64 {
+        out.push_str(",\"accessors\":[")
+        out.push_bytes(b.accessors.view_of())
+        out.push_str("],\"bufferViews\":[")
+        out.push_bytes(b.views.view_of())
+        let length = b.data.len()
+        out.push_str("],\"buffers\":[{\"byteLength\":${length}")
+        if uri != "" {
+            out.push_str(",\"uri\":")
+            model.json.push_string(mut out, uri)
+        }
+        out.push_str("}]")
+    }
+    out.push_byte(125u8)
+    Assembly { json: bytes_of(out), bin: copy(b.data.view_of()) }
+}
+
+pub fn write_scene_gltf(move scene: Scene, uri: str) -> Assembly fails { Error } {
+    gltf_build(move scene, uri)?
+}
+
+pub fn write_scene_glb(move scene: Scene) -> Vec<u8> fails { Error } {
+    let built = gltf_build(move scene, "")?
+    let json = copy(built.json.view_of())
+    while json.len() % 4u64 != 0u64 { json.push(32u8) }
+    let bin = copy(built.bin.view_of())
+    while bin.len() % 4u64 != 0u64 { bin.push(0u8) }
+    let total = 20u64 + json.len() + if bin.len() > 0u64 { 8u64 + bin.len() } else { 0u64 }
+    if total > 4294967295u64 { fail Error { msg: "GLB output is too large" } }
+    let out = Vec.with_capacity<u8>(total)
+    word_bits(mut out, 1179937895u32)
+    word_bits(mut out, 2u32)
+    word_bits(mut out, total.to_u32())
+    word_bits(mut out, json.len().to_u32())
+    word_bits(mut out, 1313821514u32)
+    for c in json { out.push(c) }
+    if bin.len() > 0u64 {
+        word_bits(mut out, bin.len().to_u32())
+        word_bits(mut out, 5130562u32)
+        for c in bin { out.push(c) }
+    }
+    out
+}
+
+pub fn write_scene_stl(move source: Scene) -> Vec<u8> fails { Error } {
+    let scene = move source
+    let count = scene.placed_triangles()?
+    scene.convert(0.001, true)
+    let out = Vec.with_capacity<u8>(84u64 + count * 50u64)
+    let title = std.bytes.of_str("vellum binary STL, millimetres")
+    let i = 0u64
+    while i < 80u64 {
+        out.push(if i < title.len() { title.view_of()[i] } else { 32u8 })
+        i = i + 1u64
+    }
+    word_bits(mut out, count.to_u32())
+    for node in scene.placing() {
+        let mesh = scene.baked(node)
+        for group in mesh.groups {
+            let t = 0u64
+            while t + 3u64 <= group.triangles.len() {
+                let a = mesh.positions[group.triangles[t].to_u64()]
+                let b = mesh.positions[group.triangles[t + 1u64].to_u64()]
+                let c = mesh.positions[group.triangles[t + 2u64].to_u64()]
+                let n = normal(a, b, c)
+                for v in [n, a, b, c] {
+                    single_bits(mut out, narrow(v.x))
+                    single_bits(mut out, narrow(v.y))
+                    single_bits(mut out, narrow(v.z))
+                }
+                out.push(0u8)
+                out.push(0u8)
+                t = t + 3u64
+            }
+        }
+    }
+    out
+}
+
+priv fn one_line(source: str) -> str {
+    let raw = std.bytes.of_str(source)
+    let clean = std.bytes.Bytes.with_capacity(raw.len())
+    for c in raw.view_of() { clean.push_byte(if c < 32u8 || c == 127u8 { 95u8 } else { c }) }
+    let (a, b) = trim(clean.view_of(), 0u64, clean.len())
+    if a == b { return "unnamed" }
+    text(clean.view_of()[a..b])
+}
+
+priv fn material_names(scene: Scene) -> Vec<str> {
+    let names = Vec.new<str>()
+    let used = Set.new<str>()
+    let next = Map.new<str, u64>()
+    for material in scene.materials {
+        let base = one_line(material.name)
+        let candidate = base.clone()
+        let n = next.lookup(base) ?? 2u64
+        while used.contains(candidate) {
+            candidate = "${base}_${n}"
+            n = n + 1u64
+        }
+        next.insert(base, n)
+        used.insert(candidate.clone())
+        names.push(move candidate)
+    }
+    names
+}
+
+pub fn write_scene_obj(move source: Scene, library_name: str) -> Wavefronts fails { Error } {
+    let scene = move source
+    let _ = scene.placed_triangles()?
+    scene.convert(0.001, true)
+    let names = material_names(scene)
+    let taken = Set.new<str>()
+    for name in names { taken.insert(name.clone()) }
+    let fallback = "default"
+    while taken.contains(fallback) { fallback = "${fallback}_" }
+    let mtl = std.bytes.Bytes.new()
+    mtl.push_str("# vellum\n")
+    let i = 0u64
+    while i < scene.materials.len() {
+        mtl.push_str("newmtl ")
+        mtl.push_str(names[i])
+        let color = scene.materials[i].color
+        mtl.push_str("\nKd ")
+        reals(mut mtl, [color[0u64].to_f64(), color[1u64].to_f64(), color[2u64].to_f64()], 32u8)
+        mtl.push_str("\nd ")
+        push_real(mut mtl, color[3u64].to_f64())
+        mtl.push_str("\nPm ")
+        push_real(mut mtl, scene.materials[i].metallic.to_f64())
+        mtl.push_str("\nPr ")
+        push_real(mut mtl, scene.materials[i].roughness.to_f64())
+        mtl.push_str("\n\n")
+        i = i + 1u64
+    }
+    let obj = std.bytes.Bytes.new()
+    obj.push_str("# vellum, millimetres, Z up\nmtllib ")
+    obj.push_str(one_line(library_name))
+    obj.push_byte(10u8)
+    let v_base = 1u64
+    let t_base = 1u64
+    let n_base = 1u64
+    let plain = false
+    for node in scene.placing() {
+        let mesh = scene.baked(node)
+        obj.push_str("o ")
+        obj.push_str(one_line(scene.nodes[node].name))
+        obj.push_byte(10u8)
+        for p in mesh.positions {
+            obj.push_str("v ")
+            push_vector(mut obj, p, 32u8)
+            obj.push_byte(10u8)
+        }
+        let textured = mesh.uvs.len() == mesh.positions.len() && mesh.uvs.len() > 0u64
+        let normalled = mesh.normals.len() == mesh.positions.len() && mesh.normals.len() > 0u64
+        if textured {
+            for t in mesh.uvs {
+                obj.push_str("vt ")
+                reals(mut obj, [t.u.to_f64(), t.v.to_f64()], 32u8)
+                obj.push_byte(10u8)
+            }
+        }
+        if normalled {
+            for n in mesh.normals {
+                obj.push_str("vn ")
+                reals(mut obj, [n.x.to_f64(), n.y.to_f64(), n.z.to_f64()], 32u8)
+                obj.push_byte(10u8)
+            }
+        }
+        for group in mesh.groups {
+            obj.push_str("usemtl ")
+            if group.material >= 0i64 {
+                obj.push_str(names[group.material.to_u64()])
+            } else {
+                plain = true
+                obj.push_str(fallback)
+            }
+            obj.push_byte(10u8)
+            let k = 0u64
+            while k < group.triangles.len() {
+                if k % 3u64 == 0u64 { obj.push_byte(102u8) }
+                let at = group.triangles[k].to_u64()
+                obj.push_byte(32u8)
+                obj.push_u64(v_base + at)
+                if textured {
+                    obj.push_byte(47u8)
+                    obj.push_u64(t_base + at)
+                }
+                if normalled {
+                    if !textured { obj.push_byte(47u8) }
+                    obj.push_byte(47u8)
+                    obj.push_u64(n_base + at)
+                }
+                if k % 3u64 == 2u64 { obj.push_byte(10u8) }
+                k = k + 1u64
+            }
+        }
+        v_base = v_base + mesh.positions.len()
+        if textured { t_base = t_base + mesh.uvs.len() }
+        if normalled { n_base = n_base + mesh.normals.len() }
+    }
+    if plain {
+        mtl.push_str("newmtl ")
+        mtl.push_str(fallback)
+        mtl.push_str("\nKd 0.8 0.8 0.8\nd 1.0\n\n")
+    }
+    Wavefronts { obj: bytes_of(obj), mtl: bytes_of(mtl) }
+}
+
+priv fn escape(source: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(source.len())
+    let raw = std.bytes.of_str(source)
+    for c in raw.view_of() {
+        if c == 38u8 {
+            out.push_str("&amp;")
+        } else if c == 60u8 {
+            out.push_str("&lt;")
+        } else if c == 62u8 {
+            out.push_str("&gt;")
+        } else if c == 34u8 {
+            out.push_str("&quot;")
+        } else if c == 39u8 {
+            out.push_str("&apos;")
+        } else {
+            out.push_byte(if (c < 32u8 && c != 9u8) || c == 127u8 { 32u8 } else { c })
+        }
+    }
+    text(out.view_of())
+}
+
+fn SceneMesh.used(mesh: SceneMesh) -> Vec<i64> {
+    let out = Vec.new<i64>()
+    for group in mesh.groups { if group.material >= 0i64 { out.push(group.material) } }
+    out.sort()
+    let unique = Vec.new<i64>()
+    for m in out { if unique.len() == 0u64 || unique[unique.len() - 1u64] != m { unique.push(m) } }
+    unique
+}
+
+priv fn source_open(mut out: std.bytes.Bytes, id: str, suffix: str, count: u64) {
+    out.push_str("      <source id=\"${id}-${suffix}\"><float_array id=\"${id}-${suffix}-array\" count=\"${count}\">")
+}
+
+priv fn source_close(mut out: std.bytes.Bytes, id: str, suffix: str, count: u64, params: str, width: u64) {
+    out.push_str("</float_array><technique_common><accessor source=\"#${id}-${suffix}-array\" count=\"${count}\" stride=\"${width}\">")
+    let raw = std.bytes.of_str(params)
+    for c in raw.view_of() {
+        out.push_str("<param name=\"")
+        out.push_byte(c)
+        out.push_str("\" type=\"float\"/>")
+    }
+    out.push_str("</accessor></technique_common></source>\n")
+}
+
+priv fn collada_node(mut out: std.bytes.Bytes, scene: Scene, children: Map<u64, Vec<u64>>, index: u64, depth: u64) {
+    if depth > 256u64 { return }
+    let pad = std.bytes.Bytes.new()
+    let k = 0u64
+    while k < depth + 3u64 {
+        pad.push_str("  ")
+        k = k + 1u64
+    }
+    out.push_bytes(pad.view_of())
+    out.push_str("<node id=\"node-${index}\" name=\"")
+    out.push_str(escape(scene.nodes[index].name))
+    out.push_str("\" type=\"NODE\">\n")
+    let local = scene.nodes[index].local
+    let still = identity()
+    let same = true
+    k = 0u64
+    while k < 16u64 {
+        if local[k] != still[k] { same = false }
+        k = k + 1u64
+    }
+    if !same {
+        let rows = [0.0f64; 16]
+        k = 0u64
+        while k < 16u64 {
+            rows[k] = local[(k % 4u64) * 4u64 + k / 4u64]
+            k = k + 1u64
+        }
+        out.push_bytes(pad.view_of())
+        out.push_str("  <matrix sid=\"transform\">")
+        reals(mut out, rows, 32u8)
+        out.push_str("</matrix>\n")
+    }
+    let mesh = scene.nodes[index].mesh
+    if mesh >= 0i64 && mesh.to_u64() < scene.meshes.len() {
+        out.push_bytes(pad.view_of())
+        out.push_str("  <instance_geometry url=\"#geometry-${mesh}\">")
+        let used = SceneMesh.used(scene.meshes[mesh.to_u64()])
+        if used.len() > 0u64 {
+            out.push_str("<bind_material><technique_common>")
+            for m in used { out.push_str("<instance_material symbol=\"material-${m}\" target=\"#material-${m}\"/>") }
+            out.push_str("</technique_common></bind_material>")
+        }
+        out.push_str("</instance_geometry>\n")
+    }
+    if children.get_view(index) is .Some(list) {
+        for child in list { collada_node(mut out, scene, children, child, depth + 1u64) }
+    }
+    out.push_bytes(pad.view_of())
+    out.push_str("</node>\n")
+}
+
+pub fn write_scene_collada(move source: Scene) -> Vec<u8> fails { Error } {
+    let scene = move source
+    let _ = scene.placed_triangles()?
+    scene.convert(0.001, true)
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<COLLADA xmlns=\"http://www.collada.org/2005/11/COLLADASchema\" version=\"1.4.1\">\n")
+    out.push_str("  <asset>\n    <contributor><authoring_tool>vellum</authoring_tool></contributor>\n    <created>2000-01-01T00:00:00Z</created>\n    <modified>2000-01-01T00:00:00Z</modified>\n    <unit name=\"millimeter\" meter=\"0.001\"/>\n    <up_axis>Z_UP</up_axis>\n  </asset>\n")
+    let i = 0u64
+    if scene.materials.len() > 0u64 {
+        out.push_str("  <library_effects>\n")
+        while i < scene.materials.len() {
+            out.push_str("    <effect id=\"effect-${i}\"><profile_COMMON><technique sid=\"common\"><lambert><diffuse><color sid=\"diffuse\">")
+            let color = scene.materials[i].color
+            reals(mut out, [color[0u64].to_f64(), color[1u64].to_f64(), color[2u64].to_f64(), color[3u64].to_f64()], 32u8)
+            out.push_str("</color></diffuse></lambert></technique></profile_COMMON>")
+            if scene.materials[i].double_sided { out.push_str("<extra><technique profile=\"GOOGLEEARTH\"><double_sided>1</double_sided></technique></extra>") }
+            out.push_str("</effect>\n")
+            i = i + 1u64
+        }
+        out.push_str("  </library_effects>\n  <library_materials>\n")
+        i = 0u64
+        while i < scene.materials.len() {
+            out.push_str("    <material id=\"material-${i}\" name=\"")
+            out.push_str(escape(scene.materials[i].name))
+            out.push_str("\"><instance_effect url=\"#effect-${i}\"/></material>\n")
+            i = i + 1u64
+        }
+        out.push_str("  </library_materials>\n")
+    }
+    out.push_str("  <library_geometries>\n")
+    let g = 0u64
+    while g < scene.meshes.len() {
+        let id = "geometry-${g}"
+        out.push_str("    <geometry id=\"${id}\" name=\"")
+        out.push_str(escape(scene.meshes[g].name))
+        out.push_str("\"><mesh>\n")
+        let size = scene.meshes[g].positions.len()
+        source_open(mut out, id, "positions", size * 3u64)
+        let first = true
+        for p in scene.meshes[g].positions {
+            if !first { out.push_byte(32u8) }
+            first = false
+            push_vector(mut out, p, 32u8)
+        }
+        source_close(mut out, id, "positions", size, "XYZ", 3u64)
+        let normalled = size > 0u64 && scene.meshes[g].normals.len() == size
+        let textured = size > 0u64 && scene.meshes[g].uvs.len() == size
+        if normalled {
+            source_open(mut out, id, "normals", size * 3u64)
+            first = true
+            for n in scene.meshes[g].normals {
+                if !first { out.push_byte(32u8) }
+                first = false
+                reals(mut out, [n.x.to_f64(), n.y.to_f64(), n.z.to_f64()], 32u8)
+            }
+            source_close(mut out, id, "normals", size, "XYZ", 3u64)
+        }
+        if textured {
+            source_open(mut out, id, "uvs", size * 2u64)
+            first = true
+            for t in scene.meshes[g].uvs {
+                if !first { out.push_byte(32u8) }
+                first = false
+                reals(mut out, [t.u.to_f64(), t.v.to_f64()], 32u8)
+            }
+            source_close(mut out, id, "uvs", size, "ST", 2u64)
+        }
+        out.push_str("      <vertices id=\"${id}-vertices\"><input semantic=\"POSITION\" source=\"#${id}-positions\"/></vertices>\n")
+        for group in scene.meshes[g].groups {
+            out.push_str("      <triangles")
+            if group.material >= 0i64 {
+                let m = group.material
+                out.push_str(" material=\"material-${m}\"")
+            }
+            let faces = group.triangles.len() / 3u64
+            out.push_str(" count=\"${faces}\"><input semantic=\"VERTEX\" source=\"#${id}-vertices\" offset=\"0\"/>")
+            if normalled { out.push_str("<input semantic=\"NORMAL\" source=\"#${id}-normals\" offset=\"0\"/>") }
+            if textured { out.push_str("<input semantic=\"TEXCOORD\" source=\"#${id}-uvs\" offset=\"0\" set=\"0\"/>") }
+            out.push_str("<p>")
+            let k = 0u64
+            while k < group.triangles.len() {
+                if k > 0u64 { out.push_byte(32u8) }
+                out.push_u64(group.triangles[k].to_u64())
+                k = k + 1u64
+            }
+            out.push_str("</p></triangles>\n")
+        }
+        out.push_str("    </mesh></geometry>\n")
+        g = g + 1u64
+    }
+    out.push_str("  </library_geometries>\n  <library_visual_scenes>\n    <visual_scene id=\"scene\" name=\"scene\">\n")
+    let children = Map.new<u64, Vec<u64>>()
+    let roots = Vec.new<u64>()
+    i = 0u64
+    while i < scene.nodes.len() {
+        let parent = scene.nodes[i].parent
+        if parent >= 0i64 && parent.to_u64() < scene.nodes.len() && parent.to_u64() != i { children.push_entry(parent.to_u64(), i) }
+        else { roots.push(i) }
+        i = i + 1u64
+    }
+    for root in roots { collada_node(mut out, scene, children, root, 0u64) }
+    out.push_str("    </visual_scene>\n  </library_visual_scenes>\n  <scene><instance_visual_scene url=\"#scene\"/></scene>\n</COLLADA>\n")
+    bytes_of(out)
+}
