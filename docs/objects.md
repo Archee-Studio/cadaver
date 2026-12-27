@@ -396,6 +396,12 @@ Pass the group handle to `dxf.ext.patch_objects`. A membership change adds or re
 
 A new sort table in `write_dxf_extended` takes explicit keys. Choose unique keys and provide the owner dictionary, block record and entity references.
 
+### DXF scales and image definitions
+
+Use `doc.objects.get_scale(handle)` and `doc.objects.get_imagedef(handle)` to inspect a definition. Copy the result with `to_owned()` and edit the copy. Scale units must be positive. Image resolution codes are 0 for unspecified, 2 for centimeters and 5 for inches. Editing the file name updates the path on linked images in memory without opening the file.
+
+Call `doc.replace_scale(move scale)` or `doc.replace_image_definition(move image)` and pass the handle to `dxf.ext.patch_objects`. Both methods retain the original owner and version fields. Repeated values for one setting make the edit ambiguous and cause it to fail.
+
 ### DXF XRecord values
 
 Call `doc.set_xrecord_value(handle, index, value)` to replace an entry by its zero-based position. Keep its type and use one `.Point3D(x,y,z)` entry for a coordinate group. Strings may contain tabs, line breaks and carets. A binary chunk can hold up to 127 bytes. Handles and incomplete records are read-only.
