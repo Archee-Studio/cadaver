@@ -1,0 +1,137 @@
+namespace dxf.reader
+
+priv struct InventoryBuilder {
+    index: model.inventory.Index
+    applications: Map<str,u64> = Map.new<str,u64>()
+    names: Vec<str> = Vec.new<str>()
+    reactors: Vec<u64> = Vec.new<u64>()
+}
+
+priv fn inventory_data(mut b: InventoryBuilder, src: [u8], start: u64, end: u64, binary: bool, handle: u64) {
+    if binary {
+        let text = std.bytes.Bytes.new()
+        dxf.binary.ascii_span(src, start, end, mut text)
+        inventory_text(mut b, text.view_of(), 0u64, text.len(), handle)
+    } else { inventory_text(mut b, src, start, end, handle) }
+}
+
+priv fn inventory_text(mut b: InventoryBuilder, src: [u8], start: u64, end: u64, handle: u64) {
+    let r = DxfCursor { at: start, len: end }
+    let xd = model.xdata.ExtendedData.new()
+    while r.at < end {
+        let pair = next_pair(src, mut r)
+        if !pair.valid { break }
+        let _ = xd.push_dxf_pair(pair.code, src[pair.val_start..pair.val_end])
+    }
+    let mark = b.names.len()
+    while xd.apps.len() > 0u64 {
+        let app = xd.apps.pop() ?? break
+        b.names.push(std.text.ascii_upper_str(app.app_name))
+        b.index.data.push(model.inventory.Data { owner: handle, application: 0u64, values: .Some(move app.values) })
+    }
+    let i = mark
+    let j = b.names.len()
+    while i + 1u64 < j {
+        j = j - 1u64
+        b.names.swap(i, j)
+        b.index.data.swap(i, j)
+        i = i + 1u64
+    }
+}
+
+priv fn inventory_row(mut b: InventoryBuilder, src: [u8], mut r: DxfCursor, section: str, name: str, offset: u64) {
+    let entity = section == "ENTITIES" || section == "BLOCKS"
+    let table = section == "TABLES"
+    let class = section == "CLASSES"
+    if !entity && !table && !class && section != "OBJECTS" { return }
+    if name == "ENDTAB" || name == "SEQEND" || name == "VERTEX" { return }
+    let h = 0u64
+    let owner = 0u64
+    let have_owner = false
+    let ext = 0u64
+    let state = 0u8
+    let depth = 0u64
+    let app = ""
+    let data_start = src.len()
+    let end = src.len()
+    b.reactors.truncate(0u64)
+    while true {
+        let p = next_pair(src, mut r)
+        if !p.valid { break }
+        if p.code == 0i64 {
+            end = p.pair_start
+            push_back(mut r, p)
+            break
+        }
+        if class {
+            if p.code == 1i64 { b.index.classes.push(pair_str_trimmed(src, p)) }
+            continue
+        }
+        if p.code == 102i64 {
+            let tag = pair_str_trimmed(src, p)
+            if tag == "}" {
+                if depth > 0u64 { depth = depth - 1u64 }
+                if depth == 0u64 { state = 0u8 }
+            } else if tag.starts_with("{") {
+                if depth == 0u64 {
+                    state = if tag == "{ACAD_REACTORS" { 1u8 } else if tag == "{ACAD_XDICTIONARY" { 2u8 } else { 3u8 }
+                }
+                depth = depth + 1u64
+            }
+        } else if depth > 0u64 {
+            if depth == 1u64 && state == 1u8 && p.code == 330i64 { b.reactors.push(pair_handle(src, p)) }
+            if depth == 1u64 && state == 2u8 && p.code == 360i64 { ext = pair_handle(src, p) }
+        } else if (p.code == 5i64 && name != "DIMSTYLE") || (p.code == 105i64 && name == "DIMSTYLE") {
+            if h == 0u64 { h = pair_handle(src, p) }
+        } else if p.code == 330i64 && !have_owner {
+            owner = pair_handle(src, p)
+            have_owner = true
+        } else if p.code == 2i64 && name == "APPID" {
+            app = pair_str_trimmed(src, p)
+        } else if p.code == 1001i64 && data_start == src.len() { data_start = p.pair_start }
+    }
+    if class { return }
+    if app != "" { b.applications.insert(std.text.ascii_upper_str(app), h) }
+    if !entity && data_start < end { inventory_data(mut b, src, data_start, end, r.is_binary, h) }
+    if table && name == "TABLE" {
+        if ext != 0u64 {
+            b.index.links.push(model.inventory.Relationship { source: h, target: ext, kind: .ExtensionDictionary })
+        }
+        return
+    }
+    let kind = if entity { model.inventory.Kind.Entity } else if table { model.inventory.Kind.Table } else { model.inventory.Kind.Object }
+    let _ = b.index.add(kind, h, offset, name)
+    if !table && name != "DWFDEFINITION" && name != "DGNDEFINITION" && name != "PDFDEFINITION" {
+        b.index.link(.Ownership, owner)
+    }
+    if ext != 0u64 { b.index.link(.ExtensionDictionary, ext) }
+    for target in b.reactors { b.index.link(.Reactor, target) }
+}
+
+pub fn inventory(src: [u8]) -> model.inventory.Index {
+    let r = file_cursor(src)
+    let b = InventoryBuilder { index: model.inventory.Index.new(src.len() / 200u64) }
+    let section = ""
+    while true {
+        let p = next_pair(src, mut r)
+        if !p.valid { break }
+        if p.code != 0i64 {
+            if p.code == 310i64 && section == "THUMBNAILIMAGE" { b.index.has_preview = true }
+            continue
+        }
+        let name = pair_str_trimmed(src, p)
+        if name == "EOF" { break }
+        if name == "SECTION" {
+            let q = header_pair(src, mut r)
+            if !q.valid || q.code != 2i64 { b.index.skipped = b.index.skipped + 1u64; continue }
+            section = pair_str_trimmed(src, q)
+        } else if name == "ENDSEC" { section = "" }
+        else { inventory_row(mut b, src, mut r, section, name, p.pair_start) }
+    }
+    let i = 0u64
+    while i < b.names.len() {
+        b.index.data[i].application = b.applications.lookup(b.names[i]) ?? 0u64
+        i = i + 1u64
+    }
+    move b.index
+}
