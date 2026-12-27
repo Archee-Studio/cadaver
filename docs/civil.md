@@ -244,6 +244,8 @@ Read `scan.parcel_name(index)` to resolve the stored name or the parcel style te
 
 Read `scan.parcel_properties(index)` by record index. Pass the edited properties and the parcel handle to `dwg.aec.patch_parcel_properties(data, handle, properties)` for R2018. An empty name clears the stored name. Set the address or tax ID to `.None` to remove that key. Each part retains its label and face list.
 
+Use `dwg.aec.renumber_parcels(data, site, order, start, increment)` on an R2018 drawing. Supply the parcel handles in order. An occupied number swaps with the selected parcel's old number. The site registry and active numbering counters change in the same patch. The sequence must stay positive with a nonzero increment. Parcels covering multiple faces cannot be renumbered or displaced.
+
 These writers accept a precomputed graph. They do not split intersections, rebuild grading records or generate proxy images. Keep the source drawing for graded sites and unknown container layouts.
 
 ## Road assemblies

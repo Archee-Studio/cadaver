@@ -62,6 +62,8 @@ A placement keeps its insertion point, extrusion direction, three scale factors,
 
 A `SECTIONLINE` stores its cutting path in `section_symbols`. Each vertex carries its own bulge, label, offset and trailing byte. The third group 90 always comes from the current number of vertices. The first two group 90 values stay independent. Save a complete source drawing to keep references to model documentation objects that are absent from a fresh drawing.
 
+`ACDBSECTIONVIEWSTYLE` records in `section_styles` control the cutting path. Set flag 8 to draw the entire plane line or clear it and set flag 32 to draw only the ends. Flag 2 adds directional arrows. The symbol scale applies to the ends, arrows and label height. Custom arrow block links can be saved when the referenced blocks are present. The plotter draws triangular arrows.
+
 ## Point cloud references
 
 `ExtendedEntities.clouds` contains both `POINTCLOUD` and `POINTCLOUDEX` placements. An older placement holds either a list of source files or a single scan with its bounds, count and intensity settings. The extended form keeps its crop planes, points, hidden scans and region IDs, plus the active display schemes. `cloud_defs` and `cloud_reactors` retain the linked definitions and reactors. Each definition stores a 64-bit point count.

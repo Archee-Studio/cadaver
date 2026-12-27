@@ -1,0 +1,136 @@
+namespace solid.acis_brep
+
+priv struct BodyIndex {
+    sparse: Map<i64, u64> = Map.new<i64, u64>()
+    roots: Vec<u64> = Vec.new<u64>()
+    headers: Vec<u64> = Vec.new<u64>()
+}
+
+priv fn body_index(m: AcisModel) -> BodyIndex {
+    let index = BodyIndex {}
+    let i = 0u64
+    while i < m.records.len() {
+        let row = m.records[i]
+        if row.entity_type == "body" { index.roots.push(i) }
+        if row.entity_type == "asmheader" { index.headers.push(i) }
+        if row.id >= 0i64 && row.id != i.to_i64() && !index.sparse.contains(row.id) { index.sparse.insert(row.id, i) }
+        i = i + 1u64
+    }
+    index
+}
+
+priv fn position(m: AcisModel, index: BodyIndex, id: i64) -> u64 {
+    if id < 0i64 { return U64_MAX }
+    let i = id.to_u64()
+    if i < m.records.len() && m.records[i].id == id { return i }
+    index.sparse.lookup(id) ?? U64_MAX
+}
+
+priv fn mapped(m: AcisModel, index: BodyIndex, map: [i64], id: i64) -> i64 {
+    let i = position(m, index, id)
+    if i == U64_MAX { -1i64 } else { map[i] }
+}
+
+priv fn copy_body(m: AcisModel, index: BodyIndex, order: [u64], mut map: Vec<i64>) -> AcisModel {
+    let out = AcisModel { header: m.header.clone(), records: Vec.with_capacity<AcisRecord>(order.len()) }
+    out.header.num_records = order.len().to_i32()
+    out.header.num_bodies = 1i32
+    out.header.has_history = false
+    let i = 0u64
+    while i < order.len() {
+        map[order[i]] = i.to_i64()
+        i = i + 1u64
+    }
+    for at in order {
+        let row = m.records[at].clone()
+        row.id = map[at]
+        row.attribute = mapped(m, index, map.view_of(), row.attribute)
+        let j = 0u64
+        while j < row.tokens.len() {
+            if row.tokens[j] is .Pointer(p) { row.tokens[j] = .Pointer(mapped(m, index, map.view_of(), p)) }
+            j = j + 1u64
+        }
+        j = 0u64
+        while j < row.refs.len() {
+            row.refs[j] = mapped(m, index, map.view_of(), row.refs[j])
+            j = j + 1u64
+        }
+        out.records.push(move row)
+    }
+    for at in order { map[at] = -1i64 }
+    out
+}
+
+priv fn follow_body(m: AcisModel, index: BodyIndex, id: i64, stamp: u64, mut seen: Vec<u64>, mut stack: Vec<u64>) {
+    let i = position(m, index, id)
+    if i == U64_MAX || seen[i] == stamp || m.records[i].entity_type == "body" { return }
+    seen[i] = stamp
+    stack.push(i)
+}
+
+@derive(Copy)
+priv struct Member {
+    body: u64
+    previous: u64
+}
+
+priv fn assign_body(mut heads: Vec<u64>, mut members: Vec<Member>, body: u64, at: u64) {
+    members.push(Member { body, previous: heads[at] })
+    heads[at] = members.len() - 1u64
+}
+
+priv fn body_order(m: AcisModel, index: BodyIndex, mut ends: Vec<u64>) -> Vec<u64> {
+    let n = m.records.len()
+    let seen = Vec.filled<u64>(n, U64_MAX)
+    let heads = Vec.filled<u64>(n, U64_MAX)
+    let members = Vec.with_capacity<Member>(n)
+    let stack = Vec.new<u64>()
+    for root in index.roots {
+        let body = ends.len()
+        ends.push(members.len())
+        for h in index.headers {
+            seen[h] = body
+            assign_body(mut heads, mut members, body, h)
+        }
+        seen[root] = body
+        stack.push(root)
+        while stack.len() != 0u64 {
+            let at = stack.pop() ?? break
+            assign_body(mut heads, mut members, body, at)
+            let row = m.records[at]
+            follow_body(m, index, row.attribute, body, mut seen, mut stack)
+            for token in row.tokens {
+                if token is .Pointer(p) { follow_body(m, index, p, body, mut seen, mut stack) }
+            }
+        }
+    }
+    let order = Vec.filled<u64>(members.len(), 0u64)
+    let i = 0u64
+    while i < n {
+        let j = heads[i]
+        while j != U64_MAX {
+            let member = members[j]
+            let slot = ends[member.body]
+            order[slot] = i
+            ends[member.body] = slot + 1u64
+            j = member.previous
+        }
+        i = i + 1u64
+    }
+    order
+}
+
+pub fn split_bodies(m: AcisModel) -> Vec<AcisModel> {
+    let index = body_index(m)
+    let out = Vec.with_capacity<AcisModel>(index.roots.len())
+    if index.roots.len() <= 1u64 { out.push(m.clone()); return out }
+    let ends = Vec.with_capacity<u64>(index.roots.len())
+    let order = body_order(m, index, mut ends)
+    let map = Vec.filled<i64>(m.records.len(), -1i64)
+    let start = 0u64
+    for end in ends {
+        out.push(copy_body(m, index, order.view_of()[start..end], mut map))
+        start = end
+    }
+    out
+}
