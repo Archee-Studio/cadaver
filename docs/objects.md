@@ -12,6 +12,10 @@ Both catalogs expose dictionary variables and plot style placeholders through `s
 
 `get_or_default` follows the fallback handle of a dictionary with a default. `insert` replaces a handle without changing the spelling or position of the key. `remove_entry` also clears its ownership flag. The DXF writer respects dictionary-wide and per-key ownership, including the hard reference to `ACAD_FIELD`. Default dictionaries use soft references. Both formats expose dictionary reactors and the extension dictionary handle.
 
+For an existing DXF call `ExtendedDxfDoc.rename_dictionary_keys(handle, changes)` with pairs of old and new keys. Renames run together, so two keys can exchange names without changing their targets or ownership. Use `set_dictionary_default(handle, key)` to select an existing member in a dictionary with a default. Save the dictionary handles and any variables changed with `store.set_variable` through `dxf.ext.patch_objects`.
+
+Use source patches to keep ordinary entities and the original annotation data attached to them. `write_dxf_extended` writes the geometry held by the extended reader. That collection excludes ordinary geometry that can be needed to reconstruct annotative representations.
+
 ## Creating records
 
 Use `dwg.writer_ac32.write_dwg_ac32_objects` with a new `NamedObjects` collection. Entity references are input handles. The writer resolves them to the new drawing's assigned handles.
@@ -456,6 +460,8 @@ Resolve a handle with `index.resolve(h)`. Zero identifies the document. A missin
 
 For a text or binary DXF use `dxf.reader.inventory(bytes)`. The source index is the byte offset of the record. The inventory describes the file before a reader adds default tables, objects or classes. It includes BLOCK and ENDBLK delimiters and leaves VERTEX and SEQEND with their parent records. Table control links are available through `index.links`. Records without a stored handle can be visited by position. Handle zero still resolves to the document. Non-entity data uses the matching APPID handle, or zero if no entry matches by ASCII case.
 
-## Unused registered applications
+## Registered applications
+
+Fresh R2000, R2004, R2007 and R2018 DWG saves carry the registered application names in the document, even when no extended data uses them. R2018 also registers names introduced through `NamedObjects.xdata`. Entries that match by simple uppercase share one record. ACAD is built in. For other names the first table spelling wins. A new DWG assigns new handles. Use the returned drawing to resolve them.
 
 Call `dxf.reader.unused_app_ids(bytes)` or `objects.unused_app_ids()` on a DWG object reader result. Both return stored APPID handles. An incomplete scan returns `None`. This query leaves the file untouched. It protects ACAD, writer-generated applications, dictionary owners and applications referenced by extended data, including subordinate and unrecognized records. It also keeps applications on anonymous geometry used to render annotative text. Legacy DXF entries with no stored handle are omitted. DXF compares names with Unicode simple uppercase.

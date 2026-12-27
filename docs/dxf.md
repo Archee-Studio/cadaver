@@ -22,6 +22,14 @@ Use `translate_entity` on the logical document. Translation updates the coordina
 
 For a drawing with decomposed annotations, even a full save uses the original storage. Keep the source entity order, version and layers. The checked writers reject additions, removals and unsupported edits to the logical annotation. They do not create new annotation scales or rebuild arbitrary table edits. Use the checked functions when writing a file. On an unsupported annotation edit the convenience functions preserve the source instead of reporting the failure.
 
+## Character encodings
+
+DXF from R2007 onward uses UTF-8. Earlier drawings declare their encoding in `$DWGCODEPAGE`, with ANSI_1252 as the default. The ASCII and binary readers check both header variables in either order. Legacy pages use the scalar reader so that entity offsets still refer to the original bytes. MTEXT continuation groups are joined before decoding, even when a character crosses a group boundary.
+
+`dxf.codepage` maps the 44 DWG indices and DXF aliases. Single-byte pages use an upper-half table with a separate Arabic percent sign for DOS864. `bits.cjk` handles Shift JIS, GBK, Big5, Korean and Johab. Johab reuses the Korean table for KS rows. An invalid unit becomes U+FFFD.
+
+Each nonempty row in `bits/cjk_pages.blood` covers 256 codes. The first 64 bytes store sixteen groups of a 16-bit occupancy mask and an 8-bit count of preceding values. A population count below the queried bit locates the value in the packed tail. Each value takes three six-bit digits, least significant first, starting at ASCII 48 and skipping the backslash. This permits direct lookup in both directions without runtime table construction. See [third-party notices](../THIRD_PARTY_NOTICES.md) for the data sources.
+
 ## Text and columns
 
 The text value in memory contains actual line breaks. ASCII DXF uses caret escapes and binary DXF uses literal bytes. Long MTEXT values use group 3 continuations and a final group 1. Each part fits in 250 bytes, with complete UTF-8 characters and complete caret escapes.
