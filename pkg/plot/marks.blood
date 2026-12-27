@@ -1,0 +1,139 @@
+namespace plot.render
+
+priv struct Mark {
+    center: f64
+    along: f64
+    side: f64
+    angle: f64
+    absolute: bool
+    upright: bool
+    width: f64
+    height: f64
+    lines: Vec<(f32, f32, f32, f32)>
+}
+
+priv struct Pattern {
+    lengths: Vec<f64> = Vec.new<f64>()
+    marks: Vec<Mark> = Vec.new<Mark>()
+    period: f64 = 0.0
+}
+
+priv fn line_mark(e: model.tables.LineElement, center: f64, glyphs: [model.entities_ext.ShapeGlyph]) -> Option<Mark> {
+    let height = std.f64.abs(e.scale)
+    if height < 1.0e-6 { height = 1.0e-6 }
+    let lines = Vec.new<(f32, f32, f32, f32)>()
+    let width = 0.0
+    if (e.flags & 2i16) != 0i16 && e.text != "" {
+        let local = Scene.new()
+        width = plot.shx.stroke_builtin_text(e.text, 0.0, 0.0, height, 0.0, 1.0, 0u32, mut local)
+        let i = 0u64
+        while i < local.segment_count() {
+            lines.push((local.seg_x0[i], local.seg_y0[i], local.seg_x1[i], local.seg_y1[i]))
+            i = i + 1u64
+        }
+    } else if (e.flags & 4i16) != 0i16 && e.shape != 0i16 {
+        for glyph in glyphs {
+            if glyph.style == e.style && glyph.code == e.shape.to_u16().to_u32() {
+                let k = if glyph.height > 0.0 { height / glyph.height } else { height }
+                for line in glyph.lines {
+                    lines.push((line.0 * k.to_f32(), line.1 * k.to_f32(), line.2 * k.to_f32(), line.3 * k.to_f32()))
+                }
+                break
+            }
+        }
+    }
+    if lines.is_empty() { return .None }
+    .Some(Mark {
+        center, along: e.x, side: e.y, angle: e.rotation * 0.017453292519943295,
+        absolute: (e.flags & 1i16) != 0i16, upright: (e.flags & 8i16) != 0i16,
+        width, height, lines: move lines,
+    })
+}
+
+priv fn line_patterns(t: model.tables.Tables, glyphs: [model.entities_ext.ShapeGlyph], mut styles: Vec<Pattern>) -> Vec<u64> {
+    let by_name = Map.new<str, u64>()
+    let i = 0u64
+    while i < t.line_types.len() {
+        if t.line_types.get_view(model.tables.LineTypeId { id: i.to_u32() }) is .Some(row) {
+            if row.elements.len() > 0u64 {
+                let style = Pattern {}
+                for e in row.elements {
+                    let span = std.f64.abs(e.length)
+                    if e.flags != 0i16 {
+                        if line_mark(e, style.period + span * 0.5, glyphs) is .Some(mark) { style.marks.push(move mark) }
+                    }
+                    style.period = style.period + span
+                    style.lengths.push(e.length)
+                }
+                by_name.insert(model.blocks.block_key(row.name), styles.len())
+                styles.push(move style)
+            }
+        }
+        i = i + 1u64
+    }
+    let layers = Vec.new<u64>()
+    i = 0u64
+    while i < t.layers.len() {
+        if t.layers.get_view(model.tables.LayerId { id: i.to_u32() }) is .Some(layer) {
+            if layer.line_type != "Continuous" && layer.line_type != "CONTINUOUS" {
+                let key = model.blocks.block_key(layer.line_type)
+                let slot = 0u64
+                if by_name.lookup(key) is .Some(idx) { slot = idx + 1u64 }
+                else if plot.patterns.builtin_linetype(key) is .Some(lengths) {
+                    by_name.insert(key, styles.len())
+                    styles.push(Pattern { lengths: move lengths })
+                    slot = styles.len()
+                }
+                if slot != 0u64 {
+                    if layers.is_empty() { layers = Vec.filled<u64>(t.layers.len(), 0u64) }
+                    layers[i] = slot
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    move layers
+}
+
+priv fn draw_marks(pattern: Pattern, length: f64, x: f64, y: f64, dx: f64, dy: f64, rgba: u32, mut scene: Scene) {
+    if pattern.marks.is_empty() || length <= 1.0e-9 || pattern.period <= 1.0e-12
+        || !std.f64.is_finite(length) || !std.f64.is_finite(pattern.period) { return }
+    let rounded = std.f64.round(length / pattern.period)
+    if rounded > 50000.0 { return }
+    let count = if rounded < 1.0 { 1u64 } else { rounded.to_u64() }
+    if pattern.lengths.len() > 1048576u64 / count { return }
+    let stretch = length / (count.to_f64() * pattern.period)
+    let tx = dx / length
+    let ty = dy / length
+    let angle = std.f64.atan2(ty, tx)
+    let start = scene.segment_count()
+    for mark in pattern.marks {
+        let rotation = if mark.absolute { mark.angle } else { mark.angle + angle }
+        let (s, c) = std.f64.sin_cos(rotation)
+        let ox = tx * mark.along - ty * mark.side
+        let oy = ty * mark.along + tx * mark.side
+        if mark.upright && c < 0.0 && std.f64.abs(s) < 0.999 {
+            if mark.width > 0.0 {
+                ox = ox + c * mark.width - s * mark.height
+                oy = oy + s * mark.width + c * mark.height
+            }
+            c = -c
+            s = -s
+        }
+        if mark.lines.len() > 1048576u64 / count || scene.segment_count() - start + count * mark.lines.len() > 1048576u64 { return }
+        let j = 0u64
+        while j < count {
+            let distance = (j.to_f64() * pattern.period + mark.center) * stretch
+            let px = x + tx * distance + ox
+            let py = y + ty * distance + oy
+            for line in mark.lines {
+                let ax = line.0.to_f64()
+                let ay = line.1.to_f64()
+                let bx = line.2.to_f64()
+                let by = line.3.to_f64()
+                scene.push_seg(px + c * ax - s * ay, py + s * ax + c * ay, px + c * bx - s * by, py + s * bx + c * by, rgba)
+            }
+            j = j + 1u64
+        }
+    }
+}
