@@ -12,6 +12,10 @@ Both catalogs expose dictionary variables and plot style placeholders through `s
 
 `get_or_default` follows the fallback handle of a dictionary with a default. `insert` replaces a handle without changing the spelling or position of the key. `remove_entry` also clears its ownership flag. The DXF writer respects dictionary-wide and per-key ownership, including the hard reference to `ACAD_FIELD`. Default dictionaries use soft references. Both formats expose dictionary reactors and the extension dictionary handle.
 
+For an existing DXF call `ExtendedDxfDoc.rename_dictionary_keys(handle, changes)` with pairs of old and new keys. Renames run together, so two keys can exchange names without changing their targets or ownership. Use `set_dictionary_default(handle, key)` to select an existing member in a dictionary with a default. Save the dictionary handles and any variables changed with `store.set_variable` through `dxf.ext.patch_objects`.
+
+Use source patches to keep ordinary entities and the original annotation data attached to them. `write_dxf_extended` writes the geometry held by the extended reader. That collection excludes ordinary geometry that can be needed to reconstruct annotative representations.
+
 ## Creating records
 
 Use `dwg.writer_ac32.write_dwg_ac32_objects` with a new `NamedObjects` collection. Entity references are input handles. The writer resolves them to the new drawing's assigned handles.
