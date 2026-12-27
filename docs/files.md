@@ -60,6 +60,12 @@ The filenames describe resources referenced by the drawing. Reading a drawing do
 
 The plotter uses built-in strokes for curved text, following the drawing plane and character spacing. Font selection and bold weight are preserved as data. `RTEXT` keeps the original text, style reference, mode and raw rotation through DXF and DWG. Vellum leaves these labels out of plots. It never opens a file named by a label or evaluates a DIESEL expression.
 
+## Dimension arrows
+
+`doc.arrows` stores names and handles in four slots. Use `model.header.LEADER`, `COMMON`, `FIRST` and `SECOND` for DIMLDRBLK, DIMBLK, DIMBLK1 and DIMBLK2. After changing the block table, call `doc.arrows.resolve(doc.tables)`. A live handle wins. A name looks up the exact spelling ignoring ASCII case, then tries the other spelling with or without the leading underscore. A blank or dot label takes the block name without the first underscore.
+
+Text and binary DXF use the names. The R2018 writer uses the new block handles and writes zero for unresolved references. Earlier DWG writers do not export custom arrow blocks in the header.
+
 ## Arc length and jogged dimensions
 
 `ARC_DIMENSION` and `LARGE_RADIAL_DIMENSION` keep their native subclasses through DXF and AC1032. The arc subclass uses groups 70, 71 and 41 again for partial arcs, leaders and the end parameter. The common dimension still carries its type, attachment and line spacing. Arc parameters and the jog angle use radians.
