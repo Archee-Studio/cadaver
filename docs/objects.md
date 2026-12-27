@@ -273,3 +273,9 @@ A default must name a direct member. The writer checks names without regard to A
 Use `objects.tree.extensions.push((entity, key, target))` to attach a dictionary or XRecord to a drawing entity. Use the entity's input handle and the target's input handle. Set the target owner to the entity handle or zero. Existing field, clip and Map 3D entries share the same extension dictionary. Conflicting keys reject the write.
 
 After opening a drawing, use `catalog.xrecord(handle,key)` for a direct entry or start at `catalog.extension_dictionary(handle)` and call `catalog.store.resolve_dict_path` to follow nested keys. An explicit extension link must point back to its owner. If the link is missing, the catalog chooses the lowest matching ordinary dictionary handle. This fallback excludes dictionaries as hosts, since their children can be ordinary entries.
+
+## Material assets
+
+`Material.assets` holds the advanced properties and the two checker colors for each of the diffuse, specular, reflection, opacity, bump, refraction and normal maps. These values come from the material's extension dictionary. File and procedural sources remain independent in the native material body. Set the same assets on `dwg.writer_ac32.Material` when creating a drawing.
+
+Use `ObjectEdit.AdvancedMaterial` with the handle of the `ADVMATERIAL` XRecord for advanced property changes. The four scales are ratios in memory and percentages in the drawing. The patch keeps unrecognized entries, fills missing properties and refuses undecodable payloads. Edit checker entries by ordinal with `ObjectEdit.Values`. Keep the asset fields unchanged when editing the parent with `ObjectEdit.Material`.
