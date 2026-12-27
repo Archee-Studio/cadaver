@@ -548,3 +548,9 @@ A 3DSOLID, BODY or PLANESURFACE produces detached first-loop wires in `parts.ext
 A REGION produces LINE, CIRCLE and ELLIPSE entities in `parts.curves`. Cached wire segments take precedence. A wire with three or more points closes automatically. For regions without cached wires the reader walks every loop, including holes, and applies the body placement. A collapsed apex contributes no edge.
 
 A B-spline edge in a REGION becomes a SPLINE in `parts.extended`. A complete span retains its knots, control points and weights. A trimmed span uses 33 fit points. Shared ACIS curve definitions resolve through the subtype index. Surface trimming and outline plots sample the same definitions, including reversed edges. The evaluator lives in `model.spline.evaluate`. The existing `edit.geom.eval_nurbs_point` entry point delegates to it.
+
+## Leader parts
+
+Call `edit.leaders.explode(geometry, .Leader(row), .Native, limit)` or select `.MultiLeader(row)`. A bad row, a broken vertex reference or an output above the entity limit returns `.None`. The returned `Parts.doc` holds ordinary entities. `Parts.geometry` holds splines, with their zero-based positions in the combined sequence in `spline_positions`. Assign handles before inserting parts into a drawing.
+
+Native mode makes a LEADER into a hook-aware polyline or spline with a separate solid arrow. It outlines MULTILEADER arrows as closed polylines and omits the landings. Use `.Flatten` for individual LEADER segments or a MULTILEADER with solid arrows and one landing per root. Both modes respect branch breaks and preserve the text as MTEXT. A referenced custom arrowhead or annotation block needs the drawing's block table and is omitted.
