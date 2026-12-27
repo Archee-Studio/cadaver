@@ -98,3 +98,7 @@ Use `model.objects` for `SectionType`, `SectionGeometry` and `DetailViewStyle` f
 ## Model view records
 
 Use `model.objects` in place of `dwg.objects_reader` for `ViewRep`, `ViewModel`, `ViewSource`, `Guid`, `ViewBlockPath`, `ViewRepOrientation`, `ViewRepSectionDefinition`, `ViewSketch`, `SketchGeometry` and `SketchSpline`.
+
+## Cloud schemes and context data
+
+Use `model.objects` for the shared `PointCloudColorMap`, `ColorRamp`, `GeoMapImage` and `SubManager` types from `dwg.objects_reader`.
