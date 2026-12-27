@@ -54,42 +54,72 @@ fn directory(data: [u8]) -> Vec<dwg.headers.Ac18SectionDesc> fails { dwg.headers
     move out
 }
 
-priv fn key_of(section: [u8], password: str) -> Vec<u8> fails { dwg.headers.DwgHeaderError } {
-    if word(section, 8u64)? != MAGIC { fail refuse("The security section is damaged") }
-    let name = word(section, 16u64)?.to_u64()
-    if name > section.len() { fail refuse("The security section is damaged") }
-    let at = 20u64 + name
-    let width = word(section, at + 4u64)?
-    let length = word(section, at + 8u64)?.to_u64()
-    let proof = std.bytes.of_str(PROOF)
-    if length != proof.len() || section.len() - (at + 12u64) < length {
-        fail refuse("The security section cannot confirm a password")
+pub struct SecurityInfo {
+    pub provider_type: u32
+    pub provider_name: str
+    pub algorithm_id: u32
+    pub key_length_bits: u32
+    pub test_bytes: Vec<u8>
+}
+
+pub fn SecurityInfo.parse(data: [u8]) -> SecurityInfo fails { dwg.headers.DwgHeaderError } {
+    if data.len() < 24u64 { fail refuse("The security section is damaged") }
+    if word(data, 8u64)? != MAGIC { fail refuse("The security section is damaged") }
+    let provider_type = word(data, 12u64)?
+    let name = word(data, 16u64)?.to_u64()
+    if name > data.len() - 20u64 { fail refuse("The security section is damaged") }
+    let wide = std.bytes.Bytes.with_capacity(name)
+    let i = 0u64
+    while i + 1u64 < name {
+        let unit = data[20u64 + i].to_u32() | (data[21u64 + i].to_u32() << 8u32)
+        if unit == 0u32 { break }
+        i = i + 2u64
+        let scalar = unit
+        if unit >= 0xD800u32 && unit < 0xDC00u32 && i + 1u64 < name {
+            let low = data[20u64 + i].to_u32() | (data[21u64 + i].to_u32() << 8u32)
+            if low >= 0xDC00u32 && low < 0xE000u32 {
+                scalar = 0x10000u32 + ((unit - 0xD800u32) << 10u32) + (low - 0xDC00u32)
+                i = i + 2u64
+            }
+        }
+        if scalar >= 0xD800u32 && scalar < 0xE000u32 { scalar = 0xFFFDu32 }
+        let _ = wide.push_scalar(scalar)
     }
-    let size = (width / 8u32).to_u64()
-    if size == 0u64 || size > 16u64 { fail refuse("This drawing uses an unsupported encryption key length") }
-    let upper = std.text.upper(password)
+    let at = 20u64 + name
+    let algorithm_id = word(data, at)?
+    let key_length_bits = word(data, at + 4u64)?
+    let length = word(data, at + 8u64)?.to_u64()
+    if length > data.len() - (at + 12u64) { fail refuse("The security section is damaged") }
+    let test_bytes = Vec.with_capacity<u8>(length)
+    for j in 0u64..length { test_bytes.push(data[at + 12u64 + j]) }
+    SecurityInfo { provider_type, provider_name: wide.to_str() ?? "", algorithm_id, key_length_bits, test_bytes: move test_bytes }
+}
+
+pub fn SecurityInfo.derive_key(info: SecurityInfo, password: str) -> Vec<u8> fails { dwg.headers.DwgHeaderError } {
+    let upper = std.text.upper(password.replace("ß", "SS"))
     let wide = Vec.new<u8>()
     dwg.security.push_utf16(mut wide, upper)
     let digest = bits.cipher.md5(wide.view_of())
+    let size = (info.key_length_bits / 8u32).to_u64()
+    if size == 0u64 || size > 16u64 { fail refuse("This drawing uses an unsupported encryption key length") }
     let key = Vec.new<u8>()
-    let i = 0u64
-    while i < size {
-        key.push(digest[i])
-        i = i + 1u64
-    }
-    let sealed = Vec.new<u8>()
-    i = 0u64
-    while i < length {
-        sealed.push(section[at + 12u64 + i])
-        i = i + 1u64
-    }
-    bits.cipher.rc4(key.view_of(), mut sealed, 0u64, length)
-    i = 0u64
-    while i < length {
-        if sealed[i] != proof[i] { fail refuse("Wrong password for this drawing") }
-        i = i + 1u64
+    for i in 0u64..size { key.push(digest[i]) }
+    if !info.test_bytes.is_empty() {
+        let proof = std.bytes.of_str(PROOF)
+        let length = info.test_bytes.len()
+        if length != proof.len() { fail refuse("Wrong password for this drawing") }
+        let sealed = info.test_bytes.clone()
+        bits.cipher.rc4(key.view_of(), mut sealed, 0u64, length)
+        for i in 0u64..length {
+            if sealed[i] != proof[i] { fail refuse("Wrong password for this drawing") }
+        }
     }
     move key
+}
+
+priv fn key_of(section: [u8], password: str) -> Vec<u8> fails { dwg.headers.DwgHeaderError } {
+    let info = SecurityInfo.parse(section)?
+    info.derive_key(password)?
 }
 
 fn push_utf16(mut out: Vec<u8>, text: str) {

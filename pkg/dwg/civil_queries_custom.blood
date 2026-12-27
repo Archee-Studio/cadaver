@@ -1,0 +1,403 @@
+namespace dwg.cogo
+
+priv struct Item {
+    attribute: model.cogo.Attribute
+    comparison: model.cogo.Comparison = .Equal
+    constant: model.cogo.Constant = .Number(0u32)
+    joint: u8 = 0u8
+    open: bool = false
+    close: bool = false
+    empty: bool = false
+}
+
+priv struct Walk {
+    out: Vec<Item> = Vec.new<Item>()
+    joint: u8 = 0u8
+    open: bool = false
+}
+
+priv fn attribute_word(a: model.cogo.Attribute) -> (u8, u8, u8, i32) {
+    match a {
+        .Number => (1u8, 80u8, 0u8, 19i32),
+        .Elevation => (2u8, 80u8, 1u8, 5i32),
+        .RawDescription => (3u8, 80u8, 5u8, 8i32),
+        .FullDescription => (4u8, 80u8, 2u8, 8i32),
+        .Name => (3u8, 16u8, 5u8, 8i32),
+    }
+}
+
+priv fn first_attribute(e: model.cogo.Expression, at: u64, depth: u32) -> Option<model.cogo.Attribute> {
+    if at >= e.nodes.len() || depth > 512u32 { return .None }
+    match e.nodes[at] {
+        .Compare(a, _, _) => .Some(a),
+        .And(a, _) => first_attribute(e, a, depth + 1u32),
+        .Or(a, _) => first_attribute(e, a, depth + 1u32),
+        .Not(a) => first_attribute(e, a, depth + 1u32),
+        .Parens(a) => first_attribute(e, a, depth + 1u32),
+    }
+}
+
+priv fn pattern_allowed(t: str) -> bool {
+    if t == "" { return false }
+    for i in 0u64..t.len() {
+        let c = t.byte(i)
+        if c == 35u8 || c == 64u8 || c == 46u8 || c == 126u8 || c == 91u8 || c == 93u8 || c == 96u8 || c == 44u8 || c == 39u8 { return false }
+    }
+    true
+}
+
+priv fn lowered(t: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    for i in 0u64..t.len() { out.push_byte(std.text.ascii_lower(t.byte(i))) }
+    out.to_str() ?? t
+}
+
+priv fn walk_parens(e: model.cogo.Expression, inner: u64, mut w: Walk, depth: u32) -> bool {
+    let attribute = first_attribute(e, inner, 0u32) ?? return false
+    if w.open {
+        w.out.push(move Item { attribute, joint: w.joint, open: true, empty: true })
+        w.joint = 0u8
+    }
+    w.open = true
+    let first = w.out.len()
+    if !walk(e, inner, mut w, depth) || w.out.len() == first { return false }
+    let last = w.out.len() - 1u64
+    if w.out[last].close { w.out.push(move Item { attribute, close: true, empty: true }) }
+    else { w.out[last].close = true }
+    true
+}
+
+priv fn walk(e: model.cogo.Expression, at: u64, mut w: Walk, depth: u32) -> bool {
+    if at >= e.nodes.len() || depth > 512u32 || w.out.len() > 255u64 { return false }
+    match e.nodes[at] {
+        .Compare(a, c, v) => {
+            let allowed = match v {
+                .Number(n) => a == .Number && n <= 2147483647u32,
+                .Elevation(z) => a == .Elevation && std.f64.is_finite(z),
+                .Pattern(t) => a != .Number && a != .Elevation && c == .Equal && pattern_allowed(t),
+            }
+            if !allowed { return false }
+            let constant = match v {
+                .Pattern(t) => model.cogo.Constant.Pattern(if a == .Name { lowered(t) } else { t.clone() }),
+                _ => copy_constant(v),
+            }
+            w.out.push(move Item { attribute: a, comparison: c, constant: move constant, joint: w.joint, open: w.open })
+            w.joint = 0u8
+            w.open = false
+            true
+        }
+        .And(a, b) => walk_pair(e, a, b, true, mut w, depth),
+        .Or(a, b) => walk_pair(e, a, b, false, mut w, depth),
+        .Not(x) => {
+            if w.out.len() > 0u64 || w.joint != 0u8 || x >= e.nodes.len() { return false }
+            w.joint = 2u8
+            let grouped = match e.nodes[x] { .And(_, _) => true, .Or(_, _) => true, _ => false }
+            if grouped { walk_parens(e, x, mut w, depth + 1u32) } else { walk(e, x, mut w, depth + 1u32) }
+        }
+        .Parens(x) => walk_parens(e, x, mut w, depth + 1u32),
+    }
+}
+
+priv fn walk_pair(e: model.cogo.Expression, a: u64, b: u64, and: bool, mut w: Walk, depth: u32) -> bool {
+    let second = 0u32
+    for x in [a, b] {
+        if x >= e.nodes.len() { return false }
+        if second == 1u32 { w.joint = if and { 1u8 } else { 3u8 } }
+        let either = match e.nodes[x] { .Or(_, _) => true, _ => false }
+        let negated = match e.nodes[x] { .Not(_) => true, _ => false }
+        if either && and {
+            if !walk_parens(e, x, mut w, depth + 1u32) { return false }
+        } else {
+            if negated && second == 1u32 { return false }
+            if !walk(e, x, mut w, depth + 1u32) { return false }
+        }
+        second = second + 1u32
+    }
+    true
+}
+
+priv fn custom_items(e: model.cogo.Expression) -> Option<Vec<Item>> {
+    if e.nodes.len() == 0u64 { return .None }
+    let w = Walk {}
+    if !walk(e, e.nodes.len() - 1u64, mut w, 0u32) { return .None }
+    let opens = 0u64
+    let closes = 0u64
+    for t in w.out {
+        if t.open { opens = opens + 1u64 }
+        if t.close { closes = closes + 1u64 }
+    }
+    if opens != closes || w.out.len() == 0u64 || w.out.len() > 255u64 { return .None }
+    .Some(w.out.clone())
+}
+
+priv fn copy_constant(c: model.cogo.Constant) -> model.cogo.Constant {
+    match c {
+        .Number(n) => .Number(n),
+        .Elevation(z) => .Elevation(z),
+        .Pattern(t) => .Pattern(t.clone()),
+    }
+}
+
+priv struct Parse {
+    nodes: Vec<model.cogo.Node> = Vec.new<model.cogo.Node>()
+    at: u64 = 0u64
+}
+
+priv fn skip_empty(items: [Item], mut p: Parse) {
+    while p.at < items.len() && items[p.at].empty && !items[p.at].open { p.at = p.at + 1u64 }
+}
+
+priv fn push(mut p: Parse, move node: model.cogo.Node) -> u64 {
+    p.nodes.push(move node)
+    p.nodes.len() - 1u64
+}
+
+priv fn parse_or(items: [Item], end: u64, depth: u32, mut p: Parse) -> Option<u64> {
+    skip_empty(items, mut p)
+    let left = parse_and(items, end, depth, mut p) ?? return .None
+    while p.at <= end && p.at < items.len() && items[p.at].joint == 3u8 {
+        let right = parse_and(items, end, depth, mut p) ?? return .None
+        left = push(mut p, .Or(left, right))
+    }
+    .Some(left)
+}
+
+priv fn parse_and(items: [Item], end: u64, depth: u32, mut p: Parse) -> Option<u64> {
+    skip_empty(items, mut p)
+    let left = parse_unary(items, end, depth, mut p) ?? return .None
+    while p.at <= end && p.at < items.len() && items[p.at].joint == 1u8 {
+        let right = parse_unary(items, end, depth, mut p) ?? return .None
+        left = push(mut p, .And(left, right))
+    }
+    .Some(left)
+}
+
+priv fn parse_unary(items: [Item], end: u64, depth: u32, mut p: Parse) -> Option<u64> {
+    if p.at > end || p.at >= items.len() || depth > 256u32 { return .None }
+    let start = p.at
+    let negated = items[start].joint == 2u8
+    let node = if items[start].open {
+        let level = 0i64
+        let j = start
+        let found = false
+        while j <= end && j < items.len() {
+            level = level + (if items[j].open { 1i64 } else { 0i64 }) - (if items[j].close { 1i64 } else { 0i64 })
+            if level == 0i64 { found = true; break }
+            j = j + 1u64
+        }
+        if !found { return .None }
+        let inner = Vec.with_capacity<Item>(j + 1u64)
+        for i in 0u64..j + 1u64 {
+            let t = items[i]
+            inner.push(move Item {
+                attribute: t.attribute, comparison: t.comparison, constant: copy_constant(t.constant),
+                joint: if i == start { 0u8 } else { t.joint }, open: t.open && i != start, close: t.close && i != j, empty: t.empty,
+            })
+        }
+        let body = parse_or(inner.view_of(), j, depth + 1u32, mut p) ?? return .None
+        skip_empty(inner.view_of(), mut p)
+        if p.at != j + 1u64 { return .None }
+        push(mut p, .Parens(body))
+    } else {
+        if items[start].empty { return .None }
+        p.at = start + 1u64
+        push(mut p, .Compare(items[start].attribute, items[start].comparison, copy_constant(items[start].constant)))
+    }
+    .Some(if negated { push(mut p, .Not(node)) } else { node })
+}
+
+priv fn parse_items(items: [Item]) -> Option<model.cogo.Expression> {
+    if items.len() == 0u64 { return .None }
+    let p = Parse {}
+    let _ = parse_or(items, items.len() - 1u64, 0u32, mut p) ?? return .None
+    skip_empty(items, mut p)
+    if p.at != items.len() { return .None }
+    .Some(move model.cogo.Expression { nodes: p.nodes.clone() })
+}
+
+priv fn constant_text(c: model.cogo.Constant) -> str {
+    match c {
+        .Number(n) => "$n",
+        .Elevation(z) => decimal(z),
+        .Pattern(t) => t.clone(),
+    }
+}
+
+priv fn node_texts(mut w: bits.stream.BitWriter, e: model.cogo.Expression, at: u64) {
+    match e.nodes[at] {
+        .Compare(_, c, v) => {
+            for s in [compare_name(comparison(c)), "AeccQueryNodeATTRID", "", "", "AeccQueryNodeCONST", "", ""] { w.write_variable_text(s) }
+            if v is .Pattern(t) { w.write_variable_text(t) }
+        }
+        .And(a, b) => {
+            w.write_variable_text("AeccQueryNodeAND")
+            node_texts(mut w, e, a)
+            node_texts(mut w, e, b)
+        }
+        .Or(a, b) => {
+            w.write_variable_text("AeccQueryNodeOR")
+            node_texts(mut w, e, a)
+            node_texts(mut w, e, b)
+        }
+        .Not(x) => {
+            w.write_variable_text("AeccQueryNodeNOT")
+            w.write_variable_text("")
+            node_texts(mut w, e, x)
+        }
+        .Parens(x) => {
+            w.write_variable_text("AeccQueryNodePARENS")
+            w.write_variable_text("")
+            node_texts(mut w, e, x)
+        }
+    }
+}
+
+priv fn custom_header(mut w: bits.stream.BitWriter, a: model.cogo.Attribute) {
+    let (kind, flags, class, _) = attribute_word(a)
+    w.write_3bits(kind)
+    w.write_byte(flags)
+    digits(mut w, "000000000000")
+    w.write_3bits(class)
+}
+
+fn custom_statement(handle: u64, owner: u64, tag: i32, title: str, e: model.cogo.Expression, case_sensitive: bool) -> Option<dwg.aec.Body> {
+    let items = custom_items(e) ?? return .None
+    let tree = parse_items(items.view_of()) ?? return .None
+    let b = dwg.aec.Body.new("AECC_QUERY_STATEMENT", handle)
+    b.owner = owner
+    b.main.write_bit_short(0x04BEi16)
+    b.main.write_bit_long(tag)
+    b.main.write_bit_long(0i32)
+    b.main.write_bit_long(0i32)
+    digits(mut b.main, if case_sensitive { "01011" } else { "01010" })
+    b.main.write_2bits(1u8)
+    b.main.write_byte(items.len().to_u8())
+    digits(mut b.main, if items[0u64].empty { "0011111" } else { "0000000" })
+    b.text.write_variable_text(title)
+    b.text.write_variable_text("")
+    for t in items { b.text.write_variable_text(if t.empty { "" } else { constant_text(t.constant) }) }
+    node_texts(mut b.text, tree, tree.nodes.len() - 1u64)
+    let i = 0u64
+    for t in items {
+        if t.empty {
+            b.main.write_3bits(7u8)
+            b.main.write_byte(0xFFu8)
+            b.main.write_byte(0xFFu8)
+            digits(mut b.main, "0000")
+            b.main.write_3bits(0u8)
+            b.main.write_bit(false)
+        } else {
+            custom_header(mut b.main, t.attribute)
+            b.main.write_bit(t.attribute == .Number)
+        }
+        b.main.write_bit(t.open)
+        b.main.write_bit(t.close)
+        b.main.write_byte(if t.empty { 0u8 } else { comparison(t.comparison) })
+        b.main.write_byte(t.joint)
+        digits(mut b.main, if i + 1u64 < items.len() && items[i + 1u64].empty { "0011111" } else { "0000000" })
+        i = i + 1u64
+    }
+    let first = true
+    for t in items {
+        if t.empty { continue }
+        if !first { digits(mut b.main, "0000000") }
+        first = false
+        custom_header(mut b.main, t.attribute)
+        b.main.write_bit(t.attribute == .Number)
+        b.main.write_bit_long(attribute_word(t.attribute).3)
+        match t.constant {
+            .Number(n) => b.main.write_bit_long(n.to_i32()),
+            .Elevation(z) => b.main.write_bit_double(z),
+            .Pattern(_) => {}
+        }
+    }
+    .Some(move b)
+}
+
+priv struct Head {
+    attribute: Option<model.cogo.Attribute> = .None
+    sentinel: bool = false
+}
+
+priv fn read_head(mut r: bits.stream.BitCursor, data: [u8]) -> Option<Head> {
+    let kind = r.read_3bits(data)
+    let flags = r.read_byte(data)
+    let high = r.read_byte(data)
+    let low = (r.read_2bits(data) << 2u8) | r.read_2bits(data)
+    let class = r.read_3bits(data)
+    if r.has_error { return .None }
+    if kind == 7u8 && flags == 0xFFu8 && high == 0xFFu8 && low == 0u8 && class == 0u8 { return .Some(move Head { sentinel: true }) }
+    if high != 0u8 || low != 0u8 { return .None }
+    let all: [model.cogo.Attribute; 5] = [.Number, .Elevation, .RawDescription, .FullDescription, .Name]
+    for a in all {
+        let word = attribute_word(a)
+        if word.0 == kind && word.1 == flags && word.2 == class { return .Some(move Head { attribute: .Some(a) }) }
+    }
+    .None
+}
+
+priv fn comparison_of(code: u8) -> Option<model.cogo.Comparison> {
+    match code {
+        1u8 => .Some(.Equal),
+        3u8 => .Some(.Greater),
+        4u8 => .Some(.Less),
+        5u8 => .Some(.AtLeast),
+        6u8 => .Some(.AtMost),
+        _ => .None,
+    }
+}
+
+priv fn seven(mut r: bits.stream.BitCursor, data: [u8]) -> u8 {
+    let out = 0u8
+    for _ in 0u32..7u32 { out = (out << 1u8) | (if r.read_bit(data) { 1u8 } else { 0u8 }) }
+    out
+}
+
+fn read_custom(mut r: bits.stream.BitCursor, data: [u8], texts: [str]) -> Option<model.cogo.Expression> {
+    let k = texts.len()
+    let items = Vec.new<Item>()
+    let tails = Vec.new<u8>()
+    for i in 0u64..k {
+        let head = read_head(mut r, data) ?? return .None
+        let number = r.read_bit(data)
+        let open = r.read_bit(data)
+        let close = r.read_bit(data)
+        let code = r.read_byte(data)
+        let joint = r.read_byte(data)
+        let tail = seven(mut r, data)
+        if r.has_error || (tail != 0u8 && tail != 31u8) || (tail != 0u8 && i + 1u64 >= k) || joint > 3u8 { return .None }
+        if head.sentinel {
+            if head.attribute is .Some(_) || code != 0u8 || number { return .None }
+            items.push(move Item { attribute: .Number, joint, open, close, empty: true })
+        } else {
+            let a = head.attribute ?? return .None
+            if number != (a == .Number) { return .None }
+            items.push(move Item { attribute: a, comparison: comparison_of(code) ?? return .None, joint, open, close })
+        }
+        tails.push(tail)
+    }
+    for i in 0u64..k {
+        if i + 1u64 < k && (tails[i] == 31u8) != items[i + 1u64].empty { return .None }
+    }
+    let first = true
+    for i in 0u64..k {
+        if items[i].empty { continue }
+        if !first && seven(mut r, data) != 0u8 { return .None }
+        first = false
+        let a = items[i].attribute
+        let head = read_head(mut r, data) ?? return .None
+        let found = head.attribute ?? return .None
+        if found != a || r.read_bit(data) != (a == .Number) || r.read_bit_long(data) != attribute_word(a).3 { return .None }
+        if a == .Number {
+            let n = r.read_bit_long(data)
+            if n < 0i32 { return .None }
+            items[i].constant = .Number(n.to_u32())
+        } else if a == .Elevation {
+            items[i].constant = .Elevation(r.read_bit_double(data))
+        } else {
+            items[i].constant = .Pattern(texts[i].clone())
+        }
+        if r.has_error { return .None }
+    }
+    parse_items(items.view_of())
+}
