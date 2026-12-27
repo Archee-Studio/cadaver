@@ -7,7 +7,26 @@ pub struct GeoRecord {
     pub data: model.geo.Data
 }
 
-priv fn parse_geo(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc) {
+priv struct GeoSource {
+    start: u64 = 0u64
+    end: u64 = 0u64
+    extension: u64 = 0u64
+    has_xd: bool = false
+    invalid: bool = false
+    wkt: bool = false
+    xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    groups: std.bytes.Bytes = std.bytes.Bytes.new()
+    extra: std.bytes.Bytes = std.bytes.Bytes.new()
+    civil_extra: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn keep_geo_group(mut state: GeoSource, civil: bool, raw: [u8]) {
+    if state.start == 0u64 || state.end != 0u64 { return }
+    if civil { state.civil_extra.push_bytes(raw) }
+    else { state.extra.push_bytes(raw) }
+}
+
+priv fn read_geo(src: [u8], mut cur: ExtCursor, mut state: GeoSource) -> GeoRecord {
     let h = 0u64
     let owner = 0u64
     let host = 0u64
@@ -20,35 +39,35 @@ priv fn parse_geo(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc) {
     let mesh = model.geo.Mesh { points: Vec.new<(model.types.Vec2, model.types.Vec2)>(), faces: Vec.new<(i32, i32, i32)>() }
     let source = model.types.Vec2 {}
     let destination = model.types.Vec2 {}
+    let point_mask = 0u8
+    let face_mask = 0u8
     let a = 0i32
     let b = 0i32
     let definition = std.bytes.Bytes.new()
-    let xd = model.xdata.ExtendedData.new()
-    let has_xd = false
-    let depth = 0u64
-    let groups = std.bytes.Bytes.new()
+    let link = ExtensionLink {}
     while true {
         let p = next_pair(src, mut cur)
         if !p.valid { break }
         let c = p.code
         if c == 0i64 { unread_pair(mut cur, p); break }
         let raw = src[p.val_start..p.val_end]
-        if c == 102i64 || depth > 0u64 {
-            groups.push_bytes(src[p.pair_start..cur.at])
-            if c == 102i64 {
-                let t = model.types.trim_ascii(raw)
-                if is_brace_open(t) { depth = depth + 1u64 }
-                else if is_brace_close(t) && depth > 0u64 { depth = depth - 1u64 }
-            }
+        if extension_pair(mut link,src,p) {
+            state.groups.push_bytes(src[p.pair_start..cur.at])
+            keep_geo_group(mut state,in_civil,src[p.pair_start..cur.at])
             continue
         }
-        if record_xdata_pair(mut xd, mut has_xd, c, raw) { continue }
-        if c == 5i64 { h = pair_handle(src, p) }
+        if state.start != 0u64 && state.end == 0u64 && (c == 100i64 || c >= 1000i64) { state.end = p.pair_start }
+        if record_xdata_pair(mut state.xd,mut state.has_xd,c,raw) || state.end != 0u64 { continue }
+        if c == 100i64 && eq_kw(pair_bytes(src,p),"AcDbGeoData") { state.start = cur.at; body = true }
+        else if c == 5i64 { h = pair_handle(src, p) }
         else if c == 330i64 && !body { owner = pair_handle(src, p) }
         else if c == 330i64 { host = pair_handle(src, p) }
         else if c == 90i64 { body = true; g.version = pair_i64(src, p).to_i32() }
-        else if c == 3i64 && eq_kw(raw, "CIVIL3D_DATA_BEGIN") { in_civil = true }
-        else if c == 4i64 && in_civil { in_civil = false; has_civil = true }
+        else if c == 3i64 && eq_kw(raw, "CIVIL3D_DATA_BEGIN") {
+            if in_civil || has_civil { state.invalid = true }
+            in_civil = true
+        }
+        else if c == 4i64 && in_civil && eq_kw(raw,"CIVIL3D_DATA_END") { in_civil = false; has_civil = true }
         else if c == 70i64 { g.coordinate_type = pair_i64(src, p).to_i16() }
         else if c == 10i64 { g.design_point.x = pair_f64(src, p) }
         else if c == 20i64 { g.design_point.y = pair_f64(src, p) }
@@ -74,39 +93,63 @@ priv fn parse_geo(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc) {
         else if c == 305i64 { g.observation_from = geo_text(src, p) }
         else if c == 306i64 { g.observation_to = geo_text(src, p) }
         else if c == 307i64 { g.observation_coverage = geo_text(src, p) }
-        else if c == 292i64 { old.obsolete = pair_i64(src, p) != 0i64 }
+        else if c == 292i64 && in_civil { old.obsolete = pair_i64(src, p) != 0i64 }
         else if c == 14i64 && in_civil { civil.reference1.x = pair_f64(src, p) }
         else if c == 24i64 && in_civil { civil.reference1.y = pair_f64(src, p) }
-        else if c == 15i64 { civil.reference2.x = pair_f64(src, p) }
-        else if c == 25i64 { civil.reference2.y = pair_f64(src, p) }
+        else if c == 15i64 && in_civil { civil.reference2.x = pair_f64(src, p) }
+        else if c == 25i64 && in_civil { civil.reference2.y = pair_f64(src, p) }
         else if c == 93i64 && in_civil { civil.unknown1 = pair_i64(src, p).to_i32() }
-        else if c == 94i64 { civil.unknown2 = pair_i64(src, p).to_i32() }
-        else if c == 293i64 { civil.flag = pair_i64(src, p) != 0i64 }
-        else if c == 16i64 { civil.zero1.x = pair_f64(src, p) }
-        else if c == 26i64 { civil.zero1.y = pair_f64(src, p) }
-        else if c == 17i64 { civil.zero2.x = pair_f64(src, p) }
-        else if c == 27i64 { civil.zero2.y = pair_f64(src, p) }
-        else if c == 54i64 { civil.north_degrees = pair_f64(src, p) }
-        else if c == 140i64 { civil.north_radians = pair_f64(src, p) }
-        else if c == 13i64 { source.x = pair_f64(src, p) }
-        else if c == 23i64 { source.y = pair_f64(src, p) }
-        else if c == 14i64 { destination.x = pair_f64(src, p) }
-        else if c == 24i64 { destination.y = pair_f64(src, p); mesh.points.push((source, destination)) }
-        else if c == 97i64 { a = pair_i64(src, p).to_i32() }
-        else if c == 98i64 { b = pair_i64(src, p).to_i32() }
+        else if c == 94i64 && in_civil { civil.unknown2 = pair_i64(src, p).to_i32() }
+        else if c == 293i64 && in_civil { civil.flag = pair_i64(src, p) != 0i64 }
+        else if c == 16i64 && in_civil { civil.zero1.x = pair_f64(src, p) }
+        else if c == 26i64 && in_civil { civil.zero1.y = pair_f64(src, p) }
+        else if c == 17i64 && in_civil { civil.zero2.x = pair_f64(src, p) }
+        else if c == 27i64 && in_civil { civil.zero2.y = pair_f64(src, p) }
+        else if c == 54i64 && in_civil { civil.north_degrees = pair_f64(src, p) }
+        else if c == 140i64 && in_civil { civil.north_radians = pair_f64(src, p) }
+        else if c == 13i64 { point_mask = point_mask | 1u8; source.x = pair_f64(src, p) }
+        else if c == 23i64 { point_mask = point_mask | 2u8; source.y = pair_f64(src, p) }
+        else if c == 14i64 { point_mask = point_mask | 4u8; destination.x = pair_f64(src, p) }
+        else if c == 24i64 {
+            destination.y = pair_f64(src,p)
+            if point_mask == 7u8 { mesh.points.push((source,destination)) }
+            else { state.invalid = true }
+            point_mask = 0u8
+        }
+        else if c == 97i64 { face_mask = face_mask | 1u8; a = pair_i64(src, p).to_i32() }
+        else if c == 98i64 { face_mask = face_mask | 2u8; b = pair_i64(src, p).to_i32() }
         else if c == 303i64 && g.version == 1i32 { old.datum = geo_text(src, p) }
-        else if c == 304i64 { g.wkt = geo_text(src, p) }
-        else if c == 99i64 { mesh.faces.push((a, b, pair_i64(src, p).to_i32())) }
+        else if c == 304i64 { state.wkt = true; g.wkt = geo_text(src, p) }
+        else if c == 99i64 {
+            if face_mask == 3u8 { mesh.faces.push((a,b,pair_i64(src,p).to_i32())) }
+            else { state.invalid = true }
+            face_mask = 0u8
+        }
         else if c == 303i64 || c == 301i64 { definition.push_str(pair_raw_str(src, p)) }
+        else if c != 93i64 && c != 96i64 { keep_geo_group(mut state,in_civil,src[p.pair_start..cur.at]) }
     }
-    if groups.len() > 0u64 { doc.field_groups.insert(h, move groups.into_vec()) }
-    flush_xdata(mut doc, h, has_xd, move xd)
+    if state.end == 0u64 { state.end = if cur.peek.valid { cur.peek.pair_start } else { cur.len } }
+    if in_civil || link.depth != 0u64 || state.start == 0u64 || state.end < state.start
+        || point_mask != 0u8 || face_mask != 0u8 || (has_civil && g.version != 1i32) { state.invalid = true }
+    state.extension = link.handle
     g.coordinate_system_definition = definition.to_str() ?? ""
     dxf.text.decode(mut g.coordinate_system_definition, false)
     if has_civil { old.civil = .Some(move civil) }
     if g.version == 1i32 { g.legacy = .Some(move old) }
     if mesh.points.len() + mesh.faces.len() > 0u64 { g.mesh = .Some(move mesh) }
-    doc.geodata.push(GeoRecord { handle: h, owner, host, data: move g })
+    GeoRecord { handle:h,owner,host,data:move g }
+}
+
+priv fn parse_geo(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, start: u64) {
+    let state = GeoSource {}
+    let record = read_geo(src,mut cur,mut state)
+    let h = record.handle
+    if state.extension != 0u64 { doc.extensions.insert(h,state.extension) }
+    if state.groups.len() > 0u64 { doc.field_groups.insert(h,move state.groups.into_vec()) }
+    flush_xdata(mut doc,h,state.has_xd,move state.xd)
+    capture_object(src,cur,mut doc,h,start)
+    doc.linked_slots.insert(h,.Geo(doc.geodata.len()))
+    doc.geodata.push(move record)
 }
 
 priv fn geo_text(src: [u8], p: ExtPair) -> str {
@@ -150,13 +193,14 @@ priv fn geo_scale(mut out: std.bytes.Bytes, g: model.geo.Data) {
 }
 
 priv fn write_geo(ext: ExtendedDxfDoc, record: GeoRecord, mut out: std.bytes.Bytes) {
+    if write_stored_object(ext,record.handle,mut out) { return }
     object_start(ext, "GEODATA", record.handle, record.owner, mut out)
     w_str(mut out, 100i64, "AcDbGeoData")
-    write_geo_body(mut out, record.data, record.host)
+    write_geo_body(mut out, record.data, record.host, GeoSource {})
     w_xdata(ext, record.handle, mut out)
 }
 
-priv fn write_geo_body(mut out: std.bytes.Bytes, g: model.geo.Data, host: u64) {
+priv fn write_geo_body(mut out: std.bytes.Bytes, g: model.geo.Data, host: u64, state: GeoSource) {
     w_i64(mut out, 90i64, g.version.to_i64())
     w_hex(mut out, 330i64, host)
     w_i64(mut out, 70i64, g.coordinate_type.to_i64())
@@ -181,7 +225,10 @@ priv fn write_geo_body(mut out: std.bytes.Bytes, g: model.geo.Data, host: u64) {
         if g.legacy is .Some(old) { geo_line(mut out, 303i64, std.bytes.of_str(old.datum).view_of()) }
         else { w_str(mut out, 303i64, "") }
         geo_line(mut out, 304i64, std.bytes.of_str(g.wkt).view_of())
-    } else { geo_definition(mut out, g.coordinate_system_definition) }
+    } else {
+        geo_definition(mut out,g.coordinate_system_definition)
+        if state.wkt { geo_line(mut out,304i64,std.bytes.of_str(g.wkt).view_of()) }
+    }
     geo_line(mut out, 302i64, std.bytes.of_str(g.geo_rss_tag).view_of())
     geo_line(mut out, 305i64, std.bytes.of_str(g.observation_from).view_of())
     geo_line(mut out, 306i64, std.bytes.of_str(g.observation_to).view_of())
@@ -204,6 +251,7 @@ priv fn write_geo_body(mut out: std.bytes.Bytes, g: model.geo.Data, host: u64) {
         w_i64(mut out, 93i64, 0i64)
         w_i64(mut out, 96i64, 0i64)
     }
+    out.push_bytes(state.extra.view_of())
     if g.legacy is .Some(old) {
         if old.civil is .Some(civil) {
             w_str(mut out, 3i64, "CIVIL3D_DATA_BEGIN")
@@ -222,6 +270,7 @@ priv fn write_geo_body(mut out: std.bytes.Bytes, g: model.geo.Data, host: u64) {
             w_f64(mut out, 54i64, civil.north_degrees)
             w_f64(mut out, 140i64, civil.north_radians)
             geo_scale(mut out, g)
+            out.push_bytes(state.civil_extra.view_of())
             w_str(mut out, 4i64, "CIVIL3D_DATA_END")
         }
     }
@@ -255,6 +304,7 @@ pub fn ExtendedDxfDoc.model_space_geodata(doc: ExtendedDxfDoc) -> Option<u64> {
 }
 
 pub fn ExtendedDxfDoc.set_model_space_geodata(mut doc: ExtendedDxfDoc, move data: model.geo.Data) -> Option<u64> {
+    if !valid_geo(data) { return .None }
     let seed = dxf.writer.extended_base(doc)
     if doc.header.handseed > seed { seed = doc.header.handseed }
     if seed >= 0xFFFFFF0000000000u64 { return .None }
@@ -282,7 +332,9 @@ pub fn ExtendedDxfDoc.set_model_space_geodata(mut doc: ExtendedDxfDoc, move data
         let i = 0u64
         while i < doc.geodata.len() {
             if doc.geodata[i].handle == previous {
-                doc.geodata[i] = GeoRecord { handle: previous, owner, host, data: move data }
+                let changed = GeoRecord { handle: previous, owner, host, data: move data }
+                if doc.record_sources.get_view(previous) is .Some(raw) && edited_geo(changed,raw.view_of()) is .None { return .None }
+                doc.geodata[i] = move changed
                 return .Some(previous)
             }
             i = i + 1u64
