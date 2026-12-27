@@ -520,7 +520,7 @@ fn push_back(mut cur: BinCursor, p: BinPair) {
 priv fn decode_string(raw: [u8], cp: dxf.codepage.CodePage) -> str {
     if cp == .Utf8 { return std.text.from_utf8_lossy(raw) }
     let decoded = dxf.codepage.decode_bytes_cp(raw, cp)
-    dxf.codepage.decode_cif_escapes(decoded)
+    bits.cjk.decoded(move decoded)
 }
 
 @inline
@@ -619,6 +619,7 @@ fn parse_header(src: [u8], mut cur: BinCursor, mut doc: model.doc.CadDocument) f
             }
         } else if var_kind == HDR_ACADVER && p.code == 1i64 {
             doc.version = model.types.DxfVersion.parse_bytes(src[p.val_start..p.val_end])
+            if dxf.reader.legacy_page(doc.version) { doc.code_page = dxf.codepage.to_dxf_name(cur.codepage) }
             var_kind = HDR_NONE
         } else if var_kind == HDR_HANDSEED && p.code == 5i64 {
             doc.handseed = pair_handle(src, p)
@@ -2110,9 +2111,7 @@ fn write_entity_binary(
         push_f64_pair(mut out, 20i64, d.texts.view_of().y[idx], short_codes)
         push_f64_pair(mut out, 30i64, d.texts.view_of().z[idx], short_codes)
         push_f64_pair(mut out, 40i64, d.texts.view_of().height[idx], short_codes)
-        if short_codes || (d.version >= .AC1012 && d.version < .AC1021) {
-            legacy_text(mut out, d.texts.view_of().value[idx], short_codes)
-        } else { push_str_pair(mut out, 1i64, d.texts.view_of().value[idx], short_codes) }
+        push_str_pair(mut out, 1i64, d.texts.view_of().value[idx], short_codes)
         push_f64_pair(mut out, 50i64, d.texts.view_of().rotation[idx], short_codes)
         let wf: f64 = d.texts.view_of().width_factor[idx]
         if wf != 1.0 {
@@ -2161,9 +2160,7 @@ fn write_entity_binary(
         push_f64_pair(mut out, 41i64, d.mtexts.view_of().rect_width[idx], short_codes)
         push_i16_pair(mut out, 71i64, d.mtexts.view_of().attachment[idx], short_codes)
         push_i16_pair(mut out, 72i64, d.mtexts.view_of().drawing_dir[idx], short_codes)
-        if d.version >= .AC1012 && d.version < .AC1021 {
-            write_mtext_value(mut out, dxf.codepage.encode_cif_escapes(d.mtexts.view_of().value[idx]), short_codes)
-        } else { write_mtext_value(mut out, d.mtexts.view_of().value[idx], short_codes) }
+        write_mtext_value(mut out, d.mtexts.view_of().value[idx], short_codes)
         push_str_pair(mut out, 7i64, d.mtexts.view_of().style[idx], short_codes)
         if short_codes { push_f64_pair(mut out, 50i64, d.mtexts.view_of().rotation[idx], true) }
         else { dxf.text.write_layout(mut out, true, d, idx) }
@@ -2559,6 +2556,10 @@ fn write_binary_dxf_impl(doc: model.doc.CadDocument, short_codes: bool) -> Vec<u
         }
     }
     push_str_pair(mut out, 1i64, ver_str, short_codes)
+    if short_codes || dxf.reader.legacy_page(doc.version) {
+        push_str_pair(mut out, 9i64, "$$DWGCODEPAGE", short_codes)
+        push_str_pair(mut out, 3i64, doc.code_page, short_codes)
+    }
     push_str_pair(mut out, 9i64, "$$HANDSEED", short_codes)
     push_handle_pair(mut out, 5i64, doc.handseed, short_codes)
     push_str_pair(mut out, 0i64, "ENDSEC", short_codes)
@@ -2583,7 +2584,7 @@ fn write_binary_dxf_impl(doc: model.doc.CadDocument, short_codes: bool) -> Vec<u
     }
 
     push_str_pair(mut out, 0i64, "EOF", short_codes)
-    std.bytes.Bytes.into_vec(move out)
+    dxf.reader.encode_document(doc, move out, if short_codes { .BinaryR12 } else { .Binary })
 }
 
 pub fn write_binary_dxf(doc: model.doc.CadDocument) -> Vec<u8> {
@@ -2616,7 +2617,27 @@ fn push_hex_bytes(mut out: std.bytes.Bytes, raw: [u8]) {
     }
 }
 
-priv fn ascii_pair(data: [u8], p: BinPair, mut out: std.bytes.Bytes) {
+priv fn transcode_string(mut out: std.bytes.Bytes, data: [u8], page: dxf.codepage.CodePage, target: dxf.reader.Encoding) {
+    let begin = 0u64
+    if dxf.codepage.double_page(page) is .Some(db) {
+        let i = 0u64
+        while i + 1u64 < data.len() {
+            if data[i] > 128u8 && bits.cjk.decode_cjk_pair(data[i], data[i + 1u64], db) is .Some(_) {
+                if data[i + 1u64] == 94u8 {
+                    if target == .Ascii { dxf.text.push_ascii(mut out, data[begin..i]) }
+                    else { dxf.text.push_decoded(mut out, data[begin..i]) }
+                    out.push_bytes(data[i..i + 2u64])
+                    begin = i + 2u64
+                }
+                i = i + 2u64
+            } else { i = i + 1u64 }
+        }
+    }
+    if target == .Ascii { dxf.text.push_ascii(mut out, data[begin..data.len()]) }
+    else { dxf.text.push_decoded(mut out, data[begin..data.len()]) }
+}
+
+priv fn ascii_pair(data: [u8], p: BinPair, cp: dxf.codepage.CodePage, mut out: std.bytes.Bytes) {
     model.types.push_i64_ascii(mut out, p.code)
     out.push_byte(10u8)
     match p.vtype {
@@ -2641,7 +2662,7 @@ priv fn ascii_pair(data: [u8], p: BinPair, mut out: std.bytes.Bytes) {
             push_hex_bytes(mut out, data[p.val_start..p.val_end])
         }
         _ => {
-            dxf.text.push_ascii(mut out, data[p.val_start..p.val_end])
+            transcode_string(mut out, data[p.val_start..p.val_end], cp, .Ascii)
         }
     }
     out.push_byte(10u8)
@@ -2653,11 +2674,12 @@ pub fn ascii_span(data: [u8], start: u64, end: u64, mut out: std.bytes.Bytes) {
         catch { BinaryDxfError { .. } => return }
     cur.at = start
     cur.len = end
+    cur.codepage = dxf.reader.source_page(data)
     while cur.at < end {
         let p = try { read_pair(data, mut cur)? }
             catch { BinaryDxfError { .. } => return }
         if p.eof { break }
-        ascii_pair(data, p, mut out)
+        ascii_pair(data, p, cur.codepage, mut out)
     }
 }
 
@@ -2669,6 +2691,7 @@ pub fn binary_to_ascii_dxf(data: [u8]) -> Vec<u8> fails { BinaryDxfError } {
 
 fn indexed_ascii(data: [u8], code: i64, mut offsets: Map<u64,u64>) -> (Vec<u8>,bool) fails { BinaryDxfError } {
     let cur: BinCursor = open_binary_cursor(data)?
+    cur.codepage = dxf.reader.source_page(data)
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() * 2u64 + 64u64)
 
     let ended = false
@@ -2680,7 +2703,7 @@ fn indexed_ascii(data: [u8], code: i64, mut offsets: Map<u64,u64>) -> (Vec<u8>,b
             ended = true
         }
         if p.code == code { offsets.insert(out.len(),p.pair_start) }
-        ascii_pair(data, p, mut out)
+        ascii_pair(data, p, cur.codepage, mut out)
         if p.code == code { offsets.insert(out.len(),cur.at) }
     }
 
@@ -2776,6 +2799,7 @@ fn ascii_to_binary_impl(data: [u8], short_codes: bool) -> Vec<u8> fails { Binary
 }
 
 fn write_pairs(mut out: std.bytes.Bytes, data: [u8], short_codes: bool) fails { BinaryDxfError } {
+    let page = dxf.reader.source_page(data)
     let n = data.len()
     let at: u64 = 0u64
 
@@ -2802,7 +2826,7 @@ fn write_pairs(mut out: std.bytes.Bytes, data: [u8], short_codes: bool) fails { 
         match vt {
             .String => {
                 push_group_code(mut out, code, short_codes)
-                dxf.text.push_decoded(mut out, vraw)
+                transcode_string(mut out, vraw, page, .Binary)
                 out.push_byte(0u8)
             }
             .Handle => {
