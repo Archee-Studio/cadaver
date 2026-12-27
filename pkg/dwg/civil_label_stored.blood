@@ -1,0 +1,173 @@
+namespace dwg.aec
+
+priv fn label_refused(msg: str) -> Error { Error { msg: msg.clone() } }
+
+priv fn Stored.collection_members(s: Stored, collection: u64) -> Vec<(str, u64)> {
+    let out = Vec.new<(str, u64)>()
+    let node = s.node(collection) ?? return move out
+    let seen = Map.new<u64, bool>()
+    for child in node.children {
+        if child.handle == 0u64 || seen.contains(child.handle) { continue }
+        seen.insert(child.handle, true)
+        out.push((s.name_of(child), child.handle))
+    }
+    move out
+}
+
+pub fn label_styles_in_collection(data: [u8], collection: u64) -> Vec<(str, u64)> fails { Error } {
+    let s = open_stored(data)?
+    s.collection_members(collection)
+}
+
+pub fn label_style_named(data: [u8], collection: u64, name: str) -> Option<u64> fails { Error } {
+    let s = open_stored(data)?
+    for member in s.collection_members(collection) {
+        if model.objects.eq_ignore_ascii_case(member.0, name) { return .Some(member.1) }
+    }
+    .None
+}
+
+priv fn moved_refs(mut b: Body, remap: Map<u64, u64>) {
+    let links = b.links()
+    let coded = b.coded()
+    let out = bits.stream.BitWriter.new(.AC1032)
+    for i in 0u64..coded.len() {
+        let (code, value) = coded[i]
+        if remap.lookup(links[i]) is .Some(to) { out.write_handle(if code >= 6u8 { 4u8 } else { code }, to) }
+        else if code >= 6u8 { out.write_handle(4u8, links[i]) }
+        else { out.write_handle(code, value) }
+    }
+    b.references = move out
+}
+
+priv fn Stored.next_label_key(s: Stored, c: Collection) -> u32 {
+    let last = 0x80040000u32
+    for child in c.children {
+        let key = child.key.to_u32()
+        if (key & 0xFFFF0000u32) == 0x80040000u32 && key > last { last = key }
+    }
+    last + 1u32
+}
+
+priv fn Stored.copied_label_style(mut s: Stored, source: u64, name: str) -> u64 fails { Error } {
+    if std.text.trim(name) == "" { fail label_refused("A label style needs a name") }
+    if s.class_of(source) != "AECC_LABEL_COLLECTOR_STYLE" { fail label_refused("Not a label style") }
+    let body = s.body(source) ?? fail label_refused("The label style cannot be read")
+    let owner = body.owner
+    let node = s.node(owner) ?? fail label_refused("The label style collection cannot be read")
+    if s.named(node, name, 0u64) { fail label_refused("A label style of that name exists") }
+    let key = s.next_label_key(node)
+    let handle = s.allocate()
+    let remap = Map.new<u64, u64>()
+    remap.insert(source, handle)
+    let parts = Vec.new<Body>()
+    let reactors = Vec.new<Vec<u64>>()
+    let originals = Vec.new<u64>()
+    let links = body.links()
+    let coded = body.coded()
+    for i in 0u64..coded.len() {
+        let (code, _) = coded[i]
+        let target = links[i]
+        if code != 3u8 || target == 0u64 || remap.contains(target) || !s.class_of(target).starts_with("AECC_LABEL_") { continue }
+        let part = s.body(target) ?? fail label_refused("A label style component cannot be read")
+        if part.owner != source { fail label_refused("A label style with child styles cannot be copied") }
+        reactors.push(s.reactors_of(target))
+        originals.push(target)
+        part.handle = s.allocate()
+        part.owner = handle
+        remap.insert(target, part.handle)
+        parts.push(move part)
+    }
+    let copy = renamed(body, handle, owner, key, name) ?? fail label_refused("A label style with child styles cannot be copied")
+    copy.handle = source
+    moved_refs(mut copy, remap)
+    copy.handle = handle
+    let held = s.reactors_of(source)
+    if !s.add(move copy, move held) { fail label_refused("The label style cannot be added") }
+    let n = parts.len()
+    for i in 0u64..n {
+        let part = parts[i].clone()
+        let fresh = part.handle
+        part.handle = originals[i]
+        moved_refs(mut part, remap)
+        part.handle = fresh
+        if !s.add(move part, reactors[i].clone()) { fail label_refused("A label style component cannot be added") }
+    }
+    if !s.node_add(owner, key, handle, name) { fail label_refused("The label style collection cannot be extended") }
+    handle
+}
+
+pub fn add_label_style_copy(data: [u8], source: u64, name: str) -> Added fails { Error } {
+    let s = open_stored(data)?
+    let handle = s.copied_label_style(source, name)?
+    Added { drawing: s.finish()?, handle }
+}
+
+pub fn add_point_label_style(data: [u8], name: str) -> Added fails { Error } {
+    let s = open_stored(data)?
+    let source = s.default_label_style([0x113i32, 0x1000B40Ci32, 30i32]) ?? fail label_refused("The drawing has no default point label style")
+    let handle = s.copied_label_style(source, name)?
+    Added { drawing: s.finish()?, handle }
+}
+
+priv fn Stored.label_root(s: Stored) -> Option<u64> { s.node(s.root_entry(31i32)?)?.find(3i32) }
+
+priv fn Stored.next_shared_key(s: Stored) -> u32 {
+    let next = 0x80001406u32
+    for h in s.civil_records() {
+        if s.class_of(h) != "AECC_LABEL_COLLECTOR_STYLE" { continue }
+        let body = s.body(h) ?? continue
+        let key = style_id(body) ?? continue
+        if key != 0xFFFFFFFFu32 && key >= next { next = key + 1u32 }
+    }
+    next
+}
+
+priv fn Stored.unitless(s: Stored) -> bool fails { Error } {
+    let doc = try { dwg.reader.read_dwg_bytes(s.data.view_of())? }
+    catch { dwg.reader.DwgReadError { msg } => fail Error { msg } }
+    doc.drafting.insunits == 0i16
+}
+
+pub fn add_new_label_style(data: [u8], kind: str, name: str) -> Added fails { Error } {
+    let index = label_kind(kind) ?? fail label_refused("Not a label style kind")
+    if std.text.trim(name) == "" { fail label_refused("A label style needs a name") }
+    let s = open_stored(data)?
+    let unitless = s.unitless()?
+    let owner = s.label_root() ?? fail label_refused("The drawing has no label style tree")
+    let t = aec.label_templates.KINDS[index]
+    let keys = [t.1, t.2]
+    let depth = if t.2 == 0i32 { 1u64 } else { 2u64 }
+    let i = 0u64
+    while i < depth {
+        let parent = s.node(owner) ?? fail label_refused("The label style collection cannot be read")
+        let child = parent.find(keys[i]) ?? break
+        owner = child
+        i = i + 1u64
+    }
+    let created = i < depth
+    while i < depth {
+        let next = s.allocate()
+        let leaf = i + 1u64 == depth
+        let initial = if leaf { s.next } else { 0u64 }
+        let node = label_node(next, owner, keys[i], initial, unitless)
+        if !s.add(move node, Vec.new<u64>()) || !s.node_add(owner, keys[i].to_u32(), next, "") { fail label_refused("The label style collection cannot be added") }
+        owner = next
+        i = i + 1u64
+    }
+    let collection = s.node(owner) ?? fail label_refused("The label style collection cannot be read")
+    if s.named(collection, name, 0u64) { fail label_refused("A label style of that name exists") }
+    let key = s.next_shared_key()
+    let pending = Vec.new<Body>()
+    let base = s.next
+    let initial = 0u64
+    if created { initial = new_style(mut pending, index, "", 30i32, owner, base, unitless) }
+    let chosen = new_style(mut pending, index, name, key.to_i32(), owner, base, unitless)
+    for b in move pending {
+        let _ = s.allocate()
+        if !s.add(b.clone(), Vec.new<u64>()) { fail label_refused("The label style cannot be added") }
+    }
+    if created && !s.node_add(owner, 30u32, initial, "") { fail label_refused("The default label style cannot be listed") }
+    if !s.node_add(owner, key, chosen, name) { fail label_refused("The label style cannot be listed") }
+    Added { drawing: s.finish()?, handle: chosen }
+}
