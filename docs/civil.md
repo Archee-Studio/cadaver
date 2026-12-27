@@ -14,7 +14,15 @@ For a grid stored beside a drawing, give `dwg.civil_surface.read_grid_file` the 
 
 For a complete R2018 drawing, use `tin_body`, `grid_body` or `alignment_body` to add the name, text and reference streams. Push each body into `dwg.writer_ac32.NamedObjects.aec` and call `write_dwg_ac32_objects`. Use unique, nonzero source handles. The writer registers the classes, assigns new handles and remaps references in model space. Every nonzero reference must point to a supplied entity. The grid member parameter holds the external file suffix, or an empty string for an embedded grid.
 
-These writers emit surface geometry with an empty definition list. They do not reconstruct build history, style dictionaries or companion objects. Keep the original drawing to retain that information.
+The geometry writers above emit an empty definition list. Keep the original drawing to retain its build history, style dictionaries and companion objects.
+
+### Design triangles
+
+Pass the source handle, `Vec3` points, zero-based `[u32; 3]` faces and one hidden flag per face to `model.tin.from_triangles`. Every face must wind counterclockwise in plan. The function returns a civil store with one surface at index 0. It preserves the given diagonals and drops unused vertices. A missing result indicates invalid geometry, inconsistent flags or a boundary the fill cannot close.
+
+The mesh starts with four corners 100 drawing units outside the used points. The remaining vertices follow their first use in the faces. Hidden triangles cover the surrounding area and any holes. Boundary calculations run in coordinates relative to the lower left corner to retain precision at large eastings.
+
+Use `dwg.civil_surface.snapshot_body(store, 0u64, name, description, id)` to write this mesh as both the live surface and its rebuild snapshot. Supply a unique nonzero 16-byte ID for the snapshot definition. Pass the resulting body to the same R2018 writer.
 
 ## Display styles
 
