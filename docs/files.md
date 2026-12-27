@@ -282,6 +282,10 @@ DXF and R2010 through R2018 DWG carry the control points, ordered face loops, in
 
 A POLYLINE can also hold a polyface mesh or a rectangular polygon mesh. The polyface indices start at one. A negative index hides the edge from that vertex to the next, and a zero fourth index ends a triangle. A polygon mesh uses row-major order and closes its rows and columns independently. The R2018 writer keeps the grid dimensions and smoothing settings alongside the owned vertices, face records and SEQEND. Plots show the control grid.
 
+Use `edit.mesh.explode(geometry, source, mode, limit)` to get a document of parts. Choose `.Mesh(row)` for MESH and `.Polyline(row)` for a polyface or polygon mesh. In `.Native` mode, MESH emits triangles and quads, skipping larger faces. A polyface emits points, lines or faces and honors explicit face colors. A polygon mesh wraps closed rows and columns. In `.Facets` mode, MESH emits a fan of triangles, a polyface emits faces in the parent color, and polygon grids stay open. Both modes skip invalid vertex references. A malformed span, truncated mesh, unsupported source or result over the entity limit returns `.None`.
+
+`SolidRow.invisible_edges` keeps the four edge bits of 3DFACE in DWG and DXF group 70. The low bit hides the edge from the first to the second corner. The high bit of the four hides the edge back to the first corner. Wireframe plots skip masked and zero-length edges. Shaded plots fill the face even if every edge is hidden.
+
 ## Multilines
 
 A multiline stores each element’s miter offset and the lengths that start and interrupt the line. The DXF and DWG readers keep these parameters, fill cuts and the direction and miter vectors beside the vertex positions. The R2018 writer links each entity to its MLINESTYLE dictionary entry. The in-memory style uses the DXF flag positions and angles in degrees.
@@ -311,6 +315,12 @@ Use [checked DXF writes](dxf.md) to preserve the individual records behind each 
 Use `read_gltf_assembly(data, resources)` or `read_glb_assembly(data)` for static scenes. The result stores each mesh once in `source`, lists instances in parent-first order in `nodes` and supplies column-major world matrices in `world`. Call `flatten(max_triangles)` to expand instances into world coordinates. It transforms normals and reverses winding for reflected instances. The triangle budget applies to the expanded scene.
 
 `solid.gltf.write_assembly` takes meshes and instances in parent-first order. Multiple instances can share a mesh. It removes zero-area triangles, welds corners that have identical positions and normals, and flips triangles that face away from their supplied normals. Each primitive uses at most 65,535 vertices.
+
+### Mesh seams
+
+Use `solid.split.check_mesh(positions)` on consecutive triples of double-precision corners. It reports the bounding box, signed volume, triangle count and three edge counts. One incident face leaves an open edge. Two faces traversing an edge in the same direction have inconsistent winding. More than two faces make an edge nonmanifold. `solid.split.open_edges` returns directed endpoint pairs in coordinate order.
+
+`solid.split.heal_cracks(positions, normals, tolerance)` welds corners within one hundredth of the tolerance, drops degenerate and needle triangles and splits open edges at nearby boundary vertices. Missing corner normals use the original face normal. The result gives the number of inserted vertices and the repaired surface. Use a positive tolerance in drawing units. The operation stops after eight passes or when a pass inserts nothing. Check the result before treating it as a closed volume.
 
 ## Plotting and editing
 
