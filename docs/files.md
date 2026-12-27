@@ -221,3 +221,24 @@ For R2018 output, create one `dwg.dynamic.History` per solid using its zero-base
 The extended DWG reader loads the R2013 and R2018 AcDs datastore. It binds inline or paged modeler records by the full entity handle. A page must match the expected offset, total length, sequence and part size before any bytes reach the solid. An unreadable record leaves the previous body in place. Ordinary geometry and handle reads skip this section. Use `solid3ds.acis_start` and `solid3ds.acis_len` to slice `acis_bytes`. Attachment does not interpret the body or compute its reference point.
 
 When an R2018 solid has SAT text, the writer converts its records to SAB before storing them in AcDs. Binary input stays binary. Use `solid.acis_brep.sat_to_sab` to convert UTF-8 SAT bytes directly. It keeps one decoded record at a time. `solid.acis_brep.write_sab` accepts a parsed model and a flag for ASM BinaryFile4. The tests cover analytic surfaces, coordinates, topology and stream termination. Some spline and procedural subtype conventions remain unverified.
+
+### Creating a solid
+
+Use a point and positive dimensions in drawing units. The constructors in `solid.acis_brep` return an editable `AcisModel`. The model header identifies Vellum and uses a fixed date for reproducible output.
+
+```blood
+let base = model.types.Vec3.zero()
+let body = solid.acis_brep.build_cylinder(base, 2.0, 4.0)
+let bytes = solid.acis_brep.write_sab(body, false)?
+```
+
+| Constructor | Reference point | Dimensions |
+| --- | --- | --- |
+| `build_box` | Center | Length, width, height |
+| `build_wedge` | Right angle of the triangular base | Length, width, height |
+| `build_pyramid` | Base center | Square side, height |
+| `build_cylinder`, `build_cone` | Base center | Radius, height |
+| `build_sphere` | Center | Radius |
+| `build_torus` | Center | Major radius, minor radius |
+
+For a closed polyhedron, pass a slice of `Vec3` points and a slice of `Vec<u32>` rings to `build_planar_body`. Each ring contains zero-based indices in counterclockwise order viewed from outside. Omit the repeated closing vertex. The builder rejects invalid indices, degenerate edges, collinear faces and edges used fewer or more than twice. Callers supply planar faces with consistent winding. The builder does not check self-intersections.
