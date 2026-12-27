@@ -15,6 +15,7 @@ pub struct ExtendedDxfDoc {
     pub field_groups: Map<u64, Vec<u8>> = Map.new<u64, Vec<u8>>()
     pub leader_tags: Map<u64, LeaderTags> = Map.new<u64, LeaderTags>()
     pub plot_extra: Map<u64, Vec<u8>> = Map.new<u64, Vec<u8>>()
+    pub named_table_styles: Vec<model.cells.TableStyle> = Vec.new<model.cells.TableStyle>()
     table_lengths: Map<u64,u64> = Map.new<u64,u64>()
     pub table_issues: Vec<(u64,str)> = Vec.new<(u64,str)>()
     pub associations: Map<u64, AssocRecord> = Map.new<u64, AssocRecord>()
@@ -2567,7 +2568,11 @@ fn parse_tablestyle(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc) {
     let obj: model.objects.TableStyle = model.objects.TableStyle {}
     let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
     let has_xd: bool = false
-    let in_brace: bool = false
+    let link = ExtensionLink {}
+    let rows = Vec.new<model.cells.NamedCellStyle>()
+    let version = 0u8
+    let header = false
+    let pending = 0u64
     let in_cell: bool = false
 
     while true {
@@ -2579,26 +2584,35 @@ fn parse_tablestyle(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc) {
         }
         let raw: [u8] = src[p.val_start..p.val_end]
         if record_xdata_pair(mut xd, mut has_xd, p.code, raw) { continue }
-        if p.code == 102i64 {
-            let t: [u8] = model.types.trim_ascii(raw)
-            if is_brace_open(t) { in_brace = true }
-            else if is_brace_close(t) { in_brace = false }
-            continue
-        }
-        if in_brace { continue }
+        if extension_pair(mut link,src,p) { continue }
         if p.code == 5i64 { obj.handle = pair_handle(src, p) }
         else if p.code == 330i64 { obj.owner = pair_handle(src, p) }
         else if !in_cell {
-            if p.code == 3i64 { obj.description = pair_str(src, p) }
-            else if p.code == 70i64 { obj.flow_direction = pair_i64(src, p).to_i16() }
+            if p.code == 3i64 { obj.description = pair_str(src, p); header = true }
+            else if p.code == 280i64 && !header { version = pair_i64(src,p).to_u8(); header = true }
+            else if p.code == 70i64 { obj.flow_direction = pair_i64(src, p).to_i16(); header = true }
             else if p.code == 71i64 { obj.flags = pair_i64(src, p).to_i32() }
             else if p.code == 40i64 { obj.horiz_cell_margin = pair_f64(src, p) }
             else if p.code == 41i64 { obj.vert_cell_margin = pair_f64(src, p) }
             else if p.code == 280i64 { obj.title_suppressed = pair_i64(src, p) != 0i64 }
             else if p.code == 281i64 { obj.header_suppressed = pair_i64(src, p) != 0i64; in_cell = true }
+        } else if p.code == 7i64 {
+            pending = 0u64
+            for font in doc.tables.text_styles.values_view() {
+                if model.objects.eq_ignore_ascii_case(font.name,pair_str(src,p)) { pending = font.handle; break }
+            }
+        } else {
+            legacy_style_pair(src,p,mut rows,pending)
+            if p.code == 140i64 { pending = 0u64 }
         }
     }
     let h: u64 = obj.handle
+    if link.handle != 0u64 { doc.extensions.insert(h,link.handle) }
+    doc.named_table_styles.push(model.cells.TableStyle {
+        settings:model.objects.TableStyle { handle:h,owner:obj.owner,name:obj.name.clone(),description:obj.description.clone(),
+            flags:obj.flags,flow_direction:obj.flow_direction,horiz_cell_margin:obj.horiz_cell_margin,vert_cell_margin:obj.vert_cell_margin,
+            title_suppressed:obj.title_suppressed,header_suppressed:obj.header_suppressed },
+        marker:101i32,version,legacy_rows:move rows,overrides:Vec.new<(i32,model.cells.NamedCellStyle)>(),cell_map:Vec.new<model.cells.NamedCellStyle>() })
     let _ = model.objects.Store.insert_tablestyle(mut doc.objects, move obj)
     flush_xdata(mut doc, h, has_xd, move xd)
 }
@@ -2752,6 +2766,7 @@ priv fn read_ascii_extended(src: [u8]) -> ExtendedDxfDoc {
         }
     }
     doc.objects.resolve_names()
+    restore_table_styles(src,mut doc)
     restore_tables(src,mut doc)
     doc.ext_entities.restore_attributes(doc.objects, doc.attribute_extensions, false)
     doc.ext_entities.bind_mline_styles()
@@ -3443,6 +3458,7 @@ pub fn write_dxf_extended(ext: ExtendedDxfDoc, mut out: std.bytes.Bytes) {
                 w_hex(mut out, if d.hard_owner { 360i64 } else { 350i64 }, th)
                 j = j + 1u64
             }
+            if sets.tables.style_keys.lookup(d.handle) is .Some(keys) { style_entries(mut out,keys.0,keys.1) }
             if d.handle == sets.tables.root { table_dictionary(sets.tables,mut out) }
             w_xdata(ext, d.handle, mut out)
         }
@@ -3488,8 +3504,17 @@ pub fn write_dxf_extended(ext: ExtendedDxfDoc, mut out: std.bytes.Bytes) {
             w_i64(mut out, 280i64, xr.cloning_flags.to_i64())
             let j: u64 = 0u64
             let ne: u64 = xr.entries.len()
+            let types = sets.tables.formats.lookup(xr.handle)
+            let written = false
             while j < ne {
                 let (code, val) = xr.entries[j]
+                if !written && types is .Some(data) && code == 102i32 && val is .Str(tag) && tag == "ACAD_ROUNDTRIP_PRE2007_TABLESTYLE" {
+                    out.push_bytes(data.view_of())
+                    written = true
+                    j = j + 1u64
+                    while j < ne && xr.entries[j].0 != 102i32 { j = j + 1u64 }
+                    continue
+                }
                 let ci: i64 = code.to_i64()
                 match val {
                     .Str(s) => w_str(mut out, ci, s)
@@ -3509,6 +3534,7 @@ pub fn write_dxf_extended(ext: ExtendedDxfDoc, mut out: std.bytes.Bytes) {
                 }
                 j = j + 1u64
             }
+            if !written && types is .Some(data) { out.push_bytes(data.view_of()) }
             if sets.tables.existing && xr.handle == sets.tables.record {
                 for h in sets.tables.targets { w_hex(mut out,330i64,h) }
             }

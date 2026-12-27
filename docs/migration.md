@@ -45,7 +45,7 @@ For `bits.stream.MergedBitCursor`, replace `from_cursors` and the two flags with
 
 ## Linked table data
 
-Table content types moved from `dwg.objects_reader` to `model.cells` so that DWG and DXF can use the same data. Change the namespace on `TableContent`, `TableRow`, `TableColumn`, `TableCell`, `CellRange`, `CellGeometry`, `ContentGeometry`, `Attribute`, `CellCustomData`, `CellLink`, `ContentItem`, `CellItem`, `ContentFormat`, `CellStyle`, `Border` and `StyleRef`. The DWG object variants and field names are unchanged.
+Table content types moved from `dwg.objects_reader` to `model.cells` so that DWG and DXF can use the same data. Change the namespace on `TableStyle`, `NamedCellStyle`, `TableContent`, `TableRow`, `TableColumn`, `TableCell`, `CellRange`, `CellGeometry`, `ContentGeometry`, `Attribute`, `CellCustomData`, `CellLink`, `ContentItem`, `CellItem`, `ContentFormat`, `CellStyle`, `Border` and `StyleRef`. The DWG object variants and field names are unchanged.
 
 ## Embedded attribute text
 
