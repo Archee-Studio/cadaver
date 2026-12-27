@@ -10,25 +10,6 @@ const MIN_PARALLEL_HANDLES: u64 = 2000u64
 const MIN_HANDLES_PER_SHARD: u64 = 1024u64
 const MIN_PARALLEL_PAGES: u64 = 4u64
 
-const AC18_INNER_HEADER_OFFSET: u64 = 0x80u64
-const AC18_INNER_HEADER_LEN: u64 = 0x6Cu64
-const AC18_DATA_START: u64 = 0x100u64
-const AC18_SYSTEM_HEADER_LEN: u64 = 20u64
-const AC18_DATA_HEADER_LEN: u64 = 32u64
-const AC18_MAX_SYSTEM_PAGE: u64 = 67108864u64
-const AC18_MAX_DATA_PAGE_COMP: u64 = 10000000u64
-const AC18_MAX_SECTION_SIZE: u64 = 1073741824u64
-
-const SEC_HEADER: str = "AcDb:Header"
-const SEC_CLASSES: str = "AcDb:Classes"
-const SEC_HANDLES: str = "AcDb:Handles"
-const SEC_OBJECTS: str = "AcDb:AcDbObjects"
-const SEC_SUMMARY_INFO: str = "AcDb:SummaryInfo"
-const SEC_TEMPLATE: str = "AcDb:Template"
-const SEC_DEPENDENCIES: str = "AcDb:FileDepList"
-const SEC_PREVIEW: str = "AcDb:Preview"
-const SEC_AUX_HEADER: str = "AcDb:AuxHeader"
-
 const OBJ_TEXT: i16 = 1i16
 const OBJ_ATTRIB: i16 = 2i16
 const OBJ_ATTDEF: i16 = 3i16
@@ -120,28 +101,6 @@ const DWG_LINEWEIGHT_TABLE: [i16; 24] = [
     90i16, 100i16, 106i16, 120i16, 140i16, 158i16, 200i16, 211i16,
 ]
 
-@derive(Copy)
-struct Ac18PageRef {
-    page_number: i32
-}
-
-struct Ac18SectionDesc {
-    name: str
-    total_size: u64
-    max_page_size: u64
-    compressed_code: i32
-    encrypted: i32
-    pages: Vec<Ac18PageRef>
-}
-
-@derive(Copy)
-struct Ac18PageJob {
-    payload_start: u64
-    comp_size: u64
-    dst_start: u64
-    max_page_size: u64
-}
-
 struct DecompPage {
     dst_start: u64
     bytes: Vec<u8>
@@ -149,7 +108,7 @@ struct DecompPage {
 
 struct SharedPageInput {
     raw: Vec<u8>
-    jobs: Vec<Ac18PageJob>
+    jobs: Vec<dwg.headers.Ac18PageJob>
 }
 
 struct SharedCatalogInput {
@@ -332,241 +291,12 @@ fn LwScratch.new() -> LwScratch {
     }
 }
 
-@inline
-fn read_u16_le(data: [u8], pos: u64) -> u16 {
-    data[pos].to_u16() | (data[pos + 1u64].to_u16() << 8u16)
-}
-
-@inline
-fn read_u32_le(data: [u8], pos: u64) -> u32 {
-    data[pos].to_u32()
-        | (data[pos + 1u64].to_u32() << 8u32)
-        | (data[pos + 2u64].to_u32() << 16u32)
-        | (data[pos + 3u64].to_u32() << 24u32)
-}
-
-@inline
-fn read_i32_le(data: [u8], pos: u64) -> i32 {
-    read_u32_le(data, pos).to_i32()
-}
-
-@inline
-fn read_u64_le(data: [u8], pos: u64) -> u64 {
-    let lo: u64 = read_u32_le(data, pos).to_u64()
-    let hi: u64 = read_u32_le(data, pos + 4u64).to_u64()
-    lo | (hi << 32u64)
-}
-
-@inline
-fn read_i64_le(data: [u8], pos: u64) -> i64 {
-    read_u64_le(data, pos).to_i64()
-}
-
-@inline
-fn clone_range(data: [u8], start: u64, len: u64) -> Vec<u8> {
-    if len == 0u64 || start >= data.len() {
-        return Vec.new<u8>()
-    }
-    let avail: u64 = data.len() - start
-    let take: u64 = if len < avail { len } else { avail }
-    let out: Vec<u8> = Vec.filled<u8>(take, 0u8)
-    std.Vec.copy_from_slice(mut out, 0u64, data, start, take)
-    out
-}
-
-fn decode_cstr_64(data: [u8], pos: u64) -> str {
-    let end: u64 = 0u64
-    while end < 64u64 && data[pos + end] != 0u8 {
-        end = end + 1u64
-    }
-    if end == 0u64 {
-        return ""
-    }
-    std.text.from_utf8_slice(data[pos..pos + end]) ?? ""
-}
-
-fn is_needed_section(name: str) -> bool {
-    name == SEC_HEADER
-        || name == SEC_CLASSES
-        || name == SEC_HANDLES
-        || name == SEC_OBJECTS
-        || name == SEC_SUMMARY_INFO
-        || name == SEC_PREVIEW
-        || name == SEC_TEMPLATE
-        || name == SEC_DEPENDENCIES
-        || name == SEC_AUX_HEADER
-}
-
-@overflow(wrap)
-fn apply_magic_sequence(mut buf: Vec<u8>) {
-    let seed: u32 = 1u32
-    let i: u64 = 0u64
-    let n: u64 = buf.len()
-    while i < n {
-        seed = seed.wrapping_mul(0x343FDu32).wrapping_add(0x269EC3u32)
-        let k: u8 = ((seed >> 16u32) & 0xFFu32).to_u8()
-        buf[i] = buf[i] ^ k
-        i = i + 1u64
-    }
-}
-
-@overflow(wrap)
-fn apply_page_mask(mut header: Vec<u8>, stream_position: u64) {
-    let mask_val: u32 = 0x4164536Bu32 ^ stream_position.to_u32()
-    let m0: u8 = (mask_val & 0xFFu32).to_u8()
-    let m1: u8 = ((mask_val >> 8u32) & 0xFFu32).to_u8()
-    let m2: u8 = ((mask_val >> 16u32) & 0xFFu32).to_u8()
-    let m3: u8 = ((mask_val >> 24u32) & 0xFFu32).to_u8()
-    let i: u64 = 0u64
-    let n: u64 = header.len()
-    while i + 4u64 <= n {
-        header[i] = header[i] ^ m0
-        header[i + 1u64] = header[i + 1u64] ^ m1
-        header[i + 2u64] = header[i + 2u64] ^ m2
-        header[i + 3u64] = header[i + 3u64] ^ m3
-        i = i + 4u64
-    }
-}
-
-fn check_ac18_inner_magic(inner: [u8]) -> bool {
-    if inner.len() < 12u64 { return false }
-    inner[0u64] == 65u8
-        && inner[1u64] == 99u8
-        && inner[2u64] == 70u8
-        && inner[3u64] == 115u8
-        && inner[4u64] == 115u8
-        && inner[5u64] == 70u8
-        && inner[6u64] == 99u8
-        && inner[7u64] == 65u8
-        && inner[8u64] == 74u8
-        && inner[9u64] == 77u8
-        && inner[10u64] == 66u8
-        && inner[11u64] == 0u8
-}
-
-fn read_ac18_system_page(data: [u8], page_offset: u64) -> Vec<u8> fails { Error } {
-    if page_offset > data.len() || data.len() - page_offset < AC18_SYSTEM_HEADER_LEN {
-        fail Error { msg: "AC18 system page header out of bounds" }
-    }
-    let decomp_i32: i32 = read_i32_le(data, page_offset + 4u64)
-    let comp_i32: i32 = read_i32_le(data, page_offset + 8u64)
-    let compression: i32 = read_i32_le(data, page_offset + 12u64)
-    if comp_i32 <= 0i32 || comp_i32.to_u64() > AC18_MAX_DATA_PAGE_COMP {
-        fail Error { msg: "AC18 system page has invalid compressed size" }
-    }
-    if decomp_i32 <= 0i32 || decomp_i32.to_u64() > AC18_MAX_SYSTEM_PAGE {
-        fail Error { msg: "AC18 system page has invalid decompressed size" }
-    }
-    let comp_size: u64 = comp_i32.to_u64()
-    let decomp_size: u64 = decomp_i32.to_u64()
-    let payload_start: u64 = page_offset + AC18_SYSTEM_HEADER_LEN
-    if payload_start > data.len() || data.len() - payload_start < comp_size {
-        fail Error { msg: "AC18 system page payload out of bounds" }
-    }
-    if compression == 2i32 {
-        bits.lz.decompress_ac18(data[payload_start..payload_start + comp_size], decomp_size)
-    } else {
-        clone_range(data, payload_start, comp_size)
-    }
-}
-
-fn prepare_ac18_page_jobs(
-    data: [u8],
-    page_offsets: Map<i32, u64>,
-    desc: Ac18SectionDesc,
-) -> Vec<Ac18PageJob> fails { Error } {
-    if desc.encrypted != 0i32 {
-        fail Error { msg: "Encrypted AC18 section is not supported without a password" }
-    }
-    if desc.total_size > AC18_MAX_SECTION_SIZE {
-        fail Error { msg: "AC18 section size exceeds safety limit" }
-    }
-    let jobs: Vec<Ac18PageJob> = Vec.with_capacity<Ac18PageJob>(desc.pages.len())
-    let pi: u64 = 0u64
-    let np: u64 = desc.pages.len()
-    while pi < np {
-        let p: Ac18PageRef = desc.pages[pi]
-        pi = pi + 1u64
-        let page_file_offset: u64 = match page_offsets.lookup(p.page_number) {
-            .Some(off) => off
-            .None => fail Error { msg: "AC18 data page not found in page map" }
-        }
-        if page_file_offset > data.len() || data.len() - page_file_offset < AC18_DATA_HEADER_LEN {
-            fail Error { msg: "AC18 data page header out of bounds" }
-        }
-        let header: Vec<u8> = clone_range(data, page_file_offset, AC18_DATA_HEADER_LEN)
-        apply_page_mask(mut header, page_file_offset)
-        let data_comp_i32: i32 = read_i32_le(header, 0x08u64)
-        let data_off_i64: i64 = read_i64_le(header, 0x10u64)
-        if data_comp_i32 <= 0i32 || data_comp_i32.to_u64() > AC18_MAX_DATA_PAGE_COMP {
-            fail Error { msg: "AC18 data page has invalid compressed size" }
-        }
-        if data_off_i64 < 0i64 {
-            fail Error { msg: "AC18 data page has negative destination offset" }
-        }
-        let data_comp_size: u64 = data_comp_i32.to_u64()
-        let dst_start: u64 = data_off_i64.to_u64()
-        let payload_start: u64 = page_file_offset + AC18_DATA_HEADER_LEN
-        if payload_start > data.len() || data.len() - payload_start < data_comp_size {
-            fail Error { msg: "AC18 data page payload out of bounds" }
-        }
-        jobs.push(Ac18PageJob {
-            payload_start: payload_start,
-            comp_size: data_comp_size,
-            dst_start: dst_start,
-            max_page_size: desc.max_page_size,
-        })
-    }
-    jobs
-}
-
-fn copy_page_into(mut result: Vec<u8>, total_size: u64, dst_start: u64, page_data: [u8]) {
-    if dst_start >= total_size {
-        return
-    }
-    let rem: u64 = total_size - dst_start
-    let copy_len: u64 = if page_data.len() < rem { page_data.len() } else { rem }
-    if copy_len > 0u64 {
-        std.Vec.copy_from_slice(mut result, dst_start, page_data, 0u64, copy_len)
-    }
-}
-
-fn extract_ac18_section_seq(
-    data: [u8],
-    page_offsets: Map<i32, u64>,
-    desc: Ac18SectionDesc,
-) -> Vec<u8> fails { Error } {
-    let total_size: u64 = desc.total_size
-    let is_compressed: bool = desc.compressed_code == 2i32
-    let jobs: Vec<Ac18PageJob> = prepare_ac18_page_jobs(data, page_offsets, desc)?
-    if total_size == 0u64 {
-        return Vec.new<u8>()
-    }
-    let result: Vec<u8> = Vec.filled<u8>(total_size, 0u8)
-    let i: u64 = 0u64
-    let n: u64 = jobs.len()
-    while i < n {
-        let job: Ac18PageJob = jobs[i]
-        let page_data: Vec<u8> = if is_compressed {
-            bits.lz.decompress_ac18(
-                data[job.payload_start..job.payload_start + job.comp_size],
-                job.max_page_size,
-            )
-        } else {
-            clone_range(data, job.payload_start, job.comp_size)
-        }
-        copy_page_into(mut result, total_size, job.dst_start, page_data.view_of())
-        i = i + 1u64
-    }
-    result
-}
-
 fn decompress_page_range(inp: SharedPageInput, start: u64, end: u64) -> Vec<DecompPage> {
     let out: Vec<DecompPage> = Vec.with_capacity<DecompPage>(end - start)
     let raw_view: [u8] = inp.raw.view_of()
     let i: u64 = start
     while i < end {
-        let job: Ac18PageJob = inp.jobs[i]
+        let job: dwg.headers.Ac18PageJob = inp.jobs[i]
         let bytes: Vec<u8> = bits.lz.decompress_ac18(
             raw_view[job.payload_start..job.payload_start + job.comp_size],
             job.max_page_size,
@@ -582,40 +312,20 @@ fn decompress_page_range(inp: SharedPageInput, start: u64, end: u64) -> Vec<Deco
 
 fn extract_ac18_objects_parallel(
     data: [u8],
-    page_offsets: Map<i32, u64>,
-    desc: Ac18SectionDesc,
+    move jobs: Vec<dwg.headers.Ac18PageJob>,
+    total_size: u64,
+    is_compressed: bool,
     num_shards: u64,
-) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
-    let total_size: u64 = desc.total_size
-    let is_compressed: bool = desc.compressed_code == 2i32
-    let jobs: Vec<Ac18PageJob> = prepare_ac18_page_jobs(data, page_offsets, desc)?
-    if total_size == 0u64 {
-        return Vec.new<u8>()
-    }
+) -> Vec<u8> needs { std.tasks.Tasks } {
     let nj: u64 = jobs.len()
     if !is_compressed || nj < MIN_PARALLEL_PAGES || num_shards <= 1u64 {
-        let result: Vec<u8> = Vec.filled<u8>(total_size, 0u8)
-        let i: u64 = 0u64
-        while i < nj {
-            let job: Ac18PageJob = jobs[i]
-            let page_data: Vec<u8> = if is_compressed {
-                bits.lz.decompress_ac18(
-                    data[job.payload_start..job.payload_start + job.comp_size],
-                    job.max_page_size,
-                )
-            } else {
-                clone_range(data, job.payload_start, job.comp_size)
-            }
-            copy_page_into(mut result, total_size, job.dst_start, page_data.view_of())
-            i = i + 1u64
-        }
-        return result
+        return dwg.headers.unpack_pages(data,jobs.view_of(),total_size,is_compressed)
     }
 
     let workers: u64 = if num_shards < nj { num_shards } else { nj }
     let shared_in: std.sync.Shared<SharedPageInput> = std.sync.Shared.new<SharedPageInput>(
         SharedPageInput {
-            raw: clone_range(data, 0u64, data.len()),
+            raw: dwg.headers.clone_range(data, 0u64, data.len()),
             jobs: jobs,
         },
     )
@@ -652,7 +362,7 @@ fn extract_ac18_objects_parallel(
         let pi: u64 = 0u64
         let np: u64 = batch.len()
         while pi < np {
-            copy_page_into(mut result, total_size, batch[pi].dst_start, batch[pi].bytes.view_of())
+            dwg.headers.copy_page_into(mut result, total_size, batch[pi].dst_start, batch[pi].bytes.view_of())
             pi = pi + 1u64
         }
         bi = bi + 1u64
@@ -664,144 +374,12 @@ fn extract_ac18_parallel(
     data: [u8],
     version: model.types.DxfVersion,
     num_shards: u64,
+    limits: dwg.headers.Limits,
 ) -> dwg.headers.DwgSections needs { std.tasks.Tasks } fails { Error } {
-    if data.len() < AC18_INNER_HEADER_OFFSET + AC18_INNER_HEADER_LEN {
-        fail Error { msg: "AC18 DWG file truncated before inner file header" }
-    }
-    let maint: u8 = data[0x0Bu64]
-    let code_page: u16 = read_u16_le(data, 0x13u64)
-
-    let inner: Vec<u8> = clone_range(data, AC18_INNER_HEADER_OFFSET, AC18_INNER_HEADER_LEN)
-    apply_magic_sequence(mut inner)
-    if !check_ac18_inner_magic(inner) {
-        fail Error { msg: "Invalid AC18 inner file header magic identifier" }
-    }
-
-    let page_map_addr_stored: u64 = read_u64_le(inner, 0x54u64)
-    let section_map_id: i32 = read_u32_le(inner, 0x5Cu64).to_i32()
-    let page_map_addr: u64 = page_map_addr_stored.wrapping_add(AC18_DATA_START)
-
-    let page_map_bytes: Vec<u8> = read_ac18_system_page(data, page_map_addr)?
-    let page_offsets: Map<i32, u64> = Map.new<i32, u64>()
-    let cur_offset: u64 = AC18_DATA_START
-    let pos: u64 = 0u64
-    let pm_len: u64 = page_map_bytes.len()
-    while pos + 8u64 <= pm_len {
-        let page_num: i32 = read_i32_le(page_map_bytes, pos)
-        let page_size: i32 = read_i32_le(page_map_bytes, pos + 4u64)
-        pos = pos + 8u64
-        if page_size <= 0i32 {
-            continue
-        }
-        if page_num > 0i32 {
-            page_offsets.insert(page_num, cur_offset)
-        }
-        cur_offset = cur_offset + page_size.to_u64()
-    }
-
-    let section_map_offset: u64 = match page_offsets.lookup(section_map_id) {
-        .Some(off) => off
-        .None => fail Error { msg: "AC18 section map page ID not found in page map" }
-    }
-    let sm_bytes: Vec<u8> = read_ac18_system_page(data, section_map_offset)?
-    if sm_bytes.len() < 20u64 {
-        fail Error { msg: "AC18 section map truncated before descriptor count" }
-    }
-    let num_desc_i32: i32 = read_i32_le(sm_bytes, 0u64)
-    if num_desc_i32 < 0i32 {
-        fail Error { msg: "AC18 section map has negative descriptor count" }
-    }
-    let num_desc: u64 = num_desc_i32.to_u64()
-
-    let out: dwg.headers.DwgSections = dwg.headers.DwgSections {
-        version: version,
-        maintenance_version: maint,
-        code_page: code_page,
-        header: Vec.new<u8>(),
-        classes: Vec.new<u8>(),
-        handles: Vec.new<u8>(),
-        objects: Vec.new<u8>(),
-        summary_info: Vec.new<u8>(),
-        preview: Vec.new<u8>(),
-        aux_header: Vec.new<u8>(),
-        objects_are_file_offsets: false,
-    }
-
-    let has_obj_desc: bool = false
-    let obj_desc: Ac18SectionDesc = Ac18SectionDesc {
-        name: SEC_OBJECTS,
-        total_size: 0u64,
-        max_page_size: 0u64,
-        compressed_code: 0i32,
-        encrypted: 0i32,
-        pages: Vec.new<Ac18PageRef>(),
-    }
-
-    let sp: u64 = 20u64
-    let sm_len: u64 = sm_bytes.len()
-    let di: u64 = 0u64
-    while di < num_desc && sp + 96u64 <= sm_len {
-        let data_size: u64 = read_u64_le(sm_bytes, sp)
-        let page_count_i32: i32 = read_i32_le(sm_bytes, sp + 8u64)
-        let max_decomp_i32: i32 = read_i32_le(sm_bytes, sp + 12u64)
-        let compressed_code: i32 = read_i32_le(sm_bytes, sp + 20u64)
-        let encrypted: i32 = read_i32_le(sm_bytes, sp + 28u64)
-        let name: str = decode_cstr_64(sm_bytes, sp + 32u64)
-        sp = sp + 96u64
-
-        let page_count: u64 = if page_count_i32 > 0i32 { page_count_i32.to_u64() } else { 0u64 }
-        let needed: bool = is_needed_section(name)
-        let pages: Vec<Ac18PageRef> = Vec.new<Ac18PageRef>()
-        let pj: u64 = 0u64
-        while pj < page_count && sp + 16u64 <= sm_len {
-            let pnum: i32 = read_i32_le(sm_bytes, sp)
-            sp = sp + 16u64
-            if needed {
-                pages.push(Ac18PageRef { page_number: pnum })
-            }
-            pj = pj + 1u64
-        }
-
-        if needed && max_decomp_i32 >= 0i32 {
-            let desc: Ac18SectionDesc = Ac18SectionDesc {
-                name: name,
-                total_size: data_size,
-                max_page_size: max_decomp_i32.to_u64(),
-                compressed_code: compressed_code,
-                encrypted: encrypted,
-                pages: pages,
-            }
-            if desc.name == SEC_OBJECTS {
-                obj_desc = desc
-                has_obj_desc = true
-            } else if desc.name == SEC_DEPENDENCIES || desc.name == SEC_TEMPLATE {
-                if desc.encrypted == 2i32 { desc.encrypted = 0i32 }
-                let bytes = extract_ac18_section_seq(data, page_offsets, desc) ?? Vec.new<u8>()
-                if desc.name == SEC_TEMPLATE { out.template = move bytes } else { out.file_dependencies = move bytes }
-            } else {
-                let extracted: Vec<u8> = extract_ac18_section_seq(data, page_offsets, desc)?
-                if desc.name == SEC_HEADER {
-                    out.header = extracted
-                } else if desc.name == SEC_CLASSES {
-                    out.classes = extracted
-                } else if desc.name == SEC_HANDLES {
-                    out.handles = extracted
-                } else if desc.name == SEC_SUMMARY_INFO {
-                    out.summary_info = extracted
-                } else if desc.name == SEC_PREVIEW {
-                    out.preview = extracted
-                } else if desc.name == SEC_AUX_HEADER {
-                    out.aux_header = extracted
-                }
-            }
-        }
-        di = di + 1u64
-    }
-
-    if has_obj_desc {
-        out.objects = extract_ac18_objects_parallel(data, page_offsets, obj_desc, num_shards)?
-    }
-    out
+    let plan = try { dwg.headers.plan_ac18(data,version,false,limits)? }
+        catch { dwg.headers.DwgHeaderError { msg } => fail Error { msg } }
+    plan.sections.objects = extract_ac18_objects_parallel(data,move plan.jobs,plan.total_size,plan.compressed,num_shards)
+    move plan.sections
 }
 
 @inline
@@ -2536,9 +2114,9 @@ fn merge_shard_into_doc(mut doc: model.doc.CadDocument, shard: ShardEntities) {
     }
 }
 
-fn read_dwg_sequential(data: [u8]) -> model.doc.CadDocument fails { Error } {
+fn read_dwg_sequential(data: [u8], limits: dwg.headers.Limits) -> model.doc.CadDocument fails { Error } {
     try {
-        dwg.reader.read_dwg_bytes(data)?
+        dwg.reader.read_dwg_limited(data,limits)?
     } catch {
         dwg.reader.DwgReadError { msg } => {
             fail Error { msg: msg }
@@ -2574,19 +2152,23 @@ pub fn read_dwg_parallel(
     data: [u8],
     num_shards: u64,
 ) -> model.doc.CadDocument needs { std.tasks.Tasks } fails { Error } {
+    read_parallel_limited(data,num_shards,dwg.headers.Limits {})?
+}
+
+pub fn read_parallel_limited(data: [u8], num_shards: u64, limits: dwg.headers.Limits) -> model.doc.CadDocument needs { std.tasks.Tasks } fails { Error } {
     let ver: model.types.DxfVersion = dwg.headers.detect_version(data)
     if ver == .Unknown {
         fail Error { msg: "Unknown or unsupported DWG version signature" }
     }
     if ver.is_pre_r13() || num_shards <= 1u64 {
-        return read_dwg_sequential(data)?
+        return read_dwg_sequential(data,limits)?
     }
 
     let sec: dwg.headers.DwgSections = if is_paged_ac18_family(ver) {
-        extract_ac18_parallel(data, ver, num_shards)?
+        extract_ac18_parallel(data, ver, num_shards, limits)?
     } else {
         try {
-            dwg.headers.extract_sections(data)?
+            dwg.headers.extract_limited(data,limits)?
         } catch {
             dwg.headers.DwgHeaderError { msg } => {
                 fail Error { msg: msg }
@@ -2599,7 +2181,7 @@ pub fn read_dwg_parallel(
     )
     let nh: u64 = handles.len()
     if nh < MIN_PARALLEL_HANDLES {
-        return read_dwg_sequential(data)?
+        return dwg.reader.decode_sections(data,move sec,.Display)
     }
 
     let classes: Vec<dwg.sections.DwgClass> = dwg.sections.read_classes_page(
@@ -2658,7 +2240,7 @@ pub fn read_dwg_parallel(
 
     let shared_cat: std.sync.Shared<SharedCatalogInput> = std.sync.Shared.new<SharedCatalogInput>(
         SharedCatalogInput {
-            objects: sec.objects,
+            objects: std.mem.take(mut sec.objects),
             offsets: ordered_offsets,
             class_keys: class_keys,
             class_vals: class_vals,
@@ -2694,7 +2276,7 @@ pub fn read_dwg_parallel(
     let objects_vec: Vec<u8> = match cat_input_back {
         .Ok(inp) => inp.objects
         .Err(s) => {
-            let v: Vec<u8> = std.sync.Shared.with(s) { inp => clone_range(inp.objects.view_of(), 0u64, inp.objects.len()) }
+            let v: Vec<u8> = std.sync.Shared.with(s) { inp => dwg.headers.clone_range(inp.objects.view_of(), 0u64, inp.objects.len()) }
             std.sync.Shared.release(move s)
             v
         }
@@ -2910,8 +2492,14 @@ pub fn read_dwg_parallel(
         }
         ids.restore(mut doc)
     }
-    std.sync.Shared.release(move shared_dec)
-    if has_filters { dwg.reader.restore_filters(data, mut doc) }
-    dwg.reader.recompose_annotations(data, mut doc)
+    sec.objects = match std.sync.Shared.try_unwrap(move shared_dec) {
+        .Ok(inp) => inp.objects
+        .Err(s) => {
+            let bytes = std.sync.Shared.with(s) { inp => dwg.headers.clone_range(inp.objects.view_of(),0u64,inp.objects.len()) }
+            std.sync.Shared.release(move s)
+            bytes
+        }
+    }
+    dwg.reader.restore_catalog(move sec,mut doc,has_filters,.Display)
     doc
 }

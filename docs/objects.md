@@ -24,6 +24,12 @@ Use `CadDocument.fingerprint_guid` for drawing identity and `version_guid` for r
 
 `CadDocument.times` holds creation and update dates as Julian days. DXF keeps local dates and, from R2000, UTC dates. DWG headers and auxiliary headers use the UTC date when present and otherwise the local date. A DWG read supplies that same value for both dates. Editing and user timer durations are in days. DWG saves round to the nearest millisecond and leave unset times at zero. The 24 time bytes in the DWG summary section remain independent in `summary_info.time_data`.
 
+## DWG read limits
+
+Pass a `dwg.headers.Limits` value to `dwg.reader.read_dwg_limited(data, limits)`, `dwg.par.read_parallel_limited(data, shards, limits)` or `dwg.headers.extract_limited(data, limits)`. Each call starts with the full allowance. The default `max_section_bytes` is 1 GiB. Set `max_decompressed_bytes` to bound the sum of decoded system maps and sections, including padding. The default has no aggregate cap. Data pages are limited to 4 MiB and system pages to 16 MiB.
+
+The limits apply to section extraction from R13 onward. R13 through R2000 use absolute object offsets, so the retained copy of the file also counts against the total. Memory for the input, decoded entities and temporary worker buffers is separate. Annotations and spatial filters reuse the extracted object bytes.
+
 ## Handle sections
 
 Pass the decompressed `AcDb:Handles` bytes to `dwg.sections.read_checked_handles` for a structural check and a separate `crc_valid` flag. On damage, inspect the recovered `entries` even if `complete` is false. The ordinary reader skips checksums. Both stop an incomplete pair before the next checksum. Binary delta edits require a complete map with valid checksums.
