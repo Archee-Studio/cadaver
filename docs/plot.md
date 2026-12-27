@@ -134,3 +134,16 @@ The plotter draws cached proxy polylines, filled polygons, center-defined circle
 ## Fills and solids
 
 `Drawing.open_plot` loads inline SAT and binary bodies. The top view follows face boundaries, removes repeated projected segments within a body and skips unreadable bodies; spheres and tori without trim loops get analytic rings. Curves use the drawing chord tolerance, at most 128 segments per ring. Set `scene.visual_style` before `Drawing.compile_into` to request fills; the shaded view uses front-facing mesh triangles and falls back to outlines when none project. These projections do not resolve occlusion between bodies, and tilted tori use approximate rings. See [solids](solids.md#tessellation).
+
+## On the graphics card
+
+`pkg/gpu` draws the same scene offscreen on the graphics card, with a depth buffer and 4x multisampling, as acadrust's `render_rgba` does. `examples/gpu-plot` writes it to a PNG:
+
+```sh
+blood build gpu_plot.main --release -o gpu_plot
+./gpu_plot plan.dwg plan.png 1600 1200
+```
+
+The package is optional: `app` does not depend on it, so the `vellum` command makes no foreign calls. Only macOS has a device layer, written for Metal. `shader.wgsl` is kept beside it for a layer on Linux and Windows, which is not written. The camera, instances, atlas and buffers need no device.
+
+The scene carries line segments and triangles, so circles, splines and text reach the card as segments at the chosen tolerance. `Batch` also takes arcs, NURBS, spheres, tori and glyph runs from a caller that has them. Picking, panning and a window belong to the caller.

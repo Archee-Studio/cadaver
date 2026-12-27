@@ -1,0 +1,618 @@
+namespace gpu
+
+const SOURCE: str = r#"#include <metal_stdlib>
+using namespace metal;
+
+struct Camera {
+    float4x4 view_proj;
+    float4x4 inv_view_proj;
+    float2 viewport;
+    float px_per_mm;
+    float pad;
+    float z_scale;
+    float z_bias;
+};
+
+struct StrokeIn {
+    float4 a;
+    float4 b;
+    float4 color;
+    float4 params;
+    float4 c;
+    float4 d;
+};
+
+struct StrokeOut {
+    float4 clip [[position]];
+    float4 color [[flat]];
+    float2 world;
+    float4 a [[flat]];
+    float4 b [[flat]];
+    float4 c [[flat]];
+    float4 d [[flat]];
+    float4 params [[flat]];
+};
+
+struct FragOut {
+    float4 color [[color(0)]];
+    float depth [[depth(any)]];
+};
+
+constant float TAU = 6.28318530718;
+
+static float2 ndc_of(constant Camera& camera, float3 p) {
+    float4 clip = camera.view_proj * float4(p, 1.0);
+    return clip.xy / max(clip.w, 1e-6);
+}
+
+static float depth_of(constant Camera& camera, float3 p) {
+    float4 clip = camera.view_proj * float4(p, 1.0);
+    return clamp(clip.z / max(clip.w, 1e-6) - 0.0001, 0.0, 1.0);
+}
+
+static float2 frag_ndc(constant Camera& camera, float4 frag) {
+    float2 viewport = max(camera.viewport, float2(1.0, 1.0));
+    return float2(frag.x / viewport.x * 2.0 - 1.0, 1.0 - frag.y / viewport.y * 2.0);
+}
+
+static float ndc_px(constant Camera& camera, float2 delta) {
+    return length(delta * camera.viewport * 0.5);
+}
+
+static float px_per_world(constant Camera& camera) {
+    float2 axis = float2(camera.view_proj[0][0], camera.view_proj[0][1]);
+    float2 axis_px = float2(axis.x * camera.viewport.x, axis.y * camera.viewport.y) * 0.5;
+    return max(length(axis_px), 1e-6);
+}
+
+static float stroke_width_px(constant Camera& camera, float4 params) {
+    if (params.y < 0.5) {
+        return max(params.x * 2.0 * camera.px_per_mm, 1.0);
+    }
+    if (params.y > 1.5) {
+        return max(params.x * 2.0 * px_per_world(camera), 1.0);
+    }
+    return 1.0;
+}
+
+static bool in_sweep(float t, float start, float sweep) {
+    if (abs(sweep) >= TAU - 1e-3) {
+        return true;
+    }
+    float rel = t - start - floor((t - start) / TAU) * TAU;
+    if (sweep >= 0.0) {
+        return rel <= sweep + 1e-3;
+    }
+    return rel >= TAU + sweep - 1e-3 || rel <= 1e-3;
+}
+
+static float3 elliptic_at(float3 center, float3 u, float3 v, float t) {
+    return center + u * cos(t) + v * sin(t);
+}
+
+static float4 include_elliptic(float t, float start, float sweep, float3 center, float3 u, float3 v, float4 bound) {
+    if (!in_sweep(t, start, sweep) && !in_sweep(t + TAU, start, sweep) && !in_sweep(t - TAU, start, sweep)) {
+        return bound;
+    }
+    float2 p = elliptic_at(center, u, v, t).xy;
+    return float4(min(bound.x, p.x), min(bound.y, p.y), max(bound.z, p.x), max(bound.w, p.y));
+}
+
+static float4 elliptic_bounds(float3 center, float3 u, float3 v, float start, float sweep) {
+    float4 bound = float4(1e20, 1e20, -1e20, -1e20);
+    bound = include_elliptic(start, start, sweep, center, u, v, bound);
+    bound = include_elliptic(start + sweep, start, sweep, center, u, v, bound);
+    bound = include_elliptic(atan2(v.x, u.x), start, sweep, center, u, v, bound);
+    bound = include_elliptic(atan2(v.x, u.x) + 3.14159265, start, sweep, center, u, v, bound);
+    bound = include_elliptic(atan2(v.y, u.y), start, sweep, center, u, v, bound);
+    bound = include_elliptic(atan2(v.y, u.y) + 3.14159265, start, sweep, center, u, v, bound);
+    return bound;
+}
+
+static float4 bernstein(float t) {
+    float m = 1.0 - t;
+    return float4(m * m * m, 3.0 * m * m * t, 3.0 * m * t * t, t * t * t);
+}
+
+static float3 cubic_at(float4 p0, float4 p1, float4 p2, float4 p3, float t) {
+    float4 b = bernstein(t);
+    float w0 = max(abs(p0.w), 1e-4);
+    float w1 = max(abs(p1.w), 1e-4);
+    float w2 = max(abs(p2.w), 1e-4);
+    float w3 = max(abs(p3.w), 1e-4);
+    float weight = b.x * w0 + b.y * w1 + b.z * w2 + b.w * w3;
+    float3 point = p0.xyz * (b.x * w0) + p1.xyz * (b.y * w1) + p2.xyz * (b.z * w2) + p3.xyz * (b.w * w3);
+    return point / max(abs(weight), 1e-4);
+}
+
+static float4 cubic_bounds(float4 p0, float4 p1, float4 p2, float4 p3) {
+    float2 a = cubic_at(p0, p1, p2, p3, 0.0).xy;
+    float2 b = cubic_at(p0, p1, p2, p3, 1.0).xy;
+    float4 bound = float4(min(a.x, b.x), min(a.y, b.y), max(a.x, b.x), max(a.y, b.y));
+    float2 hull[4] = { p0.xy, p1.xy, p2.xy, p3.xy };
+    for (int i = 0; i < 4; i++) {
+        bound = float4(
+            min(bound.x, hull[i].x),
+            min(bound.y, hull[i].y),
+            max(bound.z, hull[i].x),
+            max(bound.w, hull[i].y));
+    }
+    return bound;
+}
+
+static float newton_elliptic(float3 center, float3 u, float3 v, float seed, float2 p) {
+    float t = seed;
+    for (int i = 0; i < 6; i++) {
+        float2 pos = elliptic_at(center, u, v, t).xy;
+        float2 d1 = -u.xy * sin(t) + v.xy * cos(t);
+        float2 d2 = -u.xy * cos(t) - v.xy * sin(t);
+        float2 diff = pos - p;
+        float f = dot(diff, d1);
+        float fp = dot(d1, d1) + dot(diff, d2);
+        if (abs(fp) < 1e-8) {
+            break;
+        }
+        t = t - f / fp;
+    }
+    return t;
+}
+
+static float4 closest_elliptic(float3 center, float3 u, float3 v, float start, float sweep, float2 p) {
+    float3 best = elliptic_at(center, u, v, start);
+    float best_t = start;
+    float best_d = distance(best.xy, p);
+    float end_t = start + sweep;
+    float3 end = elliptic_at(center, u, v, end_t);
+    float end_d = distance(end.xy, p);
+    if (end_d < best_d) {
+        best = end;
+        best_t = end_t;
+        best_d = end_d;
+    }
+    float det = u.x * v.y - u.y * v.x;
+    float seed = start + sweep * 0.5;
+    if (abs(det) > 1e-6) {
+        float2 q = p - center.xy;
+        seed = atan2((u.x * q.y - u.y * q.x) / det, (q.x * v.y - q.y * v.x) / det);
+    }
+    float seeds[4] = { seed, seed + 3.14159265, start, end_t };
+    for (int i = 0; i < 4; i++) {
+        float t = newton_elliptic(center, u, v, seeds[i], p);
+        if (in_sweep(t, start, sweep) || in_sweep(t + TAU, start, sweep) || in_sweep(t - TAU, start, sweep)) {
+            float3 pos = elliptic_at(center, u, v, t);
+            float d = distance(pos.xy, p);
+            if (d < best_d) {
+                best = pos;
+                best_t = t;
+                best_d = d;
+            }
+        }
+    }
+    return float4(best, best_t);
+}
+
+static float4 closest_cubic(float4 p0, float4 p1, float4 p2, float4 p3, float2 p) {
+    float best_t = 0.0;
+    float best_d = distance(cubic_at(p0, p1, p2, p3, 0.0).xy, p);
+    for (int i = 1; i <= 8; i++) {
+        float t = float(i) / 8.0;
+        float d = distance(cubic_at(p0, p1, p2, p3, t).xy, p);
+        if (d < best_d) {
+            best_d = d;
+            best_t = t;
+        }
+    }
+    float t = best_t;
+    for (int n = 0; n < 5; n++) {
+        float dt = 0.002;
+        float left_t = clamp(t - dt, 0.0, 1.0);
+        float right_t = clamp(t + dt, 0.0, 1.0);
+        float2 left = cubic_at(p0, p1, p2, p3, left_t).xy;
+        float2 right = cubic_at(p0, p1, p2, p3, right_t).xy;
+        float2 mid = cubic_at(p0, p1, p2, p3, t).xy;
+        float span = max(right_t - left_t, 1e-4);
+        float2 slope = (right - left) / span;
+        float2 diff = mid - p;
+        float f = dot(diff, slope);
+        float fp = max(dot(slope, slope), 1e-8);
+        t = clamp(t - f / fp, 0.0, 1.0);
+    }
+    float3 polished = cubic_at(p0, p1, p2, p3, t);
+    if (distance(polished.xy, p) < best_d) {
+        return float4(polished, t);
+    }
+    return float4(cubic_at(p0, p1, p2, p3, best_t), best_t);
+}
+
+static float3 project_vec(constant Camera& camera, float3 origin, float3 axis) {
+    float2 delta = ndc_of(camera, origin + axis) - ndc_of(camera, origin);
+    return float3(delta, 0.0);
+}
+
+static float4 project_cubic(constant Camera& camera, float4 p) {
+    float2 ndc = ndc_of(camera, p.xyz);
+    return float4(ndc, 0.0, p.w);
+}
+
+vertex StrokeOut vs_main(uint vertex_index [[vertex_id]], uint instance [[instance_id]], const device StrokeIn* strokes [[buffer(0)]], constant Camera& camera [[buffer(1)]]) {
+    float4 a = strokes[instance].a;
+    float4 b = strokes[instance].b;
+    float4 color = strokes[instance].color;
+    float4 params = strokes[instance].params;
+    float4 c = strokes[instance].c;
+    float4 d = strokes[instance].d;
+    float2 corner = float2(0.0, -1.0);
+    if (vertex_index == 1u || vertex_index == 2u || vertex_index == 4u) {
+        corner.x = 1.0;
+    }
+    if (vertex_index == 2u || vertex_index == 4u || vertex_index == 5u) {
+        corner.y = 1.0;
+    }
+
+    if (params.z < 0.5) {
+        float4 start_clip = camera.view_proj * float4(a.xyz, 1.0);
+        float4 end_clip = camera.view_proj * float4(b.xyz, 1.0);
+        float2 start_ndc = start_clip.xy / max(start_clip.w, 1e-6);
+        float2 end_ndc = end_clip.xy / max(end_clip.w, 1e-6);
+        float2 dir = end_ndc - start_ndc;
+        float len = length(dir);
+        float2 normal = float2(0.0, 1.0);
+        if (len > 1e-5) {
+            normal = float2(-dir.y, dir.x) / len;
+        }
+        float width_px = stroke_width_px(camera, params);
+        float2 px_ndc = float2(2.0, 2.0) / max(camera.viewport, float2(1.0, 1.0));
+        float2 pos = mix(start_ndc, end_ndc, corner.x);
+        if (len <= 1e-5) {
+            float2 half_px = width_px * 0.5 * px_ndc;
+            pos = start_ndc + float2((corner.x * 2.0 - 1.0) * half_px.x, corner.y * half_px.y);
+        } else {
+            float2 offset = normal * corner.y * width_px * 0.5 * px_ndc;
+            pos += offset;
+        }
+        float z0 = depth_of(camera, a.xyz);
+        float z1 = depth_of(camera, b.xyz);
+        float depth = mix(z0, z1, corner.x);
+        return StrokeOut{ float4(pos, depth, 1.0), color, float2(0.0), a, b, c, d, params };
+    }
+
+    float4 bound = float4(1e20, 1e20, -1e20, -1e20);
+    float3 depth_p = a.xyz;
+    if (params.z < 1.5) {
+        float2 origin = ndc_of(camera, a.xyz);
+        bound = elliptic_bounds(
+            float3(origin, 0.0),
+            project_vec(camera, a.xyz, b.xyz),
+            project_vec(camera, a.xyz, c.xyz),
+            d.x,
+            d.y);
+        depth_p = a.xyz;
+    } else {
+        bound = cubic_bounds(project_cubic(camera, a), project_cubic(camera, b), project_cubic(camera, c), project_cubic(camera, d));
+        depth_p = (a.xyz + d.xyz) * 0.5;
+    }
+    float width_px = stroke_width_px(camera, params);
+    float2 pad = (width_px * 0.5 + 1.25) * float2(2.0, 2.0) / max(camera.viewport, float2(1.0, 1.0));
+    float2 min_ndc = bound.xy - pad;
+    float2 max_ndc = bound.zw + pad;
+    float2 uv = float2(0.0, 0.0);
+    if (vertex_index == 1u || vertex_index == 2u || vertex_index == 4u) {
+        uv.x = 1.0;
+    }
+    if (vertex_index == 2u || vertex_index == 4u || vertex_index == 5u) {
+        uv.y = 1.0;
+    }
+    float2 ndc = mix(min_ndc, max_ndc, uv);
+    return StrokeOut{ float4(ndc, depth_of(camera, depth_p), 1.0), color, ndc, a, b, c, d, params };
+}
+
+fragment FragOut fs_main(StrokeOut in [[stage_in]], constant Camera& camera [[buffer(1)]]) {
+    if (in.color.a <= 0.001) {
+        discard_fragment();
+    }
+    if (in.params.z < 0.5) {
+        return FragOut{ in.color, in.clip.z };
+    }
+    float2 pixel = frag_ndc(camera, in.clip);
+    float2 closest_ndc = pixel;
+    float depth = in.clip.z;
+    if (in.params.z < 1.5) {
+        float2 origin = ndc_of(camera, in.a.xyz);
+        float4 hit = closest_elliptic(
+            float3(origin, 0.0),
+            project_vec(camera, in.a.xyz, in.b.xyz),
+            project_vec(camera, in.a.xyz, in.c.xyz),
+            in.d.x,
+            in.d.y,
+            pixel);
+        closest_ndc = hit.xy;
+        depth = depth_of(camera, elliptic_at(in.a.xyz, in.b.xyz, in.c.xyz, hit.w));
+    } else {
+        float4 hit = closest_cubic(
+            project_cubic(camera, in.a),
+            project_cubic(camera, in.b),
+            project_cubic(camera, in.c),
+            project_cubic(camera, in.d),
+            pixel);
+        closest_ndc = hit.xy;
+        depth = depth_of(camera, cubic_at(in.a, in.b, in.c, in.d, hit.w));
+    }
+    float dist_px = ndc_px(camera, closest_ndc - pixel);
+    float half_px = stroke_width_px(camera, in.params) * 0.5;
+    float coverage = 1.0 - smoothstep(half_px - 0.6, half_px + 0.6, dist_px);
+    float alpha = in.color.a * coverage;
+    if (alpha <= 0.01) {
+        discard_fragment();
+    }
+    return FragOut{ float4(in.color.rgb, alpha), depth };
+}
+
+struct FillIn {
+    float4 pos;
+    float4 color;
+    float4 normal;
+};
+
+struct FillOut {
+    float4 clip [[position]];
+    float4 color;
+    float3 normal;
+    float lighting [[flat]];
+};
+
+vertex FillOut vs_fill(uint index [[vertex_id]], const device FillIn* fills [[buffer(0)]], constant Camera& camera [[buffer(1)]]) {
+    FillIn in = fills[index];
+    float4 clip = camera.view_proj * float4(in.pos.xyz, 1.0);
+    return FillOut{ clip, in.color, in.normal.xyz, in.normal.w };
+}
+
+fragment float4 fs_fill(FillOut in [[stage_in]], bool front_facing [[front_facing]]) {
+    if (in.color.a <= 0.001) {
+        discard_fragment();
+    }
+
+    if (in.lighting < 0.5 || length(in.normal) <= 1e-4) {
+        return in.color;
+    }
+    if (in.lighting < 1.5) {
+        return float4(in.color.rgb * 0.72, in.color.a);
+    }
+
+    float3 normal = normalize(in.normal);
+    if (!front_facing) {
+        normal = -normal;
+    }
+    float3 light = normalize(float3(0.22, 0.42, 0.88));
+    float diffuse = dot(normal, light);
+    if (in.lighting > 2.5) {
+        float3 warm = float3(0.47, 0.56, 0.265) * in.color.rgb;
+        float3 cool = float3(0.03, 0.11, 0.33) * in.color.rgb;
+        float3 conceptual_light = normalize(float3(-0.40, 0.70, 0.60));
+        float factor = clamp(dot(normal, conceptual_light) * 0.5 + 0.5, 0.0, 1.0);
+        float3 gooch = mix(cool, warm, factor);
+        float shade = 0.82 + 0.18 * max(diffuse, 0.0);
+        return float4(gooch * shade, in.color.a);
+    }
+
+    float shade = 0.28 + 0.72 * max(diffuse, 0.0);
+    return float4(in.color.rgb * shade, in.color.a);
+}
+
+struct SurfacePatch {
+    float4 kind;
+    float4 color;
+    float4 center;
+    float4 axis;
+    float4 east;
+    float4 north;
+};
+
+struct SurfaceOut {
+    float4 clip [[position]];
+    uint surface_index [[flat]];
+};
+
+vertex SurfaceOut vs_surface(uint vertex_index [[vertex_id]], uint instance [[instance_id]]) {
+    float2 corners[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    return SurfaceOut{ float4(corners[vertex_index], 0.0, 1.0), instance };
+}
+
+static float3 ray_through(constant Camera& camera, float2 ndc) {
+    float4 near4 = camera.inv_view_proj * float4(ndc, 0.0, 1.0);
+    float4 far4 = camera.inv_view_proj * float4(ndc, 1.0, 1.0);
+    return far4.xyz / far4.w - near4.xyz / near4.w;
+}
+
+static float hit_sphere(float3 o, float3 d, float3 c, float r) {
+    float3 oc = o - c;
+    float b = dot(oc, d);
+    float disc = b * b - (dot(oc, oc) - r * r);
+    if (disc < 0.0) {
+        return -1.0;
+    }
+    float s = sqrt(disc);
+    float t = -b - s;
+    if (t < 0.0) {
+        t = -b + s;
+    }
+    return t;
+}
+
+static float torus_value(float3 p, float3 c, float3 a, float major, float minor) {
+    float3 q = p - c;
+    float qa = dot(q, a);
+    float3 qp = q - a * qa;
+    float s = dot(qp, qp) + qa * qa + major * major - minor * minor;
+    return s * s - 4.0 * major * major * dot(qp, qp);
+}
+
+static float hit_torus(float3 o, float3 d, float3 c, float3 a, float major, float minor) {
+    float3 oc = o - c;
+    float b = dot(oc, d);
+    float reach = major + minor;
+    float disc = b * b - (dot(oc, oc) - reach * reach);
+    if (disc < 0.0) {
+        return -1.0;
+    }
+    float s = sqrt(disc);
+    float t1 = -b + s;
+    if (t1 < 0.0) {
+        return -1.0;
+    }
+    float t0 = max(-b - s, 0.0);
+    int steps = 64;
+    float prev_t = t0;
+    float prev = torus_value(o + d * prev_t, c, a, major, minor);
+    if (abs(prev) < 1e-6) {
+        return prev_t;
+    }
+    for (int i = 1; i <= steps; i++) {
+        float t = t0 + (t1 - t0) * float(i) / float(steps);
+        float value = torus_value(o + d * t, c, a, major, minor);
+        if (value * prev <= 0.0) {
+            float lo = prev_t;
+            float hi = t;
+            float flo = prev;
+            for (int k = 0; k < 24; k++) {
+                float mid = (lo + hi) * 0.5;
+                float fm = torus_value(o + d * mid, c, a, major, minor);
+                if (flo * fm <= 0.0) {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                    flo = fm;
+                }
+            }
+            return (lo + hi) * 0.5;
+        }
+        prev_t = t;
+        prev = value;
+    }
+    return -1.0;
+}
+
+static float3 surface_normal(SurfacePatch surface, float3 hit, float3 ray) {
+    float3 normal = surface.axis.xyz;
+    if (surface.kind.x < 0.5) {
+        normal = normalize(hit - surface.center.xyz);
+    } else {
+        float3 q = hit - surface.center.xyz;
+        float qa = dot(q, surface.axis.xyz);
+        float3 radial = q - surface.axis.xyz * qa;
+        float length_radial = length(radial);
+        if (length_radial > 1e-6) {
+            float3 tube = surface.center.xyz + radial / length_radial * surface.axis.w;
+            normal = normalize(hit - tube);
+        }
+    }
+    if (surface.kind.y > 0.5) {
+        normal = -normal;
+    }
+    if (dot(normal, ray) > 0.0) {
+        normal = -normal;
+    }
+    return normalize(normal);
+}
+
+fragment FragOut fs_surface(SurfaceOut in [[stage_in]], const device SurfacePatch* patches [[buffer(0)]], constant Camera& camera [[buffer(1)]]) {
+    SurfacePatch surface = patches[in.surface_index];
+    float2 ndc = frag_ndc(camera, in.clip);
+    float3 delta = ray_through(camera, ndc);
+    float span = length(delta);
+    if (span <= 1e-9) {
+        discard_fragment();
+    }
+    float3 dir = delta / span;
+    float4 near4 = camera.inv_view_proj * float4(ndc, 0.0, 1.0);
+    float3 origin = near4.xyz / near4.w;
+    float t = -1.0;
+    if (surface.kind.x < 0.5) {
+        t = hit_sphere(origin, dir, surface.center.xyz, surface.center.w);
+    } else {
+        t = hit_torus(origin, dir, surface.center.xyz, surface.axis.xyz, surface.axis.w, surface.east.w);
+    }
+    if (t < 0.0 || t > span) {
+        discard_fragment();
+    }
+    float3 hit = origin + dir * t;
+    float4 clip = camera.view_proj * float4(hit, 1.0);
+    float depth = clamp(clip.z / max(clip.w, 1e-6), 0.0, 1.0);
+    float3 normal = surface_normal(surface, hit, dir);
+    float lighting = surface.kind.z;
+    float4 color = surface.color;
+    if (color.a <= 0.001) {
+        discard_fragment();
+    }
+    if (lighting < 0.5) {
+        return FragOut{ color, depth };
+    }
+    if (lighting < 1.5) {
+        return FragOut{ float4(color.rgb * 0.72, color.a), depth };
+    }
+    float3 light = normalize(float3(0.22, 0.42, 0.88));
+    float diffuse = dot(normal, light);
+    if (lighting > 2.5) {
+        float3 warm = float3(0.47, 0.56, 0.265) * color.rgb;
+        float3 cool = float3(0.03, 0.11, 0.33) * color.rgb;
+        float3 conceptual_light = normalize(float3(-0.40, 0.70, 0.60));
+        float factor = clamp(dot(normal, conceptual_light) * 0.5 + 0.5, 0.0, 1.0);
+        float3 gooch = mix(cool, warm, factor);
+        float shade = 0.82 + 0.18 * max(diffuse, 0.0);
+        return FragOut{ float4(gooch * shade, color.a), depth };
+    }
+    float shade = 0.28 + 0.72 * max(diffuse, 0.0);
+    return FragOut{ float4(color.rgb * shade, color.a), depth };
+}
+
+struct GlyphIn {
+    float4 pos;
+    float2 uv;
+    float2 pad;
+    float4 color;
+};
+
+struct GlyphOut {
+    float4 clip [[position]];
+    float2 uv;
+    float4 color;
+};
+
+vertex GlyphOut vs_glyph(uint index [[vertex_id]], const device GlyphIn* glyphs [[buffer(0)]], constant Camera& camera [[buffer(1)]]) {
+    GlyphIn in = glyphs[index];
+    float4 clip = camera.view_proj * float4(in.pos.xyz, 1.0);
+    return GlyphOut{ clip, in.uv, in.color };
+}
+
+fragment float4 fs_glyph(GlyphOut in [[stage_in]], texture2d<float> atlas_texture [[texture(0)]], sampler atlas_sampler [[sampler(0)]]) {
+    float coverage = atlas_texture.sample(atlas_sampler, in.uv).r;
+    float alpha = in.color.a * coverage;
+    if (alpha <= 0.001) {
+        discard_fragment();
+    }
+    return float4(in.color.rgb, alpha);
+}
+
+struct PictureIn {
+    packed_float4 pos;
+    packed_float2 uv;
+};
+
+struct PictureOut {
+    float4 clip [[position]];
+    float2 uv;
+};
+
+vertex PictureOut vs_picture(uint index [[vertex_id]], const device PictureIn* pictures [[buffer(0)]], constant Camera& camera [[buffer(1)]]) {
+    float4 pos = float4(pictures[index].pos);
+    float4 clip = camera.view_proj * float4(pos.xyz, 1.0);
+    return PictureOut{ clip, float2(pictures[index].uv) };
+}
+
+fragment float4 fs_picture(PictureOut in [[stage_in]], texture2d<float> atlas_texture [[texture(0)]], sampler atlas_sampler [[sampler(0)]]) {
+    float4 color = atlas_texture.sample(atlas_sampler, in.uv);
+    if (color.a <= 0.001) {
+        discard_fragment();
+    }
+    return color;
+}
+"#
