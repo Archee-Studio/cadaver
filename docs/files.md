@@ -102,6 +102,12 @@ A VPORT table entry describes one model-space pane. The entries in `tables.vport
 
 `SECTIONOBJECT` keeps the front and back vertex lists, vertical direction, heights, indicator and settings handle in `ext_entities.sections`. The plotter draws the two plan traces independently. The settings handle remains a reference. A fresh geometry write does not copy the separate section settings object or compute a solid cut.
 
+## Proxy entities
+
+ASCII DXF, binary DXF and native DWG type 498 expose `proxy_entities` on `model.entities_ext.ExtendedEntities`. Each entry carries cached graphics, opaque object and text streams with independent bit counts, and typed references. Class numbers from 500 index `proxy_classes` in first-use order. Compare class names across files because each save can renumber classes. An unresolved class becomes zero.
+
+R2018 DWG remaps references to known drawing handles. Missing targets become null. Original DXF groups following `70 1` survive DXF saves. Converting these vendor-specific groups to DWG requires the originating application's binary format, so the native writer keeps only the available binary streams. DXF has no slot for the separate DWG subclass string.
+
 ## Embedded OLE objects
 
 `OLEFRAME` shares the payload store with `OLE2FRAME`. The `legacy` flag selects the older wire format. Group 70 carries its flag and 71 its mode. Its raw compound file omits the placement header and trailing quality byte. `solid.acis.extract_presentation` accepts both storage layouts.
@@ -262,6 +268,14 @@ let bytes = solid.acis_brep.write_sab(body, false)?
 | `build_torus` | Center | Major radius, minor radius |
 
 For a closed polyhedron, pass a slice of `Vec3` points and a slice of `Vec<u32>` rings to `build_planar_body`. Each ring contains zero-based indices in counterclockwise order viewed from outside. Omit the repeated closing vertex. The builder rejects invalid indices, degenerate edges, collinear faces and edges used fewer or more than twice. Callers supply planar faces with consistent winding. The builder does not check self-intersections.
+
+### Inspecting and restoring ACIS records
+
+Use `solid.acis_brep.split_bodies` to obtain one model per body. It follows attributes and pointer tokens without crossing body roots. Shared records are copied, ASM headers remain present and local references follow source order. Models with at most one body come back unchanged. See the [interleaved box benchmark](../bench/bodies/README.md).
+
+Use `solid.acis_brep.validate` on a parsed model to list out-of-range references. A missing token index identifies the record attribute. The check uses the record count as the upper bound, so validate dense models. `subtype_index` returns token spans in opening order, skipping references and leaving an empty entry for an unclosed definition. Rebuild the index after editing the model.
+
+`complete_brep_links` fills null vertex-to-edge and edge-to-coedge links from the first matching incidence. It leaves short records and explicit links alone. `completed_for_restore` returns a new model when R7 or later records need analytic limits, edge metadata or body-root ordering. `strip_for_sab` removes non-geometry records except color attributes and remaps the retained records in place. Use it only when discarding the other attributes is intended.
 
 ### Exporting SAT
 

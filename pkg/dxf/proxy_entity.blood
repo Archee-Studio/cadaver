@@ -1,0 +1,172 @@
+namespace dxf.ext
+
+priv fn declared_size(src: [u8], p: ExtPair) -> u64 {
+    let n = pair_i64(src, p)
+    if n > 0i64 { n.to_u64() } else { 0u64 }
+}
+
+priv fn limit_bytes(mut bytes: Vec<u8>, n: u64) {
+    while bytes.len() > n { let _ = bytes.pop() ?? 0u8 }
+}
+
+priv fn limit_stream(mut bytes: Vec<u8>, mut n: u64) {
+    if n > bytes.len() * 8u64 { n = bytes.len() * 8u64 }
+    limit_bytes(mut bytes, (n + 7u64) / 8u64)
+    let count = n % 8u64
+    if count != 0u64 {
+        let last = n / 8u64
+        bytes[last] = bytes[last] & ((255u32 << (8u64 - count).to_u32()) & 255u32).to_u8()
+    }
+}
+
+fn parse_proxy(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, start: u64) {
+    let s = model.entities_ext.ProxyEntity { span_start: start.to_u32() }
+    let xd = model.xdata.ExtendedData.new()
+    let has_xd = false
+    let depth = 0u64
+    let body = false
+    let custom = false
+    let pending = false
+    let preamble = Vec.new<u8>()
+    let common_bytes = 0u64
+    let graphics_bytes = 0u64
+    let lane = 0u64
+    let packed = 0i32
+    while true {
+        let p = next_pair(src, mut cur)
+        if !p.valid { s.span_end = cur.len.to_u32(); break }
+        let c = p.code
+        if c == 0i64 { s.span_end = p.pair_start.to_u32(); unread_pair(mut cur, p); break }
+        if pending { custom = !dxf.cjk.proxy_binary_follows(c); pending = false }
+        if custom { s.dxf_data.push((c, pair_raw_str(src, p))); continue }
+        let raw = pair_bytes(src, p)
+        if c == 102i64 {
+            if is_brace_open(raw) { depth = depth + 1u64 }
+            else if is_brace_close(raw) && depth > 0u64 { depth = depth - 1u64 }
+            continue
+        }
+        if depth > 0u64 || record_xdata_pair(mut xd, mut has_xd, c, raw) { continue }
+        if c == 100i64 { body = eq_kw(raw, "AcDbProxyEntity"); continue }
+        if !body {
+            if c == 5i64 { s.handle = pair_handle(src, p) }
+            else if c == 330i64 { s.owner = pair_handle(src, p) }
+            else if c == 8i64 { s.layer = intern_layer(mut doc, pair_str(src, p)) }
+            else if c == 62i64 { s.color_aci = pair_i64(src, p).to_i16() }
+            else if c == 420i64 { s.color_rgb = pair_i64(src, p).to_i32() }
+            else if c == 370i64 { s.line_weight = pair_i64(src, p).to_i16() }
+            else if c == 60i64 { s.invisible = pair_i64(src, p) != 0i64 }
+            else if c == 67i64 { s.paper = pair_i64(src, p) != 0i64 }
+            else if c == 92i64 || c == 160i64 { common_bytes = declared_size(src, p) }
+            else if c >= 310i64 && c <= 319i64 { append_hex_bytes(mut preamble, raw) }
+            continue
+        }
+        if c == 91i64 { s.class_id = pair_i64(src, p).to_i32() }
+        else if c == 95i64 { packed = pair_i64(src, p).to_i32() }
+        else if c == 71i64 { s.dwg_version = pair_i64(src, p).to_i32() }
+        else if c == 97i64 { s.maintenance_version = pair_i64(src, p).to_i32() }
+        else if c == 70i64 { s.from_dxf = pair_i64(src, p) != 0i64; pending = s.from_dxf }
+        else if c == 92i64 || c == 160i64 { graphics_bytes = declared_size(src, p); lane = 0u64 }
+        else if c == 96i64 || c == 162i64 { s.text_bits = declared_size(src, p); lane = 1u64 }
+        else if c == 93i64 || c == 161i64 { s.data_bits = declared_size(src, p); lane = 2u64 }
+        else if c >= 310i64 && c <= 319i64 {
+            if c == 311i64 && lane == 1u64 { append_hex_bytes(mut s.text, raw) }
+            else if lane != 0u64 || (graphics_bytes != 0u64 && s.graphics.len() >= graphics_bytes) { append_hex_bytes(mut s.data, raw) }
+            else { append_hex_bytes(mut s.graphics, raw) }
+        }
+        else if lane != 0u64 && (c == 330i64 || c == 340i64 || c == 350i64 || c == 360i64) {
+            let code = if c == 330i64 { 4u8 } else if c == 340i64 { 5u8 } else if c == 350i64 { 2u8 } else { 3u8 }
+            s.references.push(model.objects.RecordReference { code, handle: pair_handle(src, p) })
+        }
+    }
+    if s.dwg_version == 0i32 && s.maintenance_version == 0i32 {
+        s.dwg_version = packed & 65535i32
+        s.maintenance_version = packed >> 16i32
+    }
+    limit_bytes(mut s.graphics, graphics_bytes)
+    if s.graphics.is_empty() { limit_bytes(mut preamble, common_bytes); s.graphics = move preamble }
+    if s.text.is_empty() && s.text_bits != 0u64 {
+        let n = (s.text_bits + 7u64) / 8u64
+        let at = if n < s.data.len() { s.data.len() - n } else { 0u64 }
+        while at < s.data.len() { s.text.push(s.data[at]); at = at + 1u64 }
+    }
+    limit_stream(mut s.data, mut s.data_bits)
+    limit_stream(mut s.text, mut s.text_bits)
+    flush_xdata(mut doc, s.handle, has_xd, move xd)
+    doc.ext_entities.proxy_entities.push(move s)
+}
+
+priv fn proxy_chunks(mut out: std.bytes.Bytes, c: i64, data: [u8]) {
+    let i = 0u64
+    while i < data.len() {
+        let end = if i + 127u64 > data.len() { data.len() } else { i + 127u64 }
+        w_binary(mut out, c, data[i..end])
+        i = end
+    }
+}
+
+priv fn proxy_graphics(mut out: std.bytes.Bytes, wide: bool, data: [u8]) {
+    w_i64(mut out, if wide { 160i64 } else { 92i64 }, data.len().to_i64())
+    proxy_chunks(mut out, 310i64, data)
+}
+
+fn write_proxies(ext: ExtendedDxfDoc, reactors: Reactors, mut out: std.bytes.Bytes) {
+    let version = ext.header.version
+    let wide = version >= .AC1024
+    for s in ext.ext_entities.proxy_entities {
+        w_entity_common(ext, reactors, mut out, "ACAD_PROXY_ENTITY", s.handle, s.owner, s.layer, s.color_aci, s.color_rgb, s.line_weight, if s.invisible { 1u16 } else { 0u16 })
+        if s.paper { w_i64(mut out, 67i64, 1i64) }
+        w_str(mut out, 100i64, "AcDbProxyEntity")
+        w_i64(mut out, 90i64, 498i64)
+        w_i64(mut out, 91i64, s.class_id.to_i64())
+        let custom = s.from_dxf && !s.dxf_data.is_empty()
+        if custom && !s.graphics.is_empty() { proxy_graphics(mut out, wide, s.graphics.view_of()) }
+        if version >= .AC1032 {
+            w_i64(mut out, 71i64, s.dwg_version.to_i64())
+            w_i64(mut out, 97i64, s.maintenance_version.to_i64())
+        } else {
+            let packed = (s.maintenance_version << 16i32) | (s.dwg_version & 65535i32)
+            w_i64(mut out, 95i64, packed.to_i64())
+        }
+        w_i64(mut out, 70i64, if custom { 1i64 } else { 0i64 })
+        if custom {
+            for p in s.dxf_data { w_str(mut out, p.0, p.1) }
+            continue
+        }
+        proxy_graphics(mut out, wide, s.graphics.view_of())
+        let split = version >= .AC1021 && (s.dwg_version >= 27i32 || s.text_bits > 0u64)
+        if split {
+            w_i64(mut out, if wide { 162i64 } else { 96i64 }, s.text_bits.to_i64())
+            proxy_chunks(mut out, 311i64, s.text.view_of())
+        }
+        w_i64(mut out, if wide { 161i64 } else { 93i64 }, s.data_bits.to_i64())
+        proxy_chunks(mut out, 310i64, s.data.view_of())
+        if !split { proxy_chunks(mut out, 310i64, s.text.view_of()) }
+        for item in s.references {
+            let c = if item.code == 5u8 { 340i64 } else if item.code == 2u8 { 350i64 } else if item.code == 3u8 { 360i64 } else { 330i64 }
+            w_hex(mut out, c, item.handle)
+        }
+        w_i64(mut out, 94i64, 0i64)
+        w_xdata(ext, s.handle, mut out)
+    }
+}
+
+fn parse_classes(src: [u8], mut cur: ExtCursor, mut classes: Map<i32, model.entities_ext.ProxyClass>) {
+    let i = 500i32
+    while true {
+        let p = next_pair(src, mut cur)
+        if !p.valid || (p.code == 0i64 && eq_kw(pair_bytes(src, p), "ENDSEC")) { return }
+        if p.code != 0i64 || !eq_kw(pair_bytes(src, p), "CLASS") { continue }
+        let c = model.entities_ext.ProxyClass {}
+        while true {
+            let q = next_pair(src, mut cur)
+            if !q.valid { return }
+            if q.code == 0i64 { unread_pair(mut cur, q); break }
+            if q.code == 1i64 { c.dxf = pair_str(src, q) }
+            else if q.code == 2i64 { c.cpp = pair_str(src, q) }
+            else if q.code == 3i64 { c.app = pair_str(src, q) }
+            else if q.code == 90i64 { c.flags = pair_i64(src, q).to_i16() }
+            else if q.code == 280i64 { c.zombie = pair_i64(src, q) != 0i64 }
+        }
+        if i < 32768i32 { classes.insert(i, move c); i = i + 1i32 }
+    }
+}

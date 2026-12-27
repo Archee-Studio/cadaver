@@ -84,6 +84,10 @@ External references are data only. The reader never opens a linked file, connect
 
 `objects.xrecord_bytes(handle)` returns the original inline payload. When `entries_complete` is false, the entry list is only the decoded prefix. A source patch copies untouched bytes, including a private suffix, and preserves the complete handle stream. Creating a fresh drawing from an incomplete record is refused. `references` keeps the original reference codes and resolved targets. A decoded record's `preserve_references` flag retains even an empty reference list when creating a new drawing. New records normally derive reference kinds from group codes 330 through 369.
 
+Use `ObjectEdit.Splice(handle,start,end,entries)` to replace a half-open range of decoded XRecord entries. Both positions are zero-based. An empty range inserts entries and an empty entry list removes the range. The patch copies all other bytes, including an opaque suffix. It rejects changes that remove or add references.
+
+`get_string`, `get_double` and `get_i32` inspect the first entry with the requested code. The integer lookup accepts byte, short and 32-bit values. `get_strings` collects every string with that code in order. `remove_by_code` leaves incomplete records unchanged.
+
 ## XRecord schemas
 
 Use `objects.store.record_kind(handle)` to classify an XRecord from its owning dictionary or `model.objects.record_kind(key)` if the key is already known. Unknown keys keep their entries.
@@ -301,6 +305,10 @@ A spatial filter stores the polygon that remains visible in `boundary`. For an i
 The reader accepts an inversion only while its stored comparison list matches the filter boundary within one billionth of the largest absolute coordinate, with a minimum tolerance of one billionth. A stale record leaves the ordinary clip in effect.
 
 New R2018 drawings place both lists under the filter's own `ACAD_XREC_ROUNDTRIP` entry. A source edit through `ObjectEdit.SpatialFilter` updates that entry and the filter together. Clearing `inverted` removes both lists, keeps any other data and retains the record handle even when the record becomes empty. Adding an inversion to an existing drawing requires that entry to exist.
+
+## Multileader styles
+
+`MLeaderStyle.set_block_scale` changes all three axes. `uniform_block_scale` returns a value when adjacent axes differ by less than 1e-10. Use `set_block_rotation_degrees` and `block_rotation_degrees` for angle conversion. The stored angle uses radians. Scale and rotation enable flags are independent.
 
 ## Measuring and plotting
 
