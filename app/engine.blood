@@ -16,10 +16,12 @@ pub struct Drawing {
     pub selection: plot.render.Selection = plot.render.Selection {}
     pub fonts: Vec<plot.fonts.File> = Vec.new<plot.fonts.File>()
     pub xref_files: Vec<(str, Vec<u8>)> = Vec.new<(str, Vec<u8>)>()
+    pub image_files: Option<Vec<(str, Vec<u8>)>> = .None
     pub doc: model.doc.CadDocument
     pub format: Format
     pub bvh: Option<model.bvh.MortonBvh>
     pub extended: Option<model.entities_ext.ExtendedEntities> = .None
+    pub source: Option<dwg.source.Source> = .None
 }
 
 pub fn unlock(move raw: Vec<u8>, password: str) -> Vec<u8> fails { Error } {
@@ -66,7 +68,7 @@ pub fn Drawing.open_bytes(data: [u8]) -> Drawing fails { Error } {
             dwg.reader.read_dwg_bytes(data)?
         } catch {
             dwg.reader.DwgReadError { msg } => {
-                fail Error { msg: "$msg. If the file is damaged, vellum recover may read part of it" }
+                fail unreadable(msg)
             }
         }
         return Drawing {
@@ -141,16 +143,23 @@ pub fn Drawing.translate(mut drw: Drawing, ord: u64, dx: f64, dy: f64, dz: f64) 
     model.doc.CadDocument.translate_entity(mut drw.doc, ord, dx, dy, dz)
 }
 
-pub fn Drawing.keep_layouts(mut drw: Drawing, data: [u8]) {
+pub fn Drawing.keep_layouts(mut drw: Drawing) {
     let viewports = match drw.extended { .Some(e) => e.viewports.len(), .None => 0u64 }
     if viewports == 0u64 && !model.blocks.has_extra_layouts(drw.doc.tables) && !model.blocks.has_paper_entities(drw.doc) { return }
-    if dwg_signature(data) {
-        let found = dwg.objects_reader.read_dwg_objects(data) ?? return
-        for l in found.store.layouts.values_view() { drw.doc.layouts.push(l.clone()) }
+    if drw.format != .Dwg {
+        let ext = dxf.ext.read_dxf_extended(drw.doc.raw_source.view_of())
+        for l in ext.objects.layouts.values_view() { drw.doc.layouts.push(l.clone()) }
         return
     }
-    let ext = dxf.ext.read_dxf_extended(data)
-    for l in ext.objects.layouts.values_view() { drw.doc.layouts.push(l.clone()) }
+    let held = match move drw.source {
+        .Some(found) => found,
+        .None => {
+            drw.source = .None
+            return
+        }
+    }
+    held.layouts(mut drw.doc)
+    drw.source = .Some(move held)
 }
 
 priv fn custom_dictionaries(entries: [(str, u64)]) -> bool {
@@ -162,31 +171,90 @@ priv fn custom_dictionaries(entries: [(str, u64)]) -> bool {
     false
 }
 
-pub fn Drawing.keep_attached(mut drw: Drawing, data: [u8]) {
-    if !dwg_signature(data) {
+pub fn Drawing.keep_attached(mut drw: Drawing) {
+    if drw.format != .Dwg {
         drw.doc.controls = dxf.ext.read_attached(drw.doc.raw_source.view_of(), mut drw.doc.attached)
         if drw.doc.named_dictionaries.is_empty() { drw.doc.named_dictionaries = drw.doc.attached.named() }
         return
     }
     if drw.doc.attached.hosts.is_empty() && drw.doc.tables.additional_app_ids().len() == 0u64 && !custom_dictionaries(drw.doc.named_dictionaries.view_of()) { return }
-    try { dwg.objects_reader.read_attached(data, mut drw.doc.attached)? }
-    catch { dwg.objects_reader.Error { .. } => return }
+    let held = match move drw.source {
+        .Some(found) => found,
+        .None => {
+            drw.source = .None
+            return
+        }
+    }
+    held.attached(mut drw.doc.attached)
+    drw.source = .Some(move held)
 }
 
-pub fn Drawing.save_dwg(drw: Drawing, fmt: str, mut unkept: Inventory) -> Vec<u8> {
-    let out = if fmt == "dwg-ac15" { drw.save_dwg_ac15() }
-        else if fmt == "dwg-ac18" { drw.save_dwg_ac18() }
-        else if fmt == "dwg-ac21" { drw.save_dwg_ac21() }
-        else { drw.save_dwg_ac32() }
-    if drw.doc.attached.items.is_empty() { return out }
-    let back = model.attached.Attached {}
-    for item in drw.doc.attached.items {
-        if item.body is .Host { back.hosts.push(item.handle) }
+pub fn Drawing.source_attributes(mut drw: Drawing) -> Option<u64> {
+    let held = match move drw.source {
+        .Some(found) => found,
+        .None => {
+            drw.source = .None
+            return .None
+        }
     }
-    try { dwg.objects_reader.read_attached(out.view_of(), mut back)? }
-    catch { dwg.objects_reader.Error { .. } => return out }
-    unkept.take(drw.doc.attached.missing_from(back, false))
-    out
+    let count = held.entities(dwg.ext_entities.MeshFaceBudget.unlimited()).attribs.len()
+    drw.source = .Some(move held)
+    .Some(count)
+}
+
+pub fn Drawing.source_data_store(drw: Drawing) -> Vec<u8> {
+    match drw.source {
+        .Some(source) => source.data_store(),
+        .None => Vec.new<u8>(),
+    }
+}
+
+pub fn Drawing.save_dwg(drw: Drawing, fmt: str) -> Vec<u8> {
+    if fmt == "dwg-ac15" { drw.save_dwg_ac15() }
+    else if fmt == "dwg-ac18" { drw.save_dwg_ac18() }
+    else if fmt == "dwg-ac21" { drw.save_dwg_ac21() }
+    else { drw.save_dwg_ac32() }
+}
+
+pub struct Written {
+    pub inventory: Inventory = Inventory {}
+    pub unkept: Inventory = Inventory {}
+    pub unnamed: Inventory = Inventory {}
+}
+
+pub fn Drawing.read_written(drw: Drawing, out: [u8], count: bool, named: [(str, u64)]) -> Written fails { Error } {
+    let v = Written {}
+    let named_wanted = names_objects(named)
+    let attached_wanted = !drw.doc.attached.items.is_empty()
+    if !count && !named_wanted && !attached_wanted { return v }
+    let source = try { dwg.source.Source.open(out)? }
+    catch {
+        dwg.headers.DwgHeaderError { msg } => {
+            if count { fail unreadable(msg) }
+            v.unnamed = objects_missing(Vec.new<(str, u64)>().view_of(), named)
+            return v
+        }
+    }
+    if count {
+        let doc = source.document(out)
+        v.inventory = inventory_of(doc)
+        v.unnamed = objects_missing(doc.named_dictionaries.view_of(), named)
+    } else if named_wanted {
+        v.unnamed = objects_missing(source.named_dictionaries().view_of(), named)
+    }
+    if attached_wanted {
+        let back = model.attached.Attached {}
+        for item in drw.doc.attached.items {
+            if item.body is .Host { back.hosts.push(item.handle) }
+        }
+        source.attached(mut back)
+        v.unkept.take(drw.doc.attached.missing_from(back, false))
+    }
+    v
+}
+
+priv fn unreadable(msg: str) -> Error {
+    Error { msg: "$msg. If the file is damaged, vellum recover may read part of it" }
 }
 
 priv fn Inventory.take(mut v: Inventory, gone: (Vec<str>, Vec<u64>)) {
@@ -217,10 +285,6 @@ pub fn dxf_objects_missing(output: [u8], source: model.attached.Attached) -> Inv
     v
 }
 
-pub fn dxf_attributes(data: [u8]) -> u64 {
-    dxf.ext.read_dxf_extended(data).ext_entities.attribs.len()
-}
-
 pub struct Inventory {
     pub total: u64 = 0u64
     pub names: Vec<str> = Vec.new<str>()
@@ -239,10 +303,14 @@ priv fn Inventory.of(v: Inventory, name: str) -> u64 {
 }
 
 pub fn Drawing.inventory(drw: Drawing) -> Inventory {
-    let v = Inventory { total: drw.doc.entity_count() }
-    for at in 0u64..drw.doc.order_kind.len() {
-        if drw.doc.order_kind[at] != model.entities.KIND_RAW { continue }
-        let row = drw.doc.raw_entities[drw.doc.order_index[at].to_u64()]
+    inventory_of(drw.doc)
+}
+
+priv fn inventory_of(doc: model.doc.CadDocument) -> Inventory {
+    let v = Inventory { total: doc.entity_count() }
+    for at in 0u64..doc.order_kind.len() {
+        if doc.order_kind[at] != model.entities.KIND_RAW { continue }
+        let row = doc.raw_entities[doc.order_index[at].to_u64()]
         let i = 0u64
         while i < v.names.len() && v.names[i] != row.type_name { i = i + 1u64 }
         if i == v.names.len() {
@@ -269,9 +337,8 @@ priv fn names_objects(source: [(str, u64)]) -> bool {
     false
 }
 
-pub fn objects_missing(output: [u8], source: [(str, u64)]) -> Inventory {
+priv fn objects_missing(written: [(str, u64)], source: [(str, u64)]) -> Inventory {
     if !names_objects(source) { return Inventory {} }
-    let written = dwg.reader.read_named_dictionaries(output)
     let held = Map.new<str, u64>()
     for entry in written { held.insert(std.text.ascii_upper_str(entry.0), entry.1) }
     let v = Inventory {}
@@ -563,29 +630,46 @@ priv fn fitted_scene(drw: Drawing, sheet: u64, wide: f64, high: f64, styled: boo
     scene
 }
 
+pub fn Drawing.open_source(move raw: Vec<u8>, budget: Option<dwg.ext_entities.MeshFaceBudget>) -> Drawing fails { Error } {
+    let version = dwg.headers.detect_version(raw.view_of())
+    if !dwg_signature(raw.view_of()) || version == .Unknown || version.is_pre_r13() {
+        let drw = Drawing.open_bytes(raw.view_of())?
+        if budget is .Some(limit) {
+            drw.hold_entities(try { dwg.ext_entities.read_with_mesh_budget(raw.view_of(), limit)? }
+            catch { dwg.ext_entities.Error { msg } => { fail Error { msg: msg } } })?
+        }
+        return drw
+    }
+    let source = try { dwg.source.Source.open(raw.view_of())? }
+    catch { dwg.headers.DwgHeaderError { msg } => fail unreadable(msg) }
+    let drw = Drawing { doc: source.document(raw.view_of()), format: .Dwg, bvh: .None }
+    if budget is .Some(limit) { drw.hold_entities(source.entities(limit))? }
+    drw.source = .Some(move source)
+    drw
+}
+
+priv fn Drawing.hold_entities(mut drw: Drawing, move entities: model.entities_ext.ExtendedEntities) fails { Error } {
+    let meshes = entities.meshes.view_of()
+    let i = 0u64
+    while i < entities.meshes.len() {
+        if meshes.faces_truncated[i] {
+            let h = meshes.handle[i]
+            fail Error { msg: "MESH handle $h exceeds the face budget" }
+        }
+        i = i + 1u64
+    }
+    model.entities_ext.relabel(mut entities, drw.doc.annotation_sources.view_of())
+    drw.extended = .Some(move entities)
+}
+
 pub fn Drawing.open_plot(move raw: Vec<u8>) -> Drawing fails { Error } {
     Drawing.open_plot_with_budget(move raw, dwg.ext_entities.MeshFaceBudget.unlimited())?
 }
 
 pub fn Drawing.open_plot_with_budget(move raw: Vec<u8>, budget: dwg.ext_entities.MeshFaceBudget) -> Drawing fails { Error } {
     if dwg_signature(raw.view_of()) {
-        let drw = Drawing.open_bytes(raw.view_of())?
-        let entities = try {
-            dwg.ext_entities.read_with_mesh_budget(raw.view_of(), budget)?
-        } catch {
-            dwg.ext_entities.Error { msg } => { fail Error { msg: msg } }
-        }
-        let meshes = entities.meshes.view_of()
-        let i = 0u64
-        while i < entities.meshes.len() {
-            if meshes.faces_truncated[i] {
-                let h = meshes.handle[i]
-                fail Error { msg: "MESH handle $h exceeds the face budget" }
-            }
-            i = i + 1u64
-        }
-        model.entities_ext.relabel(mut entities, drw.doc.annotation_sources.view_of())
-        drw.extended = .Some(move entities)
+        let drw = Drawing.open_source(move raw, .Some(budget))?
+        drw.source = .None
         return drw
     }
     let drw = Drawing.open_vec(move raw)?
@@ -599,6 +683,16 @@ pub fn Drawing.open_plot_with_budget(move raw: Vec<u8>, budget: dwg.ext_entities
     drw
 }
 
+priv fn Drawing.pictured(drw: Drawing, mut scene: plot.render.Scene) {
+    if drw.image_files is .Some(files) {
+        let decoded = Vec.new<(str, plot.raster.Framebuffer)>()
+        for file in files {
+            if plot.raster.decode_bitmap(file.1.view_of()) is .Some(image) { decoded.push((file.0.clone(), move image)) }
+        }
+        scene.linked = .Some(move decoded)
+    }
+}
+
 priv fn Drawing.typeface(drw: Drawing, tol: f64, mut scene: plot.render.Scene) {
     if drw.fonts.is_empty() { return }
     let book = plot.fonts.Book.load(drw.fonts.view_of())
@@ -608,6 +702,7 @@ priv fn Drawing.typeface(drw: Drawing, tol: f64, mut scene: plot.render.Scene) {
 }
 
 pub fn Drawing.compile_into(drw: Drawing, tol: f64, mut scene: plot.render.Scene) {
+    drw.pictured(mut scene)
     drw.typeface(tol, mut scene)
     let collect = scene.collect_sources
     let first = scene.sources.len()
@@ -639,7 +734,7 @@ priv fn plot_scene(drw: Drawing, sheet: u64, tol: f64, styled: bool) -> plot.ren
 }
 
 priv fn layout(drw: Drawing, e: model.entities_ext.ExtendedEntities, index: u64, pens: plot.viewport.PlotStyleTable, tol: f64) -> Option<plot.viewport.ComposedSheet> {
-    if drw.selection.is_empty() && drw.xref_files.is_empty() && drw.fonts.is_empty() { return plot.viewport.project_layout(drw.doc, e, index, pens, tol) }
+    if drw.selection.is_empty() && drw.xref_files.is_empty() && drw.fonts.is_empty() && drw.image_files is .None { return plot.viewport.project_layout(drw.doc, e, index, pens, tol) }
     if index >= e.viewports.len() { return .None }
     let model = plot.render.Scene.new()
     model.collect_sources = true
