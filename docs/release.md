@@ -29,7 +29,7 @@ Only early output files were ever audited, in AutoCAD 2027 before the 0.0.1 rele
 
 **Plots**
 
-- There is no hidden-line removal. No visual style hides what lies behind another object.
+- Lines are hidden behind solids, meshes and 3D faces in Hidden and shaded sheet viewports. Views of model space hide nothing.
 - Referenced raster images are drawn only from folders you name with `--image-dir`, beneath lines and fills.
 - Wipeouts do not mask in a plot with `--xref`, and one on a sheet does not mask what a viewport shows.
 - Without `--font-dir`, text is drawn in the built-in stroke font. Arrowhead blocks of approximated dimensions and annotation-scale leaders, complex annotation, clipped references and modeler surfaces can differ from the program that made the drawing.
