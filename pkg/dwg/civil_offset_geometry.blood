@@ -1,0 +1,134 @@
+namespace dwg.civil_surface
+
+priv fn offset_guid(handle: u64, ordinal: u32) -> [u8; 16] {
+    let bytes = [0u8; 16]
+    let i = 0u64
+    while i < 8u64 {
+        bytes[i] = (handle >> (i * 8u64)).to_u8()
+        i = i + 1u64
+    }
+    bytes[8u64] = 0x80u8 | (bytes[7u64] >> 4u8)
+    bytes[7u64] = 0x40u8 | (bytes[7u64] & 15u8)
+    bytes[9u64] = 0xA1u8
+    for j in [0u32, 1u32, 2u32, 3u32] { bytes[12u64 + j.to_u64()] = (ordinal >> (j * 8u32)).to_u8() }
+    bytes
+}
+
+priv fn parallel_at(p: model.aec.civil.AlignSegRow, s: f64, d: f64) -> model.types.Vec2 {
+    let x = p.x2 - p.x1
+    let y = p.y2 - p.y1
+    if p.seg_kind == model.aec.civil.SEG_LINE {
+        return model.types.Vec2 { x: p.x1 + (s * x + d * y) / p.length, y: p.y1 + (s * y - d * x) / p.length }
+    }
+    let radius = if p.clockwise { -p.radius } else { p.radius }
+    let theta = std.f64.atan2(y, x) - 0.5 * p.length / radius
+    let (sy, cx) = std.f64.sin_cos(theta)
+    let (vy, ux) = std.f64.sin_cos(theta + s / radius)
+    model.types.Vec2 {
+        x: p.x1 - sy * radius + vy * (radius + d),
+        y: p.y1 + cx * radius - ux * (radius + d),
+    }
+}
+
+priv fn station_anchor(parent: model.aec.civil.AlignmentDesign, plan: Solution, order: [u64], station: f64, tolerance: f64, id: [u8; 16]) -> model.aec.civil.Anchor {
+    let i = order.len() - 1u64
+    while i > 0u64 && plan.ends[order[i - 1u64]] > station + tolerance { i = i - 1u64 }
+    let p = plan.segments[i]
+    let start = if i == 0u64 { 0.0 } else { plan.ends[order[i - 1u64]] }
+    let along = station - start
+    if along < 0.0 { along = 0.0 }
+    if along > p.length { along = p.length }
+    let e = parent.elements[order[i]]
+    model.aec.civil.Anchor {
+        id, flag: true, kind: 6i32, value: 0.0, station, along, remaining: p.length - along,
+        element: e.id, previous: e.previous, next: e.next, start: model.types.Vec2 { x: p.x1, y: p.y1 },
+        end: model.types.Vec2 { x: p.x2, y: p.y2 }, point: parallel_at(p, along, 0.0),
+    }
+}
+
+priv fn parallel_child(mut parent: model.aec.civil.AlignmentDesign, plan: Solution, order: [u64], draft: model.aec.civil.OffsetDraft) -> Option<model.aec.civil.AlignmentDesign> {
+    let d = draft.distance
+    if parent.handle == 0u64 || parent.handle == draft.handle || draft.handle == 0u64 || !std.f64.is_finite(d) || d == 0.0 || draft.name == "" { return .None }
+    if parent.offset is .Some(_) || order.len() != plan.segments.len() || order.len() == 0u64 { return .None }
+    let total = plan.ends[order[order.len() - 1u64]]
+    let tol = 1e-9 * if total > 1.0 { total } else { 1.0 }
+    let (lo, hi) = draft.range ?? (0.0, total)
+    if !std.f64.is_finite(lo) || !std.f64.is_finite(hi) || lo < -tol || hi > total + tol || hi - lo <= tol { return .None }
+    let base = 1i32
+    for e in parent.elements {
+        if e.kind != .Line && e.kind != .Arc && e.kind != .FreeArc { return .None }
+        if 2i32 * e.id >= base { base = 2i32 * e.id + 1i32 }
+    }
+    let child = model.aec.civil.AlignmentDesign.new(draft.handle)
+    child.kind = 2i32
+    child.style = draft.style
+    child.station = lo
+    child.reference = base
+    let info = model.aec.civil.Offset { distance: d, parent: parent.handle, left: d < 0.0 }
+    let own = lo
+    let start = 0.0
+    let i = 0u64
+    let mapped = Map.new<i32, i32>()
+    let keys = Vec.new<i32>()
+    let first_length = 0.0
+    while i < order.len() {
+        let index = order[i]
+        let end = plan.ends[index]
+        let p = plan.segments[i]
+        let a = if lo > start { lo - start } else { 0.0 }
+        let b = if hi < end { hi - start } else { p.length }
+        i = i + 1u64
+        start = end
+        if b - a <= tol { continue }
+        let id = base + child.elements.len().to_i32()
+        if id > 32767i32 { return .None }
+        let e = model.aec.civil.Element {
+            id, kind: .Line, a: parallel_at(p, a, d), b: parallel_at(p, b, d),
+        }
+        let length = b - a
+        if p.seg_kind == model.aec.civil.SEG_ARC {
+            let radius = if p.clockwise { p.radius - d } else { p.radius + d }
+            if radius <= 0.0 { return .None }
+            e.kind = .Arc
+            e.mid = parallel_at(p, (a + b) / 2.0, d)
+            length = radius * (length / p.radius)
+        }
+        if child.elements.len() > 0u64 {
+            let last = child.elements.len() - 1u64
+            child.elements[last].next = id
+            e.previous = id - 1i32
+        } else { first_length = length }
+        own = own + length
+        let source = parent.elements[index].id
+        keys.push(source)
+        mapped.insert(source, id)
+        child.elements.push(move e)
+    }
+    if child.elements.len() == 0u64 || !std.f64.is_finite(own) || solve(child) is .None { return .None }
+    keys.sort()
+    for key in keys {
+        let ids = Vec.new<i32>()
+        ids.push(mapped.lookup(key) ?? return .None)
+        info.elements.push(move (key, move ids))
+    }
+    info.regions.push(move model.aec.civil.OffsetRegion {
+        offset: d, parent_start: lo, parent_end: hi, start: lo, end: own, kind: 2i32, first: base, last: base + child.elements.len().to_i32() - 1i32,
+    })
+    let first = child.elements[0u64]
+    let own_id = offset_guid(draft.handle, 3u32)
+    child.anchors.push(move model.aec.civil.Anchor {
+        id: own_id, flag: true, kind: 2i32, value: 0.0, station: lo, along: 0.0, remaining: first_length,
+        element: base, previous: 0i32, next: first.next, start: first.a, end: first.b, point: first.a,
+    })
+    child.speeds.push(model.aec.civil.DesignSpeed { station: lo, speed: 0.0, id: own_id })
+    let aid = offset_guid(draft.handle, 16u32)
+    let bid = offset_guid(draft.handle, 17u32)
+    let a = station_anchor(parent, plan, order, lo, tol, aid)
+    let b = station_anchor(parent, plan, order, hi, tol, bid)
+    parent.anchors.push(move a)
+    parent.anchors.push(move b)
+    info.anchors.push((lo, aid))
+    info.anchors.push((hi, bid))
+    child.offset = .Some(move info)
+    .Some(move child)
+}
