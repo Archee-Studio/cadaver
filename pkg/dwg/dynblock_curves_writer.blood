@@ -141,3 +141,93 @@ pub fn ProfileCurve.encode_profile(curve: ProfileCurve, version: model.types.Dxf
     let p = curve.encode_surface(version)
     Profile { code: p.type_code, sized: true, bits: p.bits, bytes: move p.bytes, version: dwg.convert.to_bits_ver(version) }
 }
+
+priv fn point(x: f64, y: f64, z: f64) -> bits.version.Pt3 { bits.version.Pt3 { x, y, z } }
+
+priv fn drawing_spline(e: model.entities_ext.ExtendedEntities, i: u64) -> SplineProfile {
+    let v = e.splines.view_of()
+    let fit_len = v.fit_len[i].to_u64()
+    let knot_param = v.knot_param[i]
+    if v.ctrl_len[i] == 0u32 && fit_len > 0u64 && knot_param == 15i32 { knot_param = 0i32 }
+    let fit = fit_len > 0u64 && knot_param != 15i32
+    let flags = v.spline_flags[i]
+    let knots = Vec.new<f64>()
+    let points = Vec.new<bits.version.Pt3>()
+    let weights = Vec.new<f64>()
+    if fit {
+        for k in 0u64..fit_len {
+            let at = v.fit_start[i].to_u64() + k
+            points.push(point(e.spline_fits.view_of().x[at], e.spline_fits.view_of().y[at], e.spline_fits.view_of().z[at]))
+        }
+    } else {
+        for k in 0u64..v.knot_len[i].to_u64() { knots.push(e.spline_knots[v.knot_start[i].to_u64() + k]) }
+        let weighted = (flags & model.entities_ext.SPLINE_FLAG_RATIONAL) != 0u16
+        for k in 0u64..v.ctrl_len[i].to_u64() {
+            let at = v.ctrl_start[i].to_u64() + k
+            points.push(point(e.spline_ctrls.view_of().x[at], e.spline_ctrls.view_of().y[at], e.spline_ctrls.view_of().z[at]))
+            weights.push(e.spline_ctrls.view_of().w[at])
+            if e.spline_ctrls.view_of().w[at] != 1.0 { weighted = true }
+        }
+        if !weighted { weights = Vec.new<f64>() }
+    }
+    SplineProfile {
+        scenario: if fit { 2i32 } else { 1i32 }, degree: if v.degree[i] < 1i32 { 3i32 } else { v.degree[i] },
+        flags: v.dwg_flags1[i] & -3i32, knot_parameter: knot_param,
+        rational: (flags & model.entities_ext.SPLINE_FLAG_RATIONAL) != 0u16,
+        periodic: (flags & model.entities_ext.SPLINE_FLAG_PERIODIC) != 0u16,
+        closed: (flags & model.entities_ext.SPLINE_FLAG_CLOSED) != 0u16,
+        knot_tolerance: v.knot_tol[i], control_tolerance: v.ctrl_tol[i], fit_tolerance: v.fit_tol[i],
+        start_tangent: point(v.begin_tx[i], v.begin_ty[i], v.begin_tz[i]),
+        end_tangent: point(v.end_tx[i], v.end_ty[i], v.end_tz[i]),
+        knots: move knots, points: move points, weights: move weights,
+    }
+}
+
+pub fn drawing_profile(d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities, handle: u64) -> Option<model.surfaces.Profile> {
+    if handle == 0u64 { return .None }
+    let radians = model.transform.PI / 180.0
+    for i in 0u64..d.order_kind.len() {
+        if d.entity_handle_at(i) != handle { continue }
+        let at = d.order_index[i].to_u64()
+        let kind = d.order_kind[i]
+        if kind == model.entities.KIND_LWPOLYLINE {
+            let w = bits.stream.BitWriter.new(dwg.convert.to_bits_ver(.AC1032))
+            dwg.lightweight.write(mut w, d, at, true)
+            let size = w.bit_position()
+            return .Some(model.surfaces.Profile { type_code: 77i32, bits: size, bytes: w.into_bytes() })
+        }
+        let curve: ProfileCurve = if kind == model.entities.KIND_LINE {
+            let v = d.lines.view_of()
+            .Line(point(v.x1[at], v.y1[at], v.z1[at]), point(v.x2[at], v.y2[at], v.z2[at]), point(v.nx[at], v.ny[at], v.nz[at]))
+        } else if kind == model.entities.KIND_CIRCLE {
+            let v = d.circles.view_of()
+            .Circle(point(v.cx[at], v.cy[at], v.cz[at]), v.radius[at], point(v.nx[at], v.ny[at], v.nz[at]))
+        } else if kind == model.entities.KIND_ARC {
+            let v = d.arcs.view_of()
+            .Arc(point(v.cx[at], v.cy[at], v.cz[at]), v.radius[at], point(v.nx[at], v.ny[at], v.nz[at]), v.start_angle[at] * radians, v.end_angle[at] * radians)
+        } else if kind == model.entities.KIND_POINT {
+            let v = d.points.view_of()
+            .Point(point(v.x[at], v.y[at], v.z[at]), v.thickness[at], point(v.nx[at], v.ny[at], v.nz[at]), v.x_axis_angle[at] * radians)
+        } else if kind == model.entities.KIND_ELLIPSE {
+            let v = d.ellipses.view_of()
+            .Ellipse(point(v.cx[at], v.cy[at], v.cz[at]), point(v.nx[at], v.ny[at], v.nz[at]), point(v.mx[at], v.my[at], v.mz[at]), v.ratio[at], v.start_param[at], v.end_param[at])
+        } else if kind == model.entities.KIND_RAY || kind == model.entities.KIND_XLINE {
+            let v = d.rays.view_of()
+            let base = point(v.bx[at], v.by[at], v.bz[at])
+            let direction = point(v.dx[at], v.dy[at], v.dz[at])
+            if v.is_xline[at] { ProfileCurve.XLine(base, direction) } else { ProfileCurve.Ray(base, direction) }
+        } else { return .None }
+        return .Some(curve.encode_surface(.AC1032))
+    }
+    for i in 0u64..e.splines.len() {
+        if e.splines.view_of().handle[i] != handle { continue }
+        return .Some(ProfileCurve.encode_surface(.Spline(drawing_spline(e, i)), .AC1032))
+    }
+    .None
+}
+
+pub fn current_profile(p: model.surfaces.Profile) -> model.surfaces.Profile {
+    if p.body() || p.bits == 0u64 || p.version == .AC1032 || p.version == .Unknown { return p.clone() }
+    if surface_curve(p) is .Some(curve) { return curve.encode_surface(.AC1032) }
+    p.clone()
+}
