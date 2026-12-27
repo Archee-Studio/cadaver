@@ -1,0 +1,137 @@
+namespace dwg.proxy
+
+pub struct Payload {
+    pub bits: u64
+    pub bytes: Vec<u8>
+}
+
+pub struct Record {
+    pub class_id: i32
+    pub subclass: str
+    pub dwg_version: i32
+    pub maintenance_version: i32
+    pub from_dxf: bool
+    pub payload: Payload
+    pub text: Payload
+    pub references: Vec<model.objects.RecordReference>
+}
+
+pub struct Property {
+    pub subclass: str
+    pub code: i32
+    pub value: model.objects.XRecordVal
+    start: u64
+    end: u64
+}
+
+pub struct Registered {
+    pub dxf_name: str
+    pub cpp_name: str
+    pub byte_encoded: bool
+    pub payload: Payload
+    pub properties: Vec<Property>
+}
+
+priv fn stream(data: [u8], r: bits.stream.BitCursor, start: u64) -> Option<Payload> {
+    if r.has_error || start > r.end_bit || r.base > r.end_byte || r.end_byte > data.len() || r.end_bit > (r.end_byte - r.base) * 8u64 { return .None }
+    let w = bits.stream.BitWriter.new(r.version)
+    dwg.delta.copy_bit_range(mut w,data[r.base..r.end_byte],start,r.end_bit)
+    .Some(Payload { bits: r.end_bit - start, bytes: w.into_bytes() })
+}
+
+fn read(mut r: bits.stream.MergedBitCursor, data: [u8]) -> Option<Record> {
+    let early = r.version == .AC1012 || r.version == .AC1014
+    if early && r.read_bit_long(data) != 499i32 { return .None }
+    let class_id = r.read_bit_long(data)
+    let subclass = if early || r.version == .AC1015 { "" } else { r.read_variable_text(data) }
+    let dwg_version = 0i32
+    let maintenance_version = 0i32
+    let from_dxf = false
+    if !early {
+        if r.version == .AC1032 {
+            dwg_version = r.read_bit_long(data)
+            maintenance_version = r.read_bit_long(data)
+        } else {
+            let word = r.read_bit_long(data)
+            dwg_version = word & 65535i32
+            maintenance_version = word >> 16i32
+        }
+        from_dxf = r.read_bit(data)
+    }
+    if !r.has_handle || r.main.has_error || r.text.has_error || r.handle.has_error { return .None }
+    let payload = stream(data,r.main,r.main.bit_position()) ?? return .None
+    let text = if r.has_text && !r.text.is_empty {
+        if r.text.text_stream_pos < 0i64 { return .None }
+        stream(data,r.text,r.text.text_stream_pos.to_u64()) ?? return .None
+    } else { Payload { bits: 0u64, bytes: Vec.new<u8>() } }
+    let refs = Vec.new<model.objects.RecordReference>()
+    while r.handle.remaining_bits() >= 8u64 {
+        let probe = r.handle
+        let form = probe.read_byte(data)
+        let width = form & 15u8
+        let (code,value) = r.read_handle(data)
+        if r.handle.has_error || width > 8u8 { return .None }
+        if code == 6u8 || code == 8u8 {
+            if width != 0u8 { return .None }
+        } else if code > 5u8 && code != 10u8 && code != 12u8 { return .None }
+        refs.push(model.objects.RecordReference { code, handle: bits.stream.resolve_handle(code,value,r.ref_handle) })
+    }
+    .Some(Record { class_id, subclass: move subclass, dwg_version, maintenance_version, from_dxf,
+        payload: move payload, text: move text, references: move refs })
+}
+
+priv fn blob(mut r: bits.stream.BitCursor, data: [u8]) -> Option<Vec<u8>> {
+    let n = r.read_raw_ulong(data).to_u64()
+    if r.has_error || n > r.remaining_bits() / 8u64 { return .None }
+    .Some(dwg.objects_reader.read_bytes_vec(mut r,data,n))
+}
+
+priv fn field(mut r: bits.stream.BitCursor, data: [u8]) -> Option<str> {
+    let raw = blob(mut r,data) ?? return .None
+    let decoded = std.text.from_utf8_slice(raw.view_of()) ?? return .None
+    .Some(move decoded)
+}
+
+priv fn value(mut r: bits.stream.BitCursor, data: [u8]) -> Option<model.objects.XRecordVal> {
+    let tag = r.read_byte(data)
+    if tag == 0u8 { let v = field(mut r,data) ?? return .None; return .Some(.Str(move v)) }
+    if tag == 1u8 { return .Some(.Bool(r.read_byte(data) != 0u8)) }
+    if tag == 2u8 { return .Some(.Byte(r.read_byte(data))) }
+    if tag == 3u8 { return .Some(.I16(r.read_raw_short(data))) }
+    if tag == 4u8 { return .Some(.I32(r.read_raw_long(data))) }
+    if tag == 5u8 { return .Some(.I64(r.read_raw_ulong_long(data).to_i64())) }
+    if tag == 6u8 { return .Some(.Double(r.read_raw_double(data))) }
+    if tag == 7u8 { return .Some(.Handle(r.read_raw_ulong_long(data))) }
+    if tag == 8u8 { let v = blob(mut r,data) ?? return .None; return .Some(.Chunk(move v)) }
+    .None
+}
+
+pub fn Record.registered(record: Record) -> Option<Registered> {
+    let data = record.payload.bytes.view_of()
+    if record.payload.bits != data.len() * 8u64 { return .None }
+    let r = bits.stream.BitCursor.slice(0u64,data.len(),.AC1032)
+    for c in std.bytes.of_str("ACADRUST-REGISTERED-CLASS") {
+        if r.read_byte(data) != c { return .None }
+    }
+    if r.read_byte(data) != 0u8 || r.read_byte(data) != 1u8 { return .None }
+    let dxf_name = field(mut r,data) ?? return .None
+    let cpp_name = field(mut r,data) ?? return .None
+    let encoding = r.read_byte(data)
+    let bits = r.read_raw_ulong(data).to_u64()
+    let bytes = blob(mut r,data) ?? return .None
+    if encoding > 1u8 || bits > bytes.len() * 8u64 || (encoding == 0u8 && bits != bytes.len() * 8u64) { return .None }
+    let count = r.read_raw_ulong(data).to_u64()
+    if r.has_error || count > 1000000u64 || count > r.remaining_bits() / 80u64 { return .None }
+    let properties = Vec.new<Property>()
+    while properties.len() < count {
+        let subclass = field(mut r,data) ?? return .None
+        let code = r.read_raw_long(data)
+        let start = r.bit_position()
+        let item = value(mut r,data) ?? return .None
+        if r.has_error { return .None }
+        properties.push(Property { subclass: move subclass, code, value: move item, start, end: r.bit_position() })
+    }
+    if r.has_error || r.remaining_bits() != 0u64 { return .None }
+    .Some(Registered { dxf_name: move dxf_name, cpp_name: move cpp_name, byte_encoded: encoding == 0u8,
+        payload: Payload { bits, bytes: move bytes }, properties: move properties })
+}
