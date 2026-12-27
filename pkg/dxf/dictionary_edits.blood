@@ -1,0 +1,117 @@
+namespace dxf.ext
+
+priv fn edited_variable(v: model.objects.Member, raw: [u8]) -> Option<Vec<u8>> {
+    if v.value is .Variable(_,s) {
+        if s.len() > 32766u64 || !proxy_line(s) { return .None }
+        let fields = Vec.new<FieldEdit>()
+        fields.push(FieldEdit { code:1i64,value:.Str(s.clone()),required:s != "" })
+        return definition_fields(raw,v.handle,v.owner,"DictionaryVariables",mut fields)
+    }
+    .None
+}
+
+priv fn edited_dictionary(d: model.objects.Dictionary, raw: [u8]) -> Option<Vec<u8>> {
+    let r = ExtCursor { len:raw.len() }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let link = ExtensionLink {}
+    let start = 0u64
+    let i = 0u64
+    let data = false
+    let fallback = false
+    let seen = false
+    let owner = 0u64
+    let id = 0u64
+    let pending = false
+    let hard = false
+    let cloning = 1i16
+    let member = false
+    let original = ""
+    let keys = Map.new<str,bool>()
+    while r.at < r.len {
+        let p = next_pair(raw,mut r)
+        if !p.valid { return .None }
+        if extension_pair(mut link,raw,p) { continue }
+        if p.code == 100i64 {
+            let name = pair_bytes(raw,p)
+            if eq_kw(name,"AcDbDictionary") && !data { data = true }
+            else if eq_kw(name,"AcDbDictionaryWithDefault") && data && !pending && !fallback { fallback = true }
+            else { return .None }
+        } else if !data {
+            if p.code == 5i64 { id = pair_handle(raw,p) }
+            else if p.code == 330i64 { owner = pair_handle(raw,p) }
+        } else if p.code == 280i64 { hard = pair_i64(raw,p) != 0i64 }
+        else if p.code == 281i64 { cloning = pair_i64(raw,p).to_i16() }
+        else if p.code == 3i64 {
+            if fallback || pending || i >= d.entries.len() { return .None }
+            pending = true
+            original = pair_raw_str(raw,p)
+            let name = d.entries[i].0
+            let key = std.text.ascii_upper_str(name)
+            if !model.objects.valid_dictionary_key(name) || keys.contains(key) { return .None }
+            keys.insert(move key,true)
+            if name != original {
+                out.push_bytes(raw[start..p.val_start])
+                out.push_str(name)
+                start = p.val_end
+            }
+        } else if p.code == 350i64 || p.code == 360i64 {
+            if !pending || d.entries[i].1 != pair_handle(raw,p) { return .None }
+            let source_hard = d.default_handle is .None && (d.hard_owner || p.code == 360i64 || std.text.ascii_upper_str(original) == "ACAD_FIELD")
+            if d.is_entry_hard_owner(d.entries[i].0) != source_hard { return .None }
+            if d.default_handle == .Some(d.entries[i].1) { member = true }
+            pending = false
+            i = i + 1u64
+        } else if p.code == 340i64 {
+            if !fallback || seen { return .None }
+            seen = true
+            let handle = d.default_handle ?? return .None
+            if handle != pair_handle(raw,p) {
+                if handle == 0u64 || !member { return .None }
+                out.push_bytes(raw[start..p.pair_start])
+                w_hex(mut out,340i64,handle)
+                start = r.at
+            }
+        }
+    }
+    if id != d.handle || owner != d.owner || !data || pending || i != d.entries.len() || link.depth != 0u64 ||
+        link.handle != d.extension || hard != d.hard_owner || cloning != d.duplicate_cloning ||
+        seen != fallback || seen != (d.default_handle is .Some(_)) { return .None }
+    out.push_bytes(raw[start..raw.len()])
+    .Some(out.into_vec())
+}
+
+priv fn apply_dictionary(mut doc: ExtendedDxfDoc, move d: model.objects.Dictionary) -> bool {
+    let target = doc.objects.lookup(d.handle) ?? return false
+    if doc.record_sources.get_view(d.handle) is .Some(raw) && edited_dictionary(d,raw.view_of()) is .None { return false }
+    doc.objects.dictionaries.set_at(model.objects.DictionaryId { id:target.id },move d)
+    true
+}
+
+pub fn ExtendedDxfDoc.rename_dictionary_keys(mut doc: ExtendedDxfDoc, h: u64, changes: [(str,str)]) -> bool {
+    let previous = doc.objects.get_dictionary(h) ?? return false
+    let names = try { previous.renamed_keys(changes)? } catch { model.objects.KeyError { .. } => return false }
+    let d = previous.to_owned()
+    d.clear()
+    let i = 0u64
+    for entry in previous.entries {
+        let name = names[i]
+        let hard = previous.is_entry_hard_owner(entry.0)
+        if hard { d.set_entry_hard_owner(name,true) }
+        if d.is_entry_hard_owner(name) != hard { return false }
+        d.entries.push((name.clone(),entry.1))
+        i = i + 1u64
+    }
+    if !apply_dictionary(mut doc,move d) { return false }
+    doc.objects.resolve_names()
+    true
+}
+
+pub fn ExtendedDxfDoc.set_dictionary_default(mut doc: ExtendedDxfDoc, h: u64, key: str) -> bool {
+    let previous = doc.objects.get_dictionary(h) ?? return false
+    if previous.default_handle is .None { return false }
+    let handle = previous.get(key) ?? return false
+    if handle == 0u64 { return false }
+    let d = previous.to_owned()
+    d.default_handle = .Some(handle)
+    apply_dictionary(mut doc,move d)
+}
