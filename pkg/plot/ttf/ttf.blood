@@ -1,0 +1,965 @@
+namespace plot.ttf
+
+@derive(Show)
+pub struct Error {
+    pub msg: str
+}
+
+pub struct Font {
+    pub units_per_em: u16
+    pub ascender: i16
+    pub descender: i16
+    pub line_gap: i16
+    pub num_glyphs: u16
+    pub index_to_loc_format: i16
+    pub num_hmetrics: u16
+    pub head_off: u32
+    pub head_len: u32
+    pub hhea_off: u32
+    pub hhea_len: u32
+    pub maxp_off: u32
+    pub maxp_len: u32
+    pub hmtx_off: u32
+    pub hmtx_len: u32
+    pub cmap_off: u32
+    pub cmap_len: u32
+    pub loca_off: u32
+    pub loca_len: u32
+    pub glyf_off: u32
+    pub glyf_len: u32
+    pub cff_off: u32
+    pub cff_len: u32
+    pub data: Vec<u8>
+}
+
+const SFNT_TRUE_TYPE: u32 = 0x00010000u32
+const SFNT_TRUE_TAG: u32 = 0x74727565u32
+
+const TAG_HEAD: u32 = 0x68656164u32
+const TAG_HHEA: u32 = 0x68686561u32
+const TAG_MAXP: u32 = 0x6D617870u32
+const TAG_HMTX: u32 = 0x686D7478u32
+const TAG_CMAP: u32 = 0x636D6170u32
+const TAG_LOCA: u32 = 0x6C6F6361u32
+const TAG_GLYF: u32 = 0x676C7966u32
+const TAG_CFF: u32 = 0x43464620u32
+const SFNT_OPEN_TYPE: u32 = 0x4F54544Fu32
+const SFNT_COLLECTION: u32 = 0x74746366u32
+
+const ON_CURVE_POINT: u8 = 0x01u8
+const X_SHORT_VECTOR: u8 = 0x02u8
+const Y_SHORT_VECTOR: u8 = 0x04u8
+const REPEAT_FLAG: u8 = 0x08u8
+const X_SAME_OR_POS: u8 = 0x10u8
+const Y_SAME_OR_POS: u8 = 0x20u8
+
+const ARG_1_AND_2_ARE_WORDS: u16 = 0x0001u16
+const ARGS_ARE_XY_VALUES: u16 = 0x0002u16
+const WE_HAVE_A_SCALE: u16 = 0x0008u16
+const MORE_COMPONENTS: u16 = 0x0020u16
+const WE_HAVE_AN_X_AND_Y_SCALE: u16 = 0x0040u16
+const WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080u16
+
+const MAX_COMPOUND_DEPTH: u32 = 16u32
+const MAX_GLYPH_POINTS: u64 = 16384u64
+const MAX_QUAD_SEGS: u64 = 16u64
+const MAX_GLYPH_PARTS: u64 = 1024u64
+
+@inline
+fn read_u16_be(bytes: [u8], pos: u64) -> u16 {
+    (bytes[pos].to_u16() << 8u16) | bytes[pos + 1u64].to_u16()
+}
+
+@inline
+fn read_i16_be(bytes: [u8], pos: u64) -> i16 {
+    let v: u16 = read_u16_be(bytes, pos)
+    if v >= 32768u16 {
+        (v.to_i32() - 65536i32).to_i16()
+    } else {
+        v.to_i16()
+    }
+}
+
+@inline
+fn read_u32_be(bytes: [u8], pos: u64) -> u32 {
+    (bytes[pos].to_u32() << 24u32)
+        | (bytes[pos + 1u64].to_u32() << 16u32)
+        | (bytes[pos + 2u64].to_u32() << 8u32)
+        | bytes[pos + 3u64].to_u32()
+}
+
+@inline
+fn byte_to_i32_signed(b: u8) -> i32 {
+    if b >= 128u8 {
+        b.to_i32() - 256i32
+    } else {
+        b.to_i32()
+    }
+}
+
+@inline
+fn read_f2dot14(bytes: [u8], pos: u64) -> f64 {
+    read_i16_be(bytes, pos).to_f64() / 16384.0
+}
+
+@inline
+fn span_in_bounds(off: u64, length: u64, total: u64) -> bool {
+    off <= total && length <= total - off
+}
+
+pub fn parse(move data: Vec<u8>) -> Font fails { Error } {
+    let total: u64 = data.len()
+    if total < 12u64 {
+        fail Error { msg: "ttf data shorter than SFNT header" }
+    }
+    let bytes: [u8] = data.view_of()
+    let base: u64 = 0u64
+    let sfnt_ver: u32 = read_u32_be(bytes, 0u64)
+    if sfnt_ver == SFNT_COLLECTION {
+        if total < 16u64 || read_u32_be(bytes, 8u64) == 0u32 {
+            fail Error { msg: "empty font collection" }
+        }
+        base = read_u32_be(bytes, 12u64).to_u64()
+        if !span_in_bounds(base, 12u64, total) {
+            fail Error { msg: "font collection entry extends past end of data" }
+        }
+        sfnt_ver = read_u32_be(bytes, base)
+    }
+    if sfnt_ver != SFNT_TRUE_TYPE && sfnt_ver != SFNT_TRUE_TAG && sfnt_ver != SFNT_OPEN_TYPE {
+        fail Error { msg: "unsupported SFNT version" }
+    }
+    let num_tables: u64 = read_u16_be(bytes, base + 4u64).to_u64()
+    if !span_in_bounds(base + 12u64, num_tables * 16u64, total) {
+        fail Error { msg: "truncated SFNT table directory" }
+    }
+
+    let has_head: bool = false
+    let head_off: u32 = 0u32
+    let head_len: u32 = 0u32
+    let has_hhea: bool = false
+    let hhea_off: u32 = 0u32
+    let hhea_len: u32 = 0u32
+    let has_maxp: bool = false
+    let maxp_off: u32 = 0u32
+    let maxp_len: u32 = 0u32
+    let has_hmtx: bool = false
+    let hmtx_off: u32 = 0u32
+    let hmtx_len: u32 = 0u32
+    let has_cmap: bool = false
+    let cmap_off: u32 = 0u32
+    let cmap_len: u32 = 0u32
+    let has_loca: bool = false
+    let loca_off: u32 = 0u32
+    let loca_len: u32 = 0u32
+    let has_glyf: bool = false
+    let glyf_off: u32 = 0u32
+    let glyf_len: u32 = 0u32
+    let cff_off: u32 = 0u32
+    let cff_len: u32 = 0u32
+
+    let i: u64 = 0u64
+    while i < num_tables {
+        let rec: u64 = base + 12u64 + i * 16u64
+        let tag: u32 = read_u32_be(bytes, rec)
+        let off: u32 = read_u32_be(bytes, rec + 8u64)
+        let len: u32 = read_u32_be(bytes, rec + 12u64)
+        if !span_in_bounds(off.to_u64(), len.to_u64(), total) {
+            fail Error { msg: "SFNT table extends past end of data" }
+        }
+        if tag == TAG_HEAD {
+            has_head = true
+            head_off = off
+            head_len = len
+        } else if tag == TAG_HHEA {
+            has_hhea = true
+            hhea_off = off
+            hhea_len = len
+        } else if tag == TAG_MAXP {
+            has_maxp = true
+            maxp_off = off
+            maxp_len = len
+        } else if tag == TAG_HMTX {
+            has_hmtx = true
+            hmtx_off = off
+            hmtx_len = len
+        } else if tag == TAG_CMAP {
+            has_cmap = true
+            cmap_off = off
+            cmap_len = len
+        } else if tag == TAG_LOCA {
+            has_loca = true
+            loca_off = off
+            loca_len = len
+        } else if tag == TAG_GLYF {
+            has_glyf = true
+            glyf_off = off
+            glyf_len = len
+        } else if tag == TAG_CFF {
+            cff_off = off
+            cff_len = len
+        }
+        i = i + 1u64
+    }
+
+    if !has_head || head_len < 54u32 {
+        fail Error { msg: "missing or truncated head table" }
+    }
+    if !has_hhea || hhea_len < 36u32 {
+        fail Error { msg: "missing or truncated hhea table" }
+    }
+    if !has_maxp || maxp_len < 6u32 {
+        fail Error { msg: "missing or truncated maxp table" }
+    }
+    if !has_hmtx {
+        fail Error { msg: "missing hmtx table" }
+    }
+    if !has_cmap || cmap_len < 4u32 {
+        fail Error { msg: "missing or truncated cmap table" }
+    }
+    let outlined: bool = cff_len > 0u32 && !has_glyf
+    if !has_loca && !outlined {
+        fail Error { msg: "missing loca table" }
+    }
+    if !has_glyf && !outlined {
+        fail Error { msg: "missing glyf table" }
+    }
+
+    let units_per_em: u16 = read_u16_be(bytes, head_off.to_u64() + 18u64)
+    if units_per_em == 0u16 {
+        fail Error { msg: "invalid unitsPerEm of zero" }
+    }
+    let index_to_loc_format: i16 = read_i16_be(bytes, head_off.to_u64() + 50u64)
+    if !outlined && index_to_loc_format != 0i16 && index_to_loc_format != 1i16 {
+        fail Error { msg: "unsupported indexToLocFormat" }
+    }
+
+    let ascender: i16 = read_i16_be(bytes, hhea_off.to_u64() + 4u64)
+    let descender: i16 = read_i16_be(bytes, hhea_off.to_u64() + 6u64)
+    let line_gap: i16 = read_i16_be(bytes, hhea_off.to_u64() + 8u64)
+    let num_hmetrics: u16 = read_u16_be(bytes, hhea_off.to_u64() + 34u64)
+    if num_hmetrics.to_u64() * 4u64 > hmtx_len.to_u64() {
+        fail Error { msg: "truncated hmtx table" }
+    }
+
+    let num_glyphs: u16 = read_u16_be(bytes, maxp_off.to_u64() + 4u64)
+    let loca_entry_size: u64 = if index_to_loc_format == 0i16 { 2u64 } else { 4u64 }
+    if !outlined && (num_glyphs.to_u64() + 1u64) * loca_entry_size > loca_len.to_u64() {
+        fail Error { msg: "truncated loca table" }
+    }
+
+    Font {
+        units_per_em,
+        ascender,
+        descender,
+        line_gap,
+        num_glyphs,
+        index_to_loc_format,
+        num_hmetrics,
+        head_off,
+        head_len,
+        hhea_off,
+        hhea_len,
+        maxp_off,
+        maxp_len,
+        hmtx_off,
+        hmtx_len,
+        cmap_off,
+        cmap_len,
+        loca_off,
+        loca_len,
+        glyf_off,
+        glyf_len,
+        cff_off,
+        cff_len: if outlined { cff_len } else { 0u32 },
+        data,
+    }
+}
+
+@inline
+fn cmap_format4_lookup(bytes: [u8], sub: u64, sub_limit: u64, codepoint: u32) -> u16 {
+    if codepoint > 0xFFFFu32 {
+        return 0u16
+    }
+    if !span_in_bounds(sub, 16u64, sub_limit) {
+        return 0u16
+    }
+    let length: u64 = read_u16_be(bytes, sub + 2u64).to_u64()
+    if !span_in_bounds(sub, length, sub_limit) {
+        return 0u16
+    }
+    let table_end: u64 = sub + length
+    let seg_count_x2: u64 = read_u16_be(bytes, sub + 6u64).to_u64()
+    if (seg_count_x2 & 1u64) != 0u64 || seg_count_x2 == 0u64 {
+        return 0u16
+    }
+    let seg_count: u64 = seg_count_x2 >> 1u64
+    let end_base: u64 = sub + 14u64
+    let start_base: u64 = end_base + seg_count_x2 + 2u64
+    let delta_base: u64 = start_base + seg_count_x2
+    let iro_base: u64 = delta_base + seg_count_x2
+    if iro_base > table_end || seg_count_x2 > table_end - iro_base {
+        return 0u16
+    }
+
+    let cp16: u16 = codepoint.to_u16()
+    let lo: u64 = 0u64
+    let hi: u64 = seg_count
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let end_code: u16 = read_u16_be(bytes, end_base + mid * 2u64)
+        if end_code >= cp16 {
+            hi = mid
+        } else {
+            lo = mid + 1u64
+        }
+    }
+    if lo >= seg_count {
+        return 0u16
+    }
+    let start_code: u16 = read_u16_be(bytes, start_base + lo * 2u64)
+    let end_code: u16 = read_u16_be(bytes, end_base + lo * 2u64)
+    if cp16 < start_code || cp16 > end_code {
+        return 0u16
+    }
+    let id_delta: i32 = read_i16_be(bytes, delta_base + lo * 2u64).to_i32()
+    let iro_pos: u64 = iro_base + lo * 2u64
+    let id_range_off: u64 = read_u16_be(bytes, iro_pos).to_u64()
+    if id_range_off == 0u64 {
+        let mapped: i32 = (cp16.to_i32() + id_delta) & 0xFFFFi32
+        return mapped.to_u16()
+    }
+    let offset_in_seg: u64 = (cp16 - start_code).to_u64() * 2u64
+    if id_range_off > table_end - iro_pos {
+        return 0u16
+    }
+    let glyph_pos: u64 = iro_pos + id_range_off
+    if offset_in_seg > table_end - glyph_pos || table_end - (glyph_pos + offset_in_seg) < 2u64 {
+        return 0u16
+    }
+    let raw_gid: u16 = read_u16_be(bytes, glyph_pos + offset_in_seg)
+    if raw_gid == 0u16 {
+        return 0u16
+    }
+    let mapped: i32 = (raw_gid.to_i32() + id_delta) & 0xFFFFi32
+    mapped.to_u16()
+}
+
+@inline
+fn cmap_format12_lookup(bytes: [u8], sub: u64, sub_limit: u64, codepoint: u32) -> u16 {
+    if !span_in_bounds(sub, 16u64, sub_limit) {
+        return 0u16
+    }
+    let length: u64 = read_u32_be(bytes, sub + 4u64).to_u64()
+    if length < 16u64 || !span_in_bounds(sub, length, sub_limit) {
+        return 0u16
+    }
+    let num_groups: u64 = read_u32_be(bytes, sub + 12u64).to_u64()
+    let groups_base: u64 = sub + 16u64
+    if num_groups > (sub + length - groups_base) / 12u64 {
+        return 0u16
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = num_groups
+    while lo < hi {
+        let mid: u64 = lo + ((hi - lo) >> 1u64)
+        let rec: u64 = groups_base + mid * 12u64
+        let start_cc: u32 = read_u32_be(bytes, rec)
+        let end_cc: u32 = read_u32_be(bytes, rec + 4u64)
+        if codepoint < start_cc {
+            hi = mid
+        } else if codepoint > end_cc {
+            lo = mid + 1u64
+        } else {
+            let start_gid: u32 = read_u32_be(bytes, rec + 8u64)
+            let gid: u32 = start_gid + (codepoint - start_cc)
+            if gid > 0xFFFFu32 {
+                return 0u16
+            }
+            return gid.to_u16()
+        }
+    }
+    0u16
+}
+
+pub fn Font.glyph_id(f: Font, codepoint: u32) -> u16 {
+    let bytes: [u8] = f.data.view_of()
+    let cmap_base: u64 = f.cmap_off.to_u64()
+    let cmap_end: u64 = cmap_base + f.cmap_len.to_u64()
+    if !span_in_bounds(cmap_base, 4u64, bytes.len()) || cmap_end > bytes.len() {
+        return 0u16
+    }
+    let num_sub: u64 = read_u16_be(bytes, cmap_base + 2u64).to_u64()
+    if !span_in_bounds(cmap_base + 4u64, num_sub * 8u64, cmap_end) {
+        return 0u16
+    }
+
+    let best_fmt12: u64 = 0u64
+    let best_fmt12_rank: u32 = 0u32
+    let best_fmt4: u64 = 0u64
+    let best_fmt4_rank: u32 = 0u32
+
+    let i: u64 = 0u64
+    while i < num_sub {
+        let rec: u64 = cmap_base + 4u64 + i * 8u64
+        let plat: u16 = read_u16_be(bytes, rec)
+        let enc: u16 = read_u16_be(bytes, rec + 2u64)
+        let rel_off: u64 = read_u32_be(bytes, rec + 4u64).to_u64()
+        if rel_off <= f.cmap_len.to_u64() && f.cmap_len.to_u64() - rel_off >= 2u64 {
+            let sub: u64 = cmap_base + rel_off
+            let fmt: u16 = read_u16_be(bytes, sub)
+            if fmt == 12u16 {
+                let rank: u32 = if plat == 3u16 && enc == 10u16 {
+                    3u32
+                } else if plat == 0u16 && (enc == 4u16 || enc == 6u16) {
+                    2u32
+                } else {
+                    1u32
+                }
+                if rank > best_fmt12_rank {
+                    best_fmt12_rank = rank
+                    best_fmt12 = sub
+                }
+            } else if fmt == 4u16 {
+                let rank: u32 = if plat == 3u16 && enc == 1u16 {
+                    3u32
+                } else if plat == 0u16 && enc <= 3u16 {
+                    2u32
+                } else {
+                    0u32
+                }
+                if rank > best_fmt4_rank {
+                    best_fmt4_rank = rank
+                    best_fmt4 = sub
+                }
+            }
+        }
+        i = i + 1u64
+    }
+
+    let gid: u16 = 0u16
+    if best_fmt12_rank > 0u32 {
+        gid = cmap_format12_lookup(bytes, best_fmt12, cmap_end, codepoint)
+    }
+    if gid == 0u16 && best_fmt4_rank > 0u32 {
+        gid = cmap_format4_lookup(bytes, best_fmt4, cmap_end, codepoint)
+    }
+    if gid >= f.num_glyphs {
+        return 0u16
+    }
+    gid
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn Font.advance_width(f: Font, gid: u16) -> u16 {
+    if f.num_hmetrics == 0u16 {
+        return 0u16
+    }
+    let idx: u64 = if gid < f.num_hmetrics {
+        gid.to_u64()
+    } else {
+        (f.num_hmetrics - 1u16).to_u64()
+    }
+    let pos: u64 = f.hmtx_off.to_u64() + idx * 4u64
+    let bytes: [u8] = f.data.view_of()
+    if !span_in_bounds(pos, 2u64, bytes.len()) {
+        return 0u16
+    }
+    read_u16_be(bytes, pos)
+}
+
+@inline
+fn glyph_byte_range(bytes: [u8], f: Font, gid: u16) -> (bool, u64, u64) {
+    if gid >= f.num_glyphs {
+        return (false, 0u64, 0u64)
+    }
+    let loca_base: u64 = f.loca_off.to_u64()
+    let g_idx: u64 = gid.to_u64()
+    let start: u64 = 0u64
+    let end: u64 = 0u64
+    if f.index_to_loc_format == 0i16 {
+        let p: u64 = loca_base + g_idx * 2u64
+        if !span_in_bounds(p, 4u64, bytes.len()) {
+            return (false, 0u64, 0u64)
+        }
+        start = read_u16_be(bytes, p).to_u64() * 2u64
+        end = read_u16_be(bytes, p + 2u64).to_u64() * 2u64
+    } else {
+        let p: u64 = loca_base + g_idx * 4u64
+        if !span_in_bounds(p, 8u64, bytes.len()) {
+            return (false, 0u64, 0u64)
+        }
+        start = read_u32_be(bytes, p).to_u64()
+        end = read_u32_be(bytes, p + 4u64).to_u64()
+    }
+    if end <= start {
+        return (false, 0u64, 0u64)
+    }
+    let glyf_len: u64 = f.glyf_len.to_u64()
+    if end > glyf_len {
+        return (false, 0u64, 0u64)
+    }
+    let glyf_base: u64 = f.glyf_off.to_u64()
+    let abs_start: u64 = glyf_base + start
+    let abs_end: u64 = glyf_base + end
+    if abs_end > bytes.len() || abs_end - abs_start < 10u64 {
+        return (false, 0u64, 0u64)
+    }
+    (true, abs_start, abs_end)
+}
+
+@inline
+fn flatten_quad(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    tol: f64,
+    rgba: u32,
+    mut scene: plot.render.Scene,
+) {
+    let ddx: f64 = x0 - 2.0 * x1 + x2
+    let ddy: f64 = y0 - 2.0 * y1 + y2
+    let dlen: f64 = std.f64.sqrt(ddx * ddx + ddy * ddy)
+    let safe_tol: f64 = if tol <= 0.000001 { 0.000001 } else { tol }
+    let max_dev: f64 = dlen * 0.25
+    if max_dev <= safe_tol {
+        plot.render.Scene.push_segment(mut scene, x0, y0, x2, y2, rgba)
+        return
+    }
+    let est: u64 = std.f64.ceil(std.f64.sqrt(dlen / (4.0 * safe_tol))).to_u64()
+    let segs: u64 = if est < 2u64 { 2u64 } else if est > MAX_QUAD_SEGS { MAX_QUAD_SEGS } else { est }
+    let inv_n: f64 = 1.0 / segs.to_f64()
+    let px: f64 = x0
+    let py: f64 = y0
+    let i: u64 = 1u64
+    while i < segs {
+        let t: f64 = i.to_f64() * inv_n
+        let mt: f64 = 1.0 - t
+        let w0: f64 = mt * mt
+        let w1: f64 = 2.0 * mt * t
+        let w2: f64 = t * t
+        let nx: f64 = w0 * x0 + w1 * x1 + w2 * x2
+        let ny: f64 = w0 * y0 + w1 * y1 + w2 * y2
+        plot.render.Scene.push_segment(mut scene, px, py, nx, ny, rgba)
+        px = nx
+        py = ny
+        i = i + 1u64
+    }
+    plot.render.Scene.push_segment(mut scene, px, py, x2, y2, rgba)
+}
+
+fn stroke_simple_glyph(
+    bytes: [u8],
+    n_contours: u64,
+    hdr_pos: u64,
+    glyf_end: u64,
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    tx: f64,
+    ty: f64,
+    tol: f64,
+    rgba: u32,
+    mut scene: plot.render.Scene,
+) {
+    if n_contours == 0u64 {
+        return
+    }
+    let end_pts_pos: u64 = hdr_pos + 10u64
+    if !span_in_bounds(end_pts_pos, n_contours * 2u64 + 2u64, glyf_end) {
+        return
+    }
+    let last_pt: u64 = read_u16_be(bytes, end_pts_pos + (n_contours - 1u64) * 2u64).to_u64()
+    let n_pts: u64 = last_pt + 1u64
+    if n_pts == 0u64 || n_pts > MAX_GLYPH_POINTS {
+        return
+    }
+    let instr_len_pos: u64 = end_pts_pos + n_contours * 2u64
+    let instr_len: u64 = read_u16_be(bytes, instr_len_pos).to_u64()
+    let pos: u64 = instr_len_pos + 2u64 + instr_len
+    if pos > glyf_end {
+        return
+    }
+
+    let flags: Vec<u8> = Vec.with_capacity<u8>(n_pts)
+    while flags.len() < n_pts {
+        if pos >= glyf_end {
+            return
+        }
+        let fl: u8 = bytes[pos]
+        pos = pos + 1u64
+        flags.push(fl)
+        if (fl & REPEAT_FLAG) != 0u8 {
+            if pos >= glyf_end {
+                return
+            }
+            let rep: u64 = bytes[pos].to_u64()
+            pos = pos + 1u64
+            let r: u64 = 0u64
+            while r < rep && flags.len() < n_pts {
+                flags.push(fl)
+                r = r + 1u64
+            }
+        }
+    }
+
+    let raw_x: Vec<f64> = Vec.with_capacity<f64>(n_pts)
+    let cur_rx: i32 = 0i32
+    let pi: u64 = 0u64
+    while pi < n_pts {
+        let fl: u8 = flags[pi]
+        let dx: i32 = 0i32
+        if (fl & X_SHORT_VECTOR) != 0u8 {
+            if pos >= glyf_end {
+                return
+            }
+            let mag: i32 = bytes[pos].to_i32()
+            pos = pos + 1u64
+            dx = if (fl & X_SAME_OR_POS) != 0u8 { mag } else { 0i32 - mag }
+        } else if (fl & X_SAME_OR_POS) == 0u8 {
+            if !span_in_bounds(pos, 2u64, glyf_end) {
+                return
+            }
+            dx = read_i16_be(bytes, pos).to_i32()
+            pos = pos + 2u64
+        }
+        cur_rx = cur_rx + dx
+        raw_x.push(cur_rx.to_f64())
+        pi = pi + 1u64
+    }
+
+    let xs: Vec<f64> = Vec.with_capacity<f64>(n_pts)
+    let ys: Vec<f64> = Vec.with_capacity<f64>(n_pts)
+    let cur_ry: i32 = 0i32
+    pi = 0u64
+    while pi < n_pts {
+        let fl: u8 = flags[pi]
+        let dy: i32 = 0i32
+        if (fl & Y_SHORT_VECTOR) != 0u8 {
+            if pos >= glyf_end {
+                return
+            }
+            let mag: i32 = bytes[pos].to_i32()
+            pos = pos + 1u64
+            dy = if (fl & Y_SAME_OR_POS) != 0u8 { mag } else { 0i32 - mag }
+        } else if (fl & Y_SAME_OR_POS) == 0u8 {
+            if !span_in_bounds(pos, 2u64, glyf_end) {
+                return
+            }
+            dy = read_i16_be(bytes, pos).to_i32()
+            pos = pos + 2u64
+        }
+        cur_ry = cur_ry + dy
+        let lx: f64 = raw_x[pi]
+        let ly: f64 = cur_ry.to_f64()
+        xs.push(a * lx + c * ly + tx)
+        ys.push(b * lx + d * ly + ty)
+        pi = pi + 1u64
+    }
+
+    let c_start: u64 = 0u64
+    let ci: u64 = 0u64
+    while ci < n_contours {
+        let c_end: u64 = read_u16_be(bytes, end_pts_pos + ci * 2u64).to_u64()
+        if c_end < c_start || c_end >= n_pts {
+            return
+        }
+        let count: u64 = c_end - c_start + 1u64
+        let first_on: bool = (flags[c_start] & ON_CURVE_POINT) != 0u8
+        let last_on: bool = (flags[c_end] & ON_CURVE_POINT) != 0u8
+
+        let start_x: f64 = 0.0
+        let start_y: f64 = 0.0
+        let loop_from: u64 = 0u64
+        let loop_to: u64 = count
+
+        if first_on {
+            start_x = xs[c_start]
+            start_y = ys[c_start]
+            loop_from = 1u64
+            loop_to = count
+        } else if last_on {
+            start_x = xs[c_end]
+            start_y = ys[c_end]
+            loop_from = 0u64
+            loop_to = count - 1u64
+        } else {
+            start_x = 0.5 * (xs[c_end] + xs[c_start])
+            start_y = 0.5 * (ys[c_end] + ys[c_start])
+            loop_from = 0u64
+            loop_to = count
+        }
+
+        let cur_x: f64 = start_x
+        let cur_y: f64 = start_y
+        let has_ctrl: bool = false
+        let ctrl_x: f64 = 0.0
+        let ctrl_y: f64 = 0.0
+
+        let k: u64 = loop_from
+        while k < loop_to {
+            let idx: u64 = c_start + k
+            let px: f64 = xs[idx]
+            let py: f64 = ys[idx]
+            let on_curve: bool = (flags[idx] & ON_CURVE_POINT) != 0u8
+            if on_curve {
+                if has_ctrl {
+                    flatten_quad(cur_x, cur_y, ctrl_x, ctrl_y, px, py, tol, rgba, mut scene)
+                    has_ctrl = false
+                } else {
+                    plot.render.Scene.push_segment(mut scene, cur_x, cur_y, px, py, rgba)
+                }
+                cur_x = px
+                cur_y = py
+            } else {
+                if has_ctrl {
+                    let mx: f64 = 0.5 * (ctrl_x + px)
+                    let my: f64 = 0.5 * (ctrl_y + py)
+                    flatten_quad(cur_x, cur_y, ctrl_x, ctrl_y, mx, my, tol, rgba, mut scene)
+                    cur_x = mx
+                    cur_y = my
+                }
+                ctrl_x = px
+                ctrl_y = py
+                has_ctrl = true
+            }
+            k = k + 1u64
+        }
+
+        if has_ctrl {
+            flatten_quad(cur_x, cur_y, ctrl_x, ctrl_y, start_x, start_y, tol, rgba, mut scene)
+        } else if cur_x != start_x || cur_y != start_y {
+            plot.render.Scene.push_segment(mut scene, cur_x, cur_y, start_x, start_y, rgba)
+        }
+
+        c_start = c_end + 1u64
+        ci = ci + 1u64
+    }
+}
+
+fn stroke_glyph_id(
+    f: Font,
+    gid: u16,
+    pa: f64,
+    pb: f64,
+    pc: f64,
+    pd: f64,
+    ptx: f64,
+    pty: f64,
+    tol: f64,
+    rgba: u32,
+    depth: u32,
+    mut scene: plot.render.Scene,
+) {
+    if depth == 0u32 { scene.glyph_parts = 0u64 }
+    scene.glyph_parts = scene.glyph_parts + 1u64
+    if depth >= MAX_COMPOUND_DEPTH || scene.glyph_parts > MAX_GLYPH_PARTS {
+        return
+    }
+    let bytes: [u8] = f.data.view_of()
+    if f.cff_len > 0u32 {
+        if gid < f.num_glyphs {
+            stroke_cff_glyph(bytes, f.cff_off.to_u64(), f.cff_len.to_u64(), gid, pa, pb, pc, pd, ptx, pty, tol, rgba, mut scene)
+        }
+        return
+    }
+    let (ok, g_start, g_end): (bool, u64, u64) = glyph_byte_range(bytes, f, gid)
+    if !ok {
+        return
+    }
+    let num_contours: i16 = read_i16_be(bytes, g_start)
+    if num_contours >= 0i16 {
+        stroke_simple_glyph(
+            bytes,
+            num_contours.to_u64(),
+            g_start,
+            g_end,
+            pa,
+            pb,
+            pc,
+            pd,
+            ptx,
+            pty,
+            tol,
+            rgba,
+            mut scene,
+        )
+        return
+    }
+
+    let pos: u64 = g_start + 10u64
+    let more: bool = true
+    while more {
+        if !span_in_bounds(pos, 4u64, g_end) {
+            return
+        }
+        let comp_flags: u16 = read_u16_be(bytes, pos)
+        let comp_gid: u16 = read_u16_be(bytes, pos + 2u64)
+        pos = pos + 4u64
+
+        let arg1: i32 = 0i32
+        let arg2: i32 = 0i32
+        if (comp_flags & ARG_1_AND_2_ARE_WORDS) != 0u16 {
+            if !span_in_bounds(pos, 4u64, g_end) {
+                return
+            }
+            arg1 = read_i16_be(bytes, pos).to_i32()
+            arg2 = read_i16_be(bytes, pos + 2u64).to_i32()
+            pos = pos + 4u64
+        } else {
+            if !span_in_bounds(pos, 2u64, g_end) {
+                return
+            }
+            arg1 = byte_to_i32_signed(bytes[pos])
+            arg2 = byte_to_i32_signed(bytes[pos + 1u64])
+            pos = pos + 2u64
+        }
+
+        let dx: f64 = if (comp_flags & ARGS_ARE_XY_VALUES) != 0u16 { arg1.to_f64() } else { 0.0 }
+        let dy: f64 = if (comp_flags & ARGS_ARE_XY_VALUES) != 0u16 { arg2.to_f64() } else { 0.0 }
+
+        let la: f64 = 1.0
+        let lb: f64 = 0.0
+        let lc: f64 = 0.0
+        let ld: f64 = 1.0
+        if (comp_flags & WE_HAVE_A_SCALE) != 0u16 {
+            if !span_in_bounds(pos, 2u64, g_end) {
+                return
+            }
+            let s: f64 = read_f2dot14(bytes, pos)
+            pos = pos + 2u64
+            la = s
+            ld = s
+        } else if (comp_flags & WE_HAVE_AN_X_AND_Y_SCALE) != 0u16 {
+            if !span_in_bounds(pos, 4u64, g_end) {
+                return
+            }
+            la = read_f2dot14(bytes, pos)
+            ld = read_f2dot14(bytes, pos + 2u64)
+            pos = pos + 4u64
+        } else if (comp_flags & WE_HAVE_A_TWO_BY_TWO) != 0u16 {
+            if !span_in_bounds(pos, 8u64, g_end) {
+                return
+            }
+            la = read_f2dot14(bytes, pos)
+            lb = read_f2dot14(bytes, pos + 2u64)
+            lc = read_f2dot14(bytes, pos + 4u64)
+            ld = read_f2dot14(bytes, pos + 6u64)
+            pos = pos + 8u64
+        }
+
+        let na: f64 = pa * la + pc * lb
+        let nb: f64 = pb * la + pd * lb
+        let nc: f64 = pa * lc + pc * ld
+        let nd: f64 = pb * lc + pd * ld
+        let ntx: f64 = pa * dx + pc * dy + ptx
+        let nty: f64 = pb * dx + pd * dy + pty
+
+        stroke_glyph_id(
+            f,
+            comp_gid,
+            na,
+            nb,
+            nc,
+            nd,
+            ntx,
+            nty,
+            tol,
+            rgba,
+            depth + 1u32,
+            mut scene,
+        )
+        more = (comp_flags & MORE_COMPONENTS) != 0u16
+    }
+}
+
+fn outline_glyph(f: Font, gid: u16, scale: f64, tol: f64, mut scene: plot.render.Scene) {
+    stroke_glyph_id(f, gid, scale, 0.0, 0.0, scale, 0.0, 0.0, tol, 0u32, 0u32, mut scene)
+}
+
+pub fn stroke_glyph(
+    f: Font,
+    codepoint: u32,
+    origin_x: f64,
+    origin_y: f64,
+    height: f64,
+    rgba: u32,
+    mut scene: plot.render.Scene,
+) -> f64 {
+    let gid: u16 = f.glyph_id(codepoint)
+    let adv_units: u16 = f.advance_width(gid)
+    let scale: f64 = if f.units_per_em > 0u16 {
+        height / f.units_per_em.to_f64()
+    } else {
+        0.0
+    }
+    if scale > 0.0 {
+        let tol: f64 = height * 0.005
+        stroke_glyph_id(
+            f,
+            gid,
+            scale,
+            0.0,
+            0.0,
+            scale,
+            origin_x,
+            origin_y,
+            tol,
+            rgba,
+            0u32,
+            mut scene,
+        )
+    }
+    adv_units.to_f64() * scale
+}
+
+pub fn stroke_text(
+    f: Font,
+    text: str,
+    origin_x: f64,
+    origin_y: f64,
+    height: f64,
+    rgba: u32,
+    mut scene: plot.render.Scene,
+) -> f64 {
+    let n: u64 = text.len()
+    let pen_x: f64 = origin_x
+    let i: u64 = 0u64
+    while i < n {
+        let b0: u8 = text.byte(i)
+        let cp: u32 = 0u32
+        if b0 < 0x80u8 {
+            cp = b0.to_u32()
+            i = i + 1u64
+        } else if (b0 & 0xE0u8) == 0xC0u8 && i + 1u64 < n {
+            let b1: u8 = text.byte(i + 1u64)
+            cp = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+            i = i + 2u64
+        } else if (b0 & 0xF0u8) == 0xE0u8 && i + 2u64 < n {
+            let b1: u8 = text.byte(i + 1u64)
+            let b2: u8 = text.byte(i + 2u64)
+            cp = ((b0 & 0x0Fu8).to_u32() << 12u32)
+                | ((b1 & 0x3Fu8).to_u32() << 6u32)
+                | (b2 & 0x3Fu8).to_u32()
+            i = i + 3u64
+        } else if (b0 & 0xF8u8) == 0xF0u8 && i + 3u64 < n {
+            let b1: u8 = text.byte(i + 1u64)
+            let b2: u8 = text.byte(i + 2u64)
+            let b3: u8 = text.byte(i + 3u64)
+            cp = ((b0 & 0x07u8).to_u32() << 18u32)
+                | ((b1 & 0x3Fu8).to_u32() << 12u32)
+                | ((b2 & 0x3Fu8).to_u32() << 6u32)
+                | (b3 & 0x3Fu8).to_u32()
+            i = i + 4u64
+        } else {
+            i = i + 1u64
+            continue
+        }
+        let adv: f64 = stroke_glyph(f, cp, pen_x, origin_y, height, rgba, mut scene)
+        pen_x = pen_x + adv
+    }
+    pen_x - origin_x
+}

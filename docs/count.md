@@ -1,8 +1,8 @@
 # Counting drawing objects
 
-Use `edit.fields.CountQuery.parse` for the JSON in an AcCount or AcCount2 field. The returned query can be evaluated against another document. `evaluate_field_code` handles a complete field embedded in text.
+Use `edit.count.Query.parse` for the JSON in an AcCount or AcCount2 field. The returned query can be evaluated against another document. `evaluate_code` handles a complete field embedded in text.
 
-A block count uses a case-insensitive name. The key can select a layer, a three-axis scale and the mirror state. The first insert at a given placement counts. Coincident copies remain available through `block_instances` with a reference to that first handle.
+A block count uses a case-insensitive name. The key can select a layer, a three-axis scale and the mirror state. The first insert at a given placement counts. Coincident copies remain available through `instances` with a reference to that first handle.
 
 A boundary handle selects a closed lightweight polyline with straight edges. The complete placed geometry must be inside. An edge crossing or tangent excludes the insert. The boundary check handles nested inserts, points, lines, circles, arcs, XY ellipses and lightweight polylines with bulges. A missing or invalid boundary leaves the query unrestricted. Geometry outside these families cannot establish containment.
 

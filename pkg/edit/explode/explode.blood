@@ -1,0 +1,186 @@
+namespace edit.explode
+
+@derive(Copy)
+struct InsertStyle {
+    owner: u64 = 0u64
+    zero: u32
+    layer: u32
+    aci: i16 = 0i16
+    rgb: i32 = -1i32
+    weight: i16 = -2i16
+}
+
+pub fn zero_layer(d: model.doc.CadDocument) -> u32 {
+    if d.tables.find_layer("0") is .Some(id) { return id.id }
+    0u32
+}
+
+pub fn resolve_style(p: InsertStyle, layer: u32, aci: i16, rgb: i32, weight: i16) -> InsertStyle {
+    let by_block = aci == 0i16 && rgb < 0i32
+    InsertStyle {
+        owner: p.owner, zero: p.zero,
+        layer: if layer == p.zero { p.layer } else { layer },
+        aci: if by_block { p.aci } else { aci },
+        rgb: if by_block { p.rgb } else { rgb },
+        weight: if weight == -2i16 { p.weight } else { weight },
+    }
+}
+
+pub struct Explosion {
+    plan: model.blocks.Plan
+    next: u64
+    zero: u32
+}
+
+priv fn advance(h: u64) -> u64 {
+    if h == 18446744073709551615u64 { h } else { h+1u64 }
+}
+
+pub fn Explosion.build(doc: model.doc.CadDocument) -> Explosion {
+    let plan = edit.doc.index_members(doc)
+    let next = if doc.handseed < 1u64 { 1u64 } else { doc.handseed }
+    for r in plan.records {
+        for h in [r.handle,r.block_entity_handle,r.block_end_handle] {
+            if h >= next { next = advance(h) }
+        }
+    }
+    let i = 0u64
+    while i < doc.order_kind.len() {
+        let h = doc.handle_at(i)
+        if h >= next { next = advance(h) }
+        i = i+1u64
+    }
+    Explosion { plan: move plan, next, zero: zero_layer(doc) }
+}
+
+priv fn explodable(r: model.tables.BlockRecord) -> bool {
+    r.explodable && (r.flags & 28u16) == 0u16
+}
+
+priv fn split_bulges(doc: model.doc.CadDocument, i: u64, m: model.transform.Mat4) -> bool {
+    let a = m.m00*m.m00+m.m10*m.m10+m.m20*m.m20
+    let b = m.m01*m.m01+m.m11*m.m11+m.m21*m.m21
+    let dot = m.m00*m.m01+m.m10*m.m11+m.m20*m.m21
+    if std.f64.abs(a-b) <= 1e-10*(a+b) && std.f64.abs(dot) <= 1e-10*std.f64.sqrt(a*b) { return false }
+    let first = doc.lwpolylines.view_of().vert_start[i].to_u64()
+    let end = first+doc.lwpolylines.view_of().vert_len[i].to_u64()
+    let n = first
+    while n < end && n < doc.lw_verts.len() {
+        if std.f64.abs(doc.lw_verts.view_of().bulge[n]) > 1e-9 { return true }
+        n = n+1u64
+    }
+    false
+}
+
+priv fn materialize(doc: model.doc.CadDocument, kind: u8, i: u64, m: model.transform.Mat4, style: InsertStyle, mut out: model.doc.CadDocument) -> bool {
+    if kind == model.entities.KIND_LWPOLYLINE && split_bulges(doc,i,m) {
+        let pieces = model.doc.CadDocument.new()
+        let n = lwpolyline(doc,i,mut pieces)
+        if n > 18446744073709551615u64-out.handseed { return false }
+        let k = 0u64
+        while k < n {
+            if !edit.doc.copy_leaf(pieces,pieces.order_kind[k],pieces.order_index[k].to_u64(),m,style,mut out) { return false }
+            k = k+1u64
+        }
+        return true
+    }
+    edit.doc.copy_leaf(doc,kind,i,m,style,mut out)
+}
+
+priv fn emit_members(plan: model.blocks.Plan, doc: model.doc.CadDocument, target: u64, world: model.transform.Mat4, style: InsertStyle,
+    depth: u64, mut remaining: u64, mut out: model.doc.CadDocument) -> bool {
+    if depth >= 32u64 { return false }
+    for ord in plan.members[target] {
+        if remaining == 0u64 || out.handseed == 18446744073709551615u64 { return false }
+        remaining = remaining-1u64
+        let kind = doc.order_kind[ord]
+        let i = doc.order_index[ord].to_u64()
+        if kind != model.entities.KIND_INSERT {
+            let before = out.order_kind.len()
+            if !materialize(doc,kind,i,world,style,mut out) { return false }
+            if !doc.attached.items.is_empty() {
+                let source = doc.handle_at(ord)
+                for k in before..out.order_kind.len() {
+                    let _ = edit.dictionary.copy_graph(doc, source, mut out, out.handle_at(k))
+                }
+            }
+            continue
+        }
+        let v = doc.inserts.view_of()
+        let child = resolve_style(style,v.layer[i],v.color_aci[i],v.color_rgb[i],v.line_weight[i])
+        let local = doc.cell_transform(i,model.types.Vec3.zero(),0u64,0u64)
+        let composite = world.mul(local)
+        let row = model.entities.InsertRow {
+            handle: edit.doc.alloc_next_handle(mut out), owner: style.owner, layer: child.layer, color_aci: child.aci,
+            color_rgb: child.rgb, line_weight: child.weight, flags: v.flags[i], pattern: v.pattern[i],
+            block_handle: v.block_handle[i], block_name: v.block_name[i].clone(),
+        }
+        if composite.decompose_insert(mut row) {
+            if row.pattern.is_array() {
+                row.pattern.column_spacing = row.pattern.column_spacing*row.sx/std.f64.abs(v.sx[i])
+                row.pattern.row_spacing = row.pattern.row_spacing*row.sy/std.f64.abs(v.sy[i])
+            }
+        } else {
+            let nested = plan.by_name.lookup(model.blocks.key(v.block_name[i])) ?? return false
+            if !explodable(plan.records[nested]) || v.pattern[i].is_array() || out.handseed == 18446744073709551615u64 { return false }
+            let base = plan.records[nested].base_point
+            let adjusted = composite.mul(model.transform.Mat4.translation(-base.x,-base.y,-base.z))
+            let owner = edit.doc.alloc_next_handle(mut out)
+            let name = "*U$owner"
+            if plan.by_name.contains(name) { return false }
+            let _ = out.tables.block_records.alloc(move model.tables.BlockRecord { handle: owner, name: name.clone(), flags: 1u16 })
+            let nested_style = child
+            nested_style.owner = owner
+            if !emit_members(plan,doc,nested,adjusted,nested_style,depth+1u64,mut remaining,mut out) { return false }
+            row.block_name = name.clone()
+            row.block_handle = owner
+            row.pattern = model.entities.InsertPattern {}
+        }
+        let copied = row.handle
+        let _ = out.push_insert(move row)
+        if !doc.attached.items.is_empty() { let _ = edit.dictionary.copy_graph(doc, v.handle[i], mut out, copied) }
+    }
+    true
+}
+
+pub fn Explosion.insert(mut x: Explosion, doc: model.doc.CadDocument, i: u64) -> Option<model.doc.CadDocument> {
+    if i >= doc.inserts.len() { return .None }
+    let v = doc.inserts.view_of()
+    if v.pattern[i].is_array() { return .None }
+    let target = x.plan.by_name.lookup(model.blocks.key(v.block_name[i])) ?? return .None
+    let record = x.plan.records[target]
+    if !explodable(record) { return .None }
+    let world = doc.cell_transform(i,record.base_point,0u64,0u64)
+    let style = InsertStyle {
+        owner: v.owner[i], zero: x.zero, layer: v.layer[i], aci: v.color_aci[i], rgb: v.color_rgb[i], weight: v.line_weight[i],
+    }
+    let out = edit.doc.detached_geometry(doc)
+    out.handseed = x.next
+    let remaining = 8000000u64
+    if !emit_members(x.plan,doc,target,world,style,0u64,mut remaining,mut out) { return .None }
+    x.next = out.handseed
+    .Some(move out)
+}
+
+pub fn Explosion.array(mut x: Explosion, doc: model.doc.CadDocument, i: u64) -> Option<model.doc.CadDocument> {
+    if i >= doc.inserts.len() { return .None }
+    let v = doc.inserts.view_of()
+    let columns = v.pattern[i].columns.to_u64()
+    let rows = v.pattern[i].rows.to_u64()
+    if columns == 0u64 || rows == 0u64 || columns * rows > 1000000u64 { return .None }
+    let target = x.plan.by_name.lookup(model.blocks.key(v.block_name[i])) ?? return .None
+    let record = x.plan.records[target]
+    if !explodable(record) { return .None }
+    let style = InsertStyle {
+        owner: v.owner[i], zero: x.zero, layer: v.layer[i], aci: v.color_aci[i], rgb: v.color_rgb[i], weight: v.line_weight[i],
+    }
+    let out = edit.doc.detached_geometry(doc)
+    out.handseed = x.next
+    let remaining = 8000000u64
+    for cell in 0u64..columns * rows {
+        let world = doc.cell_transform(i, record.base_point, cell % columns, cell / columns)
+        if !emit_members(x.plan, doc, target, world, style, 0u64, mut remaining, mut out) { return .None }
+    }
+    x.next = out.handseed
+    .Some(move out)
+}

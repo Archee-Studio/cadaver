@@ -1,0 +1,143 @@
+namespace plot.raster
+
+const PICTURE_PIXELS: u64 = 33554432u64
+
+priv fn zero_alpha(src: [u8]) -> bool {
+    let zero = std.simd.u8x16.splat(0u8)
+    let i = 0u64
+    while i + 16u64 <= src.len() {
+        let eq = (std.simd.u8x16.load_slice(src, i) == zero).bitmask()
+        if (eq & 0x8888u32) != 0x8888u32 { return false }
+        i = i + 16u64
+    }
+    while i + 4u64 <= src.len() {
+        if src[i + 3u64] != 0u8 { return false }
+        i = i + 4u64
+    }
+    true
+}
+
+priv fn rgba_row(src: [u8], mut dst: [u8], opaque: bool) {
+    let order = std.simd.u8x16.from_array([2u8, 1u8, 0u8, 3u8, 6u8, 5u8, 4u8, 7u8, 10u8, 9u8, 8u8, 11u8, 14u8, 13u8, 12u8, 15u8])
+    let a = if opaque { 255u8 } else { 0u8 }
+    let mask = std.simd.u8x16.from_array([0u8, 0u8, 0u8, a, 0u8, 0u8, 0u8, a, 0u8, 0u8, 0u8, a, 0u8, 0u8, 0u8, a])
+    let i = 0u64
+    while i + 16u64 <= src.len() {
+        let rgba = std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(src, i), order)
+        std.simd.u8x16.store_slice(rgba | mask, mut dst, i)
+        i = i + 16u64
+    }
+    while i + 4u64 <= src.len() {
+        dst[i] = src[i + 2u64]
+        dst[i + 1u64] = src[i + 1u64]
+        dst[i + 2u64] = src[i]
+        dst[i + 3u64] = src[i + 3u64] | a
+        i = i + 4u64
+    }
+}
+
+priv fn decode_row(src: [u8], mut dst: [u8], palette: [u8], bits: u16, alpha: bool) -> bool {
+    if bits == 32u16 {
+        rgba_row(src, mut dst, !alpha && zero_alpha(src))
+        return true
+    }
+    let i = 0u64
+    let at = 0u64
+    let step = bits.to_u64() / 8u64
+    while i < dst.len() {
+        if bits == 8u16 {
+            let entry = src[at].to_u64() * 4u64
+            if entry + 4u64 > palette.len() { return false }
+            dst[i] = palette[entry + 2u64]
+            dst[i + 1u64] = palette[entry + 1u64]
+            dst[i + 2u64] = palette[entry]
+        } else {
+            dst[i] = src[at + 2u64]
+            dst[i + 1u64] = src[at + 1u64]
+            dst[i + 2u64] = src[at]
+        }
+        dst[i + 3u64] = 255u8
+        i = i + 4u64
+        at = at + step
+    }
+    true
+}
+
+pub fn decode_bitmap(data: [u8]) -> Option<Framebuffer> {
+    if data.len() >= 6u64 && data[0u64] == 71u8 { return decode_gif(data) }
+    if data.len() >= 8u64 && data[0u64] == 137u8 && data[1u64] == 80u8 { return decode_png(data) }
+    if data.len() >= 8u64 && (data[0u64] == 73u8 || data[0u64] == 77u8) { return decode_tiff(data) }
+    if data.len() >= 4u64 && data[0u64] == 255u8 && data[1u64] == 216u8 { return decode_jpeg(data) }
+    if data.len() >= 2u64 && data[0u64] == 66u8 && data[1u64] == 77u8 { return decode_bmp(data) }
+    if data.len() < 40u64 { return .None }
+    let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+    let header = r.read_rul(data).to_u64()
+    if header < 40u64 || header > data.len() { return .None }
+    let w = r.read_rl(data)
+    let h = r.read_rl(data).to_i64()
+    if w <= 0i32 || h == 0i64 || r.read_rus(data) != 1u16 { return .None }
+    let width = w.to_u64()
+    let height = (if h < 0i64 { -h } else { h }).to_u64()
+    if width * height > 8000000u64 { return .None }
+    let bits = r.read_rus(data)
+    if bits != 8u16 && bits != 24u16 && bits != 32u16 { return .None }
+    let compression = r.read_rul(data)
+    if compression != 0u32 && !(bits == 32u16 && compression == 3u32) { return .None }
+    let colors = 0u64
+    if bits == 8u16 {
+        r.seek(data, 256u64)
+        colors = r.read_rul(data).to_u64()
+        if colors == 0u64 { colors = 256u64 }
+    }
+    let offset = header + colors * 4u64
+    let stride = (width * bits.to_u64() + 31u64) / 32u64 * 4u64
+    if offset > data.len() || stride * height > data.len() - offset { return .None }
+    let pitch = width * 4u64
+    let pixels = Vec.zeroed_u8(pitch * height)
+    let row = 0u64
+    while row < height {
+        let src = offset + (if h < 0i64 { row } else { height - 1u64 - row }) * stride
+        let dst = row * pitch
+        if !decode_row(data[src..src + stride], mut pixels.slice_mut(dst, dst + pitch), data[header..offset], bits, compression == 3u32) { return .None }
+        row = row + 1u64
+    }
+    .Some(Framebuffer { width: width.to_u32(), height: height.to_u32(), pixels: move pixels })
+}
+
+pub fn Framebuffer.adjust(mut image: Framebuffer, brightness: u8, contrast: u8, fade: u8) -> f32 {
+    if brightness != 50u8 || contrast != 50u8 {
+        let shift = (brightness.to_f32() - 50.0f32) / 50.0f32
+        let gain = contrast.to_f32() / 50.0f32
+        let lookup = [0u8; 256]
+        let i = 0u64
+        while i < 256u64 {
+            let value = i.to_f32() / 255.0f32
+            let adjusted = std.f32.clamp((value - 0.5f32) * gain + 0.5f32 + shift * 0.5f32, 0.0f32, 1.0f32)
+            lookup[i] = std.f32.round(adjusted * 255.0f32).to_u8()
+            i = i + 1u64
+        }
+        i = 0u64
+        while i + 4u64 <= image.pixels.len() {
+            image.pixels[i] = lookup[image.pixels[i].to_u64()]
+            image.pixels[i + 1u64] = lookup[image.pixels[i + 1u64].to_u64()]
+            image.pixels[i + 2u64] = lookup[image.pixels[i + 2u64].to_u64()]
+            i = i + 4u64
+        }
+    }
+    1.0f32 - std.f32.clamp(fade.to_f32() / 100.0f32, 0.0f32, 1.0f32)
+}
+
+priv fn inflate_image(compressed: [u8], expected: u64) -> Option<Vec<u8>> {
+    let opts = std.compress.deflate.Options { max_out: expected, size_hint: expected }
+    let raw = try { std.compress.deflate.inflate_zlib(compressed, opts)? }
+        catch {
+            std.compress.deflate.Error.Malformed => return .None,
+            std.compress.deflate.Error.Truncated => return .None,
+            std.compress.deflate.Error.OutputTooLarge => return .None,
+            std.compress.deflate.Error.ChecksumMismatch => return .None,
+            std.compress.deflate.Error.BlockLimit => return .None,
+            std.compress.deflate.Error.UnsupportedDictionary => return .None,
+        }
+    if raw.len() != expected { return .None }
+    .Some(move raw)
+}

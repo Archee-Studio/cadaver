@@ -1,0 +1,321 @@
+namespace arch.property
+
+const PROPERTY_DEFINITIONS: str = "AEC_PROPERTY_SET_DEFS"
+const PROPERTY_FORMATS: str = "AEC_PROPERTY_FORMAT_DEFS"
+const PROPERTY_SETS: str = "AEC_PROPERTY_SETS"
+
+pub struct Attachment {
+    pub object: u64
+    pub values: Vec<model.property.Entry>
+}
+
+priv fn copied_property(p: model.property.Property) -> model.property.Property {
+    model.property.Property {
+        index: p.index, name: p.name.clone(), description: p.description.clone(), kind: p.kind, automatic: p.automatic,
+        initial: p.initial.duplicate(),
+    }
+}
+
+priv fn copied_entry(e: model.property.Entry) -> model.property.Entry {
+    model.property.Entry { index: e.index, kind: e.kind, value: e.value.duplicate() }
+}
+
+priv fn copied_definition(d: model.property.Definition) -> model.property.Definition {
+    let applies = Vec.new<str>()
+    for class in d.applies_to { applies.push(class.clone()) }
+    let properties = Vec.new<model.property.Property>()
+    for p in d.properties { properties.push(copied_property(p)) }
+    model.property.Definition {
+        handle: d.handle, name: d.name.clone(), description: d.description.clone(), applies_to: move applies,
+        to_styles: d.to_styles, properties: move properties, next_index: d.next_index,
+    }
+}
+
+priv fn copied_set(s: model.property.Set) -> model.property.Set {
+    let values = Vec.new<model.property.Entry>()
+    for v in s.values { values.push(copied_entry(v)) }
+    model.property.Set { handle: s.handle, object: s.object, definition: s.definition, values: move values }
+}
+
+priv fn same_stream(a: bits.stream.BitWriter, b: bits.stream.BitWriter) -> bool {
+    a.bit_position() == b.bit_position() && civil.record.materialize(a) == civil.record.materialize(b)
+}
+
+priv fn same_body(a: dwg.write.Body, b: dwg.write.Body) -> bool {
+    same_stream(a.main, b.main) && same_stream(a.text, b.text) && civil.record.body_references(a) == civil.record.body_references(b)
+}
+
+priv fn stored_definition(s: civil.record.Stored, handle: u64) -> model.property.Definition fails { civil.record.Error } {
+    for d in s.scan.properties.definitions { if d.handle == handle { return copied_definition(d) } }
+    fail civil.record.Error { msg: "The property set record cannot be read" }
+}
+
+priv fn stored_set(s: civil.record.Stored, handle: u64) -> model.property.Set fails { civil.record.Error } {
+    for held in s.scan.properties.sets { if held.handle == handle { return copied_set(held) } }
+    fail civil.record.Error { msg: "The property set record cannot be read" }
+}
+
+priv fn format_of(s: civil.record.Stored, body: dwg.write.Body) -> u64 {
+    for held in civil.record.body_references(body) {
+        if s.class_of(held.1) == "AEC_SCHEDULE_DATA_FORMAT" { return held.1 }
+    }
+    0u64
+}
+
+priv fn qualified_definition(s: civil.record.Stored, handle: u64) -> (model.property.Definition, u64) fails { civil.record.Error } {
+    let held = stored_definition(s, handle)?
+    let old = s.body(handle) ?? fail civil.record.Error { msg: "The property set record cannot be read" }
+    let format = format_of(s, old)
+    let again = property_definition(held, format)
+    if !same_body(again, old) { fail civil.record.Error { msg: "The definition is not a layout this library rewrites" } }
+    (move held, format)
+}
+
+priv fn qualified_set(s: civil.record.Stored, handle: u64) -> model.property.Set fails { civil.record.Error } {
+    let held = stored_set(s, handle)?
+    let old = s.body(handle) ?? fail civil.record.Error { msg: "The property set record cannot be read" }
+    let again = property_set(held)
+    if !same_body(again, old) { fail civil.record.Error { msg: "The property set is not a layout this library rewrites" } }
+    move held
+}
+
+priv fn put_definition(mut s: civil.record.Stored, d: model.property.Definition, format: u64) fails { civil.record.Error } {
+    let old = s.body(d.handle) ?? fail civil.record.Error { msg: "The property set record cannot be read" }
+    let body = property_definition(d, format)
+    body.owner = old.owner
+    if !s.put(move body) { fail civil.record.Error { msg: "The definition cannot be written" } }
+}
+
+priv fn put_set(mut s: civil.record.Stored, held: model.property.Set) fails { civil.record.Error } {
+    let old = s.body(held.handle) ?? fail civil.record.Error { msg: "The property set record cannot be read" }
+    let body = property_set(held)
+    body.owner = old.owner
+    if !s.put(move body) { fail civil.record.Error { msg: "The property set cannot be written" } }
+}
+
+priv fn sets_made_from(s: civil.record.Stored, definition: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for held in s.scan.properties.sets { if held.definition == definition { out.push(held.handle) } }
+    move out
+}
+
+priv fn check_names(known: [model.property.Property], new: [model.property.Property]) fails { civil.record.Error } {
+    let names = Map.new<str, bool>()
+    for p in known { names.insert(model.blocks.key(p.name), true) }
+    for p in new {
+        let key = model.blocks.key(p.name)
+        if model.types.trim_ascii(std.bytes.of_str(key)).len() == 0u64 || names.contains(key) || !model.property.is_kind(p.kind, p.initial) {
+            fail civil.record.Error { msg: "A property cannot be added" }
+        }
+        names.insert(move key, true)
+    }
+}
+
+priv fn named_dictionary(mut s: civil.record.Stored, name: str) -> u64 fails { civil.record.Error } {
+    if s.entry_of(s.named, name) is .Some(held) { return held }
+    let root = s.named
+    let made = s.dictionary_new(root, false)
+    if !s.dictionary_add(root, name, made) { fail civil.record.Error { msg: "The drawing has no named objects dictionary" } }
+    made
+}
+
+priv fn standard_format(mut s: civil.record.Stored) -> u64 fails { civil.record.Error } {
+    if s.entry_of(s.named, PROPERTY_FORMATS) is .Some(formats) {
+        if s.entry_of(formats, "Standard") is .Some(held) { return held }
+    }
+    let owner = named_dictionary(mut s, PROPERTY_FORMATS)?
+    let handle = s.allocate()
+    let body = property_format(handle)
+    body.owner = owner
+    let reactors = Vec.new<u64>()
+    reactors.push(owner)
+    if !s.add(move body, move reactors) || !s.dictionary_add(owner, "Standard", handle) { fail civil.record.Error { msg: "The data format cannot be added" } }
+    handle
+}
+
+pub fn definitions(data: [u8]) -> Vec<model.property.Definition> fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    let out = Vec.new<model.property.Definition>()
+    for d in s.scan.properties.definitions { out.push(copied_definition(d)) }
+    move out
+}
+
+pub fn definition(data: [u8], definition: u64) -> model.property.Definition fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    stored_definition(s, definition)?
+}
+
+pub fn sets(data: [u8], object: u64) -> Vec<model.property.Set> fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    let out = Vec.new<model.property.Set>()
+    for held in s.scan.properties.sets { if held.object == object { out.push(copied_set(held)) } }
+    move out
+}
+
+pub fn add_definition(data: [u8], name: str, description: str, applies_to: [str], properties: [model.property.Property]) -> civil.record.Added fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    if model.types.trim_ascii(std.bytes.of_str(name)).len() == 0u64 { fail civil.record.Error { msg: "A property set definition needs a name" } }
+    if s.entry_of(s.named, PROPERTY_DEFINITIONS) is .Some(held) {
+        if s.entry_of(held, name) is .Some(_) { fail civil.record.Error { msg: "A definition of that name exists" } }
+    }
+    if applies_to.len() == 0u64 { fail civil.record.Error { msg: "A property set definition has to apply to something" } }
+    let none = Vec.new<model.property.Property>()
+    check_names(none.view_of(), properties)?
+    let format = standard_format(mut s)?
+    let owner = named_dictionary(mut s, PROPERTY_DEFINITIONS)?
+    let handle = s.allocate()
+    let listed = Vec.new<model.property.Property>()
+    for p in properties {
+        let made = copied_property(p)
+        made.index = listed.len().to_i32()
+        listed.push(move made)
+    }
+    let classes = Vec.new<str>()
+    for class in applies_to { classes.push(class.clone()) }
+    let next = listed.len().to_i32()
+    let definition = model.property.Definition {
+        handle, name: name.clone(), description: description.clone(), applies_to: move classes, properties: move listed, next_index: next,
+    }
+    if !valid_definition(definition) { fail civil.record.Error { msg: "The definition is out of range" } }
+    let body = property_definition(definition, format)
+    body.owner = owner
+    let reactors = Vec.new<u64>()
+    reactors.push(owner)
+    if !s.add(move body, move reactors) || !s.dictionary_add(owner, name, handle) { fail civil.record.Error { msg: "The definition cannot be added" } }
+    civil.record.Added { drawing: s.finish()?, handle }
+}
+
+pub fn add(data: [u8], definition: u64, properties: [model.property.Property]) -> Vec<u8> fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    let (held, format) = qualified_definition(s, definition)?
+    check_names(held.properties.view_of(), properties)?
+    let first = std.num.max(held.next_index, 0i32)
+    for p in held.properties { if p.index + 1i32 > first { first = p.index + 1i32 } }
+    if held.properties.len() == 0u64 { format = standard_format(mut s)? }
+    let added = 0i32
+    for p in properties {
+        let made = copied_property(p)
+        made.index = first + added
+        held.properties.push(move made)
+        added = added + 1i32
+    }
+    held.next_index = first + added
+    put_definition(mut s, held, format)?
+    for handle in sets_made_from(s, definition) {
+        let set = qualified_set(s, handle)?
+        let n = 0i32
+        for p in properties {
+            set.values.push(model.property.Entry { index: first + n, kind: p.kind, value: p.initial.duplicate() })
+            n = n + 1i32
+        }
+        put_set(mut s, set)?
+    }
+    s.finish()?
+}
+
+pub fn remove(data: [u8], definition: u64, index: i32) -> Vec<u8> fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    let (held, format) = qualified_definition(s, definition)?
+    let kept = Vec.new<model.property.Property>()
+    for p in held.properties { if p.index != index { kept.push(copied_property(p)) } }
+    if kept.len() == held.properties.len() { fail civil.record.Error { msg: "The definition has no such property" } }
+    held.properties = move kept
+    put_definition(mut s, held, format)?
+    for handle in sets_made_from(s, definition) {
+        let set = qualified_set(s, handle)?
+        let values = Vec.new<model.property.Entry>()
+        for v in set.values { if v.index != index { values.push(copied_entry(v)) } }
+        if values.len() == set.values.len() { continue }
+        set.values = move values
+        put_set(mut s, set)?
+    }
+    s.finish()?
+}
+
+pub fn apply(data: [u8], definition: u64, class: str) -> Vec<u8> fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    let (held, format) = qualified_definition(s, definition)?
+    if held.applies_to.len() == 0u64 || class == "" { fail civil.record.Error { msg: "The definition applies to no class this library extends" } }
+    for known in held.applies_to { if known == class { return s.finish()? } }
+    held.applies_to.push(class.clone())
+    put_definition(mut s, held, format)?
+    s.finish()?
+}
+
+pub fn attach(data: [u8], definition: u64, objects: [Attachment]) -> (Vec<u8>, Vec<u64>) fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    let known = stored_definition(s, definition)?
+    let added = Vec.new<u64>()
+    let taken = Map.new<u64, bool>()
+    for at in 0u64..objects.len() {
+        let object = objects[at].object
+        if taken.contains(object) { fail civil.record.Error { msg: "The object already has this property set" } }
+        taken.insert(object, true)
+        for held in s.scan.properties.sets {
+            if held.object == object && held.definition == definition { fail civil.record.Error { msg: "The object already has this property set" } }
+        }
+        let values = Vec.new<model.property.Entry>()
+        for p in known.properties {
+            if p.automatic { continue }
+            let value = p.initial.duplicate()
+            for given in 0u64..objects[at].values.len() {
+                if objects[at].values[given].index == p.index { value = model.property.Value.duplicate(objects[at].values[given].value); break }
+            }
+            if !model.property.is_kind(p.kind, value) { fail civil.record.Error { msg: "A property value cannot be written" } }
+            values.push(model.property.Entry { index: p.index, kind: p.kind, value })
+        }
+        let extension = s.extension_dictionary(object)?
+        let owner = 0u64
+        if s.entry_of(extension, PROPERTY_SETS) is .Some(held) { owner = held }
+        else {
+            owner = s.dictionary_new(extension, true)
+            if !s.dictionary_add(extension, PROPERTY_SETS, owner) { fail civil.record.Error { msg: "The property sets dictionary cannot be listed" } }
+        }
+        let handle = s.allocate()
+        let body = property_set(model.property.Set { handle, object, definition, values: move values })
+        body.owner = owner
+        let reactors = Vec.new<u64>()
+        reactors.push(owner)
+        if !s.add(move body, move reactors) { fail civil.record.Error { msg: "The property set cannot be added" } }
+        let number = 1u64
+        while s.entry_of(owner, "*A$number") is .Some(_) { number = number + 1u64 }
+        if !s.dictionary_add(owner, "*A$number", handle) { fail civil.record.Error { msg: "The property set cannot be listed" } }
+        added.push(handle)
+    }
+    (s.finish()?, move added)
+}
+
+pub fn detach(data: [u8], set: u64) -> Vec<u8> fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    let _ = stored_set(s, set)?
+    if !s.remove(set) { fail civil.record.Error { msg: "The property set cannot be removed" } }
+    s.finish()?
+}
+
+pub fn set_values(data: [u8], sets: [u64], index: i32, value: model.property.Value) -> Vec<u8> fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    for handle in sets {
+        let set = qualified_set(s, handle)?
+        let done = false
+        for i in 0u64..set.values.len() {
+            if set.values[i].index == index && model.property.is_kind(set.values[i].kind, value) {
+                set.values[i].value = value.duplicate()
+                done = true
+                break
+            }
+        }
+        if !done { fail civil.record.Error { msg: "The property set has no such property, or one of another type" } }
+        put_set(mut s, set)?
+    }
+    s.finish()?
+}
+
+pub fn set_objects(data: [u8], sets: [(u64, u64)]) -> Vec<u8> fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    for pair in sets {
+        let set = qualified_set(s, pair.0)?
+        set.object = pair.1
+        put_set(mut s, set)?
+    }
+    s.finish()?
+}

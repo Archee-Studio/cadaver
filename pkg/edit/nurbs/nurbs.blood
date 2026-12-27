@@ -1,0 +1,279 @@
+namespace edit.nurbs
+
+@derive(Show)
+pub struct Error {
+    pub msg: str
+}
+
+pub struct Curve {
+    pub degree: u32
+    pub knots: Vec<f64>
+    pub controls: model.extended.SplineControl.SoA
+}
+
+priv fn empty(degree: u32, n: u64) -> Curve {
+    Curve {
+        degree: degree,
+        knots: Vec.with_capacity<f64>(n + degree.to_u64() + 1u64),
+        controls: model.extended.SplineControl.SoA.with_capacity(n),
+    }
+}
+
+priv fn point(c: Curve, i: u64) -> model.extended.SplineControl {
+    let v = c.controls.view_of()
+    model.extended.SplineControl { x: v.x[i], y: v.y[i], z: v.z[i], w: v.w[i] }
+}
+
+priv fn validate(c: Curve) fails { Error } {
+    let p = c.degree.to_u64()
+    let n = c.controls.len()
+    if p == 0u64 || p >= n || c.knots.len() != n + p + 1u64 {
+        fail Error { msg: "Invalid spline degree or knot count" }
+    }
+    if c.knots[p] >= c.knots[n] || c.knots[0u64] != c.knots[p] || c.knots[n] != c.knots[n + p] {
+        fail Error { msg: "Expected clamped knot vector" }
+    }
+    let i = 0u64
+    let run = 1u64
+    while i < c.knots.len() {
+        let u = c.knots[i]
+        if !std.f64.is_finite(u) || (i > 0u64 && u < c.knots[i - 1u64]) { fail Error { msg: "Invalid knot sequence" } }
+        run = if i > 0u64 && u == c.knots[i - 1u64] { run + 1u64 } else { 1u64 }
+        if run > p + 1u64 || (run > p && u != c.knots[p] && u != c.knots[n]) {
+            fail Error { msg: "Invalid knot multiplicity" }
+        }
+        if i < n {
+            let q = point(c, i)
+            if !std.f64.is_finite(q.x) || !std.f64.is_finite(q.y) || !std.f64.is_finite(q.z) || !std.f64.is_finite(q.w) || q.w <= 0.0 {
+                fail Error { msg: "Invalid weighted control point" }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn Curve.from_spline(ext: model.extended.Entities, index: u64) -> Curve fails { Error } {
+    if index >= ext.splines.len() { fail Error { msg: "Unknown spline" } }
+    if model.spline.clamped(ext, ext.splines, index) is .Some(curve) {
+        let out = Curve { degree: 3u32, controls: move curve.controls, knots: move curve.knots }
+        validate(out)?
+        return out
+    }
+    let s = ext.splines.view_of()
+    let start = s.ctrl_start[index].to_u64()
+    let n = s.ctrl_len[index].to_u64()
+    let k = s.knot_start[index].to_u64()
+    let m = s.knot_len[index].to_u64()
+    if start + n > ext.spline_ctrls.len() || k + m > ext.spline_knots.len() || s.degree[index] <= 0i32 || s.degree[index].to_u64() >= n {
+        fail Error { msg: "Invalid spline ranges" }
+    }
+    let out = empty(s.degree[index].to_u32(), n)
+    let i = 0u64
+    while i < m {
+        out.knots.push(ext.spline_knots[k + i])
+        i = i + 1u64
+    }
+    let v = ext.spline_ctrls.view_of()
+    i = start
+    while i < start + n {
+        out.controls.push(move model.extended.SplineControl { x: v.x[i], y: v.y[i], z: v.z[i], w: v.w[i] })
+        i = i + 1u64
+    }
+    validate(out)?
+    out
+}
+
+priv fn span(c: Curve, u: f64) -> (u64, u64) fails { Error } {
+    let lo = c.degree.to_u64()
+    let hi = c.controls.len()
+    if !std.f64.is_finite(u) || u <= c.knots[lo] || u >= c.knots[hi] {
+        fail Error { msg: "Knot must be strictly inside the spline domain" }
+    }
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) / 2u64
+        if c.knots[mid] <= u { lo = mid } else { hi = mid }
+    }
+    let s = 0u64
+    while s < lo && c.knots[lo - s] == u { s = s + 1u64 }
+    (lo, s)
+}
+
+priv fn blend(a: model.extended.SplineControl, b: model.extended.SplineControl, t: f64) -> model.extended.SplineControl {
+    let wa = (1.0 - t) * a.w
+    let wb = t * b.w
+    let weight = wa + wb
+    let alpha = wa / weight
+    let beta = wb / weight
+    model.extended.SplineControl {
+        x: alpha * a.x + beta * b.x, y: alpha * a.y + beta * b.y,
+        z: alpha * a.z + beta * b.z, w: weight,
+    }
+}
+
+priv fn refine(c: Curve, u: f64, k: u64, s: u64) -> Curve fails { Error } {
+    let p = c.degree.to_u64()
+    if s >= p { fail Error { msg: "Knot multiplicity already reached degree" } }
+    let out = empty(c.degree, c.controls.len() + 1u64)
+    let i = 0u64
+    while i < c.knots.len() {
+        out.knots.push(c.knots[i])
+        if i == k { out.knots.push(u) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i <= c.controls.len() {
+        if i <= k - p {
+            out.controls.push(move point(c, i))
+        } else if i > k - s {
+            out.controls.push(move point(c, i - 1u64))
+        } else {
+            let a = point(c, i - 1u64)
+            let b = point(c, i)
+            let t = (u - c.knots[i]) / (c.knots[i + p] - c.knots[i])
+            out.controls.push(move blend(a, b, t))
+        }
+        i = i + 1u64
+    }
+    validate(out)?
+    out
+}
+
+pub fn Curve.insert_knot(c: Curve, u: f64) -> Curve fails { Error } {
+    validate(c)?
+    let at = span(c, u)?
+    refine(c, u, at.0, at.1)?
+}
+
+priv fn subdivide(c: Curve, u: f64) -> (Curve, Curve) fails { Error } {
+    let at = span(c, u)?
+    let p = c.degree.to_u64()
+    let first = at.0 - p
+    let last = at.0 - at.1
+    let left = empty(c.degree, last + 1u64)
+    let right = empty(c.degree, c.controls.len() - first)
+    let work = Vec.with_capacity<model.extended.SplineControl>(last - first + 1u64)
+    let i = 0u64
+    while i < first {
+        left.controls.push(move point(c, i))
+        i = i + 1u64
+    }
+    while i <= last {
+        work.push(point(c, i))
+        i = i + 1u64
+    }
+    let level = 0u64
+    while level < work.len() {
+        left.controls.push(move work[0u64])
+        i = 0u64
+        while i + level + 1u64 < work.len() {
+            let a = c.knots[first + i + level + 1u64]
+            let b = c.knots[first + i + p + 1u64]
+            work[i] = blend(work[i], work[i + 1u64], (u - a) / (b - a))
+            i = i + 1u64
+        }
+        level = level + 1u64
+    }
+    i = 0u64
+    while i < work.len() {
+        right.controls.push(move work[i])
+        i = i + 1u64
+    }
+    i = last + 1u64
+    while i < c.controls.len() {
+        right.controls.push(move point(c, i))
+        i = i + 1u64
+    }
+    i = 0u64
+    while i <= last {
+        left.knots.push(c.knots[i])
+        i = i + 1u64
+    }
+    i = 0u64
+    while i <= p {
+        left.knots.push(u)
+        right.knots.push(u)
+        i = i + 1u64
+    }
+    i = at.0 + 1u64
+    while i < c.knots.len() {
+        right.knots.push(c.knots[i])
+        i = i + 1u64
+    }
+    validate(left)?
+    validate(right)?
+    (left, right)
+}
+
+pub fn Curve.split(c: Curve, u: f64) -> (Curve, Curve) fails { Error } {
+    validate(c)?
+    subdivide(c, u)?
+}
+
+@derive(Copy)
+struct Box {
+    x0: f64
+    x1: f64
+    y0: f64
+    y1: f64
+}
+
+priv fn bounds(c: Curve) -> Box {
+    let p = point(c, 0u64)
+    let b = Box { x0: p.x, x1: p.x, y0: p.y, y1: p.y }
+    let i = 1u64
+    while i < c.controls.len() {
+        let q = point(c, i)
+        if q.x < b.x0 { b.x0 = q.x }
+        if q.x > b.x1 { b.x1 = q.x }
+        if q.y < b.y0 { b.y0 = q.y }
+        if q.y > b.y1 { b.y1 = q.y }
+        i = i + 1u64
+    }
+    b
+}
+
+struct Search {
+    tolerance: f64
+    remaining: u64
+    hits: Vec<model.types.Vec2>
+}
+
+priv fn intersect(a: Curve, b: Curve, mut search: Search, depth: u64) fails { Error } {
+    let l = bounds(a)
+    let r = bounds(b)
+    if l.x1 < r.x0 || r.x1 < l.x0 || l.y1 < r.y0 || r.y1 < l.y0 { return }
+    let dl = (l.x1 - l.x0) + (l.y1 - l.y0)
+    let dr = (r.x1 - r.x0) + (r.y1 - r.y0)
+    if dl <= search.tolerance && dr <= search.tolerance {
+        let p = model.types.Vec2 { x: l.x0 * 0.5 + l.x1 * 0.5, y: l.y0 * 0.5 + l.y1 * 0.5 }
+        let i = 0u64
+        while i < search.hits.len() {
+            let q = search.hits[i]
+            if std.f64.abs(p.x - q.x) <= search.tolerance && std.f64.abs(p.y - q.y) <= search.tolerance { return }
+            i = i + 1u64
+        }
+        if search.hits.len() >= 4096u64 { fail Error { msg: "Unresolved coincident curves" } }
+        search.hits.push(p)
+        return
+    }
+    if depth >= 112u64 || search.remaining == 0u64 { fail Error { msg: "Spline intersection limit reached" } }
+    search.remaining = search.remaining - 1u64
+    if dl >= dr {
+        let pair = subdivide(a, a.knots[0u64] * 0.5 + a.knots[a.controls.len()] * 0.5)?
+        intersect(pair.0, b, mut search, depth + 1u64)?
+        intersect(pair.1, b, mut search, depth + 1u64)?
+    } else {
+        let pair = subdivide(b, b.knots[0u64] * 0.5 + b.knots[b.controls.len()] * 0.5)?
+        intersect(a, pair.0, mut search, depth + 1u64)?
+        intersect(a, pair.1, mut search, depth + 1u64)?
+    }
+}
+
+pub fn Curve.intersections_xy(a: Curve, b: Curve, tolerance: f64) -> Vec<model.types.Vec2> fails { Error } {
+    validate(a)?
+    validate(b)?
+    if !std.f64.is_finite(tolerance) || tolerance <= 0.0 { fail Error { msg: "Expected positive geometric tolerance" } }
+    let search = Search { tolerance: tolerance, remaining: 65536u64, hits: Vec.new<model.types.Vec2>() }
+    intersect(a, b, mut search, 0u64)?
+    search.hits
+}

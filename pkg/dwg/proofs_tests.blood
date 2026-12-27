@@ -1,0 +1,498 @@
+namespace dwg.proofs
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn draw_f64(mut t: std.Tape, lo: i64, hi: i64) -> f64 {
+    t.int_span(lo, hi).to_f64() / 4.0
+}
+
+priv fn make_dwg_base_doc() -> model.doc.CadDocument {
+    let d: model.doc.CadDocument = model.doc.CadDocument.new()
+    let _ = model.doc.CadDocument.push_line(
+        mut d,
+        move model.entities.LineRow {
+            x1: 1.5, y1: 2.5, z1: 0.0,
+            x2: 5.5, y2: 6.5, z2: 0.0,
+        },
+    )
+    let _ = model.doc.CadDocument.push_line(
+        mut d,
+        move model.entities.LineRow {
+            x1: 10.0, y1: 20.0, z1: 0.0,
+            x2: 30.0, y2: 40.0, z2: 0.0,
+        },
+    )
+    let _ = model.doc.CadDocument.push_circle(
+        mut d,
+        move model.entities.CircleRow {
+            cx: 15.0, cy: 25.0, cz: 0.0,
+            radius: 4.0,
+        },
+    )
+    let _ = model.doc.CadDocument.push_point(
+        mut d,
+        move model.entities.PointRow {
+            x: 7.0, y: 8.0, z: 1.0,
+        },
+    )
+    d
+}
+
+@derive(Copy, Eq, Hash)
+pub struct DwgPatchState {
+    pub depth: u8
+    pub a0: u8
+    pub a1: u8
+    pub a2: u8
+}
+
+@derive(Copy, Eq)
+pub enum DwgPatchAction {
+    TranslateLine0XY,
+    LiftLine1Z,
+    MoveCircle,
+    MultiOpBatch,
+}
+
+@derive(Copy)
+pub struct DwgDeltaPatchModel {
+    pub max_depth: u8
+}
+
+priv fn dwg_action_code(a: DwgPatchAction) -> u8 {
+    match a {
+        .TranslateLine0XY => 1u8
+        .LiftLine1Z => 2u8
+        .MoveCircle => 3u8
+        .MultiOpBatch => 4u8
+    }
+}
+
+priv fn dwg_state_slot(s: DwgPatchState, i: u8) -> u8 {
+    if i == 0u8 { s.a0 }
+    else if i == 1u8 { s.a1 }
+    else { s.a2 }
+}
+
+priv fn push_dwg_ops(
+    code: u8,
+    h_line0: u64,
+    h_line1: u64,
+    h_circle: u64,
+    h_point: u64,
+    mut ops: Vec<dwg.delta.PatchOp>,
+) {
+    if code == 1u8 {
+        ops.push(dwg.delta.PatchOp { handle: h_line0, dx: 3.0, dy: 4.0, dz: 0.0 })
+    } else if code == 2u8 {
+        ops.push(dwg.delta.PatchOp { handle: h_line1, dx: -1.5, dy: 2.5, dz: 5.0 })
+    } else if code == 3u8 {
+        ops.push(dwg.delta.PatchOp { handle: h_circle, dx: 2.0, dy: -3.0, dz: 0.0 })
+    } else if code == 4u8 {
+        ops.push(dwg.delta.PatchOp { handle: h_line0, dx: 1.0, dy: -1.0, dz: 0.0 })
+        ops.push(dwg.delta.PatchOp { handle: h_line1, dx: 0.5, dy: 0.5, dz: 0.0 })
+        ops.push(dwg.delta.PatchOp { handle: h_circle, dx: -1.0, dy: 2.0, dz: 0.0 })
+        ops.push(dwg.delta.PatchOp { handle: h_point, dx: 2.0, dy: 3.0, dz: -0.5 })
+    }
+}
+
+priv fn apply_ref_doc_ops(mut ref_doc: model.doc.CadDocument, code: u8) {
+    if code == 1u8 {
+        model.doc.CadDocument.translate_entity(mut ref_doc, 0u64, 3.0, 4.0, 0.0)
+    } else if code == 2u8 {
+        model.doc.CadDocument.translate_entity(mut ref_doc, 1u64, -1.5, 2.5, 5.0)
+    } else if code == 3u8 {
+        model.doc.CadDocument.translate_entity(mut ref_doc, 2u64, 2.0, -3.0, 0.0)
+    } else if code == 4u8 {
+        model.doc.CadDocument.translate_entity(mut ref_doc, 0u64, 1.0, -1.0, 0.0)
+        model.doc.CadDocument.translate_entity(mut ref_doc, 1u64, 0.5, 0.5, 0.0)
+        model.doc.CadDocument.translate_entity(mut ref_doc, 2u64, -1.0, 2.0, 0.0)
+        model.doc.CadDocument.translate_entity(mut ref_doc, 3u64, 2.0, 3.0, -0.5)
+    }
+}
+
+priv fn check_dwg_delta_state(s: DwgPatchState, mut broken: Vec<verify.FailureId>) {
+    let base_doc: model.doc.CadDocument = make_dwg_base_doc()
+    let dwg_bytes: Vec<u8> = dwg.write.encode(base_doc, model.extended.Entities.new(), .AC1032) ?? Vec.new<u8>()
+    let ref_doc_opt: Option<model.doc.CadDocument> = .None
+    try {
+        ref_doc_opt = .Some(dwg.read.bytes(dwg_bytes.view_of())?)
+    } catch {
+        dwg.read.Error { msg: _ } => {
+            ref_doc_opt = .None
+        }
+    }
+    let ref_doc: model.doc.CadDocument = match ref_doc_opt {
+        .Some(d) => d
+        .None => {
+            broken.push(verify.FailureId.invariant("dwg_delta_patch", .Custom("base read_dwg_bytes failed")))
+            return
+        }
+    }
+
+    if ref_doc.entity_count() != 4u64 || ref_doc.lines.len() != 2u64 || ref_doc.circles.len() != 1u64 || ref_doc.points.len() != 1u64 {
+        broken.push(verify.FailureId.invariant("dwg_delta_patch", .Custom("base entity layout mismatch")))
+        return
+    }
+
+    let h_line0: u64 = ref_doc.lines.view_of().handle[0u64]
+    let h_line1: u64 = ref_doc.lines.view_of().handle[1u64]
+    let h_circle: u64 = ref_doc.circles.view_of().handle[0u64]
+    let h_point: u64 = ref_doc.points.view_of().handle[0u64]
+
+    let step_idx: u8 = 0u8
+    while step_idx < s.depth {
+        let code: u8 = dwg_state_slot(s, step_idx)
+        let ops: Vec<dwg.delta.PatchOp> = Vec.new<dwg.delta.PatchOp>()
+        push_dwg_ops(code, h_line0, h_line1, h_circle, h_point, mut ops)
+        apply_ref_doc_ops(mut ref_doc, code)
+
+        let next_dwg_opt: Option<Vec<u8>> = .None
+        try {
+            next_dwg_opt = .Some(dwg.delta.patch_translate(dwg_bytes.view_of(), ops.view_of())?)
+        } catch {
+            dwg.delta.Error { msg: _ } => {
+                next_dwg_opt = .None
+            }
+        }
+        dwg_bytes = match next_dwg_opt {
+            .Some(b) => b
+            .None => {
+                broken.push(verify.FailureId.invariant("dwg_delta_patch", .Custom("patch_dwg_translate failed")))
+                return
+            }
+        }
+        step_idx = step_idx + 1u8
+    }
+
+    let lazy_ok: bool = false
+    try {
+        let idx: dwg.lazy.Index = dwg.lazy.Index.open(dwg_bytes.view_of())?
+        lazy_ok = dwg.lazy.Index.handle_count(idx) >= 4u64
+    } catch {
+        dwg.headers.Error { msg: _ } => {
+            lazy_ok = false
+        }
+    }
+    if !lazy_ok {
+        broken.push(verify.FailureId.invariant("dwg_delta_patch", .Custom("handle map integrity broken")))
+    }
+
+    let patched_opt: Option<model.doc.CadDocument> = .None
+    try {
+        patched_opt = .Some(dwg.read.bytes(dwg_bytes.view_of())?)
+    } catch {
+        dwg.read.Error { msg: _ } => {
+            patched_opt = .None
+        }
+    }
+    let got: model.doc.CadDocument = match patched_opt {
+        .Some(d) => d
+        .None => {
+            broken.push(verify.FailureId.invariant("dwg_delta_patch", .Custom("patched read_dwg_bytes failed")))
+            return
+        }
+    }
+
+    if got.entity_count() != ref_doc.entity_count() {
+        broken.push(verify.FailureId.invariant("dwg_delta_patch", .Custom("entity_count mismatch")))
+    }
+    if model.doc.CadDocument.handles_checksum(got) != model.doc.CadDocument.handles_checksum(ref_doc) {
+        broken.push(verify.FailureId.invariant("dwg_delta_patch", .Custom("handles_checksum mismatch")))
+    }
+    if !approx_eq(model.doc.CadDocument.line_sum(got), model.doc.CadDocument.line_sum(ref_doc), 0.000001) {
+        broken.push(verify.FailureId.invariant("dwg_delta_patch", .Custom("line_coord_sum mismatch")))
+    }
+    if !approx_eq(model.doc.CadDocument.circle_sum(got), model.doc.CadDocument.circle_sum(ref_doc), 0.000001) {
+        broken.push(verify.FailureId.invariant("dwg_delta_patch", .Custom("circle_sum mismatch")))
+    }
+    let glv = got.lines.view_of()
+    let rlv = ref_doc.lines.view_of()
+    let gcv = got.circles.view_of()
+    let rcv = ref_doc.circles.view_of()
+    let gpv = got.points.view_of()
+    let rpv = ref_doc.points.view_of()
+    if !approx_eq(glv.x1[0u64], rlv.x1[0u64], 0.000001)
+        || !approx_eq(glv.y1[0u64], rlv.y1[0u64], 0.000001)
+        || !approx_eq(glv.z1[0u64], rlv.z1[0u64], 0.000001)
+        || !approx_eq(glv.x1[1u64], rlv.x1[1u64], 0.000001)
+        || !approx_eq(glv.y1[1u64], rlv.y1[1u64], 0.000001)
+        || !approx_eq(glv.z1[1u64], rlv.z1[1u64], 0.000001)
+        || !approx_eq(gcv.cx[0u64], rcv.cx[0u64], 0.000001)
+        || !approx_eq(gcv.cy[0u64], rcv.cy[0u64], 0.000001)
+        || !approx_eq(gpv.x[0u64], rpv.x[0u64], 0.000001)
+        || !approx_eq(gpv.y[0u64], rpv.y[0u64], 0.000001)
+        || !approx_eq(gpv.z[0u64], rpv.z[0u64], 0.000001) {
+        broken.push(verify.FailureId.invariant("dwg_delta_patch", .Custom("record coordinate mismatch")))
+    }
+}
+
+impl verify.Model<DwgPatchState, DwgPatchAction> for DwgDeltaPatchModel {
+    fn init(_m: DwgDeltaPatchModel, mut out: Vec<DwgPatchState>) {
+        out.push(DwgPatchState { depth: 0u8, a0: 0u8, a1: 0u8, a2: 0u8 })
+    }
+
+    fn actions(m: DwgDeltaPatchModel, s: DwgPatchState, mut out: Vec<DwgPatchAction>) {
+        if s.depth >= m.max_depth { return }
+        out.push(DwgPatchAction.TranslateLine0XY)
+        out.push(DwgPatchAction.LiftLine1Z)
+        out.push(DwgPatchAction.MoveCircle)
+        out.push(DwgPatchAction.MultiOpBatch)
+    }
+
+    fn step(m: DwgDeltaPatchModel, s: DwgPatchState, a: DwgPatchAction) -> Option<DwgPatchState> {
+        if s.depth >= m.max_depth { return .None }
+        let code: u8 = dwg_action_code(a)
+        let next: DwgPatchState = if s.depth == 0u8 {
+            DwgPatchState { depth: 1u8, a0: code, a1: 0u8, a2: 0u8 }
+        } else if s.depth == 1u8 {
+            DwgPatchState { depth: 2u8, a0: s.a0, a1: code, a2: 0u8 }
+        } else {
+            DwgPatchState { depth: 3u8, a0: s.a0, a1: s.a1, a2: code }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: DwgDeltaPatchModel, s: DwgPatchState, mut broken: Vec<verify.FailureId>) {
+        check_dwg_delta_state(s, mut broken)
+    }
+}
+
+test "verify model: AC1032 binary DWG delta patch across all 3-edit sequences" {
+    let sp = verify.spec<DwgDeltaPatchModel, DwgPatchState, DwgPatchAction>(
+        DwgDeltaPatchModel { max_depth: 3u8 }
+    )
+    let explored = sp.try_explore(verify.ExploreOptions {
+        name: "dwg_delta_patch",
+    })
+    explored.verdict.assert_proved()
+    match explored.verdict {
+        .Proved { stats } => {
+            match stats {
+                .Graph { states, edges, depth, folded: _, sccs: _, fair: _ } => {
+                    assert states == 85u64
+                    assert edges == 84u64
+                    assert depth == 3u64
+                }
+                .Linear { calls: _, configs: _, keys: _ } => {
+                    assert false
+                }
+            }
+        }
+        _ => {
+            assert false
+        }
+    }
+}
+
+priv fn gen_basic_doc(mut t: std.Tape) -> model.doc.CadDocument {
+    let d: model.doc.CadDocument = model.doc.CadDocument.new()
+    let nl: u64 = t.pick(5u64) + 1u64
+    let nc: u64 = t.pick(4u64)
+    let np: u64 = t.pick(4u64)
+    let i: u64 = 0u64
+    while i < nl {
+        let _ = model.doc.CadDocument.push_line(
+            mut d,
+            move model.entities.LineRow {
+                x1: draw_f64(mut t, -160i64, 160i64),
+                y1: draw_f64(mut t, -160i64, 160i64),
+                z1: draw_f64(mut t, -40i64, 40i64),
+                x2: draw_f64(mut t, -160i64, 160i64),
+                y2: draw_f64(mut t, -160i64, 160i64),
+                z2: draw_f64(mut t, -40i64, 40i64),
+            },
+        )
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < nc {
+        let _ = model.doc.CadDocument.push_circle(
+            mut d,
+            move model.entities.CircleRow {
+                cx: draw_f64(mut t, -160i64, 160i64),
+                cy: draw_f64(mut t, -160i64, 160i64),
+                cz: draw_f64(mut t, -40i64, 40i64),
+                radius: (t.pick(60u64) + 1u64).to_f64() / 4.0,
+            },
+        )
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < np {
+        let _ = model.doc.CadDocument.push_point(
+            mut d,
+            move model.entities.PointRow {
+                x: draw_f64(mut t, -160i64, 160i64),
+                y: draw_f64(mut t, -160i64, 160i64),
+                z: draw_f64(mut t, -40i64, 40i64),
+            },
+        )
+        i = i + 1u64
+    }
+    d
+}
+
+test "verify prop: DWG AC1032 R2018 roundtrip" {
+    verify.property(verify.TrialOptions {
+        seed: 1032u64,
+        trials: 40u64,
+        name: "dwg_ac1032_roundtrip",
+    }) { mut t =>
+        let src: model.doc.CadDocument = gen_basic_doc(mut t)
+        let raw: Vec<u8> = dwg.write.encode(src, model.extended.Entities.new(), .AC1032)?
+        if dwg.headers.detect_version(raw.view_of()) != .AC1032 { return false }
+        let doc_opt: Option<model.doc.CadDocument> = .None
+        try {
+            doc_opt = .Some(dwg.read.bytes(raw.view_of())?)
+        } catch {
+            dwg.read.Error { msg: _ } => {
+                doc_opt = .None
+            }
+        }
+        match doc_opt {
+            .None => false
+            .Some(rt) => {
+                rt.entity_count() == src.entity_count()
+                    && rt.lines.len() == src.lines.len()
+                    && rt.circles.len() == src.circles.len()
+                    && rt.points.len() == src.points.len()
+                    && approx_eq(model.doc.CadDocument.line_sum(rt), model.doc.CadDocument.line_sum(src), 0.0001)
+                    && approx_eq(model.doc.CadDocument.circle_sum(rt), model.doc.CadDocument.circle_sum(src), 0.0001)
+            }
+        }
+    }
+}
+
+test "verify prop: DWG AC1018 R2004 roundtrip" {
+    verify.property(verify.TrialOptions {
+        seed: 1018u64,
+        trials: 40u64,
+        name: "dwg_ac1018_roundtrip",
+    }) { mut t =>
+        let src: model.doc.CadDocument = gen_basic_doc(mut t)
+        let raw: Vec<u8> = dwg.write.encode(src, model.extended.Entities.new(), .AC1018)?
+        if dwg.headers.detect_version(raw.view_of()) != .AC1018 { return false }
+        let doc_opt: Option<model.doc.CadDocument> = .None
+        try {
+            doc_opt = .Some(dwg.read.bytes(raw.view_of())?)
+        } catch {
+            dwg.read.Error { msg: _ } => {
+                doc_opt = .None
+            }
+        }
+        match doc_opt {
+            .None => false
+            .Some(rt) => {
+                rt.entity_count() == src.entity_count()
+                    && rt.lines.len() == src.lines.len()
+                    && rt.circles.len() == src.circles.len()
+                    && rt.points.len() == src.points.len()
+                    && approx_eq(model.doc.CadDocument.line_sum(rt), model.doc.CadDocument.line_sum(src), 0.0001)
+                    && approx_eq(model.doc.CadDocument.circle_sum(rt), model.doc.CadDocument.circle_sum(src), 0.0001)
+            }
+        }
+    }
+}
+
+test "verify prop: DWG AC1009 R12 roundtrip" {
+    verify.property(verify.TrialOptions {
+        seed: 1009u64,
+        trials: 40u64,
+        name: "dwg_r12_roundtrip",
+    }) { mut t =>
+        let src: model.doc.CadDocument = gen_basic_doc(mut t)
+        let raw: Vec<u8> = dwg.write.r12(src)
+        if dwg.headers.detect_version(raw.view_of()) != .AC1009 { return false }
+        let doc_opt: Option<model.doc.CadDocument> = .None
+        try {
+            doc_opt = .Some(dwg.r12.read(raw.view_of())?)
+        } catch {
+            dwg.r12.Error { msg: _ } => {
+                doc_opt = .None
+            }
+        }
+        match doc_opt {
+            .None => false
+            .Some(rt) => {
+                rt.lines.len() == src.lines.len()
+                    && rt.circles.len() == src.circles.len()
+                    && rt.points.len() == src.points.len()
+                    && approx_eq(model.doc.CadDocument.line_sum(rt), model.doc.CadDocument.line_sum(src), 0.0001)
+                    && approx_eq(model.doc.CadDocument.circle_sum(rt), model.doc.CadDocument.circle_sum(src), 0.0001)
+            }
+        }
+    }
+}
+
+test "verify prop: DWG AC1032 delta patch same-size and size-changing edits" {
+    verify.property(verify.TrialOptions {
+        seed: 3201u64,
+        trials: 40u64,
+        name: "dwg_ac1032_delta_patch_prop",
+    }) { mut t =>
+        let base_doc: model.doc.CadDocument = make_dwg_base_doc()
+        let dwg_bytes: Vec<u8> = dwg.write.encode(base_doc, model.extended.Entities.new(), .AC1032)?
+        let ref_doc_opt: Option<model.doc.CadDocument> = .None
+        try {
+            ref_doc_opt = .Some(dwg.read.bytes(dwg_bytes.view_of())?)
+        } catch {
+            dwg.read.Error { msg: _ } => {
+                ref_doc_opt = .None
+            }
+        }
+        let ref_doc: model.doc.CadDocument = match ref_doc_opt {
+            .Some(d) => d
+            .None => return false
+        }
+        let h_line0: u64 = ref_doc.lines.view_of().handle[0u64]
+        let h_line1: u64 = ref_doc.lines.view_of().handle[1u64]
+        let h_circle: u64 = ref_doc.circles.view_of().handle[0u64]
+        let h_point: u64 = ref_doc.points.view_of().handle[0u64]
+
+        let target: u64 = t.pick(4u64)
+        let dx: f64 = draw_f64(mut t, -40i64, 40i64)
+        let dy: f64 = draw_f64(mut t, -40i64, 40i64)
+        let dz: f64 = if t.bool() { 0.0 } else { draw_f64(mut t, -20i64, 20i64) }
+        let h: u64 = if target == 0u64 { h_line0 }
+            else if target == 1u64 { h_line1 }
+            else if target == 2u64 { h_circle }
+            else { h_point }
+
+        let ops: Vec<dwg.delta.PatchOp> = Vec.new<dwg.delta.PatchOp>()
+        ops.push(dwg.delta.PatchOp { handle: h, dx: dx, dy: dy, dz: dz })
+        model.doc.CadDocument.translate_entity(mut ref_doc, target, dx, dy, dz)
+
+        let patched_opt: Option<Vec<u8>> = .None
+        try {
+            patched_opt = .Some(dwg.delta.patch_translate(dwg_bytes.view_of(), ops.view_of())?)
+        } catch {
+            dwg.delta.Error { msg: _ } => {
+                patched_opt = .None
+            }
+        }
+        let patched_bytes: Vec<u8> = match patched_opt {
+            .Some(b) => b
+            .None => return false
+        }
+        let got_opt: Option<model.doc.CadDocument> = .None
+        try {
+            got_opt = .Some(dwg.read.bytes(patched_bytes.view_of())?)
+        } catch {
+            dwg.read.Error { msg: _ } => {
+                got_opt = .None
+            }
+        }
+        match got_opt {
+            .None => false
+            .Some(got) => {
+                got.entity_count() == ref_doc.entity_count()
+                    && model.doc.CadDocument.handles_checksum(got) == model.doc.CadDocument.handles_checksum(ref_doc)
+                    && approx_eq(model.doc.CadDocument.line_sum(got), model.doc.CadDocument.line_sum(ref_doc), 0.0001)
+                    && approx_eq(model.doc.CadDocument.circle_sum(got), model.doc.CadDocument.circle_sum(ref_doc), 0.0001)
+            }
+        }
+    }
+}

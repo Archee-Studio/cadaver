@@ -1,0 +1,199 @@
+namespace dxf.read
+
+@derive(Copy)
+priv struct Link {
+    owner: u64
+    target: u64
+}
+
+priv fn read_link(src: [u8], mut cur: DxfCursor, mut nested: Map<u64, Link>, mut outer: Map<u64, Link>, mut records: Map<u64, Link>) {
+    let h = 0u64
+    let owner = 0u64
+    let tag = ""
+    let depth = 0u64
+    while true {
+        let p = next_pair(src, mut cur)
+        if !p.valid { return }
+        let code = p.code
+        if code == 0i64 { push_back(mut cur, p); return }
+        if code == 102i64 {
+            let v = pair_str_trimmed(src, p)
+            if v.len() > 0u64 && v.byte(0u64) == 123u8 { depth = depth + 1u64 }
+            if v == "}" && depth > 0u64 { depth = depth - 1u64 }
+        } else if depth == 0u64 {
+            if code == 5i64 { h = pair_handle(src, p) }
+            else if code == 330i64 { owner = pair_handle(src, p) }
+            else if code == 3i64 { tag = model.blocks.key(pair_str_trimmed(src, p)) }
+            else if code == 350i64 || code == 360i64 {
+                let link = Link { owner, target: pair_handle(src, p) }
+                if tag == "ACAD_XREC_ROUNDTRIP" { records.insert(h, link) }
+                if tag == "SPATIAL" { nested.insert(h, link) }
+                if tag == "ACAD_FILTER" { outer.insert(h, link) }
+                tag = ""
+            }
+        }
+    }
+}
+
+priv fn read_filter(src: [u8], mut cur: DxfCursor) -> model.blocks.Filter {
+    let f = model.blocks.Filter { boundary: Vec.new<model.types.Vec2>() }
+    let depth = 0u64
+    let extension = false
+    let front = false
+    let x: Option<f64> = .None
+    let n = 0u64
+    while true {
+        let p = next_pair(src, mut cur)
+        if !p.valid { break }
+        let code = p.code
+        if code == 0i64 { push_back(mut cur, p); break }
+        if code == 102i64 {
+            let tag = pair_str_trimmed(src, p)
+            if depth == 0u64 { extension = tag == "{ACAD_XDICTIONARY" }
+            if tag.len() > 0u64 && tag.byte(0u64) == 123u8 { depth = depth + 1u64 }
+            if tag == "}" && depth > 0u64 { depth = depth - 1u64 }
+            continue
+        }
+        if extension && depth == 1u64 && code == 360i64 { f.roundtrip_dict = pair_handle(src, p) }
+        if depth != 0u64 { continue }
+        if code == 5i64 { f.handle = pair_handle(src, p) }
+        else if code == 330i64 { f.dictionary = pair_handle(src, p) }
+        else if code == 10i64 { x = .Some(pair_f64(src, p)) }
+        else if code == 20i64 {
+            if x is .Some(px) { f.boundary.push(model.types.Vec2 { x: px, y: pair_f64(src, p) }) }
+            x = .None
+        } else if code == 11i64 { f.origin.x = pair_f64(src, p) }
+        else if code == 21i64 { f.origin.y = pair_f64(src, p) }
+        else if code == 31i64 { f.origin.z = pair_f64(src, p) }
+        else if code == 210i64 { f.normal.x = pair_f64(src, p) }
+        else if code == 220i64 { f.normal.y = pair_f64(src, p) }
+        else if code == 230i64 { f.normal.z = pair_f64(src, p) }
+        else if code == 71i64 { f.enabled = pair_i64(src, p) != 0i64 }
+        else if code == 72i64 { front = pair_i64(src, p) != 0i64 }
+        else if code == 41i64 { f.back_clip = .Some(pair_f64(src, p)) }
+        else if code == 40i64 {
+            if front {
+                f.front_clip = .Some(pair_f64(src, p))
+                front = false
+            } else {
+                if n < 12u64 { f.inverse_block_transform[n] = pair_f64(src, p) }
+                else if n < 24u64 { f.clip_bound_transform[n - 12u64] = pair_f64(src, p) }
+                n = n + 1u64
+            }
+        }
+    }
+    f
+}
+
+priv fn restore_filters(src: [u8], mut d: model.doc.CadDocument) {
+    if d.inserts.len() == 0u64 || d.entities_section_end == 0u32 { return }
+    let cur = annotation_cursor(src)
+    cur.at = d.entities_section_end.to_u64()
+    let nested = Map.new<u64, Link>()
+    let outer = Map.new<u64, Link>()
+    let records = Map.new<u64, Link>()
+    let offsets = Map.new<u64, u64>()
+    let pending = Vec.new<model.blocks.Filter>()
+    while true {
+        let p = next_pair(src, mut cur)
+        if !p.valid { break }
+        if p.code != 0i64 { continue }
+        if pair_trimmed_eq(src, p, "EOF") { break }
+        if pair_trimmed_eq(src, p, "DICTIONARY") { read_link(src, mut cur, mut nested, mut outer, mut records) }
+        else if pair_trimmed_eq(src, p, "XRECORD") {
+            let at = cur.at
+            while true {
+                let h = next_pair(src, mut cur)
+                if !h.valid { break }
+                if h.code == 0i64 { push_back(mut cur, h); break }
+                if h.code == 5i64 { offsets.insert(pair_handle(src, h), at); break }
+            }
+        }
+        else if pair_trimmed_eq(src, p, "SPATIAL_FILTER") { pending.push(read_filter(src, mut cur)) }
+    }
+    if pending.is_empty() { return }
+    let inserts = Map.new<u64, u64>()
+    let i = 0u64
+    while i < d.inserts.len() {
+        let start = d.inserts.view_of().span_start[i].to_u64()
+        cur.at = start
+        cur.len = d.inserts.view_of().span_end[i].to_u64()
+        let extension = false
+        while cur.at < cur.len {
+            let p = next_pair(src, mut cur)
+            if !p.valid || (p.code == 0i64 && p.pair_start != start) { break }
+            if p.code == 102i64 { extension = pair_trimmed_eq(src, p, "{ACAD_XDICTIONARY") }
+            if extension && p.code == 360i64 {
+                inserts.insert(d.inserts.view_of().handle[i], pair_handle(src, p))
+                break
+            }
+        }
+        i = i + 1u64
+    }
+    let clips = model.blocks.Filters.new()
+    for f in move pending {
+        if nested.lookup(f.dictionary) is .Some(group) {
+            if group.target != f.handle { continue }
+            if outer.lookup(group.owner) is .Some(ext) {
+                if ext.target != f.dictionary { continue }
+                if inserts.lookup(ext.owner) == .Some(group.owner) {
+                    f.extension = group.owner
+                    f.insert = ext.owner
+                    if f.roundtrip_dict != 0u64 && records.lookup(f.roundtrip_dict) is .Some(record) {
+                        if record.owner == f.handle && offsets.lookup(record.target) is .Some(offset) {
+                            f.roundtrip_record = record.target
+                            read_inverse(src, offset, mut f)
+                        }
+                    }
+                    clips.add(move f)
+                }
+            }
+        }
+    }
+    if !clips.records.is_empty() { d.filters = .Some(move clips) }
+}
+
+priv fn read_inverse(src: [u8], at: u64, mut f: model.blocks.Filter) {
+    let cur = annotation_cursor(src)
+    cur.at = at
+    let r = model.objects.XRecord.new(f.roundtrip_record, f.roundtrip_dict)
+    let extra = std.bytes.Bytes.new()
+    let body = false
+    let first = true
+    let list = false
+    let x = 0.0
+    let y = 0.0
+    let axis = 0u8
+    while true {
+        let p = next_pair(src, mut cur)
+        if axis == 2u8 {
+            let z = p.valid && p.code == 30i64
+            r.entries.push((10i32, .Point3D(x, y, if z { pair_f64(src, p) } else { 0.0 })))
+            axis = 0u8
+            if z { continue }
+        }
+        if !p.valid || p.code == 0i64 { break }
+        if !body {
+            if p.code == 100i64 && pair_trimmed_eq(src, p, "AcDbXrecord") { body = true }
+            continue
+        }
+        if first {
+            first = false
+            if p.code == 280i64 { continue }
+        }
+        if p.code == 102i64 {
+            let key = pair_str_trimmed(src, p)
+            list = key == "ACAD_INVERTEDCLIP_ROUNDTRIP" || key == "ACAD_INVERTEDCLIP_ROUNDTRIP_COMPARE"
+            if list { r.entries.push((102i32, .Str(move key))); axis = 0u8; continue }
+        }
+        if list {
+            if p.code == 10i64 && axis == 0u8 { x = pair_f64(src, p); axis = 1u8; continue }
+            if p.code == 20i64 && axis == 1u8 { y = pair_f64(src, p); axis = 2u8; continue }
+            list = false
+        }
+        if cur.is_binary { dxf.binary.ascii_span(src, p.pair_start, cur.at, mut extra) }
+        else { extra.push_bytes(src[p.pair_start..cur.at]) }
+    }
+    if axis == 0u8 { f.inverted = r.inverted_clip(f.boundary.view_of()) }
+    f.roundtrip_extras = extra.into_vec()
+}

@@ -1,0 +1,73 @@
+namespace civil.point
+
+pub fn replace_group(scan: civil.record.DwgScan, row: civil.record.DwgRecord, db: model.cogo.Database, numbers: [u32], order: Option<i32>) -> Option<Vec<u8>> {
+    let data = scan.object_bytes.view_of()
+    let rec = civil.record.read_object_record_at(data, row.span_start.to_u64(), scan.version)
+    if !rec.ok || rec.type_code != row.class_number || rec.span_end != row.span_end { return .None }
+    let refs = rec.mr.handle.bit_position()
+    let common = dwg.objects.read_common_non_entity_data(mut rec.mr, data, scan.version)
+    if common.handle != row.handle { return .None }
+    let span = GroupSpan {}
+    let g = decode_group(mut rec.mr, data, row.handle, common.owner_handle, mut span) ?? return .None
+    if g.serial is .None || span.end == 0u64 || span.end > refs { return .None }
+    let raw = data[rec.mr.main.base..row.span_end.to_u64()]
+    let w = bits.stream.BitWriter.new(.AC1032)
+    if order is .Some(n) {
+        dwg.delta.copy_bit_range(mut w, raw, 0u64, span.serial)
+        w.write_bl(n)
+        dwg.delta.copy_bit_range(mut w, raw, span.numbers, refs)
+    } else {
+        dwg.delta.copy_bit_range(mut w, raw, 0u64, span.numbers)
+        let bounds = write_numbers(mut w, numbers, db, false)
+        dwg.delta.copy_bit_range(mut w, raw, span.middle, span.bounds)
+        write_bounds(mut w, bounds)
+        dwg.delta.copy_bit_range(mut w, raw, span.end, refs)
+    }
+    let handles = w.bit_position()
+    dwg.delta.copy_bit_range(mut w, raw, refs, raw.len() * 8u64)
+    let record = dwg.delta.wrap_body(move w.into_bytes(), handles)
+    let at = record.view_of()
+    let check = civil.record.read_object_record_at(at, 0u64, .AC1032)
+    if !check.ok || dwg.objects.common_handle(mut check.mr, at, .AC1032) != row.handle { return .None }
+    let after = read_group(mut check.mr, at, row.handle, common.owner_handle) ?? return .None
+    if after.query != g.query || after.classification != g.classification || after.name != g.name || after.elevation != g.elevation { return .None }
+    if order is .Some(_) {
+        if after.serial != order || after.numbers != g.numbers { return .None }
+    } else {
+        if after.numbers.len() != numbers.len() { return .None }
+        let i = 0u64
+        while i < numbers.len() {
+            if after.numbers[i] != numbers[i] { return .None }
+            i = i + 1u64
+        }
+    }
+    .Some(move record)
+}
+
+fn refresh_groups(scan: civil.record.DwgScan, db: model.cogo.Database, mut ops: Vec<dwg.delta.PatchOp>, mut records: Vec<Vec<u8>>) -> bool {
+    let by_handle = Map.new<u64, u64>()
+    let i = 0u64
+    let n = 0u64
+    for row in scan.records {
+        if row.dxf_name == "AECC_POINT_PG" { n = n + 1u64 }
+        if row.dxf_name == "AECC_POINT_PG" || row.dxf_name == "AECC_QUERY_STATEMENT" { by_handle.insert(row.handle, i) }
+        i = i + 1u64
+    }
+    if n != scan.civil.groups.len() { return false }
+    for group in scan.civil.groups {
+        if group.database != db.handle { return false }
+        if group.id == 33i32 && group.name == "_All Points" { continue }
+        let statement_index = by_handle.lookup(group.query) ?? return false
+        let q = read_query(scan, scan.records[statement_index]) ?? return false
+        let row = by_handle.lookup(group.handle) ?? return false
+        let taken = Map.new<u32, bool>()
+        for name in q.groups {
+            for other in scan.civil.groups { if other.name == name { for n in other.numbers { taken.insert(n, true) } } }
+        }
+        let numbers = q.members_with(db, taken)
+        let record = replace_group(scan, scan.records[row], db, numbers.view_of(), .None) ?? return false
+        ops.push(dwg.delta.PatchOp { handle: group.handle })
+        records.push(move record)
+    }
+    true
+}

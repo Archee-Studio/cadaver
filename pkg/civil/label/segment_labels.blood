@@ -1,0 +1,113 @@
+namespace civil.label
+
+@derive(Copy, Eq)
+pub struct Segment {
+    pub handle: u64
+    pub target: u64
+    pub style: u64
+    pub alternate: u64
+    pub layer: u32 = 0u32
+    pub state: u8 = 0x64u8
+}
+
+@derive(Copy, Eq)
+pub struct SegmentPlace {
+    pub segment: i32
+    pub fraction: f64
+    pub anchor: model.types.Vec2
+}
+
+priv fn segment_entity(mut e: Entity, d: Segment) {
+    e.references.push((5u8, d.handle))
+    e.references.push((4u8, 0u64))
+    e.references.push((5u8, 0u64))
+    e.references.push((5u8, d.style))
+    e.references.push((5u8, d.alternate))
+    e.group.settings.keys = Vec.new<civil.style.Field>()
+}
+
+pub fn add_parcel(mut objects: dwg.write.NamedObjects, d: Segment, place: SegmentPlace) -> bool {
+    if d.state != 0x20u8 && d.state != 0x64u8 { return false }
+    if !civil.record.label_targets(objects, d.handle, d.target, "AECC_PARCEL_SEGMENT", d.style, 0u64) ||
+        !civil.record.label_targets(objects, d.handle, d.target, "AECC_PARCEL_SEGMENT", d.alternate, 0u64) { return false }
+    if place.segment < 0i32 || !std.f64.is_finite(place.fraction) || place.fraction < 0.0 || place.fraction >= 1.0 ||
+        !std.f64.is_finite(place.anchor.x) || !std.f64.is_finite(place.anchor.y) { return false }
+    let ratio = place.segment.to_f64() + place.fraction
+    if ratio >= place.segment.to_f64() + 1.0 { return false }
+    let e = civil.record.label_entity("AECC_PARCEL_SEGMENT_LABEL", "AeccImpParcelSegmentLabel", d.target, 0u64, 0u32, 71i32, [], 0u64)
+    segment_entity(mut e, d)
+    if d.state == 0x64u8 { e.group.extra = .Some(2u8) }
+    let label = civil.record.new_label(0i32)
+    label.nodes[0u64].code = 0u8
+    label.nodes[0u64].keys.push(civil.style.Field { key: 0x02001026u32, value: .Number(ratio) })
+    label.nodes[0u64].ids.push(0x02001026i32)
+    let properties = Vec.new<Property>()
+    for id in [24u8, 22u8] {
+        properties.push(Property { id, set: 0x0CC0u16, kind: 16u8, value: .Reference(0u64) })
+    }
+    let blocks = Vec.new<Block>()
+    blocks.push(Block { words: (0i32, 0i32), bits: 0u8, code: 16u8, properties: move properties })
+    label.overrides.push(move blocks)
+    e.group.labels.push(move label)
+    let w = bits.stream.BitWriter.new(.AC1032)
+    for x in [place.anchor.x, place.anchor.y] { w.write_2bits(0u8); w.write_rd(x) }
+    w.write_3bits(4u8)
+    for key in [2i32, 0x0F00B433i32, 0x0F00B437i32, 2i32, 0x0F00B434i32, 0x0F00B438i32] { w.write_bl(key) }
+    e.group.residual_bits = w.bit_position()
+    e.group.residual = w.into_bytes()
+    let body = e.body(d.handle, d.layer) ?? return false
+    objects.aec.push(move body)
+    true
+}
+
+@derive(Eq)
+pub struct SegmentTable {
+    pub state: u8
+    pub style: u64
+    pub sibling: u64
+    pub members: Vec<u64>
+}
+
+pub fn table_anchor(mut r: bits.stream.BitCursor, data: [u8], pos: u64) -> Option<model.types.Vec2> {
+    if r.bit_position() > pos || r.end_bit < pos + 130u64 { return .None }
+    r.seek(data, pos)
+    if r.read_2bits(data) != 0u8 { return .None }
+    let x = r.read_rd(data)
+    let y = r.read_rd(data)
+    if r.has_error || !std.f64.is_finite(x) || !std.f64.is_finite(y) { return .None }
+    .Some(model.types.Vec2 { x, y })
+}
+
+priv fn moved_face(scan: civil.record.DwgScan, index: u64, at: u64, point: model.types.Vec2) -> Option<Vec<u8>> {
+    let row = scan.records[index]
+    let data = scan.object_bytes.view_of()
+    let rec = civil.record.read_object_record_at(data, row.span_start.to_u64(), scan.version)
+    let refs = rec.mr.handle.bit_position()
+    if !rec.ok || !civil.record.native_start(mut rec.mr, data, row, scan.version) { return .None }
+    let raw = data[rec.mr.main.base..row.span_end.to_u64()]
+    if at > refs { return .None }
+    let w = bits.stream.BitWriter.new(.AC1032)
+    dwg.delta.copy_bit_range(mut w, raw, 0u64, at)
+    for c in std.bytes.of_str("01000000010100000001101000000010000000001011000000000011000001001").view_of() { w.write_bit(c == 49u8) }
+    for x in [point.x, point.y] { w.write_2bits(0u8); w.write_rd(x) }
+    w.write_3bits(4u8)
+    dwg.delta.copy_bit_range(mut w, raw, at, refs)
+    let start = w.bit_position()
+    for _ in 0u64..5u64 { let _ = rec.mr.handle.read_handle(data) }
+    if rec.mr.handle.has_error { return .None }
+    dwg.delta.copy_bit_range(mut w, raw, refs, rec.mr.handle.bit_position())
+    w.write_handle(4u8, 0u64)
+    w.write_handle(5u8, 0u64)
+    .Some(move dwg.delta.wrap_body(move w.into_bytes(), start))
+}
+
+pub fn move_parcel(data: [u8], handle: u64, point: model.types.Vec2) -> Vec<u8> fails { civil.record.Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail civil.record.Error { msg: "Label edits require R2018" } }
+    if !std.f64.is_finite(point.x) || !std.f64.is_finite(point.y) { fail civil.record.Error { msg: "Expected a finite position" } }
+    let scan = civil.record.scan(data)?
+    let index = civil.record.record_index(scan, handle) ?? fail civil.record.Error { msg: "Missing parcel area label" }
+    let face = civil.record.face_label(scan, index) ?? fail civil.record.Error { msg: "Unsupported parcel area label" }
+    if face.moved || face.wide { fail civil.record.Error { msg: "Only a label that was never moved can be moved" } }
+    let record = moved_face(scan, index, face.at, point) ?? fail civil.record.Error { msg: "Cannot rewrite the parcel area label" }
+    civil.record.write_grade(data, handle, move record)?
+}

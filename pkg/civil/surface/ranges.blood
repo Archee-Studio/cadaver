@@ -1,0 +1,82 @@
+namespace civil.surface
+
+priv fn replace_range_refs(mut r: bits.stream.BitCursor, data: [u8], raw: [u8], first: u64, old: u64, count: u64, mut w: bits.stream.BitWriter) -> bool {
+    let offsets = Vec.new<u64>()
+    let check = r
+    while r.remaining() >= 8u64 {
+        offsets.push(r.bit_position())
+        let _ = r.read_handle(data)
+        if r.has_error { return false }
+    }
+    if offsets.len() < 2u64 + 2u64 * old { return false }
+    let end = offsets.len() - 2u64
+    let at = end - 2u64 * old
+    check.seek(data, offsets[at])
+    while check.bit_position() < offsets[end] {
+        let (code, h) = check.read_handle(data)
+        if check.has_error || code > 5u8 || h != 0u64 { return false }
+    }
+    dwg.delta.copy_bit_range(mut w, raw, first, offsets[at])
+    let i = 0u64
+    while i < 2u64 * count { w.write_handle(5u8, 0u64); i = i + 1u64 }
+    dwg.delta.copy_bit_range(mut w, raw, offsets[end], r.bit_position())
+    true
+}
+
+priv fn updated_ranges(data: [u8], row: civil.record.DwgRecord, h: History, ranges: [ElevationRange]) -> Option<Vec<u8>> {
+    let (start, end) = h.range_span() ?? return .None
+    let rec = civil.record.read_object_record_at(data, row.span_start.to_u64(), .AC1032)
+    let refs = rec.mr.handle.bit_position()
+    let text = rec.mr.text.bit_position()
+    if row.kind != .TinSurface || !rec.ok || rec.type_code != row.class_number || rec.span_end != row.span_end ||
+        !civil.record.native_start(mut rec.mr, data, row, .AC1032) || start < rec.mr.main.bit_position() || end > text { return .None }
+    let strings = Vec.new<str>()
+    let prefix = rec.mr.text.text_stream_pos
+    if prefix < 0i64 || !civil.record.texts(mut rec.mr.text, data, mut strings) { return .None }
+    let need = 2u64 * h.ranges.len()
+    for d in h.definitions { need = need + definition_texts(d.kind) }
+    if strings.len() != need + 5u64 && strings.len() != need + 6u64 { return .None }
+    let raw = data[rec.mr.main.base..row.span_end.to_u64()]
+    let b = dwg.write.ObjBuilder32.new()
+    dwg.delta.copy_bit_range(mut b.main, raw, 0u64, start)
+    if !emit_ranges(mut b.main, ranges) { return .None }
+    dwg.delta.copy_bit_range(mut b.main, raw, end, text)
+    dwg.delta.copy_bit_range(mut b.text, raw, text, prefix.to_u64())
+    let suffix = strings.len() - 3u64
+    let at = suffix - 2u64 * h.ranges.len()
+    for s in strings.view_of()[0u64..at] { b.text.write_text(s) }
+    for m in ranges {
+        if m.label.len() > 32767u64 || m.hatch.len() > 32767u64 { return .None }
+        b.text.write_text(m.label)
+        b.text.write_text(m.hatch)
+    }
+    for s in strings.view_of()[suffix..strings.len()] { b.text.write_text(s) }
+    if !replace_range_refs(mut rec.mr.handle, data, raw, refs, h.ranges.len(), ranges.len(), mut b.handle) { return .None }
+    let (payload, tail) = b.finish_three_stream()
+    let split = payload.len() * 8u64 - tail
+    let out = dwg.delta.wrap_body(move payload, split)
+    let after = out.view_of()
+    let check = civil.record.read_object_record_at(after, 0u64, .AC1032)
+    if !check.ok || !civil.record.native_start(mut check.mr, after, row, .AC1032) { return .None }
+    let verify = read_history(check.mr.main, after, row.handle, false) ?? return .None
+    if verify.ranges.len() != ranges.len() || verify.definitions.len() != h.definitions.len() || verify.auto_rebuild != h.auto_rebuild { return .None }
+    let labels = Vec.new<str>()
+    if !civil.record.texts(mut check.mr.text, after, mut labels) || labels.len() != at + 2u64 * ranges.len() + 3u64 { return .None }
+    let i = 0u64
+    while i < ranges.len() {
+        verify.ranges[i].label = labels[at + 2u64 * i].clone()
+        verify.ranges[i].hatch = labels[at + 2u64 * i + 1u64].clone()
+        if verify.ranges[i] != ranges[i] { return .None }
+        i = i + 1u64
+    }
+    .Some(move out)
+}
+
+pub fn patch_ranges(data: [u8], handle: u64, ranges: [ElevationRange]) -> Vec<u8> fails { civil.record.Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail civil.record.Error { msg: "Terrain edits require R2018" } }
+    let scan = civil.record.scan(data)?
+    let index = civil.record.record_index(scan, handle) ?? fail civil.record.Error { msg: "Missing terrain surface" }
+    let h = scan.surface_history(index) ?? fail civil.record.Error { msg: "Unknown terrain history" }
+    let out = updated_ranges(scan.object_bytes.view_of(), scan.records[index], h, ranges) ?? fail civil.record.Error { msg: "Invalid analysis range or unsupported terrain layout" }
+    civil.record.write_grade(data, handle, move out)?
+}

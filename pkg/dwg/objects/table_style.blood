@@ -1,0 +1,151 @@
+namespace dwg.objects
+
+priv fn table_color(mut r: bits.stream.MergedCursor, data: [u8]) -> bits.stream.CmColor {
+    let version = r.version
+    if version < .AC1018 { r.version = .AC1018 }
+    let color = r.read_cmc(data)
+    r.version = version
+    color
+}
+
+priv fn content_format(mut r: bits.stream.MergedCursor, data: [u8]) -> model.cells.ContentFormat {
+    model.cells.ContentFormat {
+        overrides: r.read_bl(data),
+        flags: r.read_bl(data),
+        data_type: r.read_bl(data),
+        unit_type: r.read_bl(data),
+        format: r.read_text(data),
+        rotation: r.read_bd(data),
+        block_scale: r.read_bd(data),
+        alignment: r.read_bl(data),
+        color: table_color(mut r, data),
+        text_style: r.read_resolved(data),
+        height: r.read_bd(data),
+    }
+}
+
+priv fn read_cell_style(mut r: bits.stream.MergedCursor, data: [u8], linked: bool) -> model.cells.Style {
+    let v = model.cells.Style {
+        style_type: r.read_bl(data),
+        data_flags: r.read_bs(data),
+        content: model.cells.ContentFormat {},
+        borders: Vec.new<model.cells.Border>(),
+    }
+    if v.data_flags == 0i16 { return v }
+    v.overrides = r.read_bl(data)
+    v.merge_flags = r.read_bl(data)
+    v.background = table_color(mut r, data)
+    v.fill_enabled = !v.background.is_by_block
+    v.layout = r.read_bl(data)
+    v.content = content_format(mut r, data)
+    v.margin_flags = r.read_bs(data)
+    if v.margin_flags != 0i16 && (!linked || (v.margin_flags & 1i16) != 0i16) {
+        v.vertical_margin = r.read_bd(data)
+        v.horizontal_margin = r.read_bd(data)
+        v.bottom_margin = r.read_bd(data)
+        v.right_margin = r.read_bd(data)
+        v.horizontal_spacing = r.read_bd(data)
+        v.vertical_spacing = r.read_bd(data)
+    }
+    let n = r.read_bl(data)
+    if n < 0i32 || n > 65536i32 || (!linked && n > 6i32) || n.to_u64() > r.main.remaining() / 2u64 { r.main.has_error = true; return v }
+    while v.borders.len() < n.to_u64() && !truncated(r) {
+        let mask = r.read_bl(data)
+        let b = model.cells.Border { mask }
+        if mask != 0i32 && (!linked || mask == 1i32 || mask == 2i32 || mask == 4i32 || mask == 8i32 || mask == 16i32 || mask == 32i32) {
+            b.flags = r.read_bl(data)
+            b.kind = r.read_bl(data)
+            b.color = table_color(mut r, data)
+            b.weight = r.read_bl(data)
+            b.line_type = r.read_resolved(data)
+            b.visible = (r.read_bl(data) != 0i32) != linked
+            b.double_spacing = r.read_bd(data)
+        }
+        v.borders.push(move b)
+    }
+    v
+}
+
+priv fn named_cell(mut r: bits.stream.MergedCursor, data: [u8]) -> model.cells.NamedStyle {
+    let style = read_cell_style(mut r, data, false)
+    model.cells.NamedStyle { id: r.read_bl(data), kind: r.read_bl(data), name: r.read_text(data), style: move style }
+}
+
+priv fn legacy_cell(mut r: bits.stream.MergedCursor, data: [u8], id: i32, name: str) -> model.cells.NamedStyle {
+    let v = model.cells.Style { content: model.cells.ContentFormat {}, borders: Vec.new<model.cells.Border>() }
+    v.content.text_style = r.read_resolved(data)
+    v.content.height = r.read_bd(data)
+    v.content.alignment = r.read_bs(data).to_i32()
+    v.content.color = table_color(mut r, data)
+    v.background = table_color(mut r, data)
+    v.fill_enabled = r.read_bit(data)
+    let i = 0i32
+    while i < 6i32 {
+        let weight = r.read_bs(data).to_i32()
+        let visible = r.read_bit(data)
+        v.borders.push(model.cells.Border { mask: 1i32 << i, weight, visible, color: table_color(mut r, data) })
+        i = i + 1i32
+    }
+    if r.version == .AC1021 {
+        v.content.data_type = r.read_bl(data)
+        v.content.unit_type = r.read_bl(data)
+        v.content.format = r.read_text(data)
+    }
+    model.cells.NamedStyle { id, kind: 0i32, name: name.clone(), style: move v }
+}
+
+priv fn read_table_style(result: Objects, common: NonEntityCommon, mut r: bits.stream.MergedCursor, data: [u8]) -> Option<Decoded> {
+    let owner = common.owner_handle
+    let name = entry_name(result.store, owner, r.ref_handle)
+    let v = model.cells.TableStyle {
+        settings: model.objects.TableStyle { handle: r.ref_handle, owner, name: name.clone() },
+        overrides: Vec.new<(i32, model.cells.NamedStyle)>(),
+        legacy_rows: Vec.new<model.cells.NamedStyle>(),
+        cell_map: Vec.new<model.cells.NamedStyle>(),
+    }
+    if result.names.by_app.contains("ACADANNOTATIVE") {
+        if result.xdata(r.ref_handle) is .Some(xd) { v.settings.read_annotation(xd) }
+    }
+    if r.version >= .AC1024 { v.version = r.read_byte(data) }
+    v.settings.description = r.read_text(data)
+    if name == "" { v.settings.name = v.settings.description.clone() }
+    if r.version < .AC1024 {
+        v.settings.flow_direction = r.read_bs(data)
+        v.settings.flags = r.read_bs(data).to_i32()
+        v.settings.horiz_cell_margin = r.read_bd(data)
+        v.settings.vert_cell_margin = r.read_bd(data)
+        v.settings.title_suppressed = r.read_bit(data)
+        v.settings.header_suppressed = r.read_bit(data)
+        v.legacy_rows.push(legacy_cell(mut r, data, 3i32, "_DATA"))
+        v.legacy_rows.push(legacy_cell(mut r, data, 1i32, "_TITLE"))
+        v.legacy_rows.push(legacy_cell(mut r, data, 2i32, "_HEADER"))
+    } else {
+        v.settings.flags = r.read_bl(data)
+        v.settings.title_suppressed = (v.settings.flags & 1i32) != 0i32
+        v.settings.header_suppressed = (v.settings.flags & 2i32) != 0i32
+        v.marker = r.read_bl(data)
+        v.cell_style_handle = r.read_resolved(data)
+        let base = named_cell(mut r, data)
+        v.settings.horiz_cell_margin = base.style.horizontal_margin
+        v.settings.vert_cell_margin = base.style.vertical_margin
+        if (base.style.merge_flags & 65536i32) != 0i32 { v.settings.flow_direction = 1i16 }
+        v.base = .Some(move base)
+        let n = r.read_bl(data)
+        if n < 0i32 || n > 64i32 { return .None }
+        while v.overrides.len() < n.to_u64() && !truncated(r) {
+            let key = r.read_bl(data)
+            v.overrides.push((key, named_cell(mut r, data)))
+        }
+    }
+    if truncated(r) { return .None }
+    if common.extension != 0u64 {
+        if v.legacy_rows.len() > 0u64 { restore_rows(mut v, result, common.extension) }
+        if v.cell_style_handle == 0u64 {
+            let h = result.store.resolve_entry(common.extension, "ACAD_ROUNDTRIP_2008_TABLESTYLE_TEMPLATE") ?? 0u64
+            if result.store.unknown(h) is .Some(entry) {
+                if entry.type_name == "TABLETEMPLATE" { v.cell_style_handle = h }
+            }
+        }
+    }
+    .Some(.TableStyle(move v))
+}

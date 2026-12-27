@@ -1,0 +1,120 @@
+namespace civil.profile
+
+priv fn hang_profile(mut s: civil.record.Stored, mut held: civil.surface.HeldAlignment, chain: model.profile.Chain, on: u64) -> bool {
+    held.profiles.push(chain.handle)
+    if chain.identifier != [0u8; 16] {
+        let plan = civil.surface.solve(held.design) ?? return false
+        let order = held.design.order() ?? return false
+        let anchor = civil.surface.anchor_on(held.design, plan, order.view_of(), civil.surface.PROFILE_ANCHOR, chain.identifier, plan.start) ?? return false
+        held.design.anchors.push(move anchor)
+        if !civil.surface.order_anchors(mut held.design) { return false }
+    }
+    let first = s.next
+    let owner = held.design.handle
+    if !civil.surface.put_alignment(mut s, mut held) { return false }
+    if !civil.surface.helpers(mut s, chain.handle) { return false }
+    let body = civil.corridor.profile_record(chain, first, owner, 0u32) ?? return false
+    s.add_entity(move body, on)
+}
+
+priv fn finish_profile(mut s: civil.record.Stored, mut held: civil.surface.HeldAlignment, chain: model.profile.Chain, on: u64) -> civil.record.Added fails { civil.record.Error } {
+    let handle = chain.handle
+    if !hang_profile(mut s, mut held, chain, on) { fail civil.surface.deny("The profile cannot be written") }
+    civil.record.Added { drawing: s.finish()?, handle }
+}
+
+pub fn add(data: [u8], alignment: u64, name: str, pvis: [model.types.Vec2], curves: [model.profile.Curve], style: u64, layer: str) -> civil.record.Added fails { civil.record.Error } {
+    if name == "" { fail civil.surface.deny("A profile needs a name") }
+    let s = civil.record.open_stored(data)?
+    let held = civil.surface.written_alignment(s, alignment)?
+    let on = civil.surface.alignment_layer(s, layer)?
+    let found = civil.surface.profile_style_of(mut s, style)?
+    let handle = s.allocate()
+    let chain = model.profile.Chain.layout(handle, pvis, curves) ?? fail civil.surface.deny("The curves do not fit between the points of intersection")
+    chain.name = name.clone()
+    chain.style = found
+    chain.alignment = alignment
+    chain.identifier = civil.surface.offset_guid(handle, 4u32)
+    finish_profile(mut s, mut held, chain, on)?
+}
+
+pub fn add_entities(data: [u8], alignment: u64, name: str, entities: [model.profile.FixedEntity], layer: str) -> civil.record.Added fails { civil.record.Error } {
+    if name == "" { fail civil.surface.deny("A profile needs a name") }
+    let s = civil.record.open_stored(data)?
+    let held = civil.surface.written_alignment(s, alignment)?
+    let on = civil.surface.alignment_layer(s, layer)?
+    let found = civil.surface.profile_style_of(mut s, 0u64)?
+    let handle = s.allocate()
+    let chain = model.profile.Chain.from_entities(handle, entities)
+        ?? fail civil.surface.deny("A profile needs valid entities, a floating one after a parabola and a free tangent between two")
+    chain.name = name.clone()
+    chain.style = found
+    chain.alignment = alignment
+    chain.identifier = civil.surface.offset_guid(handle, 4u32)
+    finish_profile(mut s, mut held, chain, on)?
+}
+
+pub fn from_surface(data: [u8], alignment: u64, surface: u64, name: str, offset: f64, range: Option<(f64, f64)>, points: [model.types.Vec2], layer: str) -> civil.record.Added fails { civil.record.Error } {
+    if name == "" || !std.f64.is_finite(offset) { fail civil.surface.deny("A surface profile needs a name and a finite offset") }
+    if points.len() == 1u64 || points.len() > 100000u64 { fail civil.surface.deny("A sampled chain needs two or more points") }
+    let s = civil.record.open_stored(data)?
+    if s.class_of(surface) != "AECC_TIN_SURFACE" { fail civil.surface.deny("The surface does not exist") }
+    let held = civil.surface.written_alignment(s, alignment)?
+    let on = civil.surface.alignment_layer(s, layer)?
+    let found = civil.surface.profile_style_of(mut s, 0u64)?
+    let plan = civil.surface.solve(held.design) ?? fail civil.surface.deny("The alignment cannot be solved")
+    let length = civil.surface.plan_length(plan)
+    let (low, high) = range ?? (0.0, length)
+    let tol = 1e-9 * if length > 1.0 { length } else { 1.0 }
+    if !(std.f64.is_finite(low) && std.f64.is_finite(high) && low >= 0.0 && low < high && high <= length + tol) {
+        fail civil.surface.deny("The stations must run forward within the alignment")
+    }
+    let handle = s.allocate()
+    let chain = model.profile.Chain.new(handle, if range is .None { 7i32 } else { 71i32 })
+    if points.len() > 0u64 {
+        chain = model.profile.Chain.sampled(handle, surface, points, offset, range is .None)
+            ?? fail civil.surface.deny("The chain's stations must not fall and a joint needs a record on each side")
+    }
+    chain.surface = surface
+    chain.sample_offset = offset
+    chain.start_station = low
+    chain.end_station = high
+    chain.name = name.clone()
+    chain.style = found
+    chain.alignment = alignment
+    finish_profile(mut s, mut held, chain, on)?
+}
+
+priv fn fixed_entity(e: model.profile.Element) -> Option<model.profile.FixedEntity> {
+    if e.form == 2u32 && e.constraint == 0i32 { return .Some(.Tangent(e.a, e.b)) }
+    if e.form == 6u32 && e.constraint == 11i32 { return .Some(.ParabolaThreePoints(e.a, e.b, e.c)) }
+    if e.form == 4u32 && e.constraint == 11i32 { return .Some(.CircularThreePoints(e.a, e.b, e.c)) }
+    if e.form == 6u32 && e.constraint == 12i32 { return .Some(.ParabolaTwoPointsGrade(e.a, e.b, e.value, e.parameter == 1i32)) }
+    .None
+}
+
+pub fn add_static(data: [u8], source: u64, name: str, layer: str) -> civil.record.Added fails { civil.record.Error } {
+    if name == "" { fail civil.surface.deny("A profile needs a name") }
+    let s = civil.record.open_stored(data)?
+    if s.class_of(source) != "AECC_PROFILE" { fail civil.surface.deny("Not a profile") }
+    let links = s.links(source)
+    if links.len() <= 12u64 { fail civil.surface.deny("The source has no alignment") }
+    let entities = Vec.new<model.profile.FixedEntity>()
+    let found = false
+    for chain in s.scan.profiles.profiles {
+        if chain.handle != source { continue }
+        found = true
+        if chain.offset == 0.0 { fail civil.surface.deny("The source is not an offset profile") }
+        for first in chain.elements {
+            if first.previous != 0i32 { continue }
+            let at = first.id
+            while at != 0i32 && entities.len() <= chain.elements.len() {
+                let i = chain.by_id.lookup(at) ?? fail civil.surface.deny("The source's entities cannot be followed")
+                entities.push(fixed_entity(chain.elements[i]) ?? fail civil.surface.deny("The source's entities are not fixed entities"))
+                at = chain.elements[i].next
+            }
+        }
+    }
+    if !found || entities.is_empty() { fail civil.surface.deny("The source profile cannot be read") }
+    add_entities(data, links[12u64], name, entities.view_of(), layer)?
+}

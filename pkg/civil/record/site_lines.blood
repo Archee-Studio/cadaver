@@ -1,0 +1,570 @@
+namespace civil.record
+
+pub fn check_feature_line(vertices: [civil.line.Vertex]) fails { Error } {
+    let n = vertices.len()
+    let good = n >= 2u64
+    for i in 0u64..n {
+        let v = vertices[i]
+        if !std.f64.is_finite(v.point.x) || !std.f64.is_finite(v.point.y) || !std.f64.is_finite(v.point.z) || !std.f64.is_finite(v.bulge) { good = false }
+        if i + 1u64 < n && v.point.x == vertices[i + 1u64].point.x && v.point.y == vertices[i + 1u64].point.y { good = false }
+    }
+    if !good { fail Error { msg: "A feature line needs two or more finite points, apart in plan" } }
+    if vertices[0u64].elevation_point || vertices[n - 1u64].elevation_point { fail Error { msg: "The ends of a feature line are PIs" } }
+}
+
+pub fn feature_member(handle: u64, vertices: [civil.line.Vertex], closed: bool) -> SiteMember {
+    let n = vertices.len()
+    let out = SiteMember { handle, kind: civil.site.MemberKind.FeatureLine, closed }
+    for i in 0u64..n {
+        let v = vertices[i]
+        out.path.push(model.arrangement.Knot {
+            x: v.point.x, y: v.point.y, z: v.point.z, bulge: if i + 1u64 < n || closed { v.bulge } else { 0.0 },
+        })
+        out.elevation_points.push(v.elevation_point)
+    }
+    move out
+}
+
+fn read_node_ids(members: [SiteMember], a: Arranged) -> Vec<i32> {
+    let ids = Vec.new<i32>()
+    for _ in a.nodes { ids.push(0i32) }
+    for k in 0u64..std.num.min(members.len(), a.edges.len()) {
+        let m = members[k]
+        let own = 0u64
+        for v in a.edges[k].vertices {
+            if v.inserted { continue }
+            if own < m.ids.len() && m.ids[own].0 > 0i32 { ids[v.node.to_u64() - 1u64] = m.ids[own].0 }
+            own = own + 1u64
+        }
+        if m.read is .Some(r) {
+            for v in a.edges[k].vertices {
+                if !v.inserted { continue }
+                let p = a.point(v.node)
+                for item in r.inserted {
+                    if solved_near(item.0, p) { ids[v.node.to_u64() - 1u64] = item.1; break }
+                }
+            }
+        }
+    }
+    move ids
+}
+
+priv fn pointless(members: [SiteMember]) -> bool {
+    for m in members { if !m.path.is_empty() { return false } }
+    true
+}
+
+priv fn numbered(members: [SiteMember], next: SiteState) -> Option<Arranged> {
+    let a = arranged_keeping(members, next.outside, next.face_keep.view_of(), next.face_read.view_of()) ?? return .None
+    next.number_faces(mut a)
+    .Some(move a)
+}
+
+fn unarranged() -> Error { Error { msg: "The lines cannot be arranged" } }
+
+fn Stored.write_feature(mut s: Stored, handle: u64, name: str, edge: i32, container: u64, style: u64, layer: u64) fails { Error } {
+    let body = civil.site.write_member(model.network.Member {
+        handle, container, edge, name: name.clone(), feature: true, style,
+    }) ?? fail Error { msg: "The feature line cannot be written" }
+    if !s.add_entity(move body, layer) { fail Error { msg: "The feature line cannot be written" } }
+}
+
+priv fn Stored.face_grading(mut s: Stored, anchor: model.types.Vec3) -> u64 fails { Error } {
+    let handle = s.allocate()
+    let body = civil.grading.Plan.face(anchor).body(handle) ?? fail Error { msg: "The face's grading is out of range" }
+    let layer = s.layer_zero()?
+    if !s.add_entity(move body, layer) { fail Error { msg: "The face's grading cannot be added" } }
+    handle
+}
+
+priv fn Stored.move_grading(mut s: Stored, grading: u64, anchor: model.types.Vec3) fails { Error } {
+    if s.class_of(grading) != "AECC_GRADING" { fail Error { msg: "The face's grading is missing" } }
+    let old = s.body(grading) ?? fail Error { msg: "The face's grading is missing" }
+    let body = civil.grading.Plan.face(anchor).body(grading) ?? fail Error { msg: "The face's grading is out of range" }
+    old.main = body.main.clone()
+    old.text = body.text.clone()
+    old.bounds = body.bounds
+    if !s.put(move old) { fail Error { msg: "The face's grading cannot be moved" } }
+}
+
+priv fn Stored.grading_place(s: Stored, grading: u64) -> Option<model.types.Vec3> {
+    let row = s.rows.lookup(grading) ?? return .None
+    let anchors = s.scan.grading_anchors(row) ?? return .None
+    .Some(anchors.0)
+}
+
+pub fn drop_inserted(mut members: Vec<SiteMember>, at: [model.types.Vec2]) {
+    for i in 0u64..members.len() {
+        if members[i].read is .None { continue }
+        let kept = Vec.new<(model.types.Vec2, i32, i32)>()
+        let heights = Vec.new<f64>()
+        if members[i].read is .Some(r) {
+            for j in 0u64..r.inserted.len() {
+                let gone = false
+                for q in at { if gap(q, r.inserted[j].0) <= 1e-9 { gone = true } }
+                if gone { continue }
+                kept.push(r.inserted[j])
+                if j < r.inserted_z.len() { heights.push(r.inserted_z[j]) }
+            }
+        }
+        let copy = copy_member(members[i])
+        let held_read = copy.read ?? continue
+        held_read.inserted = move kept
+        held_read.inserted_z = move heights
+        copy.read = .Some(move held_read)
+        members[i] = move copy
+    }
+}
+
+priv fn take_met_height(mut members: Vec<SiteMember>, next: SiteState) -> bool {
+    let met = Option<(u64, bool)>.None
+    if next.drawn is .Some(d) { met = d.met }
+    let found_met = met ?? return true
+    let o = found_met.0
+    let k = members.len() - 1u64
+    let at = if found_met.1 { members[k].path.len() - 1u64 } else { 0u64 }
+    let p = xy(members[k].path[at])
+    let z = members[k].path[at].z
+    let limit = 1e-9 * (1.0 + std.f64.max(std.f64.abs(p.x), std.f64.abs(p.y)))
+    let other = copy_member(members[o])
+    for i in 0u64..other.path.len() {
+        if gap(xy(other.path[i]), p) <= limit { other.path[i].z = z; break }
+    }
+    members[o] = move other
+    let a = arranged_of(members.view_of(), next.outside) ?? return false
+    let places = Vec.new<model.types.Vec2>()
+    for i in crossings_on(a, o) { places.push(flat(a.nodes[i])) }
+    drop_inserted(mut members, places.view_of())
+    true
+}
+
+priv fn read_faces(members: [SiteMember], old: Arranged, next: SiteState) -> Vec<model.network.SiteFace> {
+    let ids = read_node_ids(members, old)
+    let out = Vec.new<model.network.SiteFace>()
+    for f in 0u64..old.faces.len() {
+        for read in next.face_entries {
+            if read.id != old.face_ids[f] { continue }
+            let entries = Vec.new<(i32, i32)>()
+            for pair in read.entries {
+                let at = found(ids.view_of(), pair.0) ?? break
+                if pair.1 < 0i32 { break }
+                entries.push((at.to_i32() + 1i32, pair.1))
+            }
+            if entries.len() == read.entries.len() && !entries.is_empty() && f < old.inner.faces.len() {
+                out.push(move model.network.SiteFace { id: old.inner.faces[f].id, flags: read.flags, entries: move entries })
+            }
+            break
+        }
+    }
+    move out
+}
+
+priv fn traded_holders(members: [SiteMember], next: SiteState, old: Arranged, was: [i32], graded: [u64], mut holders: Vec<u64>) -> bool {
+    let k = members.len() - 1u64
+    let n = members[k].path.len()
+    for at in 0u64..holders.len() {
+        let f = was[holders[at]]
+        if f == 0i32 { continue }
+        let parts = parts_in(was, graded, f)
+        if parts.len() != 2u64 { continue }
+        let p = parts[0u64]
+        let q = parts[1u64]
+        let puts = if members[k].closed_path() { 1u64 } else { 0u64 }
+        let start = xy(members[k].path[0u64])
+        let met = Option<u64>.None
+        if next.drawn is .Some(d) {
+            if d.met is .Some(m) {
+                if !m.1 && !members[m.0].closed_path() && members[m.0].path.len() > 0u64 {
+                    let limit = 1e-9 * (1.0 + std.f64.max(std.f64.abs(start.x), std.f64.abs(start.y)))
+                    let first = xy(members[m.0].path[0u64])
+                    let last = xy(members[m.0].path[members[m.0].path.len() - 1u64])
+                    if gap(first, start) <= limit || gap(last, start) <= limit { met = .Some(m.0) }
+                }
+            }
+        }
+        let others = Vec.new<SiteMember>()
+        if met is .Some(o) { others = copy_members(members, o) }
+        let j = n
+        while j >= 2u64 {
+            let count = parts_at(members, next.outside, old, f, j) ?? return false
+            if count < 2u64 { break }
+            puts = puts + drawn_times(members[k], j)
+            if met is .Some(_) && j == 2u64 {
+                let other_count = parts_at(others.view_of(), next.outside, old, f, j) ?? return false
+                if other_count < 2u64 { puts = puts + 1u64 }
+            }
+            j = j - 1u64
+        }
+        if puts % 2u64 == 1u64 { holders[at] = if holders[at] == p { q } else { p } }
+    }
+    true
+}
+
+priv fn parts_at(members: [SiteMember], outside: i32, old: Arranged, f: i32, j: u64) -> Option<u64> {
+    let a = drawn_state(members, outside, j, false) ?? return .None
+    let count = 0u64
+    for g in 1u64..a.faces.len() {
+        if old.face_at(a.faces[g].label, 0i32) is .Some(found_face) { if found_face == f { count = count + 1u64 } }
+    }
+    .Some(count)
+}
+
+priv struct Held {
+    handle: u64
+    number: i32
+    label: model.types.Vec2
+    style: u64
+    label_style: u64
+}
+
+priv fn copy_held(h: Held) -> Held {
+    Held { handle: h.handle, number: h.number, label: h.label, style: h.style, label_style: h.label_style }
+}
+
+priv fn Stored.held_parcel(s: Stored, handle: u64) -> Option<Held> {
+    for p in s.scan.network.parcels {
+        if p.handle != handle { continue }
+        if p.parts.len() != 1u64 || p.faces.is_empty() || p.site == 0u64 { return .None }
+        let looks = s.parcel_looks(handle, 0u64, 0u64)
+        return .Some(Held { handle, number: p.number, label: p.label, style: looks.0, label_style: looks.1 })
+    }
+    .None
+}
+
+priv fn Stored.held_parcels(s: Stored, parcels: [u64]) -> Vec<Held> fails { Error } {
+    let out = Vec.new<Held>()
+    for h in sorted_parcels(parcels) {
+        if h == 0u64 { continue }
+        out.push(s.held_parcel(h) ?? fail Error { msg: "A parcel of the site cannot be read" })
+    }
+    move out
+}
+
+priv fn Stored.rewrite_held(mut s: Stored, site: u64, item: Held, move faces: Vec<i32>, label: model.types.Vec2, z: f64,
+    move outline: Vec<Vec<model.types.Vec2>>) fails { Error } {
+    let ok = s.write_parcel_record(ParcelWrite {
+        handle: item.handle, fresh: false, layer: 0u64, site, number: item.number, label, z, faces: move faces,
+        outline: move outline, style: item.style, label_style: item.label_style,
+    })
+    if !ok { fail Error { msg: "A parcel cannot be written" } }
+}
+
+priv fn Stored.plain_line(mut s: Stored, record: SiteRecord, site: u64, members: [SiteMember], name: str, handle: u64, edge: i32,
+    style: u64, layer: u64) fails { Error } {
+    let _ = s.put_container(record.container, site, members, record.parcels.view_of(), record.style, record.state) ?? fail refused_write()
+    s.write_feature(handle, name, edge, record.container, style, layer)?
+}
+
+pub fn Stored.add_feature_line_on(mut s: Stored, site: u64, name: str, vertices: [civil.line.Vertex], closed: bool, layer: str,
+    style: civil.line.Style, marks: civil.site.Marking) -> u64 fails { Error } {
+    check_feature_line(vertices)?
+    let layer_handle = s.layer_named(layer)?
+    let record = s.members_of(site)?
+    ungraded(record.state)?
+    let chosen = match style {
+        civil.line.Style.Container => record.style
+        civil.line.Style.Without => 0u64
+        civil.line.Style.Named(h) => h
+    }
+    let before = Option<Arranged>.None
+    if !pointless(record.members.view_of()) { before = .Some(numbered(record.members.view_of(), record.state) ?? fail unarranged()) }
+    let handle = s.allocate()
+    let members = copy_members(record.members.view_of(), 0xFFFFFFFFu64)
+    members.push(feature_member(handle, vertices, closed))
+    record.state.actor = .Some(members.len() - 1u64)
+    record.state.marks = marks
+    if marks == .Drawn {
+        if record.state.face_map.is_empty() {
+            let prior = arranged_of(members[0u64..members.len() - 1u64], record.state.outside) ?? fail unarranged()
+            record.state.face_next = (prior.next_face, prior.next_face)
+        }
+        record.state.drawn = .Some(drawn_numbering(members.view_of(), record.state.outside) ?? fail unarranged())
+        if !take_met_height(mut members, record.state) { fail unarranged() }
+    }
+    let edge = last_edge_id(record.state, members.len())
+    if before is .Some(old) {
+        record.state.face_read = read_faces(members[0u64..members.len() - 1u64], old, record.state)
+    }
+    if pointless(members.view_of()) {
+        s.plain_line(record, site, members.view_of(), name, handle, edge, chosen, layer_handle)?
+        return handle
+    }
+    let after = numbered(members.view_of(), record.state) ?? fail unarranged()
+    let earlier_faces = 1u64
+    if before is .Some(old) { earlier_faces = old.faces.len() }
+    if earlier_faces == after.faces.len() {
+        let moved = Vec.new<u64>()
+        if before is .Some(old) {
+            for i in 0u64..record.parcels.len() {
+                if record.parcels[i] == 0u64 { continue }
+                let was_id = if i + 1u64 < old.face_ids.len() { old.face_ids[i + 1u64] } else { 0i32 }
+                let now_id = if i + 1u64 < after.face_ids.len() { after.face_ids[i + 1u64] } else { 0i32 }
+                if was_id != now_id { moved.push(i) }
+            }
+        }
+        let held_rows = Vec.new<(u64, Held)>()
+        for i in moved {
+            if s.held_parcel(record.parcels[i]) is .Some(item) { held_rows.push((i, copy_held(item))) }
+        }
+        s.plain_line(record, site, members.view_of(), name, handle, edge, chosen, layer_handle)?
+        for row in held_rows {
+            let i = row.0
+            let face = Vec.new<i32>()
+            face.push(after.face_ids[i + 1u64])
+            s.rewrite_held(site, row.1, move face, after.faces[i + 1u64].label, 0.0, after.face_outline(i.to_i32() + 2i32))?
+        }
+        return handle
+    }
+    let old = before ?? fail Error { msg: "A split face has no arrangement" }
+    s.split_line(mut record, site, members.view_of(), old, move after, name, handle, edge, chosen, layer_handle)?
+    handle
+}
+
+priv fn Stored.split_line(mut s: Stored, mut record: SiteRecord, site: u64, members: [SiteMember], old: Arranged, move first: Arranged,
+    name: str, handle: u64, edge: i32, chosen: u64, layer_handle: u64) fails { Error } {
+    let was = Vec.new<i32>()
+    for i in 1u64..first.faces.len() { was.push(old.face_at(first.faces[i].label, 0i32) ?? 0i32) }
+    let owners = Vec.new<u64>()
+    for f in was {
+        let owner = 0u64
+        if f >= 2i32 && f.to_u64() - 2u64 < record.parcels.len() { owner = record.parcels[f.to_u64() - 2u64] }
+        owners.push(owner)
+    }
+    let earlier = s.held_parcels(record.parcels.view_of())?
+    let graded = Vec.new<u64>()
+    for i in 0u64..was.len() {
+        if owners[i] != 0u64 { continue }
+        if was[i] == 0i32 || parts_in_all(was.view_of(), was[i]) > 1u64 { graded.push(i) }
+    }
+    let keeps = Vec.new<(i32, model.types.Vec2)>()
+    let moves = Vec.new<KeptMove>()
+    split_keepers(old, first, was.view_of(), graded.view_of(), mut keeps, mut moves)
+    let read_entries = Vec.new<(i32, i32)>()
+    for f in 0u64..old.faces.len() {
+        let pair = (0i32, 0i32)
+        if f < old.inner.faces.len() {
+            for read in record.state.face_read {
+                if read.id != old.inner.faces[f].id || read.entries.is_empty() { continue }
+                if old.neighbour(read.entries[0u64].0, read.entries[0u64].1) is .Some(_) { pair = read.entries[0u64] }
+            }
+        }
+        read_entries.push(pair)
+    }
+    let order = Vec.new<u64>()
+    if record.state.actor is .Some(k) {
+        if k < first.edges.len() {
+            let fresh = Vec.new<u64>()
+            for v in first.edges[k].vertices {
+                if !v.inserted { continue }
+                let p = first.point(v.node)
+                let known = false
+                for q in old.nodes { if gap(flat(q), p) < 1e-9 { known = true } }
+                if !known { fresh.push(v.node.to_u64() - 1u64) }
+            }
+            order = piece_order(first, old, k, fresh.view_of())
+        }
+    }
+    let holders = if record.state.marks == .FromObjects {
+        entry_end_holders(old, first, was.view_of(), graded.view_of(), read_entries.view_of(), order.view_of())
+    } else {
+        split_holders(old, first, was.view_of(), graded.view_of())
+    }
+    if record.state.drawn is .Some(_) {
+        if !traded_holders(members, record.state, old, was.view_of(), graded.view_of(), mut holders) { fail unarranged() }
+    }
+    let renumbered = Option<Arranged>.None
+    if !keeps.is_empty() {
+        record.state.face_keep = move keeps
+        renumbered = .Some(numbered(members, record.state) ?? fail Error { msg: "A split face has no arrangement" })
+    }
+    if renumbered is .Some(made) {
+        s.finish_split(mut record, site, members, old, first, made, was.view_of(), owners, graded.view_of(), holders.view_of(), moves.view_of(), earlier.view_of())?
+    } else {
+        s.finish_split(mut record, site, members, old, first, first, was.view_of(), owners, graded.view_of(), holders.view_of(), moves.view_of(), earlier.view_of())?
+    }
+    s.write_feature(handle, name, edge, record.container, chosen, layer_handle)?
+}
+
+pub fn parts_in_all(was: [i32], face: i32) -> u64 {
+    let out = 0u64
+    for f in was { if f == face { out = out + 1u64 } }
+    out
+}
+
+priv fn Stored.finish_split(mut s: Stored, mut record: SiteRecord, site: u64, members: [SiteMember], old: Arranged, first: Arranged,
+    made: Arranged, was: [i32], owners: Vec<u64>, graded: [u64], holders: [u64], moves: [KeptMove], earlier: [Held]) fails { Error } {
+    let placed = Vec.new<u64>()
+    for i in holders {
+        let label = first.faces[i + 1u64].label
+        let at = i
+        for f in 1u64..made.faces.len() {
+            if gap(made.faces[f].label, label) < 1e-9 { at = f - 1u64; break }
+        }
+        placed.push(at)
+    }
+    for item in moves {
+        let kept = made.face_number(item.id) ?? continue
+        let part = made.face_at(item.label, kept) ?? continue
+        if part == kept { continue }
+        if old.face_at(made.faces[part.to_u64() - 1u64].label, 0i32) is .Some(f) {
+            if f != item.face { continue }
+            let to = made.face_id(part)
+            for g in 0u64..record.state.gradings.len() {
+                if record.state.gradings[g].0 == item.id {
+                    record.state.gradings[g] = (to, record.state.gradings[g].1)
+                    break
+                }
+            }
+        }
+    }
+    let split_faces = Vec.new<i32>()
+    for i in graded { if was[i] != 0i32 { split_faces.push(made.face_ids[i + 1u64]) } }
+    record.state.split_faces = move split_faces
+    let split_kept = Vec.new<i32>()
+    for i in placed { split_kept.push(made.face_ids[i + 1u64]) }
+    record.state.split_kept = move split_kept
+    for g in record.state.gradings {
+        let (id, grading) = g
+        let a = old.face_number(id) ?? continue
+        let b = made.face_number(id) ?? continue
+        let part = false
+        for i in graded { if made.face_ids[i + 1u64] == id { part = true } }
+        if part { continue }
+        let z = face_z(made, b)
+        if std.f64.abs(z - face_z(old, a)) <= 1e-9 { continue }
+        let label = old.faces[a.to_u64() - 1u64].label
+        let held_at = s.grading_place(grading) ?? model.types.Vec3 { x: label.x, y: label.y, z: 0.0 }
+        s.move_grading(grading, model.types.Vec3 { x: held_at.x, y: held_at.y, z })?
+    }
+    for i in graded {
+        let face = made.faces[i + 1u64].label
+        let anchor = model.types.Vec3 { x: face.x, y: face.y, z: face_z(made, i.to_i32() + 2i32) }
+        let id = made.face_ids[i + 1u64]
+        let grading = 0u64
+        for g in record.state.gradings { if g.0 == id { grading = g.1; break } }
+        if grading != 0u64 { s.move_grading(grading, anchor)? }
+        else {
+            let added = s.face_grading(anchor)?
+            record.state.gradings.push((id, added))
+        }
+    }
+    let _ = s.put_container(record.container, site, members, owners.view_of(), record.style, record.state) ?? fail refused_write()
+    for item in earlier {
+        let faces = Vec.new<i32>()
+        for i in 0u64..owners.len() { if owners[i] == item.handle { faces.push(i.to_i32() + 2i32) } }
+        let z = outline_height(made, faces.view_of())
+        let ids = Vec.new<i32>()
+        for f in faces { ids.push(made.face_id(f)) }
+        ids.sort()
+        s.rewrite_held(site, item, move ids, item.label, z, Vec.new<Vec<model.types.Vec2>>())?
+    }
+}
+
+pub fn Stored.siteless_line(mut s: Stored, name: str, vertices: [civil.line.Vertex], closed: bool, layer: str, style: civil.line.Style) -> u64 fails { Error } {
+    check_feature_line(vertices)?
+    let layer_handle = s.layer_named(layer)?
+    if civil.surface.siteless_node(s) is .None { s.alignment_tree()? }
+    let node = civil.surface.siteless_node(s) ?? fail Error { msg: "The drawing has no node for siteless feature lines" }
+    let tag = civil.surface.free_tag(s, node) ?? fail Error { msg: "The feature style node cannot be read" }
+    let chosen = match style {
+        civil.line.Style.Container => s.first_feature_line_style()
+        civil.line.Style.Without => 0u64
+        civil.line.Style.Named(h) => h
+    }
+    let container = s.allocate()
+    let handle = s.allocate()
+    let label = hex_name(container)
+    let members = Vec.new<SiteMember>()
+    members.push(feature_member(handle, vertices, closed))
+    let next = SiteState { companion: .Some((tag, label.clone())) }
+    let written = s.written_container(container, node, members.view_of(), [], 0u64, next) ?? fail refused_write()
+    if !s.add(written.0.clone(), Vec.new<u64>()) || !s.node_add(node, tag, container, label) { fail refused_write() }
+    s.write_feature(handle, name, 1i32, container, chosen, layer_handle)?
+    handle
+}
+
+@overflow(wrap)
+priv fn hex_name(seed: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let state = seed * 0x9E3779B97F4A7C15u64 + 0x632BE59BD9B4E019u64
+    for i in 0u64..32u64 {
+        if i == 16u64 { state = (state ^ (state >> 31u64)) * 0xBF58476D1CE4E5B9u64 + seed }
+        let at = (state >> (60u64 - 4u64 * (i % 16u64))) & 15u64
+        out.push(digits[at..at + 1u64])
+    }
+    move out
+}
+
+priv fn Stored.first_feature_line_style(s: Stored) -> u64 {
+    for row in s.scan.records { if row.dxf_name == "AECC_FEATURELINE_STYLE" { return row.handle } }
+    0u64
+}
+
+fn Stored.feature_line_edge(s: Stored, line: u64) -> Option<(u64, i32)> {
+    if s.class_of(line) != "AECC_FEATURE_LINE" { return .None }
+    let b = s.body(line) ?? return .None
+    let links = b.links()
+    if links.len() < 2u64 { return .None }
+    let data = materialize(b.main)
+    let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+    r.set_end(b.main.bit_position())
+    let edge = civil.pipe.feature_edge(mut r, data.view_of()) ?? return .None
+    .Some((links[1u64], edge.1))
+}
+
+priv fn bounds_lot_line(a: Arranged, members: [SiteMember], face: i32) -> bool {
+    for k in 0u64..std.num.min(a.edges.len(), members.len()) {
+        if !members[k].lot_line() { continue }
+        for v in a.edges[k].vertices { if v.left == face || v.right == face { return true } }
+    }
+    false
+}
+
+pub fn Stored.closed_gradings(mut s: Stored, mut next: SiteState, members: [SiteMember], parcels: [u64], old: Arranged, after: Arranged) fails { Error } {
+    let gradings = Vec.new<(i32, u64)>()
+    for g in next.gradings {
+        let f = old.face_number(g.0) ?? continue
+        if after.face_at(old.faces[f.to_u64() - 1u64].label, 0i32) is .Some(now) { gradings.push((after.face_id(now), g.1)) }
+    }
+    for f in 1u64..after.faces.len() {
+        if old.face_number(after.face_ids[f]) is .Some(_) { continue }
+        let b = old.face_at(after.faces[f].label, 0i32) ?? continue
+        if b >= 2i32 && b.to_u64() - 2u64 < parcels.len() && parcels[b.to_u64() - 2u64] != 0u64 {
+            fail Error { msg: "The feature line splits a parcel of the site" }
+        }
+    }
+    for f in 1u64..after.faces.len() {
+        let id = after.face_ids[f]
+        if f - 1u64 < parcels.len() && parcels[f - 1u64] != 0u64 { continue }
+        let graded = false
+        for g in gradings { if g.0 == id { graded = true } }
+        if graded { continue }
+        if old.face_at(after.faces[f].label, 0i32) is .Some(b) { if b > 1i32 { continue } }
+        if bounds_lot_line(after, members, f.to_i32() + 1i32) { continue }
+        let label = after.faces[f].label
+        let added = s.face_grading(model.types.Vec3 { x: label.x, y: label.y, z: face_z(after, f.to_i32() + 1i32) })?
+        gradings.push((id, added))
+    }
+    next.gradings = move gradings
+}
+
+pub fn Stored.same_as_stored(s: Stored, handle: u64) -> bool {
+    let body = s.body(handle) ?? return false
+    let record = s.rewritten(body) ?? return false
+    let row = s.scan.records[s.rows.lookup(handle) ?? return false]
+    let start = row.span_start.to_u64()
+    if record.len() != row.span_end.to_u64() - start + 2u64 { return false }
+    let j = 0u64
+    while j + 2u64 < record.len() {
+        if record[j] != s.scan.object_bytes[start + j] { return false }
+        j = j + 1u64
+    }
+    true
+}
+
+pub fn Stored.boundary_parcel(s: Stored, handle: u64) -> bool {
+    if s.class_of(handle) != "AECC_PARCEL" { return false }
+    for p in s.scan.network.parcels { if p.handle == handle { return p.site != 0u64 } }
+    false
+}

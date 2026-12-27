@@ -1,0 +1,133 @@
+namespace civil.grading
+
+pub struct SiteGrading {
+    pub handle: u64
+    pub cut: u64
+    pub fill: u64
+    pub group: u64
+    pub faces: Vec<model.network.Projection>
+    start: u64
+    finish: u64
+}
+
+pub fn SiteGrading.projection(g: SiteGrading) -> Option<model.network.Projection> {
+    if g.faces.len() == 0u64 { return .None }
+    let result = g.faces[0u64]
+    for face in g.faces {
+        if result.start == 0i32 { result.start = face.start }
+        if result.end == 0i32 { result.end = face.end }
+    }
+    .Some(result)
+}
+
+@derive(Copy, Eq)
+priv enum GradeClass { Style, Group, Entity }
+
+pub fn grade_classes(scan: civil.record.DwgScan) -> Map<u64, GradeClass> {
+    let classes = Map.new<u64, GradeClass>()
+    for row in scan.records {
+        if row.dxf_name == "AECC_GRADING_STYLE" { classes.insert(row.handle, .Style) }
+        else if row.dxf_name == "AECC_GRADING_GROUP" { classes.insert(row.handle, .Group) }
+        else if row.dxf_name == "AECC_GRADING" { classes.insert(row.handle, .Entity) }
+    }
+    classes
+}
+
+priv fn connect_grade_faces(graph: model.network.Topology, mut out: Vec<SiteGrading>) {
+    let total = 0u64
+    for e in graph.elements {
+        if e.kind == 2i32 && e.word != 256i32 { total = total + 1u64 }
+    }
+    let by_id = Map.new<i32, u64>()
+    let i = 0u64
+    for e in graph.elements {
+        if e.kind != 2i32 || e.word == 256i32 { continue }
+        if total != out.len() {
+            while i < out.len() && out[i].handle == 0u64 { i = i + 1u64 }
+        }
+        if i >= out.len() { break }
+        if out[i].handle != 0u64 { by_id.insert(e.id, i) }
+        i = i + 1u64
+    }
+    for e in graph.elements {
+        if e.kind == 1i32 {
+            if by_id.lookup(e.parent) is .Some(slot) {
+                out[slot].faces.push(model.network.Projection {
+                    element: e.id, daylight: e.words[2u64], footprint: e.words[3u64], start: e.words[4u64], end: e.words[5u64],
+                })
+            }
+        }
+    }
+}
+
+pub fn site_links(scan: civil.record.DwgScan, index: u64, classes: Map<u64, GradeClass>) -> Vec<SiteGrading> {
+    let links = Vec.new<SiteGrading>()
+    let r = civil.record.grading_record(scan, index, "AECC_FEATURE_STYLE") ?? return links
+    let handles = [0u64; 4]
+    let offsets = [0u64; 4]
+    let i = 0u64
+    while r.handle.remaining() >= 8u64 {
+        offsets[i % 4u64] = r.handle.bit_position()
+        handles[i % 4u64] = r.read_resolved(scan.object_bytes.view_of())
+        if r.handle.has_error { return Vec.new<SiteGrading>() }
+        i = i + 1u64
+        if i < 4u64 { continue }
+        let cut = handles[i % 4u64]
+        let fill = handles[(i + 1u64) % 4u64]
+        let group = handles[(i + 2u64) % 4u64]
+        let handle = handles[(i + 3u64) % 4u64]
+        if classes.lookup(cut) != .Some(.Style) || (fill != 0u64 && classes.lookup(fill) != .Some(.Style))
+            || classes.lookup(group) != .Some(.Group) || (handle != 0u64 && classes.lookup(handle) != .Some(.Entity)) { continue }
+        links.push(move SiteGrading {
+            handle, cut, fill, group, start: offsets[i % 4u64], finish: offsets[(i + 2u64) % 4u64],
+            faces: Vec.new<model.network.Projection>(),
+        })
+    }
+    for graph in scan.network.topologies {
+        if graph.handle == scan.records[index].handle {
+            connect_grade_faces(graph, mut links)
+            break
+        }
+    }
+    links
+}
+
+priv fn replace_grade_styles(scan: civil.record.DwgScan, index: u64, link: SiteGrading, cut: u64, fill: u64) -> Option<Vec<u8>> {
+    let row = scan.records[index]
+    let data = scan.object_bytes.view_of()
+    let rec = civil.record.read_object_record_at(data, row.span_start.to_u64(), .AC1032)
+    if !rec.ok || rec.type_code != row.class_number || rec.span_end != row.span_end { return .None }
+    let refs = rec.mr.handle.bit_position()
+    if link.start < refs || link.start >= link.finish || link.finish > rec.mr.handle.end_bit { return .None }
+    let raw = data[rec.mr.main.base..row.span_end.to_u64()]
+    let w = bits.stream.BitWriter.new(.AC1032)
+    dwg.delta.copy_bit_range(mut w, raw, 0u64, link.start)
+    let r = rec.mr.handle
+    r.seek(data, link.start)
+    for h in [cut, fill] {
+        let code = r.read_handle(data).0
+        if code < 2u8 || code > 5u8 || r.has_error { return .None }
+        w.write_handle(code, h)
+    }
+    if r.bit_position() != link.finish { return .None }
+    dwg.delta.copy_bit_range(mut w, raw, link.finish, raw.len() * 8u64)
+    .Some(dwg.delta.wrap_body(move w.into_bytes(), refs))
+}
+
+pub fn patch_styles(data: [u8], container: u64, grading: u64, cut: u64, fill: u64) -> Vec<u8> fails { civil.record.Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail civil.record.Error { msg: "Grading edits require R2018" } }
+    let scan = civil.record.scan(data)?
+    let classes = grade_classes(scan)
+    if classes.lookup(cut) != .Some(.Style) || (fill != 0u64 && classes.lookup(fill) != .Some(.Style)) || classes.lookup(grading) != .Some(.Entity) {
+        fail civil.record.Error { msg: "Missing grading or style" }
+    }
+    let index = civil.record.record_index(scan, container) ?? fail civil.record.Error { msg: "Missing grading site" }
+    let links = site_links(scan, index, classes)
+    for link in links {
+        if link.handle != grading { continue }
+        if (link.fill == 0u64) != (fill == 0u64) { fail civil.record.Error { msg: "Cannot change fill style presence" } }
+        let record = replace_grade_styles(scan, index, link, cut, fill) ?? fail civil.record.Error { msg: "Unsupported grading style references" }
+        return civil.record.write_grade(data, container, move record)?
+    }
+    fail civil.record.Error { msg: "Missing grading on site" }
+}

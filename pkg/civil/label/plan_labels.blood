@@ -1,0 +1,100 @@
+namespace civil.label
+
+pub fn Entity.plan_members(e: Entity) -> Option<Vec<u64>> {
+    if e.class == "AECC_PIPENETWORKBAND_LABELGROUP" { return band_parts(e) }
+    let unit = civil.record.plan_unit(e.class)
+    let h = e.references
+    if unit == 0u64 || h.len() < 4u64 || h[0u64].0 != 4u8 || h[1u64].0 != 4u8 || h[2u64].0 != 4u8 || h[3u64].0 != 5u8 { return .None }
+    let members = Vec.new<u64>()
+    let at = 4u64
+    for _ in e.group.labels {
+        if at + unit > h.len() { return .None }
+        if unit == 3u64 && h[at] != (4u8, 0u64) { return .None }
+        at = at + unit
+        if h[at - 2u64].0 != 4u8 || h[at - 1u64] != (5u8, h[2u64].1) { return .None }
+        members.push(h[at - 2u64].1)
+        if at + 2u64 <= h.len() && h[at] == (4u8, 0u64) && h[at + 1u64] == (5u8, 0u64) { at = at + 2u64 }
+    }
+    if at != h.len() { return .None }
+    .Some(move members)
+}
+
+priv fn band_parts(e: Entity) -> Option<Vec<u64>> {
+    let h = e.references
+    if h.len() != 4u64 + 2u64 * e.group.labels.len() || h[0u64].0 != 4u8 || h[1u64].0 != 4u8 || h[2u64].0 != 4u8 || h[3u64] != (5u8, 0u64) { return .None }
+    let parts = Vec.new<u64>()
+    let at = 4u64
+    while at < h.len() {
+        if h[at].0 != 4u8 || h[at + 1u64] != (5u8, h[2u64].1) { return .None }
+        parts.push(h[at].1)
+        at = at + 2u64
+    }
+    .Some(move parts)
+}
+
+pub fn Entity.station_ranges(e: Entity) -> Option<Vec<Option<(f64, f64)>>> {
+    if e.class != "AECC_PIPENETWORKBAND_LABELGROUP" || band_parts(e) is .None { return .None }
+    let out = Vec.new<Option<(f64, f64)>>()
+    for label in e.group.labels {
+        let start: Option<f64> = .None
+        let end: Option<f64> = .None
+        let seen = (false, false)
+        if label.nodes.len() > 0u64 {
+            for k in label.nodes[0u64].keys {
+                if k.key == 0x02017835u32 && !seen.0 {
+                    seen.0 = true
+                    if k.value is .Number(x) { start = .Some(x) }
+                }
+                if k.key == 0x02017836u32 && !seen.1 {
+                    seen.1 = true
+                    if k.value is .Number(x) { end = .Some(x) }
+                }
+            }
+        }
+        let pair: Option<(f64, f64)> = .None
+        if start is .Some(a) { if end is .Some(b) { pair = .Some((a, b)) } }
+        out.push(pair)
+    }
+    .Some(move out)
+}
+
+pub fn add_plan(mut objects: dwg.write.NamedObjects, handle: u64, group: u64, style: u64, members: [u64],
+    move labels: Group, matching: bool, layer: u32) -> bool {
+    let class = if matching { "AECC_MATCHLINE_LABEL_GROUP" } else { "AECC_VIEWFRAME_LABEL_GROUP" }
+    let member = if matching { "AECC_MATCHLINE" } else { "AECC_VIEWFRAME" }
+    if !civil.record.label_targets(objects, handle, group, "AECC_PLANPROD", style, 0u64) { return false }
+    let known = Map.new<u64, bool>()
+    for body in objects.aec { if body.dxf_name == member { known.insert(body.handle, true) } }
+    for h in members { if !known.contains(h) { return false } }
+    let e = civil.record.plan_labels(class, group, style, members, move labels) ?? return false
+    let body = e.body(handle, layer) ?? return false
+    objects.aec.push(move body)
+    true
+}
+
+pub fn replace_plan(data: [u8], handle: u64, members: [u64], move labels: Group) -> Vec<u8> fails { civil.record.Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail civil.record.Error { msg: "Plan labels require R2018" } }
+    let scan = civil.record.scan(data)?
+    let index = civil.record.record_index(scan, handle) ?? fail civil.record.Error { msg: "Missing plan label group" }
+    let e = scan.label_entity(index) ?? fail civil.record.Error { msg: "Invalid plan labels" }
+    if e.plan_members() is .None { fail civil.record.Error { msg: "Invalid plan references" } }
+    let group = e.references[2u64].1
+    let style = e.references[3u64].1
+    let ids = Map.new<u64, u64>()
+    let i = 0u64
+    for row in scan.records { ids.insert(row.handle, i); i = i + 1u64 }
+    let host = ids.lookup(group) ?? fail civil.record.Error { msg: "Missing plan group" }
+    if scan.records[host].dxf_name != "AECC_PLANPROD" || !ids.contains(style) { fail civil.record.Error { msg: "Invalid plan group or style" } }
+    let class = if civil.record.plan_unit(e.class) == 2u64 { "AECC_VIEWFRAME" } else { "AECC_MATCHLINE" }
+    for h in members {
+        let j = ids.lookup(h) ?? fail civil.record.Error { msg: "Missing plan member" }
+        if scan.records[j].dxf_name != class { fail civil.record.Error { msg: "Unexpected plan member type" } }
+    }
+    let result = civil.record.plan_labels(e.class, group, style, members, move labels) ?? fail civil.record.Error { msg: "Expected one base label for each plan member" }
+    let b = dwg.write.Body.new(e.class, handle)
+    b.main = result.group.encode() ?? fail civil.record.Error { msg: "Invalid plan label record" }
+    for s in e.strings { b.text.write_text(s) }
+    for (code, h) in result.references { b.references.write_handle(code, h) }
+    let record = civil.record.native_body_record(scan.object_bytes.view_of(), scan.records[index], b) ?? fail civil.record.Error { msg: "Cannot rewrite plan labels" }
+    civil.record.write_grade(data, handle, move record)?
+}

@@ -2,7 +2,7 @@
 
 One million network entities, eight fresh processes per reader and format. Each process loads the file once, then times the decode from memory. Median elapsed time and peak resident memory on one four-vCPU AMD EPYC VM.
 
-| Input | acadrust (Rust) | Vellum (Blood) | Speedup | Vellum worker pool | Speedup vs Rust |
+| Input | acadrust (Rust) | Cadaver (Blood) | Speedup | Cadaver worker pool | Speedup vs Rust |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | R2018 DWG, 18,420,245 bytes | 1,265.17 ms | 337.22 ms | 3.75× | 213.56 ms | 5.92× |
 | Text DXF, 123,268,948 bytes | 2,634.16 ms | 241.82 ms | 10.89× | 325.16 ms | 8.10× |
@@ -13,9 +13,9 @@ The pool helped on DWG. The single-thread SIMD reader was faster on this DXF and
 
 [All 48 measurements](linux.csv) include alternating forward and reverse order. Both speedups divide the Rust median by the Blood median. GNU time measured the entire process for RSS. The timer excludes disk I/O, checksum calculation and destruction of the result.
 
-The Rust reference was [acadrust 0.6.9](https://github.com/hakanaktt/acadrust/tree/198c1e27) with default features, rustc 1.100.1 and Cargo release settings. For each file start an Instant after reading into a byte vector, then time `DwgReader::from_stream(Cursor::new(bytes)).read()` or `DxfReader::from_reader(Cursor::new(bytes)).unwrap().read()` through the return of the document. Vellum used the readers from `6e8b93b7` with Blood 0.0.24 in release mode. The two libraries materialize different document structures.
+The Rust reference was [acadrust 0.6.9](https://github.com/hakanaktt/acadrust/tree/198c1e27) with default features, rustc 1.100.1 and Cargo release settings. For each file start an Instant after reading into a byte vector, then time `DwgReader::from_stream(Cursor::new(bytes)).read()` or `DxfReader::from_reader(Cursor::new(bytes)).unwrap().read()` through the return of the document. Cadaver used the readers from `6e8b93b7` with Blood 0.0.24 in release mode. The two libraries materialize different document structures.
 
-All runs returned 1,000,000 entities. In the Vellum runs the FNV-1a hash over ordered little-endian 64-bit handles was `950D6CCB57D7B98D`, and at six decimal places the line endpoint coordinates summed to 7576005600.000000 and the circle centers and radii summed to 757930559.999561. These are quick checks. See [field comparisons, edits, queries, rendering and earlier runs](../docs/benchmarks.md) for the scope of the deeper checks.
+All runs returned 1,000,000 entities. In the Cadaver runs the FNV-1a hash over ordered little-endian 64-bit handles was `950D6CCB57D7B98D`, and at six decimal places the line endpoint coordinates summed to 7576005600.000000 and the circle centers and radii summed to 757930559.999561. These are quick checks. See [field comparisons, edits, queries, rendering and earlier runs](../docs/benchmarks.md) for the scope of the deeper checks.
 
 ## Run it
 
@@ -23,12 +23,12 @@ From the repository root on Linux with Blood 0.0.24 installed, use a fresh direc
 
 ```sh
 blood pkg fetch
-blood build app --release -o /tmp/vellum
+blood build app --release -o /tmp/cadaver
 blood build examples/headless-pipeline --release -o /tmp/network
 blood build bench --release -o /tmp/measure
 dir=$(mktemp -d)
 /tmp/network --stress --out "$dir"
-/tmp/vellum convert "$dir/original.dwg" "$dir/original.dxf" dxf
+/tmp/cadaver convert "$dir/original.dwg" "$dir/original.dxf" dxf
 sha256sum "$dir"/original.*
 for mode in dwg dwg-par dxf dxf-par
 do

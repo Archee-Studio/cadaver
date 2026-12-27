@@ -1,0 +1,168 @@
+namespace dwg.write
+
+priv struct MapHost {
+    source: u64
+    owner: u64
+    dict: u64 = 0u64
+    shared: bool = false
+    rows: Vec<u64> = Vec.new<u64>()
+    entries: Vec<(str,u64)> = Vec.new<(str,u64)>()
+}
+
+priv struct MapPlan {
+    properties: bool = false
+    targets: Map<u64,u64> = Map.new<u64,u64>()
+    root: u64 = 0u64
+    first: u64 = 0u64
+    end: u64 = 0u64
+    grouped: Map<u64, u64> = Map.new<u64, u64>()
+    hosts: Vec<MapHost> = Vec.new<MapHost>()
+    payloads: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+}
+
+priv fn MapPlan.host(mut plan: MapPlan, source: u64, ids: Map<u64,u64>) -> u64 fails { Error } {
+    if plan.grouped.lookup(source) is .Some(index) { return index }
+    let owner = ids.lookup(source) ?? fail Error { msg: "Unknown extension dictionary host" }
+    let index = plan.hosts.len()
+    plan.grouped.insert(source,index)
+    plan.hosts.push(MapHost { source, owner })
+    index
+}
+
+priv fn prepare_map(a: NamedObjects, ids: Map<u64, u64>) -> MapPlan fails { Error } {
+    let plan = MapPlan {}
+    if a.map_tables.len() > 0u64 {
+        if !model.map.is_unique(a.map_tables.view_of()) { fail Error { msg: "Missing or duplicate Map table name" } }
+        let root = model.blocks.key(model.map.DICTIONARY)
+        for record in a.records {
+            if model.blocks.key(record.0) == root { fail Error { msg: "Reserved Map dictionary name" } }
+        }
+        for data in a.data_tables {
+            if model.blocks.key(data.name) == root { fail Error { msg: "Reserved Map dictionary name" } }
+        }
+        for content in a.table_contents {
+            if model.blocks.key(content.name) == root { fail Error { msg: "Reserved Map dictionary name" } }
+        }
+    }
+    for row in a.map_records {
+        if row.table >= a.map_tables.len() { fail Error { msg: "Unknown Map table index" } }
+        let index = plan.host(row.entity,ids)?
+        plan.hosts[index].rows.push(plan.payloads.len())
+        if a.map_tables[row.table].record(row.values.view_of()) is .Some(payload) { plan.payloads.push(move payload) }
+        else { fail Error { msg: "Map record values do not match table" } }
+    }
+    for entry in a.tree.extensions {
+        let index = plan.host(entry.0,ids)?
+        plan.hosts[index].entries.push((entry.1.clone(),entry.2))
+    }
+    plan
+}
+
+priv fn map_extensions(mut plan: MapPlan, first: u64, count: u64, mut extensions: Map<u64, u64>) {
+    if count > 0u64 { plan.root = first }
+    plan.first = if count == 0u64 { first } else { first + 6u64 + count }
+    plan.end = plan.first + plan.payloads.len()
+    let i = 0u64
+    while i < plan.hosts.len() {
+        if plan.hosts[i].dict != 0u64 { i = i + 1u64; continue }
+        let source = plan.hosts[i].source
+        if extensions.lookup(source) is .Some(h) {
+            plan.hosts[i].dict = h
+            plan.hosts[i].shared = true
+        } else {
+            plan.hosts[i].dict = plan.end
+            extensions.insert(source, plan.end)
+            plan.end = plan.end + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn map_extension(mut os: ObjectStream32, plan: MapPlan, source: u64, key: str, hard: bool) -> bool {
+    if plan.grouped.lookup(source) is .Some(index) {
+        let host = plan.hosts[index]
+        let b = ObjBuilder32.new()
+        ob_common_non_entity(mut b, OBJ_DICTIONARY, host.dict, host.owner)
+        b.main.write_bl((host.rows.len() + host.entries.len()).to_i32() + (if host.shared { 1i32 } else { 0i32 }))
+        b.main.write_bs(1i16)
+        b.main.write_byte(if hard { 1u8 } else { 0u8 })
+        if host.shared { dictionary_entry(mut b,key,host.dict + 1u64) }
+        let i = 0u64
+        while i < host.rows.len() {
+            dictionary_entry(mut b,"*A${i + 1u64}",plan.first + host.rows[i])
+            i = i + 1u64
+        }
+        for entry in host.entries { dictionary_entry(mut b,entry.0,entry.1) }
+        os.emit(host.dict, move b)
+        return true
+    }
+    false
+}
+
+priv fn map_payload(mut b: ObjBuilder32, record: bool, data: [u8]) {
+    b.main.write_bs(516i16)
+    b.main.write_bl(if record { 1i32 } else { 0i32 })
+    b.main.write_bl(0i32)
+    b.main.write_bl(data.len().to_i32() + 2i32)
+    b.main.write_bytes(data)
+}
+
+priv fn map_descriptor(mut os: ObjectStream32, root: u64, h: u64, kind: i32, name: str, data: [u8]) {
+    let b = ObjBuilder32.new()
+    ob_common_reactors(mut b, 522i16, h, root, 0u64, [root])
+    map_payload(mut b, false, data)
+    b.main.write_bl(kind)
+    b.text.write_text(name)
+    b.main.write_bl(0i32)
+    os.emit(h, move b)
+}
+
+priv fn emit_map(mut os: ObjectStream32, plan: MapPlan, a: NamedObjects) {
+    let b = ObjBuilder32.new()
+    ob_common_reactors(mut b, 521i16, plan.root, H_NOD, 0u64, [H_NOD])
+    let count = 5u64 + a.map_tables.len()
+    b.main.write_bl(count.to_i32())
+    b.main.write_bs(1i16)
+    b.main.write_byte(0u8)
+    let n = 1u64
+    let i = 0u64
+    while i < count {
+        dictionary_entry(mut b, "*A$n", plan.root + n)
+        if n <= count / 10u64 { n = n * 10u64 }
+        else {
+            while n % 10u64 == 9u64 || n == count { n = n / 10u64 }
+            n = n + 1u64
+        }
+        i = i + 1u64
+    }
+    b.main.write_bd(0.0)
+    os.emit(plan.root, move b)
+    let h = plan.root + 1u64
+    for base in model.map.descriptors() {
+        map_descriptor(mut os, plan.root, h, base.0, base.1, base.2.view_of())
+        h = h + 1u64
+    }
+    for table in a.map_tables {
+        let data = table.descriptor()
+        map_descriptor(mut os, plan.root, h, model.map.TABLE_KIND, "${table.name}-_-ade", data.view_of())
+        h = h + 1u64
+    }
+    i = 0u64
+    while i < a.map_records.len() {
+        let row = a.map_records[i]
+        let owner = plan.hosts[plan.grouped.lookup(row.entity) ?? 0u64].dict
+        let body = ObjBuilder32.new()
+        ob_common_reactors(mut body, 523i16, h, owner, 0u64, [owner])
+        map_payload(mut body, true, plan.payloads[i].view_of())
+        body.handle.write_handle(REF_SOFT_PTR, plan.root + 6u64 + row.table)
+        os.emit(h, move body)
+        h = h + 1u64
+        i = i + 1u64
+    }
+}
+
+priv fn emit_extensions(mut os: ObjectStream32, plan: MapPlan) {
+    for host in plan.hosts {
+        if !host.shared { let _ = map_extension(mut os, plan, host.source, "", false) }
+    }
+}

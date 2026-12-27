@@ -1,0 +1,249 @@
+namespace civil.label
+
+priv fn same_label_keys(a: [civil.style.Field], b: [civil.style.Field]) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i].key != b[i].key { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn same_overrides(a: [Vec<Block>], b: [Vec<Block>]) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i].len() != b[i].len() { return false }
+        let j = 0u64
+        while j < a[i].len() {
+            let old = a[i][j]
+            let new = b[i][j]
+            if old.words != new.words || old.bits != new.bits || old.code != new.code || old.properties.len() != new.properties.len() { return false }
+            let k = 0u64
+            while k < old.properties.len() {
+                let x = old.properties[k]
+                let y = new.properties[k]
+                if x.set != y.set || x.id != y.id || x.kind != y.kind { return false }
+                k = k + 1u64
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn same_group_layout(a: Group, b: Group, blocks: bool) -> bool {
+    if a.class_word != b.class_word || a.extra != b.extra || a.guid != b.guid || a.word != b.word || a.bits != b.bits ||
+        a.form != b.form || a.residual_bits != b.residual_bits || a.close != b.close ||
+        a.labels.len() != b.labels.len() || !same_label_keys(a.settings.keys.view_of(), b.settings.keys.view_of()) { return false }
+    let i = 0u64
+    while i < a.labels.len() {
+        let x = a.labels[i]
+        let y = b.labels[i]
+        if x.nodes.len() != y.nodes.len() || (!blocks && !same_overrides(x.overrides.view_of(), y.overrides.view_of())) { return false }
+        let j = 0u64
+        while j < x.nodes.len() {
+            let u = x.nodes[j]
+            let v = y.nodes[j]
+            if u.ids != v.ids || u.children != v.children || u.bits != v.bits || u.flags != v.flags || u.code != v.code ||
+                !same_label_keys(u.keys.view_of(), v.keys.view_of()) { return false }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+@derive(Copy)
+priv enum LabelRevision {
+    Values,
+    Position,
+    Collector(u64, u64),
+    Section(u64, u64, u64),
+    Text,
+    Insert(u64, bool, u64),
+    Drop(u64, u64),
+}
+
+priv fn revised_labels(scan: civil.record.DwgScan, index: u64, labels: Group, edit: LabelRevision) -> Option<Vec<u8>> {
+    let before = civil.record.stored_labels(scan, index) ?? return .None
+    let blocks = edit is .Text || edit is .Section(_, _, _) || edit is .Insert(_, _, _)
+    let shaped = edit is .Drop(_, _) || same_group_layout(before, labels, blocks)
+    if !shaped || (!(edit is .Position) && before.residual != labels.residual) { return .None }
+    let row = scan.records[index]
+    let data = scan.object_bytes.view_of()
+    let rec = civil.record.read_object_record_at(data, row.span_start.to_u64(), scan.version)
+    let refs = rec.mr.handle.bit_position()
+    if !rec.ok || !civil.record.native_start(mut rec.mr, data, row, scan.version) { return .None }
+    let raw = data[rec.mr.main.base..row.span_end.to_u64()]
+    let start = rec.mr.main.bit_position()
+    let end = rec.mr.main.end_bit
+    let replacement = labels.encode() ?? return .None
+    let w = bits.stream.BitWriter.new(.AC1032)
+    dwg.delta.copy_bit_range(mut w, raw, 0u64, start)
+    dwg.write.append_stream(mut w, replacement)
+    dwg.delta.copy_bit_range(mut w, raw, end, refs)
+    let at = w.bit_position()
+    let limit = raw.len() * 8u64 - (raw.len() * 8u64 - refs) % 8u64
+    let boundary = match edit {
+        .Collector(_, slot) => slot
+        .Section(_, _, _) => 3u64
+        .Insert(slot, _, _) => slot
+        .Drop(from, _) => from
+        _ => 0u64
+    }
+    let skip = 0u64
+    while skip < boundary {
+        let _ = rec.mr.handle.read_handle(data)
+        if rec.mr.handle.has_error { return .None }
+        skip = skip + 1u64
+    }
+    let pos = rec.mr.handle.bit_position()
+    if pos > limit { return .None }
+    dwg.delta.copy_bit_range(mut w, raw, refs, pos)
+    if edit is .Drop(_, count) {
+        for _ in 0u64..count { let _ = rec.mr.handle.read_handle(data) }
+        if rec.mr.handle.has_error || rec.mr.handle.bit_position() > limit { return .None }
+    } else if edit is .Collector(style, _) {
+        let (code, _) = rec.mr.handle.read_handle(data)
+        if code != 5u8 || rec.mr.handle.has_error || rec.mr.handle.bit_position() > limit { return .None }
+        w.write_handle(5u8, style)
+    } else if edit is .Section(style, text_style, between) {
+        let (code, _) = rec.mr.handle.read_handle(data)
+        if code != 5u8 || rec.mr.handle.has_error { return .None }
+        w.write_handle(5u8, style)
+        let after = rec.mr.handle.bit_position()
+        for _ in 0u64..between { let _ = rec.mr.handle.read_handle(data) }
+        if rec.mr.handle.has_error || rec.mr.handle.bit_position() > limit { return .None }
+        dwg.delta.copy_bit_range(mut w, raw, after, rec.mr.handle.bit_position())
+        w.write_handle(5u8, text_style)
+    } else if edit is .Insert(_, pair, target) {
+        if pair { w.write_handle(4u8, 0u64) }
+        w.write_handle(5u8, target)
+    }
+    dwg.delta.copy_bit_range(mut w, raw, rec.mr.handle.bit_position(), limit)
+    let out = dwg.delta.wrap_body(move w.into_bytes(), at)
+    let check = civil.record.read_object_record_at(out.view_of(), 0u64, scan.version)
+    if !check.ok || !civil.record.native_start(mut check.mr, out.view_of(), row, scan.version) { return .None }
+    let contour = row.dxf_name == "AECC_SURFACE_CONTOUR_LABEL_GROUP"
+    let updated = read_group(mut check.mr.main, out.view_of(), contour) ?? return .None
+    if updated != labels { return .None }
+    .Some(move out)
+}
+
+pub fn patch_group(data: [u8], handle: u64, group: Group) -> Vec<u8> fails { civil.record.Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail civil.record.Error { msg: "Label group edits require R2018" } }
+    let scan = civil.record.scan(data)?
+    let index = civil.record.record_index(scan, handle) ?? fail civil.record.Error { msg: "Missing label group" }
+    let record = revised_labels(scan, index, group, .Values) ?? fail civil.record.Error { msg: "Unsupported label record or layout change" }
+    civil.record.write_grade(data, handle, move record)?
+}
+
+priv fn single_key(node: Node, key: u32) -> Option<u64> {
+    let at = 0u64
+    let hits = 0u64
+    for i in 0u64..node.keys.len() {
+        if node.keys[i].key == key { at = i; hits = hits + 1u64 }
+    }
+    if hits != 1u64 { return .None }
+    .Some(at)
+}
+
+priv fn label_station(label: Member) -> Option<f64> {
+    for node in label.nodes {
+        for field in node.keys {
+            if field.key == 0x0200D020u32 && field.value is .Number(x) { return .Some(x) }
+        }
+    }
+    .None
+}
+
+pub fn set_interval(data: [u8], handle: u64, interval: f64) -> Vec<u8> fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    if s.class_of(handle) != "AECC_VALIGNMENT_MINOR_STATION_LABEL_GROUP" { fail civil.record.Error { msg: "The record is not a minor station label group" } }
+    if !std.f64.is_finite(interval) || interval <= 0.0 { fail civil.record.Error { msg: "The interval must be a positive station step" } }
+    let index = civil.record.record_index(s.scan, handle) ?? fail civil.record.Error { msg: "Missing label group" }
+    let group = civil.record.stored_labels(s.scan, index) ?? fail civil.record.Error { msg: "The group record does not re-encode bit for bit" }
+    let n = group.labels.len()
+    if n == 0u64 { fail civil.record.Error { msg: "The record holds no labels" } }
+    for label in group.labels {
+        if label.nodes.len() != 1u64 || label.overrides.len() != 0u64 { fail civil.record.Error { msg: "The re-lay needs unedited labels" } }
+        let node = label.nodes[0u64]
+        for key in [0x1A00FF1Au32, 0x0200D61Fu32, 0x0200D620u32, 0x0200D020u32] {
+            if single_key(node, key) is .None { fail civil.record.Error { msg: "A label does not carry the base minor station key set" } }
+        }
+    }
+    let body = s.body(handle) ?? fail civil.record.Error { msg: "The group record cannot be read" }
+    let refs = civil.record.body_references(body)
+    if refs.len() != 6u64 + 2u64 * n || refs[0u64].0 != 4u8 || refs[1u64].0 != 4u8 || refs[2u64].0 != 4u8 || refs[3u64].0 != 5u8
+        || refs[4u64 + 2u64 * n].0 != 4u8 || refs[5u64 + 2u64 * n].0 != 5u8 {
+        fail civil.record.Error { msg: "The reference list is not the base minor station form" }
+    }
+    let view = refs[4u64]
+    let profile = refs[5u64]
+    for i in 0u64..n {
+        if refs[4u64 + 2u64 * i] != view || refs[5u64 + 2u64 * i] != profile { fail civil.record.Error { msg: "The label pairs are not the uniform view and profile form" } }
+    }
+    let sibling = refs[5u64 + 2u64 * n].1
+    if s.class_of(sibling) != "AECC_VALIGNMENT_STATION_LABEL_GROUP" { fail civil.record.Error { msg: "The sibling major station group was not found" } }
+    let other = civil.record.record_index(s.scan, sibling) ?? fail civil.record.Error { msg: "The sibling major station group was not found" }
+    let major = s.scan.label_group(other) ?? fail civil.record.Error { msg: "The sibling major station group cannot be read" }
+    let majors = Vec.new<f64>()
+    for label in major.labels { if label_station(label) is .Some(x) { majors.push(x) } }
+    let bound = label_station(group.labels[n - 1u64]) ?? 0.0
+    let steps = std.f64.floor(bound / interval)
+    if !(steps >= 1.0) { fail civil.record.Error { msg: "The interval lays no stations within the record's bound" } }
+    if steps > 1000000.0 { fail civil.record.Error { msg: "The interval lays too many stations" } }
+    let laid = Vec.new<Member>()
+    for k in 1u64..std.f64.to_u64(steps) + 1u64 {
+        let station = k.to_f64() * interval
+        let skipped = false
+        for x in majors { if x == station { skipped = true } }
+        if skipped { continue }
+        let found: Option<u64> = .None
+        for i in 0u64..n {
+            if label_station(group.labels[i]) == .Some(station) { found = .Some(i); break }
+        }
+        let old = found ?? fail civil.record.Error { msg: "The re-lay would add a station the record does not hold" }
+        if laid.len() >= n { fail civil.record.Error { msg: "The re-lay would lay more labels than the record holds" } }
+        let phase = group.labels[laid.len()].nodes[0u64]
+        let flag_at = single_key(phase, 0x1A00FF1Au32) ?? 0u64
+        let base_at = single_key(phase, 0x0200D61Fu32) ?? 0u64
+        let flag_first = flag_at < base_at
+        let source = group.labels[old].nodes[0u64]
+        let taken = single_key(source, 0x1A00FF1Au32) ?? fail civil.record.Error { msg: "A label does not carry the base minor station key set" }
+        let kept = Vec.new<civil.style.Field>()
+        for i in 0u64..source.keys.len() {
+            if i == taken { continue }
+            let field = source.keys[i]
+            let value = if field.key == 0x0200D620u32 { civil.style.Value.Number(interval) } else { field.value.clone() }
+            if field.key == 0x0200D61Fu32 && !flag_first { kept.push(civil.style.Field { key: 0x1A00FF1Au32, value: source.keys[taken].value.clone() }) }
+            kept.push(civil.style.Field { key: field.key, value })
+            if field.key == 0x0200D61Fu32 && flag_first { kept.push(civil.style.Field { key: 0x1A00FF1Au32, value: source.keys[taken].value.clone() }) }
+        }
+        let nodes = Vec.new<Node>()
+        nodes.push(Node { bits: source.bits, code: source.code, flags: source.flags, keys: move kept, ids: source.ids.clone(), children: source.children })
+        laid.push(Member { nodes: move nodes, overrides: Vec.new<Vec<Block>>() })
+    }
+    let count = laid.len()
+    let next = group.clone()
+    next.labels = move laid
+    if next.residual.len() * 8u64 < 115u64 { fail civil.record.Error { msg: "The class run does not hold the edit counter" } }
+    let held = next.residual[14u64]
+    let counter = (((held >> 6u8) & 1u8) * 2u8 + ((held >> 5u8) & 1u8) + 1u8) & 3u8
+    next.residual[14u64] = (held & 0x9Fu8) | (counter << 5u8)
+    body.main = next.encode() ?? fail civil.record.Error { msg: "The group record cannot be written" }
+    let w = bits.stream.BitWriter.new(.AC1032)
+    for i in 0u64..4u64 { w.write_handle(refs[i].0, refs[i].1) }
+    for _ in 0u64..count {
+        w.write_handle(view.0, view.1)
+        w.write_handle(profile.0, profile.1)
+    }
+    w.write_handle(refs[4u64 + 2u64 * n].0, refs[4u64 + 2u64 * n].1)
+    w.write_handle(refs[5u64 + 2u64 * n].0, refs[5u64 + 2u64 * n].1)
+    body.references = move w
+    if !s.put(move body) { fail civil.record.Error { msg: "The group record cannot be written" } }
+    s.finish()?
+}

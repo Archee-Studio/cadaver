@@ -1,0 +1,103 @@
+namespace civil.pond
+
+pub enum Drainage {
+    Identity(str),
+    BasicAnalysis,
+    DepthAreaVolume,
+    OutletDetails,
+    Connection(u64),
+    Connector,
+    StageStorage,
+    Mesh,
+    VolumeGeometry,
+}
+
+pub fn add_control(mut objects: dwg.write.NamedObjects, host: u64, handle: u64, item: Drainage) -> bool {
+    if host == 0u64 || handle == 0u64 { return false }
+    let index = objects.aec.len()
+    let i = 0u64
+    let connector = 0u64
+    for b in objects.aec {
+        if b.handle == handle { return false }
+        if b.handle == host { index = i }
+        if b.owner == host && b.dxf_name == "AECC_DRAINAGE_CONNECTOR" { connector = b.handle }
+        i = i + 1u64
+    }
+    if index == objects.aec.len() { return false }
+    let class = objects.aec[index].dxf_name
+    if class != "AECC_POND" && class != "AECC_UNDERGROUNDSTORAGE" && class != "AECC_CHANNEL" { return false }
+    if item is .Connection(target) && target != 0u64 && target != connector { return false }
+    let body = civil.record.control_item(host, handle, item, class) ?? return false
+    for b in objects.aec { if b.owner == host && b.key == body.key { return false } }
+    objects.aec.push(move body)
+    true
+}
+
+pub fn set_connector(data: [u8], host: u64, target: u64) -> Vec<u8> fails { civil.record.Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail civil.record.Error { msg: "Drainage edits require R2018" } }
+    let scan = civil.record.scan(data)?
+    let handle = 0u64
+    for control in scan.network.controls {
+        if control.handle != host { continue }
+        let ctx = control.context ?? fail civil.record.Error { msg: "Missing control dictionary" }
+        if target != 0u64 && target != ctx.connector { fail civil.record.Error { msg: "Expected a connector owned by this control" } }
+        for c in ctx.components {
+            if c.family == "ConnectionComponent" { handle = c.handle }
+        }
+    }
+    let index = civil.record.record_index(scan, handle) ?? fail civil.record.Error { msg: "Missing connection component" }
+    let r = civil.record.grading_record(scan, index, "AECC_COMPONENT") ?? fail civil.record.Error { msg: "Invalid connection component" }
+    let body = civil.record.control_item(host, handle, .Connection(target), "") ?? fail civil.record.Error { msg: "Invalid connector" }
+    let src = scan.object_bytes.view_of()
+    let names = Vec.new<str>()
+    if !civil.record.texts(mut r.text, src, mut names) || names.len() != 1u64 || names[0u64] != "1.0.0" { fail civil.record.Error { msg: "Unsupported connection version" } }
+    if r.handle.remaining() >= 8u64 {
+        let (code, _) = r.handle.read_handle(src)
+        if code != 4u8 || r.handle.has_error || r.handle.remaining() >= 8u64 { fail civil.record.Error { msg: "Unexpected connection links" } }
+    }
+    let raw = src[r.main.base..scan.records[index].span_end.to_u64()]
+    let check = bits.stream.BitWriter.new(.AC1032)
+    if r.main.remaining() != body.main.bit_position() || r.main.end_bit > raw.len() * 8u64 { fail civil.record.Error { msg: "Unknown connection layout" } }
+    dwg.delta.copy_bit_range(mut check, raw, r.main.bit_position(), r.main.end_bit)
+    if check.into_bytes() != civil.record.materialize(body.main) { fail civil.record.Error { msg: "Unexpected connection body" } }
+    let record = civil.record.native_body_record(src, scan.records[index], body) ?? fail civil.record.Error { msg: "Cannot rewrite connection" }
+    civil.record.write_grade(data, handle, move record)?
+}
+
+pub fn remove_bodies(mut rows: Vec<dwg.write.Body>, host: u64) -> bool {
+    if host == 0u64 { return false }
+    let family = Map.new<u64, bool>()
+    for b in rows {
+        if b.handle == host {
+            if b.dxf_name != "AECC_POND" || family.contains(host) { return false }
+            let w = bits.stream.BitWriter.new(.AC1032)
+            water_header(mut w, .Pond)
+            if w.bit_position() != b.main.bit_position() || w.into_bytes() != civil.record.materialize(b.main) { return false }
+        } else if b.owner == host {
+            if b.dxf_name != "AECC_COMPONENT" && b.dxf_name != "AECC_SCHEMA_BASED_OBJECT" && b.dxf_name != "AECC_DRAINAGE_CONNECTOR" { return false }
+        } else { continue }
+        if b.handle == 0u64 || family.contains(b.handle) { return false }
+        family.insert(b.handle, true)
+    }
+    if !family.contains(host) || family.len() < 2u64 { return false }
+    for b in rows {
+        if b.handle == host || b.owner == host { continue }
+        if family.contains(b.handle) || family.contains(b.owner) { return false }
+        let data = b.references.buffer.view_of()
+        let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+        while r.remaining() >= 8u64 {
+            let (_, target) = r.read_handle(data)
+            if r.has_error || family.contains(target) { return false }
+        }
+    }
+    let kept = Vec.with_capacity<dwg.write.Body>(rows.len() - family.len())
+    while rows.len() != 0u64 {
+        let b = rows.pop() ?? return false
+        if !family.contains(b.handle) { kept.push(move b) }
+    }
+    while kept.len() != 0u64 {
+        let b = kept.pop() ?? return false
+        rows.push(move b)
+    }
+    true
+}

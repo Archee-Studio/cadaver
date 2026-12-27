@@ -1,0 +1,138 @@
+namespace dxf.extended
+
+priv fn write_style_map(mut out: std.bytes.Bytes, t: model.cells.TableStyle) {
+    w_str(mut out,100i64,"AcDbCellStyleMap")
+    w_i64(mut out,90i64,t.overrides.len().to_i64())
+    for item in t.overrides {
+        let c = item.1
+        w_str(mut out,300i64,"CELLSTYLE")
+        write_style_data(mut out,c.style,true)
+        w_str(mut out,1i64,"CELLSTYLE_BEGIN")
+        w_i64(mut out,90i64,c.id.to_i64())
+        w_i64(mut out,91i64,c.kind.to_i64())
+        w_str(mut out,300i64,c.name)
+        w_str(mut out,309i64,"CELLSTYLE_END")
+    }
+}
+
+priv fn write_row_types(mut out: std.bytes.Bytes, t: model.cells.TableStyle) {
+    w_str(mut out,102i64,"ACAD_ROUNDTRIP_PRE2007_TABLESTYLE")
+    let i = 0i64
+    for row in t.legacy_rows {
+        w_i64(mut out,90i64 + 2i64 * i,row.style.content.data_type.to_i64())
+        w_i64(mut out,91i64 + 2i64 * i,row.style.content.unit_type.to_i64())
+        w_str(mut out,1i64 + i,row.style.content.format)
+        i = i + 1i64
+    }
+}
+
+priv fn style_entries(mut out: std.bytes.Bytes, map: u64, record: u64, template: u64) {
+    if template != 0u64 {
+        w_str(mut out,3i64,TEMPLATE_KEY)
+        w_hex(mut out,360i64,template)
+    }
+    if map != 0u64 {
+        w_str(mut out,3i64,STYLE_MAP)
+        w_hex(mut out,360i64,map)
+    }
+    if record != 0u64 {
+        w_str(mut out,3i64,"ACAD_XREC_ROUNDTRIP")
+        w_hex(mut out,360i64,record)
+    }
+}
+
+priv fn collect_cell_styles(ext: Doc, mut sets: AttributeSets, mut base: u64) {
+    let modern = ext.header.version == .Unknown || ext.header.version >= .AC1021
+    for t in ext.named_table_styles {
+        let owner = t.settings.handle
+        if owner == 0u64 { continue }
+        let existing = ext.objects.tablestyle(owner) ?? continue
+        let marker = t.settings.annotation()
+        if marker is .Some(_) { sets.tables.marked = true }
+        if marker != existing.annotation() { sets.tables.markers.insert(owner,marker) }
+        let dict = ext.extensions.lookup(owner) ?? 0u64
+        if dict != 0u64 && (sets.replaced.contains(dict) || ext.objects.dictionary(dict) is .None) { continue }
+        let h = ext.objects.resolve_entry(dict,STYLE_MAP) ?? 0u64
+        if modern && (h != 0u64 || t.overrides.len() > 0u64) { sets.tables.targets.push(owner) }
+        let update = if h == 0u64 { t.overrides.len() != 0u64 } else { ext.table_lengths.contains(h) }
+        if !update && !ext.templates.contains(owner) { continue }
+        let fresh = dict == 0u64
+        if fresh {
+            dict = base
+            base = base + 1u64
+            sets.tables.style_extensions.insert(owner,dict)
+            split_dictionary(mut sets.objects,dict,owner)
+        }
+        let map = 0u64
+        let record = 0u64
+        let template = 0u64
+        if ext.templates.contains(owner) { template = base; base = base + 1u64 }
+        if update && h == 0u64 { map = base; base = base + 1u64 }
+        if update && !modern && t.legacy_rows.len() > 0u64 {
+            if ext.objects.resolve_entry(dict,"ACAD_XREC_ROUNDTRIP") is .Some(xr) {
+                let data = std.bytes.Bytes.new()
+                write_row_types(mut data,t)
+                sets.tables.formats.insert(xr,data.into_vec())
+            } else { record = base; base = base + 1u64 }
+        }
+        if fresh { style_entries(mut sets.objects,map,record,template) }
+        else if map != 0u64 || record != 0u64 || template != 0u64 { sets.tables.style_keys.insert(dict,(map,record,template)) }
+        if ext.templates.lookup(owner) is .Some(content) { write_template(mut sets.objects,dict,template,content,ext.objects,mut base) }
+        if !update { continue }
+        if record != 0u64 {
+            split_record(mut sets.objects,record,dict)
+            write_row_types(mut sets.objects,t)
+        }
+        if map != 0u64 {
+            w_str(mut sets.objects,0i64,"CELLSTYLEMAP")
+            w_hex(mut sets.objects,5i64,map)
+            w_str(mut sets.objects,102i64,"{ACAD_REACTORS")
+            w_hex(mut sets.objects,330i64,dict)
+            w_str(mut sets.objects,102i64,"}")
+            w_hex(mut sets.objects,330i64,dict)
+            write_style_map(mut sets.objects,t)
+        } else {
+            let data = std.bytes.Bytes.new()
+            write_style_map(mut data,t)
+            sets.tables.bodies.insert(h,data.into_vec())
+        }
+    }
+}
+
+priv fn replace_marker(src: [u8], mut r: ExtCursor, mut out: std.bytes.Bytes, mut start: u64, flag: Option<bool>) {
+    let active = false
+    let found = false
+    let last = 0u64
+    let after = 0u64
+    while true {
+        let at = r.at
+        let p = next_pair(src,mut r)
+        if active && (!p.valid || p.code < 1000i64 || p.code == 1001i64) {
+            if flag is .None { start = at }
+            active = false
+        }
+        if !p.valid || p.code == 0i64 {
+            r.at = at
+            if flag is .Some(enabled) {
+                if found {
+                    out.push_bytes(src[start..last])
+                    w_i64(mut out,1070i64,if enabled { 1i64 } else { 0i64 })
+                    start = after
+                } else {
+                    out.push_bytes(src[start..at])
+                    dxf.read.write_marker(mut out,flag)
+                    start = at
+                }
+            }
+            return
+        }
+        if p.code == 1001i64 {
+            active = std.text.eq_ignore_ascii_case(pair_str(src,p),model.tables.ANNOTATIVE_APP)
+            if active && flag is .None { out.push_bytes(src[start..at]) }
+        } else if active && p.code == 1070i64 {
+            found = true
+            last = at
+            after = r.at
+        }
+    }
+}

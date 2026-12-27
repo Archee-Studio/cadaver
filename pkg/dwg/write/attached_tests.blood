@@ -1,0 +1,143 @@
+namespace dwg.write
+
+priv fn dictionary(handle: u64, owner: u64, name: str, target: u64) -> model.attached.Item {
+    let d = model.objects.Dictionary.new(handle, owner)
+    d.add_entry(name, target)
+    model.attached.Item { handle, class: "Dictionary", owner, body: .Dictionary(move d) }
+}
+
+priv fn record(handle: u64, owner: u64, text: str, target: u64) -> model.attached.Item {
+    let entries = Vec.new<(i32, model.objects.XRecordValue)>()
+    entries.push((1i32, .Str(text.clone())))
+    entries.push((330i32, .Handle(target)))
+    let r = model.objects.XRecord { handle, owner, entries }
+    model.attached.Item { handle, class: "XRecord", owner, body: .Record(move r) }
+}
+
+priv fn attached_drawing() -> model.doc.CadDocument { attached_drawing_with(0u64) }
+
+priv fn attached_drawing_with(loose: u64) -> model.doc.CadDocument {
+    let d = model.doc.CadDocument.new()
+    let layer = model.tables.Tables.intern_layer(mut d.tables, "PIPES")
+    let _ = d.push_line(move model.entities.LineRow { handle: 0x900u64, layer: layer.id, x2: 1.0 })
+    let _ = d.push_circle(move model.entities.CircleRow { handle: 0x901u64, layer: layer.id, radius: 2.0 })
+    let data = model.xdata.AppXData.new("MAKER")
+    data.values.push(.Str("pipe 40"))
+    data.values.push(.DatabaseHandle(0x901u64))
+    data.values.push(.DatabaseHandle(0xDEADu64))
+    let apps = Vec.new<model.xdata.AppXData>()
+    apps.push(move data)
+    let reactors = Vec.new<u64>()
+    reactors.push(0x910u64)
+    reactors.push(0xBEEFu64)
+    d.attached.add(move model.attached.Item { handle: 0x900u64, entity: true, extension: 0x910u64, apps, reactors })
+    d.attached.add(dictionary(0x910u64, 0x900u64, "NOTES", 0x911u64))
+    d.attached.add(record(0x911u64, 0x910u64, "kept", 0x901u64))
+    let root = dictionary(0xC00u64, 0u64, "MAKER_SETTINGS", 0xC01u64)
+    if loose != 0u64 {
+        let both = model.objects.Dictionary.new(0xC00u64, 0u64)
+        both.add_entry("MAKER_SETTINGS", 0xC01u64)
+        both.add_entry("LOOSE", loose)
+        root.body = .Dictionary(move both)
+    }
+    d.attached.add(move root)
+    d.attached.add(record(0xC01u64, 0xC00u64, "root", 0xDEADu64))
+    d.attached.root = 0xC00u64
+    d
+}
+
+priv fn saved(bytes: Vec<u8>) -> model.attached.Attached fails { dwg.objects.Error } {
+    let out = model.attached.Attached {}
+    out.hosts.push(0x900u64)
+    dwg.objects.read_attached(bytes.view_of(), mut out)?
+    out
+}
+
+priv fn check(back: model.attached.Attached) {
+    let host = back.find(0x900u64) ?? return assert false
+    let item = back.items[host]
+    assert item.apps.len() == 1u64 && item.apps[0u64].app_name == "MAKER"
+    let values = item.apps[0u64].values.view_of()
+    assert values.len() == 3u64
+    assert values[1u64] is .DatabaseHandle(circle) && circle == 0x901u64
+    assert values[2u64] is .DatabaseHandle(nothing) && nothing == 0u64
+    assert item.extension != 0u64
+    assert item.reactors.len() == 1u64 && item.reactors[0u64] == item.extension
+    let notes = back.find(item.extension) ?? return assert false
+    assert back.items[notes].body is .Dictionary(d) && d.entries.len() == 1u64 && d.entries[0u64].0 == "NOTES"
+    let found = 0u64
+    for other in back.items {
+        if other.body is .Record(r) { found = found + 1u64 }
+    }
+    assert found == 2u64
+}
+
+test "DWG output keeps extended data, extension dictionaries and custom entries in every version" {
+    for bytes in [
+        encode(attached_drawing(), model.extended.Entities.new(), .AC1015)?, encode(attached_drawing(), model.extended.Entities.new(), .AC1018)?,
+        encode(attached_drawing(), model.extended.Entities.new(), .AC1021)?, encode(attached_drawing(), model.extended.Entities.new(), .AC1032)?,
+    ] {
+        check(saved(bytes)?)
+    }
+}
+
+test "a second DWG save of attached data keeps the same records" {
+    let first = encode(attached_drawing(), model.extended.Entities.new(), .AC1032)?
+    let d = dwg.read.bytes(first.view_of())?
+    d.attached.hosts.push(0x900u64)
+    dwg.objects.read_attached(first.view_of(), mut d.attached)?
+    check(saved(encode(d, model.extended.Entities.new(), .AC1032)?)?)
+}
+
+test "an unread record that points at nothing is dropped with its entry" {
+    let d = attached_drawing_with(0xC02u64)
+    let refs = Vec.new<u64>()
+    refs.push(0xDEADu64)
+    let stored = model.attached.Stored { class: 500i16, bytes: Vec.new<u8>(), handle_bits: 0u64, refs, dxf_name: "MAKERTHING" }
+    d.attached.add(model.attached.Item { handle: 0xC02u64, owner: 0xC00u64, body: .Stored(move stored) })
+    let back = saved(encode(d, model.extended.Entities.new(), .AC1032)?)?
+    assert back.find(0xC02u64) is .None
+    for item in back.items {
+        if item.body is .Dictionary(found) {
+            for e in found.entries { assert e.0 != "LOOSE" }
+        }
+    }
+}
+
+test "bytes that are no drawing give an error" {
+    let out = model.attached.Attached {}
+    let junk = Vec.new<u8>()
+    for i in 0u64..512u64 { junk.push((i % 251u64).to_u8()) }
+    let failed = false
+    try { dwg.objects.read_attached(junk.view_of(), mut out)? }
+    catch { dwg.objects.Error { .. } => failed = true }
+    assert failed
+}
+
+test "a draw order and annotation context data reach the DWG" {
+    let d = attached_drawing()
+    let table = model.objects.SortEntsTable.new(0x920u64, 0x910u64, 0x901u64)
+    table.entries.push((0x77u64, 0x900u64))
+    d.attached.add(move model.attached.Item { handle: 0x920u64, class: "SORTENTSTABLE", owner: 0x910u64, body: .Order(move table) })
+    let at = d.attached.find(0x910u64) ?? return assert false
+    let notes = model.objects.Dictionary.new(0x910u64, 0x900u64)
+    notes.add_entry("NOTES", 0x911u64)
+    notes.add_entry("ORDER", 0x920u64)
+    d.attached.items[at].body = .Dictionary(move notes)
+    let bytes = encode(d, model.extended.Entities.new(), .AC1032)?
+    let back = saved(bytes)?
+    let found = 0u64
+    for item in back.items {
+        if item.body is .Order(order) && order.entries.len() == 1u64 && order.entries[0u64].0 == 0x77u64 { found = found + 1u64 }
+    }
+    assert found == 1u64
+    let leaf = model.context.Leaf {
+        class_name: "ACDB_BLKREFOBJECTCONTEXTDATA_CLASS", class_version: 3i16, is_default: true, scale: 0x2Fu64,
+        placement: .Block(0.5, bits.version.Pt3 { x: 1.0 }, bits.version.Pt3 { x: 1.0, y: 1.0, z: 1.0 }),
+    }
+    let classes = model.classes.Registry {}
+    let _ = classes.update_defaults()
+    let entry = classes.by_name("ACDB_BLKREFOBJECTCONTEXTDATA_CLASS") ?? return assert false
+    let stored = seal_context(leaf, entry, 0x930u64, 0x910u64, 0u64, [], .AC1032) ?? return assert false
+    assert stored.refs.len() == 2u64 && stored.refs[0u64] == 0x910u64 && stored.refs[1u64] == 0x2Fu64
+}

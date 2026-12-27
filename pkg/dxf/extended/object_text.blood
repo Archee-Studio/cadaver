@@ -1,0 +1,94 @@
+namespace dxf.extended
+
+priv fn object_text(src: [u8], p: ExtPair) -> str {
+    let value = pair_raw_str(src,p)
+    if p.page == .Utf8 { return value }
+    let decoded = bits.cjk.decoded(value.clone())
+    if proxy_line(decoded) { decoded } else { value }
+}
+
+priv fn mapped_object(raw: [u8], page: dxf.codepage.CodePage) -> Option<Vec<u8>> {
+    if page == .Utf8 { return .None }
+    let r = ExtCursor { len:raw.len(),peek:ExtPair { page } }
+    let out = std.bytes.Bytes.new()
+    let start = 0u64
+    let record = false
+    while r.at < r.len {
+        let p = next_pair(raw,mut r)
+        if !p.valid { return .None }
+        if p.code == 0i64 { record = eq_kw(pair_bytes(raw,p),"XRECORD"); continue }
+        if dxf.binary.value_type(p.code) != .String { continue }
+        let value = if record { pair_raw_str(raw,p) } else { object_text(raw,p) }
+        let bytes = std.bytes.of_str(value)
+        if model.types.is_same(raw[p.val_start..p.val_end],bytes.view_of()) { continue }
+        out.push_bytes(raw[start..p.val_start])
+        out.push_bytes(bytes.view_of())
+        start = p.val_end
+    }
+    if start == 0u64 { return .None }
+    out.push_bytes(raw[start..raw.len()])
+    .Some(out.into_vec())
+}
+
+priv fn save_original(mut doc: Doc, h: u64, raw: [u8]) {
+    let copy = std.bytes.Bytes.with_capacity(raw.len())
+    copy.push_bytes(raw)
+    doc.legacy_records.insert(h,copy.into_vec())
+}
+
+priv fn keep_application(mut doc: Doc, h: u64, name: [u8], raw: [u8]) -> bool {
+    if mapped_object(raw,doc.source_page) is .Some(text) {
+        if !doc.app_objects.keep(h,name,text.view_of()) { return false }
+        if h != 0u64 { save_original(mut doc,h,raw) }
+        return true
+    }
+    doc.app_objects.keep(h,name,raw)
+}
+
+priv fn encode_object(raw: [u8], before: [u8], after: [u8], page: dxf.codepage.CodePage) -> Vec<u8> fails { dxf.write.DeltaError } {
+    let source = ExtCursor { len:raw.len() }
+    let previous = ExtCursor { len:before.len() }
+    let r = ExtCursor { len:after.len() }
+    let out = std.bytes.Bytes.with_capacity(after.len())
+    let start = 0u64
+    let changed = dxf.write.DeltaError { msg:"Invalid legacy object group" }
+    while r.at < r.len {
+        let p = next_pair(after,mut r)
+        if !p.valid { fail changed }
+        let old = next_pair(before,mut previous)
+        let original = next_pair(raw,mut source)
+        if old.valid && (!original.valid || original.code != old.code) { fail changed }
+        if old.valid && old.code != p.code {
+            unread_pair(mut previous,old)
+            unread_pair(mut source,original)
+        }
+        if dxf.binary.value_type(p.code) != .String { continue }
+        let value = after[p.val_start..p.val_end]
+        out.push_bytes(after[start..p.val_start])
+        if old.valid && old.code == p.code && model.types.is_same(before[old.val_start..old.val_end],value) {
+            out.push_bytes(raw[original.val_start..original.val_end])
+        } else {
+            let text = std.text.from_utf8_slice(value) ?? fail changed
+            let encoded = dxf.codepage.encode_legacy(text,page)
+            out.push_bytes(encoded.view_of())
+        }
+        start = p.val_end
+    }
+    out.push_bytes(after[start..after.len()])
+    out.into_vec()
+}
+
+priv fn emit_object(mut out: std.bytes.Bytes, doc: Doc, h: u64, before: [u8], after: [u8],
+    src: [u8], lo: u64, hi: u64, cursor: ObjectCursor) fails { dxf.write.DeltaError } {
+    let page = doc.source_page
+    if page == .Utf8 { patch_record(mut out,before,after,src,lo,hi,cursor,page)?; return }
+    if doc.legacy_records.get_view(h) is .Some(original) {
+        let raw = original.view_of()
+        if model.types.is_same(before,after) { patch_record(mut out,raw,raw,src,lo,hi,cursor,page)?; return }
+        let encoded = encode_object(raw,before,after,page)?
+        patch_record(mut out,raw,encoded.view_of(),src,lo,hi,cursor,page)?
+    } else {
+        let encoded = encode_object(before,before,after,page)?
+        patch_record(mut out,before,encoded.view_of(),src,lo,hi,cursor,page)?
+    }
+}

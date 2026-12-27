@@ -1,0 +1,240 @@
+namespace dwg.read
+
+@derive(Copy)
+struct Apps {
+    acad: u64 = 0u64
+    decomposition: u64 = 0u64
+    mtext: u64 = 0u64
+}
+
+priv fn annotation_apps(t: model.tables.Tables) -> Apps {
+    let a = Apps {}
+    let i = 0u64
+    while i < t.app_ids.len() {
+        if t.app_ids.get_view(model.tables.AppRef { id: i.to_u32() }) is .Some(app) {
+            if app.name == "ACAD" { a.acad = app.handle }
+            if app.name == "AcadAnnotativeDecomposition" { a.decomposition = app.handle }
+            if app.name == "AcadAnnotativeMTextDecomposition" { a.mtext = app.handle }
+        }
+        i = i + 1u64
+    }
+    a
+}
+
+priv fn mtext_xdata(mut r: bits.stream.BitCursor, data: [u8], wide: bool, mut meta: model.annotative.Metadata) {
+    let section = 0u8
+    let key = 0i16
+    let heights = 0i16
+    let layout = model.entities.MTextColumns {}
+    while r.remaining() >= 8u64 {
+        let code = r.read_byte(data)
+        if code == 0u8 {
+            let n = if wide { r.read_rus(data).to_u64() * 2u64 } else { r.read_byte(data).to_u64() }
+            if !wide { let _ = r.read_rus(data) }
+            if n > r.remaining() / 8u64 { return }
+            let bytes = Vec.new<u8>()
+            let i = 0u64
+            while i < n { bytes.push(r.read_byte(data)); i = i + 1u64 }
+            let name = if wide { bits.stream.decode_utf16le(bytes.view_of()) } else { std.text.from_utf8_slice(bytes.view_of()) ?? "" }
+            key = 0i16
+            if name == "ACAD_MTEXT_COLUMN_INFO_BEGIN" {
+                section = 3u8
+                layout = model.entities.MTextColumns {}
+                heights = 0i16
+            }
+            if name == "ACAD_MTEXT_COLUMN_INFO_END" && section == 3u8 {
+                if layout.column_type != 0i16 { meta.layout = layout }
+                section = 0u8
+            }
+            if name == "ACAD_MTEXT_DEFINED_HEIGHT_BEGIN" { section = 4u8 }
+            if name == "ACAD_MTEXT_DEFINED_HEIGHT_END" { section = 0u8 }
+            if name == "ACAD_MTEXT_COLUMNS_BEGIN" { section = 1u8 }
+            if name == "ACAD_MTEXT_TEXT_BORDERS_BEGIN" { section = 2u8 }
+            if name == "ACAD_MTEXT_COLUMNS_END" || name == "ACAD_MTEXT_TEXT_BORDERS_END" { section = 0u8 }
+        } else if code == 70u8 && section != 0u8 {
+            let value = r.read_rs(data)
+            if key == 0i16 { key = value }
+            else {
+                if key == 75i16 { layout.column_type = value }
+                if key == 76i16 { layout.column_count = value }
+                if key == 78i16 { layout.flow_reversed = value != 0i16 }
+                if key == 79i16 { layout.auto_height = value != 0i16 }
+                if key == 50i16 { heights = value }
+                key = 0i16
+            }
+        } else if code == 40u8 && section != 0u8 {
+            let value = r.read_rd(data)
+            if !std.f64.is_finite(value) || r.has_error { return }
+            if section == 3u8 {
+                if key == 48i16 { layout.column_width = value }
+                if key == 49i16 { layout.column_gutter = value }
+                if heights > 0i16 && key == 0i16 {
+                    meta.heights.push(value)
+                    heights = heights - 1i16
+                }
+            }
+            if key == 46i16 && section == 4u8 { meta.defined_height = value }
+            if key == 46i16 && section == 2u8 { meta.frame_scale = value }
+            key = 0i16
+        } else if code == 5u8 {
+            let h = 0u64
+            let i = 0u64
+            while i < 8u64 { h = (h << 8u64) | r.read_byte(data).to_u64(); i = i + 1u64 }
+            if h != 0u64 && !r.has_error {
+                if section == 1u8 { meta.columns.push(h) }
+                if section == 2u8 { meta.borders.push(h) }
+            }
+        } else {
+            let n = if code == 2u8 { 1u64 }
+                else if code == 3u8 || (code >= 40u8 && code <= 42u8) { 8u64 }
+                else if code == 4u8 { r.read_byte(data).to_u64() }
+                else if code >= 10u8 && code <= 13u8 { 24u64 }
+                else if code == 70u8 { 2u64 }
+                else if code == 71u8 { 4u64 }
+                else { return }
+            skip_bytes(mut r, data, n)
+        }
+    }
+}
+
+priv fn annotation_meta(d: model.doc.CadDocument, ord: u64, objects: [u8], apps: Apps) -> model.annotative.Metadata {
+    let kind = d.order_kind[ord]
+    meta_at(objects, d.span_at(ord).start.to_u64(), d.version, apps, kind == model.entities.KIND_MTEXT, kind == model.entities.KIND_INSERT)
+}
+
+fn meta_at(objects: [u8], offset: u64, ver: model.types.DxfVersion, apps: Apps, mtext: bool, insert: bool) -> model.annotative.Metadata {
+    let m = model.annotative.Metadata { columns: Vec.new<u64>(), borders: Vec.new<u64>() }
+    let rec = read_object_record_at(objects, offset, ver)
+    if !rec.ok { return m }
+    let r = rec.mr.main
+    if !is_r2007_plus(ver) { let _ = r.read_rl(objects) }
+    let _ = r.read_handle(objects)
+    while !r.has_error {
+        let size = r.read_bs(objects)
+        if size <= 0i16 { break }
+        let app = r.read_handle(objects).1
+        if size.to_u64() > r.remaining() / 8u64 { break }
+        let next = r.bit_position() + size.to_u64() * 8u64
+        if app != 0u64 && (app == apps.decomposition || app == apps.mtext) { m.decomposed = true }
+        if app == apps.acad && mtext {
+            let chunk = r
+            chunk.set_end(next)
+            mtext_xdata(mut chunk, objects, is_r2007_plus(ver), mut m)
+        }
+        r.seek(objects, next)
+    }
+    if insert {
+        let _ = read_common_entity_data(mut rec.mr, objects, ver)
+        m.block = rec.mr.read_resolved(objects)
+        if rec.mr.handle.has_error { m.block = 0u64 }
+    }
+    m
+}
+
+fn restore_columns(mut d: model.doc.CadDocument, objects: [u8]) {
+    restore_backgrounds(mut d, objects)
+    if d.mtexts.len() == 0u64 { return }
+    let apps = annotation_apps(d.tables)
+    if apps.acad == 0u64 { return }
+    let i = 0u64
+    while i < d.order_kind.len() {
+        if d.order_kind[i] == model.entities.KIND_MTEXT {
+            let row = d.order_index[i].to_u64()
+            if d.mtexts.view_of().layout[row].column_type == 0i16 {
+                let meta = annotation_meta(d, i, objects, apps)
+                if meta.layout.column_type != 0i16 { model.entities.MText.SoA.restore_columns(mut d.mtexts, row, meta.layout, meta.heights) }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn gather_annotations(data: [u8], mut d: model.doc.CadDocument, apps: Apps) -> Option<(model.annotative.Evidence, Vec<model.annotative.Annotation>)> {
+    let obj = try { dwg.objects.read(data)? } catch { dwg.objects.Error { .. } => return .None }
+    catalog_annotations(obj,mut d,apps)
+}
+
+priv fn catalog_annotations(obj: dwg.objects.Objects, mut d: model.doc.CadDocument, apps: Apps) -> Option<(model.annotative.Evidence, Vec<model.annotative.Annotation>)> {
+    model.entities.MText.SoA.restore_contents(mut d.mtexts, obj.store)
+    let root = obj.named_objects_dict_handle
+    let listed = model.annotative.Store.listed_handles(obj.store, root)
+    if listed.len() == 0u64 { return .None }
+    let layers = d.tables.layer_scales(obj.store)
+    if layers.len() == 0u64 { return .None }
+    let e = model.annotative.Evidence.new(d, move layers)
+    let i = 0u64
+    while i < d.order_kind.len() {
+        if d.order_kind[i] == model.entities.KIND_INSERT || d.order_kind[i] == model.entities.KIND_MTEXT {
+            e.meta.push(move annotation_meta(d, i, obj.object_bytes.view_of(), apps))
+        } else {
+            e.meta.push(move model.annotative.Metadata { columns: Vec.new<u64>(), borders: Vec.new<u64>() })
+        }
+        i = i + 1u64
+    }
+    let plans = d.plans(e, listed.view_of())
+    .Some((move e, move plans))
+}
+
+@derive(Copy)
+enum Projection { Stored, Display }
+
+
+fn wants_catalog(doc: model.doc.CadDocument, filters: bool, projection: Projection) -> bool {
+    (filters && doc.inserts.len() > 0u64) || wants_annotations(doc, projection)
+}
+
+priv fn wants_annotations(doc: model.doc.CadDocument, projection: Projection) -> bool {
+    let apps = annotation_apps(doc.tables)
+    projection is .Display && (model.entities.MText.SoA.has_dictionary(doc.mtexts) || apps.decomposition != 0u64 || apps.mtext != 0u64)
+}
+
+fn apply_catalog(obj: dwg.objects.Objects, mut doc: model.doc.CadDocument, filters: bool, projection: Projection) {
+    let apps = annotation_apps(doc.tables)
+    let annotations = wants_annotations(doc, projection)
+    if filters && doc.inserts.len() > 0u64 { apply_filters(obj,mut doc) }
+    if annotations {
+        if catalog_annotations(obj,mut doc,apps) is .Some(pair) {
+            doc.apply(pair.0,pair.1.view_of())
+        }
+    }
+}
+
+priv fn restore_backgrounds(mut d: model.doc.CadDocument, objects: [u8]) {
+    if d.mtexts.len() == 0u64 || d.version >= .AC1018 { return }
+    let apps = annotation_apps(d.tables)
+    if apps.acad == 0u64 { return }
+    let names = dwg.eed.Names {}
+    names.apps.insert(apps.acad, "ACAD")
+    for i in 0u64..d.order_kind.len() {
+        if d.order_kind[i] != model.entities.KIND_MTEXT { continue }
+        let row = d.order_index[i].to_u64()
+        if d.mtexts.view_of().background[row].flags != 0i32 { continue }
+        let rec = read_object_record_at(objects, d.span_at(i).start.to_u64(), d.version)
+        if !rec.ok { continue }
+        if dwg.extended.entity_xdata(mut rec.mr.main, objects, d.version, names) is .Some(xd) {
+            if model.extended.roundtrip_background(xd.apps) is .Some(fill) { model.entities.MText.SoA.restore_background(mut d.mtexts, row, move fill) }
+        }
+    }
+}
+
+fn restore_catalog(move sec: dwg.headers.Sections, mut doc: model.doc.CadDocument, filters: bool, projection: Projection) {
+    restore_columns(mut doc, sec.objects.view_of())
+    if !wants_catalog(doc, filters, projection) { return }
+    let objects = std.mem.take(mut sec.objects)
+    apply_catalog(dwg.objects.catalog(sec, move objects), mut doc, filters, projection)
+}
+
+pub fn annotations(data: [u8]) -> Vec<model.annotative.Annotation> fails { Error } {
+    let d = stored(data)?
+    let apps = annotation_apps(d.tables)
+    if gather_annotations(data, mut d, apps) is .Some(pair) { return pair.1 }
+    Vec.new<model.annotative.Annotation>()
+}
+
+pub fn recompose_annotations(data: [u8], mut doc: model.doc.CadDocument) {
+    let apps = annotation_apps(doc.tables)
+    if !model.entities.MText.SoA.has_dictionary(doc.mtexts) && apps.decomposition == 0u64 && apps.mtext == 0u64 { return }
+    if gather_annotations(data, mut doc, apps) is .Some(pair) {
+        doc.apply(pair.0, pair.1.view_of())
+    }
+}

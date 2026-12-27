@@ -1,0 +1,123 @@
+namespace dxf.extended
+
+priv struct MemberChange {
+    add: Vec<u64> = Vec.new<u64>()
+    remove: Map<u64,bool> = Map.new<u64,bool>()
+}
+
+priv struct MemberChanges {
+    index: Map<u64,u64> = Map.new<u64,u64>()
+    rows: Vec<MemberChange> = Vec.new<MemberChange>()
+    count: u64 = 0u64
+}
+
+priv fn MemberChanges.change(mut all: MemberChanges, member: u64, group: u64, add: bool) {
+    let i = all.index.lookup(member) ?? all.rows.len()
+    if i == all.rows.len() {
+        all.rows.push(MemberChange {})
+        all.index.insert(member,i)
+    }
+    if add { all.rows[i].add.push(group) }
+    else { all.rows[i].remove.insert(group,true) }
+}
+
+priv fn member_changes(doc: Doc, handles: [u64]) -> MemberChanges fails { dxf.write.DeltaError } {
+    let all = MemberChanges {}
+    let invalid = dxf.write.DeltaError { msg:"Invalid or duplicate group member" }
+    for h in handles {
+        let group = doc.objects.group(h) ?? continue
+        let source = doc.record_sources.get_view(h) ?? fail invalid
+        let raw = source.view_of()
+        let r = ExtCursor { len:raw.len() }
+        let link = ExtensionLink {}
+        let remaining = Map.new<u64,bool>()
+        while r.at < r.len {
+            let p = next_pair(raw,mut r)
+            if !p.valid { fail invalid }
+            if extension_pair(mut link,raw,p) || p.code != 340i64 { continue }
+            let member = pair_handle(raw,p)
+            if member == 0u64 || remaining.contains(member) { fail invalid }
+            remaining.insert(member,true)
+        }
+        let seen = Map.new<u64,bool>()
+        for member in group.entity_handles {
+            if member == 0u64 || member == h || seen.contains(member) { fail invalid }
+            seen.insert(member,true)
+            if !remaining.contains(member) { all.change(member,h,true) }
+            else { let _ = remaining.remove(member) }
+        }
+        for member in remaining.keys_view() { all.change(member,h,false) }
+    }
+    move all
+}
+
+priv fn member_header(src: [u8], lo: u64, end: u64, cursor: ObjectCursor, change: MemberChange, mut out: std.bytes.Bytes) fails { dxf.write.DeltaError } {
+    let invalid = dxf.write.DeltaError { msg:"Invalid group member reactor list" }
+    let binary = cursor.bin.len != 0u64
+    let short = cursor.bin.single_byte_codes
+    let cur = ObjectCursor { text:ExtCursor { at:lo,len:end } }
+    if binary { cur.bin = dxf.binary.BinCursor { at:lo,len:end,single_byte_codes:short } }
+    let marker = object_pair(mut cur,src)?
+    let kind = pair_bytes(src,marker)
+    if eq_kw(kind,"BLOCK") || eq_kw(kind,"ENDBLK") || eq_kw(kind,"SEQEND") || eq_kw(kind,"VERTEX") || eq_kw(kind,"ATTRIB") { fail invalid }
+    let anchor = 0u64
+    let start = 0u64
+    let stop = 0u64
+    let depth = 0u64
+    let active = false
+    let kept = std.bytes.Bytes.new()
+    let seen = Map.new<u64,bool>()
+    while true {
+        let p = object_pair(mut cur,src)?
+        if !p.valid || depth == 0u64 && p.code == 100i64 { break }
+        let after = if binary { cur.bin.at } else { cur.text.at }
+        if depth == 0u64 && p.code == 5i64 {
+            if anchor != 0u64 { fail invalid }
+            anchor = after
+        }
+        if p.code == 102i64 {
+            let name = pair_bytes(src,p)
+            if is_brace_open(name) {
+                if depth == 0u64 && eq_kw(name,"{ACAD_REACTORS") {
+                    if start != 0u64 { fail invalid }
+                    active = true
+                    start = p.pair_start
+                    depth = 1u64
+                    continue
+                }
+                depth = depth + 1u64
+            } else if is_brace_close(name) {
+                if depth == 0u64 { fail invalid }
+                depth = depth - 1u64
+                if depth == 0u64 && active {
+                    active = false
+                    stop = after
+                    continue
+                }
+            }
+        }
+        if !active { continue }
+        if p.code == 330i64 && depth == 1u64 {
+            let group = pair_handle(src,p)
+            if change.remove.contains(group) { continue }
+            seen.insert(group,true)
+        }
+        kept.push_bytes(src[p.pair_start..after])
+    }
+    if depth != 0u64 || anchor == 0u64 { fail invalid }
+    if start == 0u64 { start = anchor; stop = anchor }
+    for group in change.add {
+        if seen.contains(group) { continue }
+        if binary { dxf.binary.push_handle_pair(mut kept,330i64,group,short) }
+        else { w_hex(mut kept,330i64,group) }
+    }
+    out.push_bytes(src[lo..start])
+    if kept.len() != 0u64 {
+        if binary { dxf.binary.push_str_pair(mut out,102i64,"{ACAD_REACTORS",short) }
+        else { w_str(mut out,102i64,"{ACAD_REACTORS") }
+        out.push_bytes(kept.view_of())
+        if binary { dxf.binary.push_str_pair(mut out,102i64,"}",short) }
+        else { w_str(mut out,102i64,"}") }
+    }
+    out.push_bytes(src[stop..end])
+}

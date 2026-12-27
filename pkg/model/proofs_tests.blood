@@ -1,0 +1,873 @@
+namespace model.proofs
+
+priv const U64_MAX: u64 = 18446744073709551615u64
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    let n: u64 = a.len()
+    while i < n {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn approx_eq_f64(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn vec3_approx_eq(a: model.types.Vec3, b: model.types.Vec3, eps: f64) -> bool {
+    approx_eq_f64(a.x, b.x, eps) && approx_eq_f64(a.y, b.y, eps) && approx_eq_f64(a.z, b.z, eps)
+}
+
+priv fn mat4_approx_eq(a: model.transform.Mat4, b: model.transform.Mat4, eps: f64) -> bool {
+    approx_eq_f64(a.m00, b.m00, eps)
+        && approx_eq_f64(a.m01, b.m01, eps)
+        && approx_eq_f64(a.m02, b.m02, eps)
+        && approx_eq_f64(a.m03, b.m03, eps)
+        && approx_eq_f64(a.m10, b.m10, eps)
+        && approx_eq_f64(a.m11, b.m11, eps)
+        && approx_eq_f64(a.m12, b.m12, eps)
+        && approx_eq_f64(a.m13, b.m13, eps)
+        && approx_eq_f64(a.m20, b.m20, eps)
+        && approx_eq_f64(a.m21, b.m21, eps)
+        && approx_eq_f64(a.m22, b.m22, eps)
+        && approx_eq_f64(a.m23, b.m23, eps)
+        && approx_eq_f64(a.m30, b.m30, eps)
+        && approx_eq_f64(a.m31, b.m31, eps)
+        && approx_eq_f64(a.m32, b.m32, eps)
+        && approx_eq_f64(a.m33, b.m33, eps)
+}
+
+priv fn draw_small_f64(mut t: std.Tape, lo: i64, hi: i64) -> f64 {
+    t.int_span(lo, hi).to_f64() / 4.0
+}
+
+@derive(Copy, Eq, Hash)
+pub struct HandleState {
+    pub depth: u8
+    pub a0: u8
+    pub a1: u8
+    pub a2: u8
+    pub a3: u8
+}
+
+@derive(Copy, Eq)
+pub enum HandleAction {
+    PushLine,
+    PushDupAndFix,
+    Reserve1,
+    Reserve2,
+    FixDocument,
+}
+
+@derive(Copy)
+pub struct HandleReservationModel {
+    pub max_depth: u8
+}
+
+priv fn handle_action_code(a: HandleAction) -> u8 {
+    match a {
+        .PushLine => 1u8
+        .PushDupAndFix => 2u8
+        .Reserve1 => 3u8
+        .Reserve2 => 4u8
+        .FixDocument => 5u8
+    }
+}
+
+priv fn handle_state_slot(s: HandleState, i: u8) -> u8 {
+    if i == 0u8 { s.a0 }
+    else if i == 1u8 { s.a1 }
+    else if i == 2u8 { s.a2 }
+    else { s.a3 }
+}
+
+priv fn max_doc_handle(d: model.doc.CadDocument) -> u64 {
+    let best: u64 = 0u64
+    let n: u64 = d.entity_count()
+    let i: u64 = 0u64
+    while i < n {
+        let h: u64 = model.doc.CadDocument.handle_at(d, i)
+        if h > best { best = h }
+        i = i + 1u64
+    }
+    best
+}
+
+priv fn has_duplicate_or_null_handle(d: model.doc.CadDocument) -> bool {
+    let n: u64 = d.entity_count()
+    let seen: Map<u64, bool> = Map.with_capacity<u64, bool>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let h: u64 = model.doc.CadDocument.handle_at(d, i)
+        if h == 0u64 { return true }
+        if seen.lookup(h) is .Some(_) { return true }
+        seen.insert(h, true)
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn range_collides_with_doc(d: model.doc.CadDocument, start: u64, count: u64) -> bool {
+    let end: u64 = start + count
+    let n: u64 = d.entity_count()
+    let i: u64 = 0u64
+    while i < n {
+        let h: u64 = model.doc.CadDocument.handle_at(d, i)
+        if h >= start && h < end { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn range_collides_with_prev(starts: [u64], counts: [u64], start: u64, count: u64) -> bool {
+    let end: u64 = start + count
+    let i: u64 = 0u64
+    while i < starts.len() {
+        let ps: u64 = starts[i]
+        let pe: u64 = ps + counts[i]
+        if start < pe && ps < end { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn model_reserve_handles(mut d: model.doc.CadDocument, count: u64) -> Option<(u64, u64)> {
+    if count == 0u64 {
+        return .Some((0u64, 0u64))
+    }
+    if d.handseed == 0u64 {
+        return .None
+    }
+    let max_existing: u64 = max_doc_handle(d)
+    if max_existing == U64_MAX {
+        return .None
+    }
+    let floor: u64 = max_existing + 1u64
+    let start: u64 = if d.handseed > floor { d.handseed } else { floor }
+    if count > U64_MAX - start {
+        return .None
+    }
+    d.handseed = start + count
+    .Some((start, count))
+}
+
+priv fn model_fix_handles(mut d: model.doc.CadDocument) {
+    let max_h: u64 = max_doc_handle(d)
+    let floor: u64 = if max_h < U64_MAX { max_h + 1u64 } else { U64_MAX }
+    let next_h: u64 = if d.handseed > floor { d.handseed } else { floor }
+    if next_h == 0u64 { next_h = 1u64 }
+
+    let n: u64 = d.lines.len()
+    let seen: Map<u64, bool> = Map.with_capacity<u64, bool>(n)
+    let new_lines: model.entities.LineRow.SoA = model.entities.LineRow.SoA.with_capacity(n)
+    let changed: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let lv = d.lines.view_of()
+        let h: u64 = lv.handle[i]
+        let h_new: u64 = if h == 0u64 || seen.lookup(h) is .Some(_) {
+            let assigned: u64 = next_h
+            next_h = next_h + 1u64
+            changed = true
+            assigned
+        } else {
+            h
+        }
+        seen.insert(h_new, true)
+        new_lines.push(move model.entities.LineRow {
+            handle: h_new,
+            owner: lv.owner[i],
+            layer: lv.layer[i],
+            color_aci: lv.color_aci[i],
+            color_rgb: lv.color_rgb[i],
+            line_weight: lv.line_weight[i],
+            flags: lv.flags[i],
+            x1: lv.x1[i],
+            y1: lv.y1[i],
+            z1: lv.z1[i],
+            x2: lv.x2[i],
+            y2: lv.y2[i],
+            z2: lv.z2[i],
+            span_start: lv.span_start[i],
+            span_end: lv.span_end[i],
+        })
+        i = i + 1u64
+    }
+    if changed {
+        d.lines = move new_lines
+    }
+    let final_max: u64 = max_doc_handle(d)
+    let final_floor: u64 = if final_max < U64_MAX { final_max + 1u64 } else { U64_MAX }
+    let seed_out: u64 = if next_h > final_floor { next_h } else { final_floor }
+    d.handseed = seed_out
+}
+
+priv fn check_handle_trace(s: HandleState, mut broken: Vec<verify.FailureId>) {
+    let d: model.doc.CadDocument = model.doc.CadDocument.new()
+    d.handseed = 16u64
+    let res_starts: Vec<u64> = Vec.new<u64>()
+    let res_counts: Vec<u64> = Vec.new<u64>()
+    let prev_seed: u64 = d.handseed
+    let prev_res_start: u64 = 0u64
+
+    let step_idx: u8 = 0u8
+    while step_idx < s.depth {
+        let code: u8 = handle_state_slot(s, step_idx)
+        if code == 1u8 {
+            let h: u64 = d.handseed
+            let _ = model.doc.CadDocument.push_line(
+                mut d,
+                move model.entities.LineRow {
+                    handle: h,
+                    x1: 0.0, y1: 0.0, z1: 0.0,
+                    x2: 1.0, y2: 1.0, z2: 0.0,
+                },
+            )
+            d.handseed = h + 1u64
+        } else if code == 2u8 {
+            let dup_h: u64 = if d.entity_count() > 0u64 {
+                model.doc.CadDocument.handle_at(d, 0u64)
+            } else {
+                0u64
+            }
+            let _ = model.doc.CadDocument.push_line(
+                mut d,
+                move model.entities.LineRow {
+                    handle: dup_h,
+                    x1: 2.0, y1: 0.0, z1: 0.0,
+                    x2: 3.0, y2: 1.0, z2: 0.0,
+                },
+            )
+            model_fix_handles(mut d)
+        } else if code == 3u8 || code == 4u8 {
+            let k: u64 = if code == 3u8 { 1u64 } else { 2u64 }
+            let res_opt: Option<(u64, u64)> = model_reserve_handles(mut d, k)
+            match res_opt {
+                .None => {
+                    broken.push(verify.FailureId.invariant("reserve_handles", .Custom("unexpected reserve failure")))
+                    return
+                }
+                .Some((r_start, r_count)) => {
+                    if r_count != k {
+                        broken.push(verify.FailureId.invariant("reserve_handles", .Custom("reservation count mismatch")))
+                    }
+                    if r_start == 0u64 || range_collides_with_doc(d, r_start, r_count) {
+                        broken.push(verify.FailureId.invariant("reserve_handles", .Custom("reserved range collided with existing handle")))
+                    }
+                    if range_collides_with_prev(res_starts.view_of(), res_counts.view_of(), r_start, r_count) {
+                        broken.push(verify.FailureId.invariant("reserve_handles", .Custom("reserved range collided with prior reservation")))
+                    }
+                    if r_start <= prev_res_start {
+                        broken.push(verify.FailureId.invariant("reserve_handles", .Custom("reservation start not strictly monotonic")))
+                    }
+                    prev_res_start = r_start
+                    res_starts.push(r_start)
+                    res_counts.push(r_count)
+                }
+            }
+        } else if code == 5u8 {
+            model_fix_handles(mut d)
+        }
+        if d.handseed < prev_seed {
+            broken.push(verify.FailureId.invariant("handles", .Custom("handseed regressed")))
+        }
+        prev_seed = d.handseed
+        step_idx = step_idx + 1u8
+    }
+
+    if has_duplicate_or_null_handle(d) {
+        broken.push(verify.FailureId.invariant("handles", .Custom("duplicate or null handle present")))
+    }
+    if d.handseed <= max_doc_handle(d) {
+        broken.push(verify.FailureId.invariant("handles", .Custom("handseed must exceed max_handle")))
+    }
+}
+
+impl verify.Model<HandleState, HandleAction> for HandleReservationModel {
+    fn init(_m: HandleReservationModel, mut out: Vec<HandleState>) {
+        out.push(HandleState { depth: 0u8, a0: 0u8, a1: 0u8, a2: 0u8, a3: 0u8 })
+    }
+
+    fn actions(m: HandleReservationModel, s: HandleState, mut out: Vec<HandleAction>) {
+        if s.depth >= m.max_depth { return }
+        out.push(HandleAction.PushLine)
+        out.push(HandleAction.PushDupAndFix)
+        out.push(HandleAction.Reserve1)
+        out.push(HandleAction.Reserve2)
+        out.push(HandleAction.FixDocument)
+    }
+
+    fn step(m: HandleReservationModel, s: HandleState, a: HandleAction) -> Option<HandleState> {
+        if s.depth >= m.max_depth { return .None }
+        let code: u8 = handle_action_code(a)
+        let next: HandleState = if s.depth == 0u8 {
+            HandleState { depth: 1u8, a0: code, a1: 0u8, a2: 0u8, a3: 0u8 }
+        } else if s.depth == 1u8 {
+            HandleState { depth: 2u8, a0: s.a0, a1: code, a2: 0u8, a3: 0u8 }
+        } else if s.depth == 2u8 {
+            HandleState { depth: 3u8, a0: s.a0, a1: s.a1, a2: code, a3: 0u8 }
+        } else {
+            HandleState { depth: 4u8, a0: s.a0, a1: s.a1, a2: s.a2, a3: code }
+        }
+        .Some(next)
+    }
+
+    fn check(_m: HandleReservationModel, s: HandleState, mut broken: Vec<verify.FailureId>) {
+        check_handle_trace(s, mut broken)
+    }
+}
+
+priv fn gen_lz_bytes(mut t: std.Tape) -> Vec<u8> {
+    let mode: u64 = t.pick(4u64)
+    let out: Vec<u8> = Vec.new<u8>()
+    if mode == 0u64 {
+        let len: u64 = t.pick(48u64)
+        let i: u64 = 0u64
+        while i < len {
+            out.push(t.pick(256u64).to_u8())
+            i = i + 1u64
+        }
+        return out
+    }
+    if mode == 1u64 {
+        let byte_val: u8 = t.pick(256u64).to_u8()
+        let len: u64 = t.pick(260u64)
+        let i: u64 = 0u64
+        while i < len {
+            out.push(byte_val)
+            i = i + 1u64
+        }
+        return out
+    }
+    if mode == 2u64 {
+        let pat_len: u64 = t.pick(12u64) + 1u64
+        let pat: Vec<u8> = Vec.with_capacity<u8>(pat_len)
+        let i: u64 = 0u64
+        while i < pat_len {
+            pat.push(t.pick(256u64).to_u8())
+            i = i + 1u64
+        }
+        let reps: u64 = t.pick(20u64) + 1u64
+        let r: u64 = 0u64
+        while r < reps {
+            let j: u64 = 0u64
+            while j < pat_len {
+                out.push(pat[j])
+                j = j + 1u64
+            }
+            r = r + 1u64
+        }
+        let tail: u64 = t.pick(8u64)
+        let k: u64 = 0u64
+        while k < tail {
+            out.push(t.pick(256u64).to_u8())
+            k = k + 1u64
+        }
+        return out
+    }
+    let chunks: u64 = t.pick(6u64) + 1u64
+    let c: u64 = 0u64
+    while c < chunks {
+        let kind: u64 = t.pick(2u64)
+        if kind == 0u64 {
+            let n: u64 = t.pick(16u64) + 1u64
+            let j: u64 = 0u64
+            while j < n {
+                out.push(t.pick(256u64).to_u8())
+                j = j + 1u64
+            }
+        } else {
+            let b: u8 = t.pick(256u64).to_u8()
+            let n: u64 = t.pick(24u64) + 3u64
+            let j: u64 = 0u64
+            while j < n {
+                out.push(b)
+                j = j + 1u64
+            }
+        }
+        c = c + 1u64
+    }
+    out
+}
+
+priv fn check_rs_variant(
+    data: [u8],
+    factor: u64,
+    k_val: u64,
+    parity: u64,
+    prim_poly: u16,
+    is_251: bool,
+    corrupt_pos: u64,
+    corrupt_delta: u8,
+) -> bool {
+    let enc: Vec<u8> = if is_251 {
+        bits.crc.encode_251(data, factor)
+    } else {
+        bits.crc.encode_239(data, factor)
+    }
+    if enc.len() != factor * 255u64 { return false }
+
+    let full_len: u64 = factor * k_val
+    let dec: Vec<u8> = if is_251 {
+        bits.crc.decode_251(enc.view_of(), full_len, factor)
+    } else {
+        bits.crc.decode_239(enc.view_of(), full_len, factor)
+    }
+    if !bytes_eq(dec[0u64..data.len()], data) { return false }
+
+    let p: u64 = data.len()
+    while p < full_len {
+        if dec[p] != 0u8 { return false }
+        p = p + 1u64
+    }
+
+    let s: u64 = 0u64
+    while s < factor {
+        let cw: Vec<u8> = Vec.with_capacity<u8>(255u64)
+        let j: u64 = 0u64
+        while j < 255u64 {
+            cw.push(enc[j * factor + s])
+            j = j + 1u64
+        }
+        if !bits.crc.is_intact(cw.view_of(), parity, k_val, prim_poly) {
+            return false
+        }
+        cw[corrupt_pos] = cw[corrupt_pos] ^ corrupt_delta
+        if bits.crc.is_intact(cw.view_of(), parity, k_val, prim_poly) {
+            return false
+        }
+        s = s + 1u64
+    }
+    true
+}
+
+priv fn gen_random_query_box(mut t: std.Tape) -> model.types.BBox3 {
+    let ax: f64 = draw_small_f64(mut t, -200i64, 200i64)
+    let bx: f64 = draw_small_f64(mut t, -200i64, 200i64)
+    let ay: f64 = draw_small_f64(mut t, -200i64, 200i64)
+    let by: f64 = draw_small_f64(mut t, -200i64, 200i64)
+    let az: f64 = draw_small_f64(mut t, -80i64, 80i64)
+    let bz: f64 = draw_small_f64(mut t, -80i64, 80i64)
+    model.types.BBox3.from_bounds(
+        if ax < bx { ax } else { bx },
+        if ay < by { ay } else { by },
+        if az < bz { az } else { bz },
+        if ax > bx { ax } else { bx },
+        if ay > by { ay } else { by },
+        if az > bz { az } else { bz },
+    )
+}
+
+test "verify model: handle reservation monotonicity uniqueness and handseed" {
+    let sp = verify.spec<HandleReservationModel, HandleState, HandleAction>(
+        HandleReservationModel { max_depth: 4u8 }
+    )
+    let explored = sp.try_explore(verify.ExploreOptions {
+        name: "handle_reservation",
+    })
+    explored.verdict.assert_proved()
+    match explored.verdict {
+        .Proved { stats } => {
+            match stats {
+                .Graph { states, edges, depth, folded: _, sccs: _, fair: _ } => {
+                    assert states == 781u64
+                    assert edges == 780u64
+                    assert depth == 4u64
+                }
+                .Linear { calls: _, configs: _, keys: _ } => {
+                    assert false
+                }
+            }
+        }
+        _ => {
+            assert false
+        }
+    }
+}
+
+test "verify prop: AC1018 LZ77 roundtrip" {
+    verify.property(verify.TrialOptions {
+        seed: 1018u64,
+        trials: 200u64,
+        name: "ac1018_lz77_roundtrip",
+    }) { mut t =>
+        let raw: Vec<u8> = gen_lz_bytes(mut t)
+        let comp: Vec<u8> = bits.lz.compress_ac18(raw.view_of())
+        let decomp: Vec<u8> = bits.lz.decompress_ac18(comp.view_of(), raw.len())
+        bytes_eq(decomp.view_of(), raw.view_of())
+    }
+}
+
+test "verify prop: AC1021 LZ77 roundtrip" {
+    verify.property(verify.TrialOptions {
+        seed: 1021u64,
+        trials: 200u64,
+        name: "ac1021_lz77_roundtrip",
+    }) { mut t =>
+        let raw: Vec<u8> = gen_lz_bytes(mut t)
+        let comp: Vec<u8> = bits.lz.compress_ac21(raw.view_of())
+        let decomp: Vec<u8> = bits.lz.decompress_ac21(comp.view_of(), raw.len())
+        bytes_eq(decomp.view_of(), raw.view_of())
+    }
+}
+
+test "verify prop: CRC16 CRC32 determinism and single-bit flip detection" {
+    verify.property(verify.TrialOptions {
+        seed: 1632u64,
+        trials: 200u64,
+        name: "crc16_crc32_sensitivity",
+    }) { mut t =>
+        let len: u64 = t.pick(64u64) + 1u64
+        let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+        let i: u64 = 0u64
+        while i < len {
+            buf.push(t.pick(256u64).to_u8())
+            i = i + 1u64
+        }
+        let c16_a: u16 = bits.crc.crc16(bits.crc.CRC16_SEED, buf.view_of())
+        let c16_b: u16 = bits.crc.crc16(bits.crc.CRC16_SEED, buf.view_of())
+        let c32_a: u32 = bits.crc.crc32(0u32, buf.view_of())
+        let c32_b: u32 = bits.crc.crc32(0u32, buf.view_of())
+        if c16_a != c16_b || c32_a != c32_b {
+            return false
+        }
+        let pos: u64 = t.pick(len)
+        let bit: u8 = (1u8 << t.pick(8u64).to_u8())
+        buf[pos] = buf[pos] ^ bit
+        let c16_c: u16 = bits.crc.crc16(bits.crc.CRC16_SEED, buf.view_of())
+        let c32_c: u32 = bits.crc.crc32(0u32, buf.view_of())
+        c16_a != c16_c && c32_a != c32_c
+    }
+}
+
+test "verify prop: Reed-Solomon RS(255,239) and RS(255,251)" {
+    verify.property(verify.TrialOptions {
+        seed: 255u64,
+        trials: 60u64,
+        name: "reed_solomon_roundtrip_and_syndrome",
+    }) { mut t =>
+        let factor: u64 = t.pick(3u64) + 1u64
+        let is_251: bool = t.bool()
+        let k_val: u64 = if is_251 { bits.crc.RS_DATA_K } else { bits.crc.RS_SYSTEM_K }
+        let parity: u64 = if is_251 { bits.crc.RS_DATA_PARITY } else { bits.crc.RS_SYSTEM_PARITY }
+        let poly: u16 = if is_251 { bits.crc.RS_DATA_PRIM_POLY } else { bits.crc.RS_SYSTEM_PRIM_POLY }
+        let max_len: u64 = factor * k_val
+        let short_delta: u64 = t.pick(40u64)
+        let len: u64 = if short_delta < max_len { max_len - short_delta } else { max_len }
+        let data: Vec<u8> = Vec.with_capacity<u8>(len)
+        let i: u64 = 0u64
+        while i < len {
+            data.push(t.pick(256u64).to_u8())
+            i = i + 1u64
+        }
+        let corrupt_pos: u64 = t.pick(255u64)
+        let corrupt_delta: u8 = (t.pick(255u64) + 1u64).to_u8()
+        check_rs_variant(data.view_of(), factor, k_val, parity, poly, is_251, corrupt_pos, corrupt_delta)
+    }
+}
+
+test "verify prop: bits BitWriter BitCursor and BitReader roundtrip" {
+    verify.property(verify.TrialOptions {
+        seed: 7070u64,
+        trials: 200u64,
+        name: "bit_writer_cursor_reader_roundtrip",
+    }) { mut t =>
+        let bs_val: i16 = t.int_span(-32768i64, 32767i64).to_i16()
+        let bl_val: i32 = t.int_span(-1000000i64, 1000000i64).to_i32()
+        let bd_mode: u64 = t.pick(3u64)
+        let bd_val: f64 = if bd_mode == 0u64 {
+            0.0
+        } else if bd_mode == 1u64 {
+            1.0
+        } else {
+            draw_small_f64(mut t, -40000i64, 40000i64)
+        }
+        let mc_val: i64 = t.int_span(-10000000i64, 10000000i64)
+        let ms_val: u32 = t.pick(1048576u64).to_u32()
+        let h_code: u8 = t.pick(6u64).to_u8()
+        let h_val: u64 = t.uint_span(0u64, 0x00FFFFFFu64)
+
+        let w_cur: bits.stream.BitWriter = bits.stream.BitWriter.new(.AC1018)
+        bits.stream.BitWriter.write_bs(mut w_cur, bs_val)
+        bits.stream.BitWriter.write_bl(mut w_cur, bl_val)
+        bits.stream.BitWriter.write_bd(mut w_cur, bd_val)
+        bits.stream.BitWriter.write_handle(mut w_cur, h_code, h_val)
+        let buf_cur: Vec<u8> = bits.stream.BitWriter.into_bytes(move w_cur)
+
+        let cur: bits.stream.BitCursor = bits.stream.BitCursor.slice(0u64, buf_cur.len(), .AC1018)
+        let got_bs: i16 = bits.stream.BitCursor.read_bs(mut cur, buf_cur.view_of())
+        let got_bl: i32 = bits.stream.BitCursor.read_bl(mut cur, buf_cur.view_of())
+        let got_bd: f64 = bits.stream.BitCursor.read_bd(mut cur, buf_cur.view_of())
+        let got_h: (u8, u64) = bits.stream.BitCursor.read_handle(mut cur, buf_cur.view_of())
+
+        if got_bs != bs_val || got_bl != bl_val || !approx_eq_f64(got_bd, bd_val, 0.000000001) {
+            return false
+        }
+        if got_h.0 != h_code || got_h.1 != h_val {
+            return false
+        }
+
+        let w_all: bits.stream.BitWriter = bits.stream.BitWriter.new(.AC1018)
+        bits.stream.BitWriter.write_bs(mut w_all, bs_val)
+        bits.stream.BitWriter.write_bl(mut w_all, bl_val)
+        bits.stream.BitWriter.write_bd(mut w_all, bd_val)
+        bits.stream.BitWriter.write_mc(mut w_all, mc_val)
+        bits.stream.BitWriter.write_ms(mut w_all, ms_val)
+        bits.stream.BitWriter.write_handle(mut w_all, h_code, h_val)
+        let buf_all: Vec<u8> = bits.stream.BitWriter.into_bytes(move w_all)
+
+        let r: bits.stream.BitReader = bits.stream.BitReader.new(move buf_all, .AC1018)
+        let r_bs: i16 = bits.stream.BitReader.read_bs(mut r)
+        let r_bl: i32 = bits.stream.BitReader.read_bl(mut r)
+        let r_bd: f64 = bits.stream.BitReader.read_bd(mut r)
+        let r_mc: i64 = bits.stream.BitReader.read_mc(mut r)
+        let r_ms: u32 = bits.stream.BitReader.read_ms(mut r)
+        let r_h: (u8, u64) = bits.stream.BitReader.read_handle(mut r)
+
+        !r.has_error
+            && r_bs == bs_val
+            && r_bl == bl_val
+            && approx_eq_f64(r_bd, bd_val, 0.000000001)
+            && r_mc == mc_val
+            && r_ms == ms_val
+            && r_h.0 == h_code
+            && r_h.1 == h_val
+    }
+}
+
+test "verify prop: bits float Eisel-Lemire and wide multiply invariants" {
+    verify.property(verify.TrialOptions {
+        seed: 7540u64,
+        trials: 200u64,
+        name: "bits_float_parse_and_mul_wide",
+    }) { mut t =>
+        let a: u64 = t.uint_span(0u64, 0xFFFFFFFFu64)
+        let b: u64 = t.uint_span(0u64, 0xFFFFFFFFu64)
+        let (lo, hi): (u64, u64) = bits.float.mul_wide(a, b)
+        if hi != 0u64 || lo != a * b {
+            return false
+        }
+        let comm: (u64, u64) = bits.float.mul_wide(b, a)
+        if comm.0 != lo || comm.1 != hi {
+            return false
+        }
+        let mag: i64 = t.int_span(0i64, 999999i64)
+        let signed_val: i64 = if t.bool() { mag } else { 0i64 - mag }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+        model.types.push_i64(mut out, signed_val)
+        let txt: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+        let parsed: f64 = bits.float.parse_f64(txt.view_of())
+        approx_eq_f64(parsed, signed_val.to_f64(), 0.0)
+    }
+}
+
+test "verify prop: morton BVH matches linear SoA bbox query" {
+    verify.property(verify.TrialOptions {
+        seed: 8191u64,
+        trials: 100u64,
+        name: "morton_bvh_matches_linear_soa",
+    }) { mut t =>
+        let doc: model.doc.CadDocument = model.doc.CadDocument.new()
+        let count: u64 = t.pick(48u64)
+        let i: u64 = 0u64
+        while i < count {
+            let kind: u64 = t.pick(3u64)
+            let h: u64 = 16u64 + i
+            if kind == 0u64 {
+                let _ = model.doc.CadDocument.push_line(
+                    mut doc,
+                    move model.entities.LineRow {
+                        handle: h,
+                        x1: draw_small_f64(mut t, -200i64, 200i64),
+                        y1: draw_small_f64(mut t, -200i64, 200i64),
+                        z1: draw_small_f64(mut t, -80i64, 80i64),
+                        x2: draw_small_f64(mut t, -200i64, 200i64),
+                        y2: draw_small_f64(mut t, -200i64, 200i64),
+                        z2: draw_small_f64(mut t, -80i64, 80i64),
+                    },
+                )
+            } else if kind == 1u64 {
+                let _ = model.doc.CadDocument.push_circle(
+                    mut doc,
+                    move model.entities.CircleRow {
+                        handle: h,
+                        cx: draw_small_f64(mut t, -200i64, 200i64),
+                        cy: draw_small_f64(mut t, -200i64, 200i64),
+                        cz: draw_small_f64(mut t, -80i64, 80i64),
+                        radius: t.pick(81u64).to_f64() / 4.0,
+                    },
+                )
+            } else {
+                let _ = model.doc.CadDocument.push_point(
+                    mut doc,
+                    move model.entities.PointRow {
+                        handle: h,
+                        x: draw_small_f64(mut t, -200i64, 200i64),
+                        y: draw_small_f64(mut t, -200i64, 200i64),
+                        z: draw_small_f64(mut t, -80i64, 80i64),
+                    },
+                )
+            }
+            i = i + 1u64
+        }
+
+        let bvh: model.bvh.Morton = model.bvh.Morton.build(doc)
+        let qi: u64 = 0u64
+        while qi < 5u64 {
+            let q: model.types.BBox3 = gen_random_query_box(mut t)
+            let bvh_hits: u64 = model.bvh.Morton.query_bbox(bvh, q)
+            let lin_hits: u64 = doc.query_bbox(q, 0u32, false).0
+            if bvh_hits != lin_hits {
+                return false
+            }
+            qi = qi + 1u64
+        }
+        true
+    }
+}
+
+test "verify prop: OCS roundtrip and Mat4 inverse algebra" {
+    verify.property(verify.TrialOptions {
+        seed: 4242u64,
+        trials: 200u64,
+        name: "ocs_mat4_algebra",
+    }) { mut t =>
+        let p: model.types.Vec3 = model.types.Vec3 {
+            x: draw_small_f64(mut t, -400i64, 400i64),
+            y: draw_small_f64(mut t, -400i64, 400i64),
+            z: draw_small_f64(mut t, -400i64, 400i64),
+        }
+        let near_pole: bool = t.bool()
+        let n: model.types.Vec3 = if near_pole {
+            model.types.Vec3 {
+                x: t.int_span(-5i64, 5i64).to_f64() / 512.0,
+                y: t.int_span(-5i64, 5i64).to_f64() / 512.0,
+                z: if t.bool() { 1.0 } else { -1.0 },
+            }
+        } else {
+            let nx: f64 = draw_small_f64(mut t, -40i64, 40i64)
+            let ny: f64 = draw_small_f64(mut t, -40i64, 40i64)
+            let nz: f64 = draw_small_f64(mut t, -40i64, 40i64)
+            if nx == 0.0 && ny == 0.0 && nz == 0.0 {
+                model.types.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+            } else {
+                model.types.Vec3 { x: nx, y: ny, z: nz }
+            }
+        }
+        let wcs: model.types.Vec3 = p.to_wcs(n)
+        let rt_p: model.types.Vec3 = wcs.to_ocs(n)
+        if !vec3_approx_eq(rt_p, p, 0.000001) { return false }
+
+        let rx: f64 = draw_small_f64(mut t, -12i64, 12i64)
+        let ry: f64 = draw_small_f64(mut t, -12i64, 12i64)
+        let sx_raw: i64 = t.int_span(1i64, 8i64)
+        let sy_raw: i64 = t.int_span(1i64, 8i64)
+        let sz_raw: i64 = t.int_span(1i64, 8i64)
+        let sx: f64 = (if t.bool() { sx_raw } else { 0i64 - sx_raw }).to_f64() / 2.0
+        let sy: f64 = (if t.bool() { sy_raw } else { 0i64 - sy_raw }).to_f64() / 2.0
+        let sz: f64 = (if t.bool() { sz_raw } else { 0i64 - sz_raw }).to_f64() / 2.0
+        let tx: f64 = draw_small_f64(mut t, -40i64, 40i64)
+        let ty: f64 = draw_small_f64(mut t, -40i64, 40i64)
+        let tz: f64 = draw_small_f64(mut t, -40i64, 40i64)
+
+        let mr: model.transform.Mat4 = model.transform.Mat4.mul(
+            model.transform.Mat4.rotation_x(rx),
+            model.transform.Mat4.rotation_y(ry),
+        )
+        let ms: model.transform.Mat4 = model.transform.Mat4.scaling(sx, sy, sz)
+        let mt: model.transform.Mat4 = model.transform.Mat4.translation(tx, ty, tz)
+        let m: model.transform.Mat4 = model.transform.Mat4.mul(
+            mt,
+            model.transform.Mat4.mul(mr, ms),
+        )
+        match model.transform.Mat4.inverse(m) {
+            .None => false
+            .Some(inv) => {
+                let prod_r: model.transform.Mat4 = model.transform.Mat4.mul(m, inv)
+                let prod_l: model.transform.Mat4 = model.transform.Mat4.mul(inv, m)
+                let id: model.transform.Mat4 = model.transform.Mat4.identity()
+                mat4_approx_eq(prod_r, id, 0.00001) && mat4_approx_eq(prod_l, id, 0.00001)
+            }
+        }
+    }
+}
+
+test "verify prop: modify transform_entity inverse recovery preserves handles" {
+    verify.property(verify.TrialOptions {
+        seed: 5511u64,
+        trials: 120u64,
+        name: "modify_transform_entity_inverse",
+    }) { mut t =>
+        let d: model.doc.CadDocument = model.doc.CadDocument.new()
+        let x1: f64 = draw_small_f64(mut t, -100i64, 100i64)
+        let y1: f64 = draw_small_f64(mut t, -100i64, 100i64)
+        let z1: f64 = draw_small_f64(mut t, -50i64, 50i64)
+        let x2: f64 = draw_small_f64(mut t, -100i64, 100i64)
+        let y2: f64 = draw_small_f64(mut t, -100i64, 100i64)
+        let z2: f64 = draw_small_f64(mut t, -50i64, 50i64)
+        let cx: f64 = draw_small_f64(mut t, -100i64, 100i64)
+        let cy: f64 = draw_small_f64(mut t, -100i64, 100i64)
+        let cz: f64 = draw_small_f64(mut t, -50i64, 50i64)
+        let rad: f64 = (t.pick(40u64) + 1u64).to_f64() / 4.0
+
+        let _ = model.doc.CadDocument.push_line(
+            mut d,
+            move model.entities.LineRow {
+                handle: 32u64,
+                layer: 0u32,
+                x1: x1, y1: y1, z1: z1,
+                x2: x2, y2: y2, z2: z2,
+            },
+        )
+        let _ = model.doc.CadDocument.push_circle(
+            mut d,
+            move model.entities.CircleRow {
+                handle: 33u64,
+                layer: 0u32,
+                cx: cx, cy: cy, cz: cz,
+                radius: rad,
+            },
+        )
+        let before_csum: u64 = model.doc.CadDocument.handles_checksum(d)
+
+        let tx: f64 = draw_small_f64(mut t, -40i64, 40i64)
+        let ty: f64 = draw_small_f64(mut t, -40i64, 40i64)
+        let tz: f64 = draw_small_f64(mut t, -40i64, 40i64)
+        let ang: f64 = draw_small_f64(mut t, -12i64, 12i64)
+        let sf: f64 = (t.pick(12u64) + 2u64).to_f64() / 4.0
+        let m: model.transform.Mat4 = model.transform.Mat4.mul(
+            model.transform.Mat4.translation(tx, ty, tz),
+            model.transform.Mat4.mul(
+                model.transform.Mat4.rotation_z(ang),
+                model.transform.Mat4.scaling(sf, sf, sf),
+            ),
+        )
+        let inv: model.transform.Mat4 = match model.transform.Mat4.inverse(m) {
+            .Some(im) => im
+            .None => return false
+        }
+
+        d.transform_entity(0u64, m)
+        d.transform_entity(1u64, m)
+        if model.doc.CadDocument.handles_checksum(d) != before_csum { return false }
+
+        d.transform_entity(0u64, inv)
+        d.transform_entity(1u64, inv)
+        let lv = d.lines.view_of()
+        let cv = d.circles.view_of()
+        model.doc.CadDocument.handles_checksum(d) == before_csum
+            && approx_eq_f64(lv.x1[0u64], x1, 0.0001)
+            && approx_eq_f64(lv.y1[0u64], y1, 0.0001)
+            && approx_eq_f64(lv.z1[0u64], z1, 0.0001)
+            && approx_eq_f64(lv.x2[0u64], x2, 0.0001)
+            && approx_eq_f64(lv.y2[0u64], y2, 0.0001)
+            && approx_eq_f64(lv.z2[0u64], z2, 0.0001)
+            && approx_eq_f64(cv.cx[0u64], cx, 0.0001)
+            && approx_eq_f64(cv.cy[0u64], cy, 0.0001)
+            && approx_eq_f64(cv.cz[0u64], cz, 0.0001)
+            && approx_eq_f64(cv.radius[0u64], rad, 0.0001)
+    }
+}

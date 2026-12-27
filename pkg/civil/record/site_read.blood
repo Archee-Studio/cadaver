@@ -1,0 +1,328 @@
+namespace civil.record
+
+priv fn unsupported() -> Error { Error { msg: "The site is not one this library writes" } }
+
+fn Stored.class_reader(s: Stored, b: dwg.write.Body) -> Option<civil.site.Container> {
+    let data = materialize(b.main)
+    let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+    r.set_end(b.main.bit_position())
+    civil.site.read_container(r, data.view_of(), b.handle, b.owner)
+}
+
+fn Stored.site_container(s: Stored, site: u64) -> u64 fails { Error } {
+    if !s.has(site) { fail Error { msg: "Site not found" } }
+    let b = s.body(site) ?? fail unsupported()
+    if b.dxf_name != "AECC_PARCEL" { fail Error { msg: "The record is not a site" } }
+    let strings = style_strings(b) ?? fail unsupported()
+    if strings.len() < 3u64 || strings[0u64] != "AeccImpFace" { fail Error { msg: "The record is not a site" } }
+    let links = b.links()
+    if links.len() < 7u64 || links[5u64] == 0u64 { fail unsupported() }
+    links[5u64]
+}
+
+fn member_class(name: str) -> bool {
+    name == "AECC_ALIGNMENT" || name == "AECC_FEATURE_LINE" || name == "AECC_PARCEL_SEGMENT" || name == "AECC_PROFILE"
+}
+
+fn alignment_knots(s: Stored, handle: u64) -> Vec<model.arrangement.Knot> {
+    let out = Vec.new<model.arrangement.Knot>()
+    for p in s.alignment_shape(handle) { out.push(model.arrangement.Knot { x: p.x, y: p.y }) }
+    move out
+}
+
+fn joined_bulge(pieces: [f64]) -> f64 {
+    if pieces.len() == 0u64 { return 0.0 }
+    if pieces.len() == 1u64 { return pieces[0u64] }
+    let sweep = 0.0
+    for g in pieces { sweep = sweep + 4.0 * std.f64.atan(g) }
+    if sweep == 0.0 { 0.0 } else { std.f64.tan(sweep / 4.0) }
+}
+
+priv fn own_vertex(v: model.network.Vertex) -> bool {
+    (v.flags & (0x400i32 | 2i32)) != 0x400i32 || v.is_elevation()
+}
+
+priv fn read_member(s: Stored, edge: model.network.SiteEdge, handle: u64) -> Option<SiteMember> {
+    let flags = edge.flags
+    let closed = (flags & 1i32) != 0i32
+    let name = s.class_of(handle)
+    let kind = if name == "AECC_ALIGNMENT" { civil.site.MemberKind.Alignment }
+        else if name == "AECC_FEATURE_LINE" { civil.site.MemberKind.FeatureLine }
+        else if name == "AECC_PARCEL_SEGMENT" { if closed { civil.site.MemberKind.ClosedLotLine } else { civil.site.MemberKind.LotLine } }
+        else if name == "AECC_PROFILE" { civil.site.MemberKind.Profile }
+        else { return .None }
+    let total = edge.vertices.len()
+    let n = if closed && total > 0u64 { total - 1u64 } else { total }
+    let read = ReadEdge { flags }
+    if n == 0u64 { read.shape = alignment_knots(s, handle) }
+    let out = SiteMember { handle, kind, closed: closed && kind == .FeatureLine }
+    let pieces = Vec.new<f64>()
+    let own = 0u64
+    let count_own = 0u64
+    for i in 0u64..n { if own_vertex(edge.vertices[i]) { count_own = count_own + 1u64 } }
+    for i in 0u64..n {
+        let v = edge.vertices[i]
+        if own_vertex(v) {
+            if out.path.len() > 0u64 { out.path[out.path.len() - 1u64].bulge = joined_bulge(pieces.view_of()) }
+            out.path.push(model.arrangement.Knot { x: v.position.x, y: v.position.y, z: v.position.z })
+            out.elevation_points.push(v.is_elevation())
+            out.ids.push((v.node, v.key))
+            read.points.push(v.flags)
+            if own + 1u64 < count_own && (v.flags & 0x30i32) == 0i32 && (v.flags & 0x400i32) == 0i32 { read.plain.push(own) }
+            own = own + 1u64
+            pieces.clear()
+        } else {
+            read.inserted_z.push(v.position.z)
+            read.inserted.push((flat(v.position), v.node, v.flags))
+        }
+        if i + 1u64 < n || closed { pieces.push(v.bulge) }
+    }
+    if out.path.len() > 0u64 { out.path[out.path.len() - 1u64].bulge = if closed { joined_bulge(pieces.view_of()) } else { 0.0 } }
+    out.read = .Some(move read)
+    .Some(move out)
+}
+
+priv fn segment_degree(graph: model.network.Topology, id: i32) -> i32 {
+    let out = 0i32
+    for e in graph.edges {
+        let i = 0u64
+        while i + 1u64 < e.vertices.len() {
+            let a = e.vertices[i].node
+            let b = e.vertices[i + 1u64].node
+            if a != b && (a == id || b == id) { out = out + 1i32 }
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn outside_state(graph: model.network.Topology, mut next: SiteState) {
+    let pointless = true
+    for e in graph.edges { if !e.vertices.is_empty() { pointless = false } }
+    let flags = 0i32
+    for f in graph.faces {
+        if f.id != 1i32 { continue }
+        flags = f.flags
+        for pair in f.entries { next.outside_entries.push((pair.0, pair.1, segment_degree(graph, pair.0))) }
+    }
+    next.edited = !pointless && flags != 0i32 && (flags & 8i32) == 0i32
+    next.outside = if pointless { flags } else { 0i32 }
+}
+
+priv fn listed_faces(graph: model.network.Topology) -> Vec<i32> {
+    let ids = Vec.new<i32>()
+    for f in graph.faces { ids.push(f.id) }
+    move ids
+}
+
+priv fn face_ranks(graph: model.network.Topology) -> Vec<i32> {
+    let ids = listed_faces(graph)
+    let seen = Vec.new<i32>()
+    for e in graph.edges {
+        for v in e.vertices {
+            if dwg.write.held(ids.view_of(), v.left) && !dwg.write.held(seen.view_of(), v.left) { seen.push(v.left) }
+            if dwg.write.held(ids.view_of(), v.right) && !dwg.write.held(seen.view_of(), v.right) { seen.push(v.right) }
+        }
+    }
+    for f in ids { if !dwg.write.held(seen.view_of(), f) { seen.push(f) } }
+    move seen
+}
+
+priv fn same_record_bits(a: bits.stream.BitWriter, b: bits.stream.BitWriter) -> bool {
+    a.bit_position() == b.bit_position() && materialize(a) == materialize(b)
+}
+
+priv fn rewritten_as_read(s: Stored, before: model.network.Topology, made: dwg.write.Body) -> bool {
+    let after = (s.class_reader(made) ?? return false).graph.clone()
+    if before.next_node != after.next_node || before.next_key != after.next_key || before.edges.len() != after.edges.len() { return false }
+    let flags = 0i32
+    let other = 0i32
+    for f in before.faces { if f.id == 1i32 { flags = f.flags } }
+    for f in after.faces { if f.id == 1i32 { other = f.flags } }
+    if flags != other { return false }
+    for k in 0u64..before.edges.len() {
+        let x = before.edges[k]
+        let y = after.edges[k]
+        if x.flags != y.flags || x.vertices.len() != y.vertices.len() { return false }
+        for i in 0u64..x.vertices.len() {
+            let u = x.vertices[i]
+            let v = y.vertices[i]
+            if u.flags != v.flags || u.node != v.node || u.key != v.key || u.left != v.left || u.right != v.right || u.position.z != v.position.z { return false }
+            if !solved_near(flat(u.position), flat(v.position)) || std.f64.abs(u.bulge - v.bulge) > 1e-9 * (1.0 + std.f64.abs(u.bulge)) { return false }
+        }
+    }
+    true
+}
+
+priv fn mark_parcels(mut next: SiteState, parcels: [u64]) {
+    if next.elements is .None { return }
+    let kept = Vec.new<u64>()
+    for h in parcels { kept.push(h) }
+    let body = bits.stream.BitWriter.new(.AC1032)
+    let refs = Vec.new<(u8, u64)>()
+    if next.elements is .Some(e) {
+        body = e.bits.clone()
+        refs = e.refs.clone()
+    }
+    next.elements = .Some(SiteElements { bits: move body, refs: move refs, parcels: move kept })
+}
+
+fn Stored.members_of(mut s: Stored, site: u64) -> SiteRecord fails { Error } {
+    let container = s.site_container(site)?
+    let body = s.body(container) ?? fail unsupported()
+    let refs = body.links()
+    let coded = body.coded()
+    let read = s.class_reader(body) ?? fail unsupported()
+    let graph = read.graph.clone()
+    let style = if refs.is_empty() { s.default_style(128i32) ?? fail unsupported() } else { refs[refs.len() - 1u64] }
+    let next = SiteState { next_edge: graph.next_edge, node: graph.next_node, key: graph.next_key }
+    let pointed = refs.len() > 1u64
+    if pointed {
+        outside_state(graph, mut next)
+        for f in graph.faces {
+            next.face_entries.push(move model.network.SiteFace { id: f.id, flags: f.flags, entries: f.entries.clone() })
+        }
+        next.face_rank = face_ranks(graph)
+        for e in graph.edges { next.closing.push((e.id, e.lists.clone())) }
+        next.vacant = graph.vacant.clone()
+        next.attachments = graph.attachment.clone()
+        next.attachment_next = graph.next_attachment
+    } else {
+        next.next_face = graph.next_face
+        next.unstyled = refs.is_empty()
+    }
+    let count = if pointed { graph.edges.len() } else { 0u64 }
+    let table = 3u64 * next.attachments.len()
+    for i in 0u64..count { for v in graph.edges[i].vertices { if v.is_elevation() { table = table + 1u64 } } }
+    let graded = !graph.elements.is_empty()
+    if graded {
+        if !next.attachments.is_empty() { fail Error { msg: "The site is graded and its lot lines are attached; it is not written" } }
+        let at = table
+        let fits = false
+        while !fits {
+            if at >= refs.len() { fail unsupported() }
+            fits = true
+            for k in 0u64..count {
+                let m = at + 2u64 * k
+                if m + 1u64 >= refs.len() || !member_class(s.class_of(refs[m])) || refs[m + 1u64] != 0u64 { fits = false; break }
+            }
+            if !fits { at = at + 1u64 }
+        }
+        let carried = Vec.new<(u8, u64)>()
+        for i in table..at { carried.push((if coded[i].0 == 4u8 { 4u8 } else { 5u8 }, refs[i])) }
+        let raw = materialize(body.main)
+        let kept = bits.stream.BitWriter.new(.AC1032)
+        dwg.delta.copy_bit_range(mut kept, raw.view_of(), read.table, read.gate)
+        next.elements = .Some(SiteElements { bits: move kept, refs: move carried, parcels: Vec.new<u64>() })
+        table = at
+    }
+    if table + 2u64 * count > refs.len() { fail unsupported() }
+    let order_keys = Vec.new<(i64, i64, i64)>()
+    for i in 0u64..count { order_keys.push((graph.edges[i].id.to_i64(), 0i64, 0i64)) }
+    let order = order_of(order_keys.view_of())
+    let handles = Vec.new<u64>()
+    for i in order {
+        next.edge_ids.push(graph.edges[i].id)
+        handles.push(refs[table + 2u64 * i])
+    }
+    let first_face = table + 2u64 * count
+    let face_count = if pointed { graph.faces.len() } else { 0u64 }
+    let face_refs = Vec.new<(i32, u64)>()
+    for k in 0u64..face_count {
+        let at = first_face + 2u64 * k
+        if at >= refs.len() { fail unsupported() }
+        face_refs.push((graph.faces[k].id, refs[at]))
+        if at + 1u64 < refs.len() && refs[at + 1u64] != 0u64 { next.gradings.push((graph.faces[k].id, refs[at + 1u64])) }
+    }
+    let after = first_face + 2u64 * face_count
+    let i = after
+    while i + 1u64 < refs.len() {
+        if coded[i].0 != 4u8 && coded[i].0 != 5u8 { fail unsupported() }
+        next.styles.push((coded[i].0, refs[i]))
+        i = i + 1u64
+    }
+    next.head = graph.head
+    next.counter_words = read.words.clone()
+    next.unstyled = refs.len() == after
+    let style = if next.unstyled && !handles.is_empty() {
+        let chosen = 0u64
+        for h in handles {
+            if chosen != 0u64 { break }
+            if s.class_of(h) == "AECC_FEATURE_LINE" {
+                let links = s.links(h)
+                if links.len() > 4u64 { chosen = links[4u64] }
+            }
+        }
+        if chosen == 0u64 { s.default_style(128i32) ?? 0u64 } else { chosen }
+    } else { style }
+    let members = Vec.new<SiteMember>()
+    for j in 0u64..count {
+        let member = read_member(s, graph.edges[order[j]], handles[j]) ?? fail unsupported()
+        members.push(move member)
+    }
+    let arrangement = arranged_of(members.view_of(), next.outside) ?? fail unsupported()
+    let face_map = Vec.new<(i32, i32)>()
+    for k in 0u64..count {
+        let run = graph.edges[order[k]].vertices.view_of()
+        if k >= arrangement.edges.len() { break }
+        let made = arrangement.edges[k].vertices.view_of()
+        let n = std.num.min(run.len(), made.len())
+        for i in 0u64..n {
+            for pair in [(run[i].left, made[i].left), (run[i].right, made[i].right)] {
+                let (stored, face) = pair
+                let replayed = arrangement.face_id(face)
+                if stored <= 0i32 || face <= 0i32 { continue }
+                let known = 0i32
+                for item in face_map { if item.0 == replayed { known = item.1 } }
+                if known != 0i32 { if known != stored { fail unsupported() } }
+                else { face_map.push((replayed, stored)) }
+            }
+        }
+    }
+    let renamed = false
+    for item in face_map { if item.0 != item.1 { renamed = true } }
+    if renamed {
+        next.face_next = (arrangement.next_face, graph.next_face)
+        next.face_map = move face_map
+        next.number_faces(mut arrangement)
+    }
+    let parcels = Vec.new<u64>()
+    for k in 1u64..face_count { parcels.push(0u64) }
+    for item in face_refs {
+        let number = arrangement.face_number(item.0) ?? fail unsupported()
+        if number == 1i32 { continue }
+        if number < 2i32 || number.to_u64() > face_count { fail unsupported() }
+        parcels[number.to_u64() - 2u64] = item.1
+    }
+    next.counters = graph.counters
+    next.numbers = s.parcel_numbers(parcels.view_of())
+    mark_parcels(mut next, parcels.view_of())
+    let written = s.written_container(container, site, members.view_of(), parcels.view_of(), style, next) ?? fail unsupported()
+    let faces = written.1.faces.len()
+    let expected = if faces == 0u64 { 0u64 } else { faces - 1u64 }
+    if parcels.len() != expected { fail unsupported() }
+    let same = same_record_bits(written.0.main, body.main)
+    if !same && (graded || !rewritten_as_read(s, graph, written.0)) { fail unsupported() }
+    if graded && written.0.links() != refs { fail unsupported() }
+    SiteRecord { container, members: move members, parcels: move parcels, style, state: move next }
+}
+
+fn Stored.parcel_numbers(s: Stored, parcels: [u64]) -> Vec<i32> {
+    let distinct = sorted_parcels(parcels)
+    let out = Vec.new<i32>()
+    for h in distinct {
+        for p in s.scan.network.parcels {
+            if p.handle == h { out.push(p.number); break }
+        }
+    }
+    move out
+}
+
+fn sorted_parcels(parcels: [u64]) -> Vec<u64> {
+    let all = Vec.new<u64>()
+    for h in parcels { if h != 0u64 { all.push(h) } }
+    all.sort()
+    let out = Vec.new<u64>()
+    for h in all { if out.is_empty() || out[out.len() - 1u64] != h { out.push(h) } }
+    move out
+}

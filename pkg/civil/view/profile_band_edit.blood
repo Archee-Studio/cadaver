@@ -1,0 +1,103 @@
+namespace civil.view
+
+pub struct BandEdit {
+    pub row: u64
+    pub style: Option<u64> = .None
+    pub first: Option<u64> = .None
+    pub second: Option<u64> = .None
+    pub gap: Option<f64> = .None
+    pub major: Option<f64> = .None
+    pub minor: Option<f64> = .None
+}
+
+priv fn band_reference(scan: civil.record.DwgScan, line: u64, row: model.profile.Band, edit: BandEdit) -> bool {
+    if edit.style is .Some(h) {
+        let old = civil.record.record_index(scan, row.style) ?? return false
+        let next = civil.record.record_index(scan, h) ?? return false
+        let class = scan.records[old].dxf_name
+        if h == 0u64 || !class.starts_with("AECC_PROFILE_VIEW_") || !class.ends_with("_BAND_STYLE") ||
+            !scan.records[old].is_object || !scan.records[next].is_object || scan.records[next].dxf_name != class { return false }
+    }
+    for id in [edit.first, edit.second] {
+        if id is .Some(h) {
+            let found = for p in scan.profiles.profiles {
+                if p.handle == h && p.alignment == line { break true }
+            } else { false }
+            if h == 0u64 || line == 0u64 || !found { return false }
+        }
+    }
+    true
+}
+
+priv fn profile_band_body(scan: civil.record.DwgScan, index: u64, edits: [BandEdit], name: Option<str>) -> Option<Vec<u8>> {
+    let r = civil.record.grading_record(scan, index, "AECC_PROFILE_VIEW") ?? return .None
+    let row = scan.records[index]
+    let data = scan.object_bytes.view_of()
+    let raw = data[r.main.base..row.span_end.to_u64()]
+    let start = r.main.bit_position()
+    let end = r.main.end_bit
+    if end > raw.len() * 8u64 { return .None }
+    let spans = civil.corridor.FrameSpans { capture: true }
+    let prior = r.clone()
+    let v = civil.corridor.read_profile_view(mut r, data, row.handle, mut spans) ?? return .None
+    let n = v.bands.len()
+    if n != spans.bands.len() || (edits.len() > 0u64 && n != edits.len()) { return .None }
+    let body = dwg.write.Body.new(row.dxf_name, row.handle)
+    let words = Vec.new<str>()
+    if !civil.record.texts(mut prior.text, data, mut words) { return .None }
+    if name is .Some(value) {
+        if value.len() > 32767u64 || model.types.trim_ascii(std.bytes.of_str(value)).len() == 0u64 ||
+            words.len() < 5u64 || words[2u64] != words[4u64] { return .None }
+        words[2u64] = value.clone()
+        words[4u64] = value.clone()
+    }
+    for s in words { body.text.write_text(s) }
+    let links = Vec.new<(u8, u64)>()
+    while prior.handle.remaining() >= 8u64 && !prior.handle.has_error { links.push(prior.read_handle(data)) }
+    let base = n + 4u64 + 3u64 * spans.items
+    if prior.handle.has_error || links.len() != base + 5u64 * n + 6u64 + v.network_parts.len() { return .None }
+    if edits.len() == 0u64 {
+        dwg.delta.copy_bit_range(mut body.main, raw, start, end)
+        for ref in links { body.references.write_handle(ref.0, ref.1) }
+    } else {
+        let seen = Vec.filled<bool>(n, false)
+        dwg.delta.copy_bit_range(mut body.main, raw, start, spans.bands[0u64][0u64])
+        for edit in edits {
+            let j = edit.row
+            if j >= n || seen[j] || !band_reference(scan, v.line, v.bands[j], edit) { return .None }
+            seen[j] = true
+            let s = spans.bands[j]
+            let gap = edit.gap ?? v.bands[j].gap
+            let major = edit.major ?? v.bands[j].major
+            let minor = edit.minor ?? v.bands[j].minor
+            if !std.f64.is_finite(gap) || !std.f64.is_finite(major) || !std.f64.is_finite(minor) { return .None }
+            body.main.write_bd(gap)
+            dwg.delta.copy_bit_range(mut body.main, raw, s[1u64], s[2u64])
+            body.main.write_bd(major)
+            body.main.write_bd(minor)
+            body.references.write_handle(links[j].0, links[j].1)
+        }
+        dwg.delta.copy_bit_range(mut body.main, raw, spans.bands[n - 1u64][3u64], end)
+        let i = n
+        while i < base { body.references.write_handle(links[i].0, links[i].1); i = i + 1u64 }
+        for edit in edits {
+            let j = base + 5u64 * edit.row
+            for k in [0u64, 1u64, 2u64, 3u64, 4u64] {
+                let change: Option<u64> = if k == 0u64 { edit.style } else if k == 3u64 { edit.first } else if k == 4u64 { edit.second } else { .None }
+                if change is .Some(h) { body.references.write_handle(5u8, h) }
+                else { body.references.write_handle(links[j + k].0, links[j + k].1) }
+            }
+        }
+        i = base + 5u64 * n
+        while i < links.len() { body.references.write_handle(links[i].0, links[i].1); i = i + 1u64 }
+    }
+    civil.record.native_body_record(data, row, body)
+}
+
+pub fn edit(data: [u8], handle: u64, edits: [BandEdit], name: Option<str>) -> Vec<u8> fails { civil.record.Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail civil.record.Error { msg: "Profile view edits require R2018" } }
+    let scan = civil.record.scan(data)?
+    let index = civil.record.record_index(scan, handle) ?? fail civil.record.Error { msg: "Missing profile view" }
+    let record = profile_band_body(scan, index, edits, name) ?? fail civil.record.Error { msg: "Invalid profile view band order, references or values" }
+    civil.record.write_grade(data, handle, move record)?
+}

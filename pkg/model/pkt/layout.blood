@@ -1,0 +1,166 @@
+namespace model.pkt
+
+@derive(Eq)
+pub struct Point {
+    pub name: str
+    pub offset: f64
+    pub elevation: f64
+    pub codes: Vec<str>
+}
+
+@derive(Eq)
+pub struct Link {
+    pub name: str
+    pub start: u64
+    pub end: u64
+    pub codes: Vec<str>
+}
+
+@derive(Eq)
+pub struct Shape {
+    pub name: str
+    pub links: Vec<u64>
+    pub codes: Vec<str>
+}
+
+@derive(Eq)
+pub struct Layout {
+    pub points: Vec<Point> = Vec.new<Point>()
+    pub links: Vec<Link> = Vec.new<Link>()
+    pub shapes: Vec<Shape> = Vec.new<Shape>()
+    pub codes: Vec<str> = Vec.new<str>()
+}
+
+priv struct Run {
+    sign: f64
+    scope: Scope = Scope {}
+    result: Layout = Layout {}
+    points: Map<str, u64> = Map.new<str, u64>()
+    links: Map<str, u64> = Map.new<str, u64>()
+}
+
+priv fn link(mut r: Run, name: str, start: u64, end: u64, codes: Vec<str>) {
+    r.links.insert(move std.text.lower(name), r.result.links.len())
+    r.result.links.push(move Link { name: name.clone(), start, end, codes: codes.clone() })
+}
+
+priv fn coordinate(mut s: Scope, a: Activity, key: str) -> Option<f64> {
+    for arg in a.arguments {
+        if arg.key is .Some(k) {
+            if k == key {
+                let v = evaluate(mut s, arg.value ?? return .None) ?? return .None
+                return as_number(v)
+            }
+        }
+    }
+    .None
+}
+
+priv fn point(mut r: Run, a: Activity) -> bool {
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let source = std.text.lower(a.start)
+    if a.start != "" {
+        let origin = r.scope.points.lookup(source) ?? return false
+        if origin is .Point(u, v) { x = u; y = v } else { return false }
+    }
+    if a.positioning == "DeltaXAndDeltaY" {
+        x = x + r.sign * (coordinate(mut r.scope, a, "DeltaX1") ?? return false)
+        y = y + (coordinate(mut r.scope, a, "DeltaY1") ?? return false)
+    } else if a.positioning == "SlopeAndDeltaX" {
+        let dx = coordinate(mut r.scope, a, "DeltaX2") ?? return false
+        let slope = coordinate(mut r.scope, a, "Slope2") ?? return false
+        x = x + r.sign * dx
+        y = y + slope * std.f64.abs(dx)
+    } else { return false }
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { return false }
+    let name = std.text.lower(a.name)
+    r.scope.points.insert(name.clone(), .Point(x, y))
+    if a.auxiliary { return true }
+    let i = r.result.points.len()
+    if !r.points.contains(name) { r.points.insert(move name, i) }
+    r.result.points.push(move Point { name: a.name.clone(), offset: x, elevation: y, codes: a.codes.clone() })
+    if a.auto_link {
+        if a.start == "" || a.link_name == "" { return false }
+        let at = r.points.lookup(source) ?? return false
+        link(mut r, a.link_name, at, i, a.link_codes)
+    }
+    true
+}
+
+priv fn action_step(mut r: Run, a: Activity) -> bool {
+    let cost = 128u64 + a.name.len() + a.start.len() + a.end.len() + a.link_name.len()
+    for name in a.components { cost = cost + 16u64 + name.len() }
+    for code in a.codes { cost = cost + 32u64 + code.len() }
+    for code in a.link_codes { cost = cost + 32u64 + code.len() }
+    for arg in a.arguments {
+        cost = cost + 16u64
+        if arg.key is .Some(k) { cost = cost + k.len() }
+        if arg.value is .Some(v) { cost = cost + v.len() }
+    }
+    if cost > r.scope.remaining { return false }
+    r.scope.remaining = r.scope.remaining - cost
+    if a.kind == .Point { return point(mut r, a) }
+    if a.kind == .Link {
+        if a.auxiliary { return true }
+        let start = r.points.lookup(std.text.lower(a.start)) ?? return false
+        let end = r.points.lookup(std.text.lower(a.end)) ?? return false
+        link(mut r, a.name, start, end, a.codes)
+    } else if a.kind == .Shape {
+        let links = Vec.new<u64>()
+        for x in a.components { links.push(r.links.lookup(std.text.lower(x)) ?? return false) }
+        r.result.shapes.push(move Shape { name: a.name.clone(), links: move links, codes: a.codes.clone() })
+    } else if a.kind == .Define || a.kind == .SetVariable {
+        if a.arguments.len() != 2u64 { return false }
+        let name = a.name.clone()
+        if a.kind == .SetVariable {
+            let target = a.arguments[0u64].value ?? return false
+            if !target.starts_with("[") || !target.ends_with("]") { return false }
+            name = std.text.trim(target[1u64..target.len() - 1u64])
+        }
+        let v = evaluate(mut r.scope, a.arguments[1u64].value ?? "") ?? return false
+        r.scope.values.insert(move std.text.lower(name), move v)
+    }
+    true
+}
+
+priv fn append_codes(mut out: Vec<str>, values: [str]) {
+    for v in values { out.push(v.clone()) }
+}
+
+pub fn Workflow.layout(w: Workflow, groups: [EnumGroup], side: Side, inputs: [(str, Input)]) -> Option<Layout> {
+    let r = Run { sign: if side == .Left { -1.0 } else { 1.0 } }
+    if !initialize(mut r.scope, w, groups, side, inputs) { return .None }
+    let next = w.start
+    let steps = 0u64
+    while next is .Some(i) {
+        if i >= w.nodes.len() || steps == 100000u64 { return .None }
+        steps = steps + 1u64
+        let n = w.nodes[i]
+        if n.kind == .Step {
+            for a in n.activities {
+                if !action_step(mut r, a) { return .None }
+            }
+            next = n.next
+        } else {
+            let v = evaluate(mut r.scope, n.expression) ?? return .None
+            if n.kind == .Decision {
+                if v is .Boolean(b) { next = if b { n.next } else { n.otherwise } }
+                else { return .None }
+            } else {
+                let key = if v is .Text(t) { t.clone() } else if v is .Number(x) { numeral(x) } else { return .None }
+                next = n.otherwise
+                for pair in n.cases {
+                    let cost = pair.0.len() + 8u64
+                    if cost > r.scope.remaining { return .None }
+                    r.scope.remaining = r.scope.remaining - cost
+                    if pair.0 == key { next = .Some(pair.1); break }
+                }
+            }
+        }
+    }
+    for p in r.result.points { append_codes(mut r.result.codes, p.codes.view_of()) }
+    for l in r.result.links { append_codes(mut r.result.codes, l.codes.view_of()) }
+    for s in r.result.shapes { append_codes(mut r.result.codes, s.codes.view_of()) }
+    .Some(move r.result)
+}

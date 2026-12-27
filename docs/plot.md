@@ -4,11 +4,11 @@
 
 ## What is drawn
 
-A plot shows model space. When model space is empty it shows the first paper layout that holds something, and `vellum render-png` names that layout in a note and as `layout` in its JSON. Paper content is never drawn over model space. Invisible entities, layers that are off, frozen or marked not to plot, and the constraint dimensions of dynamic blocks are left out.
+A plot shows model space. When model space is empty it shows the first paper layout that holds something, and `cadaver render-png` names that layout in a note and as `layout` in its JSON. Paper content is never drawn over model space. Invisible entities, layers that are off, frozen or marked not to plot, and the constraint dimensions of dynamic blocks are left out.
 
 A DIMENSION that references a populated block uses its stored lines, arrowheads and labels at the group 12 offset; others get approximate geometry. [DXF](dxf.md#tables) and [DWG tables](objects.md#table-entities) use their saved row heights, column widths and merged borders. Unsupported hatch edges and large solid fills can appear as outlines. A SECTIONOBJECT draws its two plan traces independently.
 
-A visible ATTRIB is drawn once at its stored position, even for an array. A standalone ATTDEF shows its tag; in a block the attached values replace the definitions. Text and attribute labels respect alignment, fit, mirror flags, width, oblique angle and extrusion; text justified to its middle or bottom stands on the baseline its insertion point saved. ARCALIGNEDTEXT follows its plane and spacing in built-in strokes. RTEXT is left out. Vellum never opens a file named by a label or evaluates a DIESEL expression.
+A visible ATTRIB is drawn once at its stored position, even for an array. A standalone ATTDEF shows its tag; in a block the attached values replace the definitions. Text and attribute labels respect alignment, fit, mirror flags, width, oblique angle and extrusion; text justified to its middle or bottom stands on the baseline its insertion point saved. ARCALIGNEDTEXT follows its plane and spacing in built-in strokes. RTEXT is left out. Cadaver never opens a file named by a label or evaluates a DIESEL expression.
 
 ## Blocks and clipping
 
@@ -21,8 +21,8 @@ A SPATIAL_FILTER linked through ACAD_FILTER clips every cell to its boundary: tw
 ## Layouts and viewports
 
 ```sh
-vellum render-png plan.dwg sheet.png --layout "Ground floor"
-vellum convert plan.dxf sheet.pdf pdf --viewport 0
+cadaver render-png plan.dwg sheet.png --layout "Ground floor"
+cadaver convert plan.dxf sheet.pdf pdf --viewport 0
 ```
 
 `--layout` takes a layout name in any case on `render-png` and `convert` to SVG, PDF or PNG, and draws the sheet with all its viewports. `Model` draws model space, and an unknown name fails and lists the layouts in tab order. R12 drawings store no layouts.
@@ -33,7 +33,7 @@ Viewports are numbered per layout. The first in the layout list owns the paper b
 
 Each orthographic window projects along its view direction and places the result by target, display center, view height and twist. Set `scene.collect_representations` before compiling your own model for a sheet, which keeps elevations; the sheet compiler does so itself. Clipped inserts, image stamps and flat symbol overlays still use the plan view. Solid faces and wires stay in world coordinates until the window: front faces are selected, edges that project to a point are dropped and coincident edges are drawn once per body. Outlines of untrimmed spheres and tori use the plan direction.
 
-A layout uses each viewport's saved render mode. Wireframe modes draw solid edges, Flat and Gouraud fill front faces (with edges for modes 5 and 6), and Hidden uses background fills and edges. In a Hidden or shaded viewport, lines behind the faces of solids, meshes and 3D faces are cut away and faces are painted from far to near. A mixed sheet compiles one model and selects geometry per window. There is no per-pixel lighting. Saved visual style handles win over render modes when the display settings are available; the extended reader indexes them in `visual_styles` and DXF keeps the source VISUALSTYLE record. `plot.sheet.VisualStylePreset.from_name` knows the 14 standard styles and their spellings, `VisualStyleConfig.from_preset` and `from_fields` resolve them, and export formats support different subsets. Model-space SVG, PNG and PDF use the active VPORT; set `scene.use_active_style` for the same with `Drawing.compile_into`.
+A layout uses each viewport's saved render mode. Wireframe modes draw solid edges, Flat and Gouraud fill front faces (with edges for modes 5 and 6), and Hidden uses background fills and edges. In a Hidden or shaded viewport, lines behind the faces of solids, meshes and 3D faces are cut away and faces are painted from far to near. A mixed sheet compiles one model and selects geometry per window. There is no per-pixel lighting. Saved visual style handles win over render modes when the display settings are available; the extended reader indexes them in `visual_styles` and DXF keeps the source VISUALSTYLE record. `plot.sheet.VisualPreset.from_name` knows the 14 standard styles and their spellings, `VisualConfig.from_preset` and `from_fields` resolve them, and export formats support different subsets. Model-space SVG, PNG and PDF use the active VPORT; set `scene.use_active_style` for the same with `Drawing.compile_into`.
 
 ## Wipeouts
 
@@ -44,7 +44,7 @@ A rectangular viewport's frame is plotted after its content unless the viewport 
 ## Referenced images
 
 ```sh
-vellum render-png site.dwg site.png --image-dir photos
+cadaver render-png site.dwg site.png --image-dir photos
 ```
 
 `--image-dir` repeats on `render-png` and `convert` to SVG, PDF or PNG. Only the named folders are read, not their subfolders, and files match the image definition by name without regard to case or the folder stored in the drawing. An image that is absent or unreadable keeps its frame and is listed under `missing_images` in the JSON. GIF, PNG, TIFF, BMP and JPEG are read. Clip boundary, rotation, brightness, contrast, fade and the transparency flag apply. Images lie beneath all lines and fills. Without `--image-dir` neither image nor frame is drawn. In Blood set `Drawing.image_files` to name and byte pairs, with lower case file names.
@@ -77,12 +77,12 @@ In a DWG, Architecture walls, doors, windows, openings, stairs, railings, curtai
 
 Without a pen table, a wireframe plot of a drawing with `LWDISPLAY` on draws each line at its object lineweight: ByLayer takes the layer's, and the default is 0.25 mm. With `LWDISPLAY` off, lines are hairlines.
 
-`vellum convert plan.dwg sheet.pdf pdf --ctb office.ctb` plots a white sheet; combine with `--viewport` for a layout. The pens work with DXF input and SVG and PNG output too. Indexed colors follow the table's color overrides, grayscale, screening and scaled widths. True colors keep their RGB and object width. PDF uses points, screen formats 96 pixels per inch, zero width is a hairline and raster strokes have round caps. Named styles, custom end and join settings and fill overrides are not applied.
+`cadaver convert plan.dwg sheet.pdf pdf --ctb office.ctb` plots a white sheet; combine with `--viewport` for a layout. The pens work with DXF input and SVG and PNG output too. Indexed colors follow the table's color overrides, grayscale, screening and scaled widths. True colors keep their RGB and object width. PDF uses points, screen formats 96 pixels per inch, zero width is a hairline and raster strokes have round caps. Named styles, custom end and join settings and fill overrides are not applied.
 
 ## Highlight by handle
 
 ```sh
-vellum convert network.dwg valves.svg svg --highlight C38A --highlight 0x91
+cadaver convert network.dwg valves.svg svg --highlight C38A --highlight 0x91
 ```
 
 Repeated nonzero hexadecimal handles color visible strokes and fills cyan in SVG, PDF and PNG, respecting clipping, frozen layers and pen widths. An outer INSERT includes its nested geometry and every array cell; other instances keep their colors. Missing handles do nothing, and the drawing and embedded pictures do not change. In Blood use `drawing.selection.set`, `contains` and `clear`, or `selection.highlight(mut scene, 0u64)` on a scene compiled with `collect_sources`.
@@ -97,7 +97,7 @@ A STYLE record carries the primary and big font names, generation flags, fixed a
 
 MTEXT wraps with the advances of the font in use and honors width, tracking, oblique angle, inline color, stacked fractions and line spacing. An italic run without an angle slants 12 degrees. Lines follow the attachment side unless the paragraph sets alignment. Columns break at `\N` or at the column height. Font family and bold apply when a folder holds the face; with fonts, a paragraph without its own codes keeps the previous indents, margins and tabs, and tabs measure from the box edge. Left, centered, right and decimal tab stops use the following field's advances; past the last stop the next tab is a multiple of four text heights. `\px` measures indents, margins and tabs in text heights. `Paragraph.line_pitch` (default five thirds of the height times the spacing factor) and `Paragraph.baseline_offset` take drawing units; exact spacing moves the first baseline too, and paragraph spacing uses multiples of the entity height.
 
-`plot.mtext.decode_single_line` returns TEXT or attribute content with underline and overline ranges in Unicode character indices. It reads `%%d`, `%%c`, `%%p`, literal percent signs, one to three digit codes and the `%%u` and `%%o` toggles; unknown codes stay visible. `plot.mtext_explode.explode(document, row, limit)` turns one MTEXT into TEXT and LINE entities with the plot's layout, a TEXT per line and per format change, and LINEs for underlines, overlines, strike-throughs and fraction bars. It drops letter tracking, uses built-in font widths, returns `.None` for a bad row or too many entities, and writes font names as text style names, so add missing styles before saving.
+`plot.mtext.decode_line` returns TEXT or attribute content with underline and overline ranges in Unicode character indices. It reads `%%d`, `%%c`, `%%p`, literal percent signs, one to three digit codes and the `%%u` and `%%o` toggles; unknown codes stay visible. `plot.mtext.explode(document, row, limit)` turns one MTEXT into TEXT and LINE entities with the plot's layout, a TEXT per line and per format change, and LINEs for underlines, overlines, strike-throughs and fraction bars. It drops letter tracking, uses built-in font widths, returns `.None` for a bad row or too many entities, and writes font names as text style names, so add missing styles before saving.
 
 The built-in font is Acadrust Stroke: cap height 72, descender 20, 202 glyphs over 277 paths, equal digit advances. `plot.shx.builtin_shx()` returns it compiled and `builtin_shp()` as source. See the [lettering benchmark](../bench/lettering/README.md).
 
@@ -106,20 +106,20 @@ The built-in font is Acadrust Stroke: cap height 72, descender 20, 202 glyphs ov
 DWG identifies a SHAPE by number and STYLE handle, DXF by name. Supply the SHX file that pairs them when converting or plotting.
 
 ```sh
-vellum convert drawing.dwg drawing.dxf dxf --shx panel.shx
-vellum convert drawing.dxf drawing.dwg dwg-ac32 --shx panel.shx
-vellum convert drawing.dxf view.svg svg --shx panel.shx
+cadaver convert drawing.dwg drawing.dxf dxf --shx panel.shx
+cadaver convert drawing.dxf drawing.dwg dwg-ac32 --shx panel.shx
+cadaver convert drawing.dxf view.svg svg --shx panel.shx
 ```
 
 `--shx` repeats and also takes UTF-8 shape source; `panel.shp` serves a style naming `panel.shx`. Files are matched to the STYLE by name and only named files are opened; if a DXF omits the STYLE, the first font holding the name wins. For svg, pdf and png, `--font-dir` also finds the shape files that STYLE records name. Conversion to R2018 DWG or modern DXF fails on a missing number or name, and a plot skips unresolved shapes. Files are limited to 8 MiB, numbers and record lengths to 16 bits. `plot.shx.load_font(bytes)` and `plot.shx.compile_shp(bytes)` (shapes 1.0, leading zero means hexadecimal, signed arc direction kept) load fonts, and `plot.render.bind_shapes(mut ext, style, font)` binds a parsed `plot.shx.Font` before plotting or saving. The low-level R2018 writer expects resolved numbers.
 
 ## External drawings
 
-`vellum convert host.dwg plan.svg svg --xref site.dwg --xref details.dxf` draws the supplied references. The library takes the same name and byte pairs in `Drawing.xref_files`. No path found inside a drawing is opened. Names compare without ASCII case or slash direction; an exact path wins over the first matching file name, and each file is read once. Inserts use the reference's insertion base, host layer overrides apply when `VISRETAIN` is set, the host's line type scale, fill, point and quick text settings govern the reference, nested overlays, cycles and unreadable attachments are skipped, and the limits are 16 levels and 256 attachments.
+`cadaver convert host.dwg plan.svg svg --xref site.dwg --xref details.dxf` draws the supplied references. The library takes the same name and byte pairs in `Drawing.xref_files`. No path found inside a drawing is opened. Names compare without ASCII case or slash direction; an exact path wins over the first matching file name, and each file is read once. Inserts use the reference's insertion base, host layer overrides apply when `VISRETAIN` is set, the host's line type scale, fill, point and quick text settings govern the reference, nested overlays, cycles and unreadable attachments are skipped, and the limits are 16 levels and 256 attachments.
 
 ## Underlays
 
-`vellum convert drawing.dwg plan.svg svg --underlay survey.dwf --underlay sheet.pdf` plots ASCII DWF line records and PDF paths with placement, visibility, clipping, monochrome and fade; SVG, PDF and PNG only. In Blood call `Drawing.bind_underlay(path, bytes)` after `Drawing.open_plot`. An exact normalized path wins over a matching file name, unloaded definitions stay unloaded, and each file is decoded once with at most eight million line or clip edge operations.
+`cadaver convert drawing.dwg plan.svg svg --underlay survey.dwf --underlay sheet.pdf` plots ASCII DWF line records and PDF paths with placement, visibility, clipping, monochrome and fade; SVG, PDF and PNG only. In Blood call `Drawing.bind_underlay(path, bytes)` after `Drawing.open_plot`. An exact normalized path wins over a matching file name, unloaded definitions stay unloaded, and each file is decoded once with at most eight million line or clip edge operations.
 
 The DWF reader takes finite `(Line x,y x,y)` records and skips other opcodes. DWFx packages and files without supported lines are errors. DWF sheet selection, contrast adjustment and DGN content are unsupported. A PDF page is chosen one-based in object number order (missing or nonnumeric names mean the first). It reads ordinary indirect page objects with raw or Flate streams, uses the local MediaBox origin, draws the page frame and handles graphics state transforms, lines, cubic curves in eight steps, rectangles and simple fan fills, within 64 MiB of streams and two million path points per file. Text, images, complex fill rules, inherited page boxes and object streams are unsupported.
 
@@ -129,7 +129,7 @@ An OLE2FRAME or OLEFRAME is drawn as its frame plus what it holds: WMF and EMF r
 
 GIF uses the first image with either palette layout, transparency, interlacing and offsets. PNG covers grayscale, indexed, truecolor and alpha at all bit depths with Adam7 and transparency keys, checks CRCs, bounds decompression and takes only the default image of an animation. TIFF uses the first image: both byte orders, strips or tiles, interleaved or separate planes, unsigned grayscale, palette, RGB and CMYK samples and 32-bit float RGB, horizontal prediction, raw, PackBits, LZW, Deflate, Group 4 fax and JPEG. Group 3 fax and YCbCr samples are unsupported. BMP covers every header size, 1 to 32 bits, run-length encoding and channel masks.
 
-JPEG covers baseline, extended and progressive Huffman files with 8 bits in grayscale, YCbCr, RGB, CMYK and YCCK, up to 32 million pixels. Pixels match libjpeg. Arithmetic, lossless and 12-bit files are unsupported, and EXIF orientation is not applied. `solid.acis.extract_presentation` returns the native image, DIB or metafile of a frame.
+JPEG covers baseline, extended and progressive Huffman files with 8 bits in grayscale, YCbCr, RGB, CMYK and YCCK, up to 32 million pixels. Pixels match libjpeg. Arithmetic, lossless and 12-bit files are unsupported, and EXIF orientation is not applied. `solid.ole.extract_presentation` returns the native image, DIB or metafile of a frame.
 
 ## Proxy graphics
 
@@ -148,6 +148,6 @@ blood build gpu_plot.main --release -o gpu_plot
 ./gpu_plot plan.dwg plan.png 1600 1200
 ```
 
-The package is optional: `app` does not depend on it, so the `vellum` command makes no foreign calls. Only macOS has a device layer, written for Metal. `shader.wgsl` is kept beside it for a layer on Linux and Windows, which is not written. The camera, instances, atlas and buffers need no device.
+The package is optional: `app` does not depend on it, so the `cadaver` command makes no foreign calls. Only macOS has a device layer, written for Metal. `shader.wgsl` is kept beside it for a layer on Linux and Windows, which is not written. The camera, instances, atlas and buffers need no device.
 
 The scene carries line segments and triangles, so circles, splines and text reach the card as segments at the chosen tolerance. `Batch` also takes arcs, NURBS, spheres, tori and glyph runs from a caller that has them. Picking, panning and a window belong to the caller.

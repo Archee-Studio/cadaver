@@ -1,6 +1,6 @@
 # Resolving shuffled text fields on Linux
 
-Each host owns one text template and two arithmetic fields. At 8,192 hosts that is 24,576 FIELD records. The median time to resolve all labels was 2,417.72 ms in acadrust and 8.41 ms in Vellum. A batch of eight labels took about 20 µs in either implementation.
+Each host owns one text template and two arithmetic fields. At 8,192 hosts that is 24,576 FIELD records. The median time to resolve all labels was 2,417.72 ms in acadrust and 8.41 ms in Cadaver. A batch of eight labels took about 20 µs in either implementation.
 
 | Hosts | Rust µs | Blood µs | Rust time / Blood time |
 | ---: | ---: | ---: | ---: |
@@ -14,7 +14,7 @@ Each host owns one text template and two arithmetic fields. At 8,192 hosts that 
 
 [All 112 samples](linux.csv) cover eight fresh processes per implementation and size. Execution order alternated by trial. The machine was a four-vCPU AMD EPYC Linux VM. The timer starts after constructing the document and registering the fields. It includes building the Blood graph, allocating the result vector and evaluating every label. In the CSV, `build_ns` measures time through index construction within `total_ns`. Rust has no separate build in this measurement. The timer stops before checking every result byte for byte. No file I/O, drawing generation or plotting is timed.
 
-The difference at scale comes from the lookup strategy. The [stock Rust resolver](https://github.com/hakanaktt/acadrust/blob/198c1e27/src/fields.rs) searches fields by host, looks for children and checks for a host table. Vellum builds host and child indexes once and indexes the handles that require MTEXT escaping. For this fixture each host has a fixed amount of work after indexing apart from the length of the output string. These results do not predict speedups on table formulas or a single lookup.
+The difference at scale comes from the lookup strategy. The [stock Rust resolver](https://github.com/hakanaktt/acadrust/blob/198c1e27/src/fields.rs) searches fields by host, looks for children and checks for a host table. Cadaver builds host and child indexes once and indexes the handles that require MTEXT escaping. For this fixture each host has a fixed amount of work after indexing apart from the length of the output string. These results do not predict speedups on table formulas or a single lookup.
 
 ## Reproduce
 

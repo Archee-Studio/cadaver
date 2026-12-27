@@ -2,13 +2,13 @@
 
 [Linux Rust → Blood results and raw samples](../bench/README.md) cover the million-entity DWG and DXF.
 
-Measured on 100,000-entity stress drawings (10-iteration median) on Apple Silicon. Both `Vellum` (Blood, `--opt 3 --lto thin`) and `acadrust` (Rust, `--release`) run on the same drawings with matching handles, entity counts, and bounding boxes.
+Measured on 100,000-entity stress drawings (10-iteration median) on Apple Silicon. Both `Cadaver` (Blood, `--opt 3 --lto thin`) and `acadrust` (Rust, `--release`) run on the same drawings with matching handles, entity counts, and bounding boxes.
 
 These figures arrived with the first commit of the port, `c776b710`, and the measured build was not recorded. They do not describe current main: its macOS arm64 release binary, for one, is 8.5 MB.
 
 ## Results
 
-| Workload | Metric | Vellum (Blood) | acadrust (Rust) | AutoCAD 2027 |
+| Workload | Metric | Cadaver (Blood) | acadrust (Rust) | AutoCAD 2027 |
 | --- | --- | ---: | ---: | ---: |
 | 100k DXF (24.11 MB) | Open (single-thread) | 21.95 ms (217 allocs, 13.1 MB) | 207.07 ms | 3,236–6,261 ms* |
 | 100k DXF (24.11 MB) | Open (parallel) | 9.75 ms | — | — |
@@ -31,8 +31,8 @@ These figures arrived with the first commit of the port, `c776b710`, and the mea
 ## Reproduce
 
 ```sh
-vellum bench path/to/drawing.dxf
-vellum bench path/to/drawing.dwg
+cadaver bench path/to/drawing.dxf
+cadaver bench path/to/drawing.dwg
 ```
 
 ## Million-entity stress test

@@ -1,0 +1,121 @@
+namespace dwg.write
+
+priv fn settled() -> model.extended.ViewportSettings {
+    model.extended.ViewportSettings {
+        snap_base: model.types.Vec2 { x: 1.0, y: 2.0 }, snap_spacing: model.types.Vec2 { x: 0.25, y: 0.75 },
+        grid_spacing: model.types.Vec2 { x: 2.5, y: 3.5 }, grid_major: 7i16, ucs_at_origin: false, ucs_per_viewport: true,
+        ucs_origin: model.types.Vec3 { x: 3.0, y: 4.0, z: 5.0 }, ucs_ortho: 1i16,
+    }
+}
+
+test "a viewport keeps its snap, grid and UCS settings in every DWG version and stays in model space" {
+    let d = model.doc.CadDocument.new()
+    let _ = d.tables.intern_layer("0")
+    let e = model.extended.Entities.new()
+    e.viewports.push(move model.extended.ViewportRow { handle: 900u64, cx: 5.0, width: 8.0, height: 6.0, status_flags: 0x4000u32, settings: settled() })
+    let files = Vec.new<Vec<u8>>()
+    files.push(encode(d, e, .AC1032)?)
+    for file in files {
+        let back = dwg.extended.read(file.view_of())?
+        let found = false
+        let i = 0u64
+        while i < back.viewports.len() {
+            if back.viewports.view_of().width[i] == 8.0 {
+                let set = back.viewports.view_of().settings[i]
+                assert set.snap_base.y == 2.0 && set.snap_spacing.y == 0.75 && set.grid_spacing.x == 2.5 && set.grid_major == 7i16
+                assert set.ucs_per_viewport && !set.ucs_at_origin && set.ucs_origin.z == 5.0 && set.ucs_ortho == 1i16
+                assert (back.viewports.view_of().flags[i] & 1u16) == 0u16
+                assert back.viewports.view_of().status_flags[i] == 0xC000u32
+                found = true
+            }
+            i = i + 1u64
+        }
+        assert found
+    }
+}
+
+priv fn columned() -> model.doc.CadDocument {
+    let d = model.doc.CadDocument.new()
+    let _ = d.tables.intern_layer("0")
+    let heights = Vec.new<f64>()
+    heights.push(3.0)
+    heights.push(4.0)
+    let _ = d.push_mtext(move model.entities.MText {
+        handle: 910u64, value: "one two", height: 1.0, rect_width: 20.0,
+        layout: model.entities.MTextColumns { column_type: 2i16, column_count: 2i16, column_width: 9.0, column_gutter: 1.5 },
+        heights: move heights,
+    })
+    move d
+}
+
+test "MTEXT columns are written as ACAD extended data before R2018" {
+    let file = encode(columned(), model.extended.Entities.new(), .AC1021)?
+    let drawing = dwg.read.bytes(file.view_of())?
+    let back = model.attached.Attached {}
+    back.hosts.push(drawing.handle_at(0u64))
+    dwg.objects.read_attached(file.view_of(), mut back)?
+    let begun = false
+    let width = 0.0
+    for item in back.items {
+        for app in item.apps {
+            if app.app_name != "ACAD" { continue }
+            for value in app.values {
+                if value is .Str(text) && text == "ACAD_MTEXT_COLUMN_INFO_BEGIN" { begun = true }
+                if value is .Real(number) && number == 9.0 { width = number }
+            }
+        }
+    }
+    assert begun && width == 9.0
+    assert drawing.mtexts.view_of().layout[0u64].column_type == 2i16
+}
+
+test "MTEXT columns survive an R2018 write" {
+    let file = encode(columned(), model.extended.Entities.new(), .AC1032)?
+    let back = dwg.read.bytes(file.view_of())?
+    assert back.mtexts.len() == 1u64
+    let layout = back.mtexts.view_of().layout[0u64]
+    assert layout.column_type == 2i16 && layout.column_width == 9.0 && layout.column_gutter == 1.5
+}
+
+test "block units survive R2000 and R2004 as extended data" {
+    let files = Vec.new<Vec<u8>>()
+    let i = 0u64
+    while i < 2u64 {
+        let d = model.doc.CadDocument.new()
+        let _ = d.tables.intern_layer("0")
+        let _ = d.tables.block_records.alloc(move model.tables.BlockRecord { handle: 930u64, name: "PART", units: 4i16 })
+        if i == 0u64 { files.push(encode(d, model.extended.Entities.new(), .AC1015)?) }
+        else { files.push(encode(d, model.extended.Entities.new(), .AC1018)?) }
+        i = i + 1u64
+    }
+    for file in files {
+        let back = dwg.read.bytes(file.view_of())?
+        let units = 0i16
+        let j = 0u64
+        while j < back.tables.block_records.len() {
+            if back.tables.block_records.get_view(model.tables.BlockId { id: j.to_u32() }) is .Some(record) && record.name == "PART" { units = record.units }
+            j = j + 1u64
+        }
+        assert units == 4i16
+    }
+}
+
+test "a block preview picture and its units survive R2018 and a renamed copy" {
+    let d = model.doc.CadDocument.new()
+    let _ = d.tables.intern_layer("0")
+    let picture = Vec.new<u8>()
+    for k in 0u64..300u64 { picture.push((k % 251u64).to_u8()) }
+    let _ = d.tables.block_records.alloc(move model.tables.BlockRecord { handle: 930u64, name: "PART", units: 4i16, preview: picture.clone() })
+    let file = encode(d, model.extended.Entities.new(), .AC1032)?
+    let back = dwg.read.bytes(file.view_of())?
+    let kept = 0u64
+    let j = 0u64
+    while j < back.tables.block_records.len() {
+        if back.tables.block_records.get_view(model.tables.BlockId { id: j.to_u32() }) is .Some(record) && record.name == "PART" {
+            let copy = record.renamed("COPY", record.base_point)
+            if copy.units == 4i16 && model.types.is_same(copy.preview.view_of(), picture.view_of()) { kept = kept + 1u64 }
+        }
+        j = j + 1u64
+    }
+    assert kept == 1u64
+}

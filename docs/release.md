@@ -1,6 +1,6 @@
 # 0.0.1 Research Preview
 
-Vellum reads and writes DWG and DXF in Blood. This preview is for experiments with drawing inspection, conversion, editing and plotting. Bugs are expected. Keep the original drawing, use a different output path and inspect any output in a second reader.
+Cadaver reads and writes DWG and DXF in Blood. This preview is for experiments with drawing inspection, conversion, editing and plotting. Bugs are expected. Keep the original drawing, use a different output path and inspect any output in a second reader.
 
 ## Known limits
 
@@ -21,11 +21,11 @@ Only early output files were ever audited, in AutoCAD 2027 before the 0.0.1 rele
 **Reading and editing**
 
 - A cut-off DXF can open with what could be read and no warning. A damaged DWG can be refused. [`recover`](files.md#damaged-drawings) reports what it lost, and is newer than the 0.0.1 download.
-- An entity type Vellum does not read survives DXF to DXF. DWG and R12 output from that DXF leave it out and count it. Proxy and custom entities from a DWG can be left out too.
-- Constraints are stored data to Vellum. It does not solve them or run dynamic block actions, so an edit does not move what a constraint ties to it. A DWG conversion can leave constraint groups and dynamic block data out, and counts them.
+- An entity type Cadaver does not read survives DXF to DXF. DWG and R12 output from that DXF leave it out and count it. Proxy and custom entities from a DWG can be left out too.
+- Constraints are stored data to Cadaver. It does not solve them or run dynamic block actions, so an edit does not move what a constraint ties to it. A DWG conversion can leave constraint groups and dynamic block data out, and counts them.
 - Password protected R2007 drawings cannot be opened, and nothing is saved with a password.
 - Civil 3D and Architecture support varies by object and version. Connected grading edits and changes to existing sites need further testing.
-- An audit checks the records Vellum understands. It cannot show that every record survived a conversion.
+- An audit checks the records Cadaver understands. It cannot show that every record survived a conversion.
 
 **Plots**
 
@@ -43,7 +43,7 @@ See [drawing formats](files.md), [plotting](plot.md), [dynamic blocks](dynamic-b
 1. Run `just version 0.0.1` with the intended version. Include `VERSION` and `pkg/model/release.blood` in the pull request. The latter supplies the product version embedded in DWG files. `just check` verifies they agree.
 2. After it merges, tag that commit `v` and the version, for example `v0.0.1`.
 3. The release workflow checks the tag against `VERSION` and drafts the release.
-4. Review the draft, test the downloaded archive and publish 0.0.1 as a GitHub prerelease titled `Vellum 0.0.1 Research Preview`.
+4. Review the draft, test the downloaded archive and publish 0.0.1 as a GitHub prerelease titled `Cadaver 0.0.1 Research Preview`.
 
 The draft includes the Linux x86-64 CLI archive and a SHA-256 file. The archive contains the executable, version, licence and third-party notices. The smoke test unpacks a clean copy, converts a one-line DXF into an R2018 DWG and reopens it. Check the version and both attachments before publishing.
 

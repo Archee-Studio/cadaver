@@ -1,0 +1,270 @@
+namespace edit.count
+
+priv fn side(a: model.types.Vec2, b: model.types.Vec2, c: model.types.Vec2) -> f64 {
+    edit.modify.orient2d_robust(a.x, a.y, b.x, b.y, c.x, c.y)
+}
+
+priv fn between(x: f64, a: f64, b: f64) -> bool {
+    (x >= a && x <= b) || (x >= b && x <= a)
+}
+
+priv fn on_edge(a: model.types.Vec2, b: model.types.Vec2, p: model.types.Vec2) -> bool {
+    between(p.x, a.x, b.x) && between(p.y, a.y, b.y)
+}
+
+priv fn crosses(a: model.types.Vec2, b: model.types.Vec2, c: model.types.Vec2, d: model.types.Vec2) -> bool {
+    let p = side(a, b, c)
+    let q = side(a, b, d)
+    let r = side(c, d, a)
+    let s = side(c, d, b)
+    if p == 0.0 && on_edge(a,b,c) || q == 0.0 && on_edge(a,b,d) { return true }
+    if r == 0.0 && on_edge(c,d,a) || s == 0.0 && on_edge(c,d,b) { return true }
+    p != 0.0 && q != 0.0 && r != 0.0 && s != 0.0 && (p < 0.0) != (q < 0.0) && (r < 0.0) != (s < 0.0)
+}
+
+priv fn boundary_polygon(d: model.doc.CadDocument, ord: u64) -> Vec<model.types.Vec2> {
+    let pts = Vec.new<model.types.Vec2>()
+    if d.order_kind[ord] != model.entities.KIND_LWPOLYLINE { return pts }
+    let j = d.order_index[ord].to_u64()
+    let p = d.lwpolylines.view_of()
+    let v = d.lw_verts.view_of()
+    let n = p.vert_len[j].to_u64()
+    let start = p.vert_start[j].to_u64()
+    if n < 3u64 || (p.poly_flags[j] & 1u16) == 0u16 || start + n > d.lw_verts.len() { return pts }
+    let i = start
+    while i < start + n {
+        if std.f64.abs(v.bulge[i]) >= 1e-12 { return Vec.new<model.types.Vec2>() }
+        pts.push(model.types.Vec2 { x: v.x[i], y: v.y[i] })
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < n {
+        let k = i + 2u64
+        while k < n {
+            if (i != 0u64 || k != n - 1u64) && crosses(pts[i], pts[i + 1u64], pts[k], pts[(k + 1u64) % n]) { return Vec.new<model.types.Vec2>() }
+            k = k + 1u64
+        }
+        i = i + 1u64
+    }
+    pts
+}
+
+priv fn xy(v: model.types.Vec3) -> model.types.Vec2 {
+    model.types.Vec2 { x: v.x, y: v.y }
+}
+
+priv fn interior(ring: [model.types.Vec2], p: model.types.Vec2) -> bool {
+    if ring.len() < 3u64 { return false }
+    let inside = false
+    let a = ring[ring.len() - 1u64]
+    let i = 0u64
+    while i < ring.len() {
+        let b = ring[i]
+        let det = side(a,b,p)
+        if det == 0.0 && on_edge(a,b,p) { return false }
+        if (a.y > p.y) != (b.y > p.y) && (det > 0.0) == (b.y > a.y) { inside = !inside }
+        a = b
+        i = i + 1u64
+    }
+    inside
+}
+
+priv fn segment_inside(ring: [model.types.Vec2], a: model.types.Vec2, b: model.types.Vec2) -> bool {
+    if !interior(ring, a) { return false }
+    let i = 0u64
+    while i < ring.len() {
+        if crosses(a,b,ring[i],ring[(i+1u64)%ring.len()]) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv const TAU_COUNT: f64 = 6.283185307179586
+
+priv fn positive_turn(t: f64) -> f64 {
+    t - TAU_COUNT * std.f64.floor(t / TAU_COUNT)
+}
+
+@derive(Copy)
+priv struct Conic {
+    c: model.types.Vec2
+    u: model.types.Vec2
+    v: model.types.Vec2
+    start: f64
+    span: f64
+}
+
+priv fn point_at(e: Conic, t: f64) -> model.types.Vec2 {
+    let x = std.f64.cos(t)
+    let y = std.f64.sin(t)
+    model.types.Vec2 { x: e.c.x + e.u.x*x + e.v.x*y, y: e.c.y + e.u.y*x + e.v.y*y }
+}
+
+priv fn touches(e: Conic, t: f64, a: model.types.Vec2, b: model.types.Vec2) -> bool {
+    let offset = positive_turn(t - e.start)
+    if offset > e.span + 1e-12 && offset < TAU_COUNT - 1e-12 { return false }
+    let p = point_at(e,t)
+    (p.x-a.x)*(p.x-b.x) + (p.y-a.y)*(p.y-b.y) <= 1e-12
+}
+
+priv fn curve_inside(ring: [model.types.Vec2], e: Conic) -> bool {
+    if !interior(ring, point_at(e,e.start)) { return false }
+    let i = 0u64
+    while i < ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1u64) % ring.len()]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let u = dx*e.u.y - dy*e.u.x
+        let v = dx*e.v.y - dy*e.v.x
+        let c = dx*(a.y - e.c.y) - dy*(a.x - e.c.x)
+        let m = u*u + v*v
+        if m > 0.0 && c*c <= m {
+            let phase = std.f64.atan2(v,u)
+            let shift = std.f64.atan2(std.f64.sqrt(m-c*c),c)
+            if touches(e,phase+shift,a,b) || touches(e,phase-shift,a,b) { return false }
+        } else if m == 0.0 && c == 0.0 {
+            let t = std.f64.atan2(e.v.x*dx + e.v.y*dy, e.u.x*dx + e.u.y*dy)
+            let lo = point_at(e,t)
+            let hi = point_at(e,t+edit.fields.PI)
+            if crosses(lo,hi,a,b) { return false }
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn circular_inside(ring: [model.types.Vec2], m: model.transform.Mat4, center: model.types.Vec3, radius: f64, normal: model.types.Vec3, start: f64, span: f64) -> bool {
+    let (u,v,_) = normal.ocs_axes()
+    let a = model.types.Vec3 { x: u.x*radius, y: u.y*radius, z: u.z*radius }
+    let b = model.types.Vec3 { x: v.x*radius, y: v.y*radius, z: v.z*radius }
+    curve_inside(ring, Conic {
+        c: xy(m.transform_point(center.to_wcs(normal))),
+        u: xy(m.transform_vector(a)), v: xy(m.transform_vector(b)), start, span,
+    })
+}
+
+priv fn placement(d: model.doc.CadDocument, index: DrawingIndex, i: u64, m: model.transform.Mat4) -> Option<(u64, model.transform.Mat4)> {
+    let v = d.inserts.view_of()
+    let key = model.blocks.key(v.block_name[i])
+    let id = match index.plan.by_name.lookup(key) { .Some(b) => b, .None => return .None }
+    let p = index.plan.records[id].base_point
+    let local = edit.doc.flatten_transform(v.x[i],v.y[i],v.z[i],v.sx[i],v.sy[i],v.sz[i],v.rotation[i]*RAD)
+    .Some((id,m.mul(local).mul(model.transform.Mat4.translation(-p.x,-p.y,-p.z))))
+}
+
+fn OutlinePiece.placed(piece: OutlinePiece, m: model.transform.Mat4) -> OutlinePiece {
+    match piece {
+        .Segment(a, b) => .Segment(m.transform_point(a), m.transform_point(b))
+        .Conic(c, u, v, from, to) => .Conic(m.transform_point(c), m.transform_vector(u), m.transform_vector(v), from, to)
+        .Bezier(points) => {
+            let origin = m.transform_point(model.types.Vec3.zero())
+            let out = Vec.with_capacity<(f64, f64, f64, f64)>(points.len())
+            for p in points {
+                let v = m.transform_vector(model.types.Vec3 { x: p.0, y: p.1, z: p.2 })
+                out.push((v.x + origin.x * p.3, v.y + origin.y * p.3, v.z + origin.z * p.3, p.3))
+            }
+            .Bezier(move out)
+        }
+    }
+}
+
+priv fn nest(d: model.doc.CadDocument, index: DrawingIndex, ord: u64, m: model.transform.Mat4) -> Option<(u64, model.transform.Mat4)> {
+    let k = d.order_kind[ord]
+    let i = d.order_index[ord].to_u64()
+    if k == model.entities.KIND_INSERT { return placement(d,index,i,m) }
+    if k != model.entities.KIND_RAW || index.blocks.len() == 0u64 { return .None }
+    let (id, local) = index.blocks.lookup(d.raw_entities[i].handle) ?? return .None
+    .Some((id, m.mul(local)))
+}
+
+priv fn enclosed(d: model.doc.CadDocument, index: DrawingIndex, ord: u64, m: model.transform.Mat4, ring: [model.types.Vec2], depth: u64) -> bool {
+    let k = d.order_kind[ord]
+    let i = d.order_index[ord].to_u64()
+    if nest(d,index,ord,m) is .Some(inner) {
+        if depth > 8u64 { return false }
+        let seen = 0u64
+        for j in 0u64..index.plan.members[inner.0].len() {
+            let child = index.plan.members[inner.0][j]
+            if d.order_kind[child] == model.entities.KIND_RAW && d.raw_entities[d.order_index[child].to_u64()].type_name == "ATTDEF" { continue }
+            if !enclosed(d,index,child,inner.1,ring,depth+1u64) { return false }
+            seen = seen + 1u64
+        }
+        return seen != 0u64
+    }
+    if k == model.entities.KIND_INSERT { return false }
+    if k == model.entities.KIND_RAW {
+        if index.shapes.get_view(d.raw_entities[i].handle) is .Some(pieces) {
+            let moved = Vec.with_capacity<OutlinePiece>(pieces.len())
+            for p in 0u64..pieces.len() { moved.push(pieces[p].placed(m)) }
+            return is_inside(moved.view_of(), ring)
+        }
+        return false
+    }
+    if k == model.entities.KIND_LINE {
+        let v = d.lines.view_of()
+        let a = m.transform_point(model.types.Vec3 { x: v.x1[i], y: v.y1[i], z: v.z1[i] })
+        let b = m.transform_point(model.types.Vec3 { x: v.x2[i], y: v.y2[i], z: v.z2[i] })
+        return segment_inside(ring,xy(a),xy(b))
+    }
+    if k == model.entities.KIND_POINT {
+        let v = d.points.view_of()
+        return interior(ring,xy(m.transform_point(model.types.Vec3 { x:v.x[i], y:v.y[i], z:v.z[i] })))
+    }
+    if k == model.entities.KIND_CIRCLE {
+        let v = d.circles.view_of()
+        return circular_inside(ring,m,model.types.Vec3 { x:v.cx[i], y:v.cy[i], z:v.cz[i] },v.radius[i],model.types.Vec3 { x:v.nx[i], y:v.ny[i], z:v.nz[i] },0.0,TAU_COUNT)
+    }
+    if k == model.entities.KIND_ARC {
+        let v = d.arcs.view_of()
+        let span = positive_turn((v.end_angle[i]-v.start_angle[i])*RAD)
+        return circular_inside(ring,m,model.types.Vec3 { x:v.cx[i], y:v.cy[i], z:v.cz[i] },v.radius[i],model.types.Vec3 { x:v.nx[i], y:v.ny[i], z:v.nz[i] },v.start_angle[i]*RAD,if span < 1e-12 { TAU_COUNT } else { span })
+    }
+    if k == model.entities.KIND_ELLIPSE {
+        let v = d.ellipses.view_of()
+        let span = positive_turn(v.end_param[i]-v.start_param[i])
+        return curve_inside(ring, Conic {
+            c: xy(m.transform_point(model.types.Vec3 { x:v.cx[i], y:v.cy[i], z:v.cz[i] })),
+            u: xy(m.transform_vector(model.types.Vec3 { x:v.mx[i], y:v.my[i], z:v.mz[i] })),
+            v: xy(m.transform_vector(model.types.Vec3 { x:-v.my[i]*v.ratio[i], y:v.mx[i]*v.ratio[i] })),
+            start: v.start_param[i], span: if span < 1e-12 { TAU_COUNT } else { span },
+        })
+    }
+    if k != model.entities.KIND_LWPOLYLINE {
+        let g = d.geometry(k, i) ?? return false
+        let b = g.bounds() ?? return false
+        let sides = edit.fields.frame(b)
+        for p in 0u64..sides.len() { sides[p] = sides[p].placed(m) }
+        return is_inside(sides.view_of(), ring)
+    }
+    if k == model.entities.KIND_LWPOLYLINE {
+        let p = d.lwpolylines.view_of()
+        let v = d.lw_verts.view_of()
+        let n = p.vert_len[i].to_u64()
+        let start = p.vert_start[i].to_u64()
+        if n < 2u64 || start+n > d.lw_verts.len() { return false }
+        let segments = if (p.poly_flags[i]&1u16) != 0u16 { n } else { n-1u64 }
+        let j = 0u64
+        while j < segments {
+            let a = start+j
+            let b = start+(j+1u64)%n
+            let z = p.elevation[i]
+            let bulge = v.bulge[a]
+            let from = model.types.Vec3 { x:v.x[a], y:v.y[a], z }
+            let to = model.types.Vec3 { x:v.x[b], y:v.y[b], z }
+            if std.f64.abs(bulge) <= 1e-12 {
+                if !segment_inside(ring,xy(m.transform_point(from)),xy(m.transform_point(to))) { return false }
+            } else {
+                let c = (1.0 / bulge - bulge)*0.25
+                let center = model.types.Vec3 { x:(from.x+to.x)*0.5-(to.y-from.y)*c, y:(from.y+to.y)*0.5+(to.x-from.x)*c, z }
+                let dx = from.x-center.x
+                let dy = from.y-center.y
+                let t = if bulge > 0.0 { std.f64.atan2(dy,dx) } else { std.f64.atan2(to.y-center.y,to.x-center.x) }
+                if !circular_inside(ring,m,center,std.f64.sqrt(dx*dx+dy*dy),model.types.Vec3.z_axis(),t,4.0*std.f64.atan2(std.f64.abs(bulge),1.0)) { return false }
+            }
+            j = j + 1u64
+        }
+        return true
+    }
+    false
+}

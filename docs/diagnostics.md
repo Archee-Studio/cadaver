@@ -10,9 +10,9 @@ identifies the original handle, byte span and message in `items`.
 
 ## Drawing variables
 
-`Transparency.from_layer_alpha` interprets packed layer values and rejects
+`Transparency.from_layer` interprets packed layer values and rejects
 unknown method bytes. Use `from_fraction` for values between 0 and 1 or
-`from_percent_points` for values between 0 and 100. Both clamp the input
+`from_percent` for values between 0 and 100. Both clamp the input
 and round up to the next representable alpha. Resolve ByLayer and ByBlock
 before using the numeric getters, which return zero for both.
 

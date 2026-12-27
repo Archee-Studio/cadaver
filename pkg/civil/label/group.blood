@@ -1,0 +1,260 @@
+namespace civil.label
+
+@derive(Eq)
+pub struct Node {
+    pub keys: Vec<civil.style.Field>
+    pub bits: u8
+    pub code: u8
+    pub flags: i32
+    pub ids: Vec<i32>
+    pub children: u64
+}
+
+@derive(Eq)
+pub struct Property {
+    pub id: u8
+    pub set: u16
+    pub kind: u8
+    pub value: civil.style.Value
+}
+
+@derive(Eq)
+pub struct Block {
+    pub words: (i32, i32)
+    pub bits: u8
+    pub code: u8
+    pub properties: Vec<Property>
+}
+
+@derive(Eq)
+pub struct Member {
+    pub nodes: Vec<Node>
+    pub overrides: Vec<Vec<Block>>
+}
+
+@derive(Eq)
+pub struct Settings {
+    pub keys: Vec<civil.style.Field>
+    pub words: (i32, i32)
+    pub doubles: [f64; 4]
+    pub stagger: i32
+}
+
+@derive(Eq)
+pub struct Group {
+    pub class_word: i32
+    pub extra: Option<u8>
+    pub guid: [u8; 16]
+    pub word: i32
+    pub bits: u8
+    pub form: Option<u8>
+    pub labels: Vec<Member>
+    pub settings: Settings
+    pub residual: Vec<u8>
+    pub residual_bits: u64
+    pub close: bool
+}
+
+pub fn Member.station(label: Member) -> Option<f64> {
+    if label.nodes.len() == 0u64 { return .None }
+    for key in label.nodes[0u64].keys {
+        if key.key == 0x0200D020u32 {
+            if key.value is .Number(x) { return .Some(x) }
+        }
+    }
+    .None
+}
+
+pub fn Member.dragged_offset(label: Member) -> Option<model.types.Vec2> {
+    for blocks in label.overrides {
+        for block in blocks {
+            for p in block.properties {
+                if p.set != 0x0CC0u16 || p.id != 2u8 { continue }
+                if p.value is .Vector(v) {
+                    if v[0u64] != 0.0 || v[1u64] != 0.0 { return .Some(model.types.Vec2 { x: v[0u64], y: v[1u64] }) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn Group.range(g: Group) -> Option<(u8, f64, f64)> {
+    let raw = g.residual.view_of()
+    if g.residual_bits > raw.len() * 8u64 { return .None }
+    let r = bits.stream.BitCursor.slice(0u64, raw.len(), .AC1032)
+    r.set_end(g.residual_bits)
+    let flags = r.read_3bits(raw)
+    let a = civil.record.civil_number(mut r, raw)
+    let b = civil.record.civil_number(mut r, raw)
+    if r.has_error || r.bit_position() > g.residual_bits { return .None }
+    .Some((flags, a, b))
+}
+
+priv fn group_count(mut r: bits.stream.BitCursor, data: [u8], min: u64) -> Option<u64> {
+    let n = r.read_bl(data)
+    if r.has_error || n < 0i32 || n.to_u64() > r.remaining() / min { return .None }
+    .Some(n.to_u64())
+}
+
+priv fn group_text(mut r: bits.stream.BitCursor, data: [u8]) -> Option<civil.style.Value> {
+    let n = group_count(mut r, data, 8u64) ?? return .None
+    if n % 2u64 != 0u64 { return .None }
+    let bytes = Vec.with_capacity<u8>(n)
+    while bytes.len() < n && !r.has_error {
+        let a = r.read_byte(data)
+        let b = r.read_byte(data)
+        if b >= 0xD8u8 && b <= 0xDFu8 { return .None }
+        bytes.push(a)
+        bytes.push(b)
+    }
+    if r.has_error { return .None }
+    let s = std.bytes.Bytes.with_capacity(n)
+    let start = 0u64
+    let i = 0u64
+    while i < n {
+        if bytes[i] == 0u8 && bytes[i + 1u64] == 0u8 {
+            if i > start { s.push_str(bits.stream.decode_utf16le(bytes.view_of()[start..i])) }
+            s.push_byte(0u8)
+            start = i + 2u64
+        }
+        i = i + 2u64
+    }
+    if n > start { s.push_str(bits.stream.decode_utf16le(bytes.view_of()[start..n])) }
+    .Some(.Text(s.to_str() ?? return .None))
+}
+
+priv fn group_value(mut r: bits.stream.BitCursor, data: [u8], tag: u32) -> Option<civil.style.Value> {
+    if tag == 1u32 || tag == 10u32 || tag == 13u32 { return .Some(.Integer(r.read_bl(data))) }
+    if tag == 2u32 { return .Some(.Number(civil.record.civil_number(mut r, data))) }
+    if tag == 3u32 || tag == 26u32 { return .Some(.Byte(r.read_byte(data))) }
+    if tag == 4u32 || civil.record.style_pointer(tag << 24u32) { return .Some(.Reference(0u64)) }
+    if tag == 19u32 || tag == 22u32 { return .Some(.Stamp(r.read_rull(data))) }
+    if tag == 24u32 { return group_text(mut r, data) }
+    let v = civil.record.style_data(mut r, data, tag) ?? return .None
+    if v is .Color(index, _, flags) {
+        if index != 0i16 || flags != 0u8 { return .None }
+    }
+    .Some(move v)
+}
+
+priv fn group_keys(mut r: bits.stream.BitCursor, data: [u8]) -> Option<Vec<civil.style.Field>> {
+    let n = group_count(mut r, data, 2u64) ?? return .None
+    let keys = Vec.new<civil.style.Field>()
+    while keys.len() < n {
+        let key = r.read_bl(data).to_u32()
+        let value = group_value(mut r, data, key >> 24u32) ?? return .None
+        if r.has_error { return .None }
+        keys.push(move civil.style.Field { key, value: move value })
+    }
+    .Some(move keys)
+}
+
+priv fn group_node(mut r: bits.stream.BitCursor, data: [u8], depth: u8, mut nodes: Vec<Node>) -> bool {
+    if depth >= 4u8 { return false }
+    let keys = group_keys(mut r, data) ?? return false
+    let bits = r.read_2bits(data)
+    let code = r.read_byte(data)
+    let flags = r.read_bl(data)
+    let n = group_count(mut r, data, 2u64) ?? return false
+    let ids = Vec.new<i32>()
+    while ids.len() < n && !r.has_error { ids.push(r.read_bl(data)) }
+    let count = group_count(mut r, data, 18u64) ?? return false
+    nodes.push(move Node { keys: move keys, bits, code, flags, ids: move ids, children: count })
+    let i = 0u64
+    while i < count {
+        if !group_node(mut r, data, depth + 1u8, mut nodes) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn property_tag(kind: u8) -> Option<u32> {
+    if kind == 8u8 { return .Some(9u32) }
+    if kind == 25u8 { return .Some(13u32) }
+    if kind == 2u8 || kind == 3u8 || kind == 9u8 || kind == 13u8 || kind == 16u8 || kind == 24u8 || kind == 26u8 { return .Some(kind.to_u32()) }
+    .None
+}
+
+priv fn group_block(mut r: bits.stream.BitCursor, data: [u8]) -> Option<Block> {
+    let words = (r.read_bl(data), r.read_bl(data))
+    let bits = r.read_2bits(data)
+    let code = r.read_byte(data)
+    if code == 0u8 { return .None }
+    let properties = Vec.new<Property>()
+    loop {
+        let id = r.read_byte(data)
+        let set = r.read_rus(data)
+        let kind = (r.read_3bits(data) << 4u8) | (r.read_2bits(data) << 2u8) | r.read_2bits(data)
+        let value = group_value(mut r, data, property_tag(kind) ?? return .None) ?? return .None
+        let last = r.read_3bits(data)
+        if r.has_error || (last != 2u8 && last != 0u8) { return .None }
+        properties.push(move Property { id, set, kind, value: move value })
+        if last == 2u8 { break }
+    }
+    .Some(move Block { words, bits, code, properties: move properties })
+}
+
+priv fn group_label(mut r: bits.stream.BitCursor, data: [u8]) -> Option<Member> {
+    let nodes = Vec.new<Node>()
+    if !group_node(mut r, data, 0u8, mut nodes) { return .None }
+    let n = group_count(mut r, data, 2u64) ?? return .None
+    let overrides = Vec.new<Vec<Block>>()
+    while overrides.len() < n {
+        let count = group_count(mut r, data, 48u64) ?? return .None
+        let blocks = Vec.new<Block>()
+        while blocks.len() < count {
+            let block = group_block(mut r, data) ?? return .None
+            blocks.push(move block)
+        }
+        overrides.push(move blocks)
+    }
+    .Some(move Member { nodes: move nodes, overrides: move overrides })
+}
+
+pub fn read_group(mut r: bits.stream.BitCursor, data: [u8], contour: bool) -> Option<Group> {
+    if r.has_error || !civil.pipe.valid_cursor(r, data.len()) { return .None }
+    for x in [80i32, 0i32, 80i32, 80i32, 0i32] { if r.read_bl(data) != x { return .None } }
+    let class_word = r.read_bl(data)
+    let tag = (r.read_3bits(data) << 3u8) | r.read_3bits(data)
+    if tag != 18u8 && tag != 22u8 { return .None }
+    let extra: Option<u8> = if tag == 22u8 { .Some(r.read_3bits(data)) } else { .None }
+    let guid = [0u8; 16]
+    let i = 0u64
+    while i < 16u64 { guid[i] = r.read_byte(data); i = i + 1u64 }
+    for x in [80i32, 80i32, 0x04BE0000i32] { if r.read_bl(data) != x { return .None } }
+    let word = r.read_bl(data)
+    let bits = r.read_3bits(data)
+    let form: Option<u8> = if contour && bits == 1u8 { .Some(r.read_byte(data)) } else { .None }
+    let count = group_count(mut r, data, 20u64) ?? return .None
+    let labels = Vec.new<Member>()
+    while labels.len() < count {
+        let label = group_label(mut r, data) ?? return .None
+        labels.push(move label)
+    }
+    let keys = group_keys(mut r, data) ?? return .None
+    let words = (r.read_bl(data), r.read_bl(data))
+    let a = civil.record.civil_number(mut r, data)
+    let b = civil.record.civil_number(mut r, data)
+    let stagger = r.read_bl(data)
+    let c = civil.record.civil_number(mut r, data)
+    let d = civil.record.civil_number(mut r, data)
+    let settings = Settings { keys: move keys, words, doubles: [a, b, c, d], stagger }
+    if r.has_error || r.remaining() < 19u64 { return .None }
+    let n = r.remaining() - 19u64
+    let residual = Vec.with_capacity<u8>((n + 7u64) / 8u64)
+    while residual.len() < n / 8u64 && !r.has_error { residual.push(r.read_byte(data)) }
+    if n % 8u64 != 0u64 {
+        let byte = 0u8
+        let bit = 0u8
+        while bit < (n % 8u64).to_u8() {
+            if r.read_bit(data) { byte = byte | (128u8 >> bit) }
+            bit = bit + 1u8
+        }
+        residual.push(byte)
+    }
+    let close = r.read_bit(data)
+    if r.read_bs(data) != 0x04BEi16 || r.has_error || r.remaining() != 0u64 { return .None }
+    .Some(move Group { class_word, extra, guid, word, bits, form, labels: move labels, settings: move settings,
+        residual: move residual, residual_bits: n, close })
+}

@@ -1,0 +1,76 @@
+namespace civil.point
+
+priv fn replace_node(scan: civil.record.DwgScan, row: civil.record.DwgRecord, db: model.cogo.Database) -> Option<Vec<u8>> {
+    let body = civil.point.body(db) ?? return .None
+    let data = scan.object_bytes.view_of()
+    let rec = civil.record.read_object_record_at(data, row.span_start.to_u64(), scan.version)
+    if !rec.ok || rec.type_code != row.class_number { return .None }
+    let handles = rec.mr.handle.bit_position()
+    let common = dwg.objects.read_common_non_entity_data(mut rec.mr, data, scan.version)
+    if common.handle != db.handle || common.owner_handle != db.root || rec.mr.main.has_error || rec.mr.handle.has_error { return .None }
+    let raw = data[rec.mr.main.base..row.span_end.to_u64()]
+    let b = dwg.write.ObjBuilder32.new()
+    dwg.delta.copy_bit_range(mut b.main, raw, 0u64, rec.mr.main.bit_position())
+    dwg.delta.copy_bit_range(mut b.handle, raw, handles, rec.mr.handle.bit_position())
+    dwg.write.append_stream(mut b.main, body.main)
+    dwg.write.append_stream(mut b.text, body.text)
+    dwg.write.append_stream(mut b.handle, body.references)
+    let (payload, bits_left) = b.finish_three_stream()
+    let start = payload.len() * 8u64 - bits_left
+    let result = dwg.delta.wrap_body(move payload, start)
+    let at = result.view_of()
+    let check = civil.record.read_object_record_at(at, 0u64, scan.version)
+    if !check.ok || dwg.objects.common_handle(mut check.mr, at, scan.version) != db.handle { return .None }
+    let verify = read_database(mut check.mr, at, db.handle, db.root) ?? return .None
+    if verify.points.len() != db.points.len() || verify.columns.len() != db.columns.len() { return .None }
+    let i = 0u64
+    while i < db.points.len() {
+        verify.points[i].handle = db.points[i].handle
+        if verify.points[i] != db.points[i] { return .None }
+        i = i + 1u64
+    }
+    if db.class_node != verify.class_node { return .None }
+    i = 0u64
+    for slot in [4u64, 5u64, 6u64, 7u64] {
+        for col in db.columns {
+            if (col.slot() ?? return .None) != slot { continue }
+            if col != verify.columns[i] { return .None }
+            i = i + 1u64
+        }
+    }
+    .Some(move result)
+}
+
+pub fn patch_database(data: [u8], db: model.cogo.Database) -> Vec<u8> fails { civil.record.Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail civil.record.Error { msg: "COGO edits require R2018" } }
+    let scan = civil.record.scan(data)?
+    let old = scan.civil.database ?? fail civil.record.Error { msg: "Missing point database" }
+    if old.handle != db.handle || old.root != db.root || old.points.len() != db.points.len() { fail civil.record.Error { msg: "COGO database membership changed" } }
+    if old.class_node != db.class_node { fail civil.record.Error { msg: "COGO class node changed" } }
+    let refresh = false
+    for p in db.points {
+        let i = old.index(p.number) ?? fail civil.record.Error { msg: "Missing point number" }
+        let prior = old.points[i]
+        if prior.position != p.position || prior.name != p.name || prior.description != p.description || prior.builtin != p.builtin || prior.format != p.format { refresh = true }
+        if prior.handle != p.handle { fail civil.record.Error { msg: "COGO entity handle changed" } }
+    }
+    for row in scan.records {
+        if row.handle == db.handle && row.dxf_name == "AECC_POINT_NODE" {
+            let record = replace_node(scan, row, db) ?? fail civil.record.Error { msg: "Invalid point database" }
+            let records = Vec.new<Vec<u8>>()
+            records.push(move record)
+            let ops = Vec.new<dwg.delta.PatchOp>()
+            ops.push(dwg.delta.PatchOp { handle: db.handle })
+            if db.class_node != 0u64 && old.columns != db.columns {
+                let users = property_users(scan, db) ?? fail civil.record.Error { msg: "Invalid COGO property types or users" }
+                ops.push(dwg.delta.PatchOp { handle: db.class_node })
+                records.push(move users)
+            }
+            if refresh && !refresh_groups(scan, db, mut ops, mut records) { fail civil.record.Error { msg: "Cannot refresh point group query" } }
+            try {
+                return dwg.delta.patch_records(data, ops.view_of(), records.view_of())?
+            } catch { dwg.delta.Error { msg: m } => fail civil.record.Error { msg: m } }
+        }
+    }
+    fail civil.record.Error { msg: "Missing point node" }
+}

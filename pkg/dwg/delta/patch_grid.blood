@@ -1,0 +1,107 @@
+namespace dwg.delta
+
+priv fn grid_reference(mut links: bits.stream.BitWriter, obj: dwg.objects.Objects,
+    b: model.cells.Border, used: i32) -> i32 fails { Error } {
+    if b.mask <= 0i32 || b.mask > 32i32 || (b.mask & (b.mask - 1i32)) != 0i32 || (used & b.mask) != 0i32 {
+        fail Error { msg: "Invalid or duplicate table edge" }
+    }
+    if b.line_type != 0u64 && !obj.has_type(b.line_type,57i16) { fail Error { msg: "Missing border linetype" } }
+    links.write_handle(5u8,b.line_type)
+    used | b.mask
+}
+
+priv fn preserve_link(mut links: bits.stream.BitWriter, mut r: bits.stream.BitCursor, data: [u8]) fails { Error } {
+    let pos = r.bit_position()
+    let _ = r.read_handle(data)
+    if r.has_error { fail Error { msg: "Invalid table reference" } }
+    copy_bit_range(mut links,data[r.base..r.end_byte],pos,r.bit_position())
+}
+
+priv fn preserve_cell(mut links: bits.stream.BitWriter, mut r: bits.stream.BitCursor, data: [u8], s: model.cells.Style) fails { Error } {
+    if s.data_flags == 0i16 { return }
+    preserve_link(mut links,mut r,data)?
+    for b in s.borders { if b.mask != 0i32 { preserve_link(mut links,mut r,data)? } }
+}
+
+priv fn grow_grid(mut links: bits.stream.BitWriter, mut r: bits.stream.BitCursor, obj: dwg.objects.Objects,
+    mut old: model.cells.Style, v: model.cells.Style) fails { Error } {
+    let data = obj.object_bytes.view_of()
+    if old.borders.len() == v.borders.len() { preserve_cell(mut links,mut r,data,old)?; return }
+    if old.data_flags == 0i16 || old.borders.len() > v.borders.len() || v.borders.len() > 6u64 {
+        fail Error { msg: "Invalid table grid change" }
+    }
+    preserve_link(mut links,mut r,data)?
+    let used = 0i32
+    for b in old.borders { used = used | b.mask }
+    let remaining = Vec.new<model.cells.Border>()
+    while old.borders.len() > 0u64 { remaining.push(old.borders.pop() ?? fail Error { msg: "Missing source border" }) }
+    for b in v.borders {
+        if remaining.len() > 0u64 && remaining[remaining.len() - 1u64].mask == b.mask {
+            if b.mask != 0i32 { preserve_link(mut links,mut r,data)? }
+            old.borders.push(remaining.pop() ?? fail Error { msg: "Missing source border" })
+        } else {
+            used = grid_reference(mut links,obj,b,used)?
+            old.borders.push(model.cells.Border { mask:b.mask,line_type:b.line_type })
+        }
+    }
+    if remaining.len() != 0u64 { fail Error { msg: "Cannot remove or reorder border references" } }
+}
+
+fn cell_links(obj: dwg.objects.Objects, start: bits.stream.BitCursor, end: bits.stream.BitCursor,
+    mut before: model.cells.TableStyle, v: model.cells.TableStyle) -> Option<bits.stream.BitWriter> fails { Error } {
+    if before.overrides.len() > v.overrides.len() || v.overrides.len() > 64u64 { fail Error { msg: "Invalid table cell count" } }
+    let changed = before.overrides.len() != v.overrides.len()
+    let names = Map.new<str,bool>()
+    let renamed = false
+    let i = 0u64
+    while i < before.overrides.len() {
+        let old = before.overrides[i].1
+        let cell = v.overrides[i].1
+        if old.style.borders.len() != cell.style.borders.len() { changed = true }
+        if old.name != cell.name {
+            if model.cells.row_name(old.name) || cell.name == "" { fail Error { msg: "Invalid table cell rename" } }
+            renamed = true
+        }
+        i = i + 1u64
+    }
+    if renamed || before.overrides.len() != v.overrides.len() {
+        for pair in v.overrides {
+            let key = model.blocks.key(pair.1.name)
+            if names.contains(key) { fail Error { msg: "Duplicate table cell name" } }
+            names.insert(move key,true)
+        }
+    }
+    if !changed { return .None }
+    let links = bits.stream.BitWriter.new(start.version)
+    let data = obj.object_bytes.view_of()
+    let r = start
+    preserve_link(mut links,mut r,data)?
+    if before.base is .Some(base) { preserve_cell(mut links,mut r,data,base.style)? }
+    i = 0u64
+    while i < before.overrides.len() {
+        grow_grid(mut links,mut r,obj,mut before.overrides[i].1.style,v.overrides[i].1.style)?
+        i = i + 1u64
+    }
+    if r.bit_position() != end.bit_position() { fail Error { msg: "Unexpected table reference layout" } }
+    let standard = 0u64
+    while i < v.overrides.len() {
+        let cell = v.overrides[i].1
+        if cell.id <= 100i32 || cell.id != v.overrides[i].0 || cell.name == ""
+            || v.id_index(cell.id) != .Some(i) || cell.style.data_flags == 0i16 || cell.style.borders.len() > 6u64 {
+            fail Error { msg: "Invalid new table cell" }
+        }
+        let font = cell.style.content.text_style
+        if font == 0u64 {
+            if standard == 0u64 { standard = obj.cell_font() }
+            font = standard
+        }
+        if font == 0u64 || !obj.has_type(font,53i16) { fail Error { msg: "Missing cell text style" } }
+        links.write_handle(5u8,font)
+        let used = 0i32
+        for b in cell.style.borders { used = grid_reference(mut links,obj,b,used)? }
+        i = i + 1u64
+    }
+    let tail = end.bit_position() + (end.remaining() / 8u64) * 8u64
+    copy_bit_range(mut links,data[end.base..end.end_byte],end.bit_position(),tail)
+    .Some(move links)
+}

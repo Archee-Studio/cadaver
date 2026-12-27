@@ -1,0 +1,173 @@
+namespace solid.gltf
+
+@derive(Copy)
+struct Region {
+    start: u64
+    length: u64
+}
+
+pub struct Resource {
+    pub uri: str
+    pub bytes: Vec<u8>
+}
+
+@derive(Copy)
+pub struct Material {
+    pub color: [f64; 4] = [1.0; 4]
+    pub metallic: f64 = 1.0
+    pub roughness: f64 = 1.0
+}
+
+@derive(Copy)
+pub struct Primitive {
+    pub mesh_index: u64
+    pub first: u64
+    pub count: u64
+    pub material: Option<u64>
+}
+
+pub struct Scene {
+    pub mesh: solid.mesh.Buffer
+    pub materials: Vec<Material>
+    pub primitives: Vec<Primitive>
+}
+
+priv fn factor(v: view std.json.Value) -> f64 fails { Error } {
+    let x = if std.json.Value.as_f64(v) is .Some(f) { f }
+        else if std.json.Value.as_u64(v) is .Some(u) { u.to_f64() }
+        else if std.json.Value.as_i64(v) is .Some(i) { i.to_f64() }
+        else { fail Error { msg: "glTF expected numeric material factor" } }
+    if !(x >= 0.0 && x <= 1.0) { fail Error { msg: "glTF material factor outside unit interval" } }
+    x
+}
+
+priv fn materials(root: view std.json.Value) -> Vec<Material> fails { Error } {
+    let out = Vec.new<Material>()
+    if std.json.Value.get_view(root, "materials") is .Some(list) {
+        let i = 0u64
+        while i < std.json.Value.len(list) {
+            let m = Material {}
+            if std.json.Value.at_view(list, i) is .Some(item) {
+                if std.json.Value.get_view(item, "pbrMetallicRoughness") is .Some(pbr) {
+                    if std.json.Value.get_view(pbr, "baseColorFactor") is .Some(rgba) {
+                        if std.json.Value.len(rgba) != 4u64 { fail Error { msg: "glTF expected four color factors" } }
+                        let j = 0u64
+                        while j < 4u64 {
+                            if std.json.Value.at_view(rgba, j) is .Some(v) { m.color[j] = factor(v)? }
+                            j = j + 1u64
+                        }
+                    }
+                    if std.json.Value.get_view(pbr, "metallicFactor") is .Some(v) { m.metallic = factor(v)? }
+                    if std.json.Value.get_view(pbr, "roughnessFactor") is .Some(v) { m.roughness = factor(v)? }
+                }
+            }
+            out.push(m)
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+priv fn prefix(data: [u8], text: str) -> bool {
+    let b = std.bytes.of_str(text)
+    if data.len() < b.len() { return false }
+    let i = 0u64
+    while i < b.len() {
+        if data[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn embedded(data: [u8], mut out: Vec<u8>) fails { Error } {
+    let octet = "data:application/octet-stream;base64,"
+    let gltf = "data:application/gltf-buffer;base64,"
+    let i = if prefix(data, octet) { octet.len() }
+        else if prefix(data, gltf) { gltf.len() }
+        else { fail Error { msg: "unsupported glTF buffer URI" } }
+    let bits = 0u32
+    let held = 0u32
+    while i < data.len() && data[i] != 61u8 {
+        let b = data[i].to_u32()
+        let value = if b >= 65u32 && b <= 90u32 { b - 65u32 }
+            else if b >= 97u32 && b <= 122u32 { b - 71u32 }
+            else if b >= 48u32 && b <= 57u32 { b + 4u32 }
+            else if b == 43u32 { 62u32 }
+            else if b == 47u32 { 63u32 }
+            else { fail Error { msg: "invalid glTF base64 character" } }
+        bits = (bits << 6u32) | value
+        held = held + 6u32
+        if held >= 8u32 {
+            held = held - 8u32
+            out.push((bits >> held).to_u8())
+            bits = bits & ((1u32 << held) - 1u32)
+        }
+        i = i + 1u64
+    }
+    if held == 6u32 || bits != 0u32 || (i < data.len() && data.len() - i != (held / 2u32).to_u64()) {
+        fail Error { msg: "invalid glTF base64 length" }
+    }
+    while i < data.len() {
+        if data[i] != 61u8 { fail Error { msg: "invalid glTF base64 padding" } }
+        i = i + 1u64
+    }
+}
+
+pub fn read_scene(data: [u8], resources: [Resource]) -> Scene fails { Error } {
+    let root = parse_gltf(data)?
+    decode_resources(root, resources)?
+}
+
+priv fn parse_gltf(data: [u8]) -> std.json.Value fails { Error } {
+    try { std.json.Value.parse_bytes(data)? } catch {
+        _ => fail Error { msg: "invalid glTF JSON" }
+    }
+}
+
+priv fn decode_resources(root: view std.json.Value, resources: [Resource]) -> Scene fails { Error } {
+    let buffers: view std.json.Value = match std.json.Value.get_view(root, "buffers") {
+        .Some(v) => v
+        .None => fail Error { msg: "glTF missing buffers" }
+    }
+    let bytes = Vec.new<u8>()
+    let regions = Vec.new<Region>()
+    let resolved = Map.new<str, u64>()
+    let i = 0u64
+    while i < std.json.Value.len(buffers) {
+        let buffer: view std.json.Value = match std.json.Value.at_view(buffers, i) {
+            .Some(v) => v
+            .None => fail Error { msg: "invalid glTF buffer" }
+        }
+        let length = match json_field_u64(buffer, "byteLength") {
+            .Some(n) => n
+            .None => fail Error { msg: "glTF buffer missing byteLength" }
+        }
+        let uri = solid.interchange.json_str_or(buffer, "uri", "")
+        if uri.len() == 0u64 { fail Error { msg: "glTF missing buffer URI" } }
+        let start = bytes.len()
+        if resolved.lookup(uri) is .Some(index) {
+            if regions[index].length != length { fail Error { msg: "inconsistent glTF buffer lengths" } }
+            start = regions[index].start
+        } else {
+            let raw = std.bytes.of_str(uri)
+            if prefix(raw.view_of(), "data:") {
+                embedded(raw.view_of(), mut bytes)?
+            } else {
+                let j = 0u64
+                while j < resources.len() && resources[j].uri != uri { j = j + 1u64 }
+                if j == resources.len() { fail Error { msg: "glTF resource not supplied" } }
+                if resources[j].bytes.len() < length { fail Error { msg: "short glTF resource" } }
+                let k = 0u64
+                while k < length {
+                    bytes.push(resources[j].bytes[k])
+                    k = k + 1u64
+                }
+            }
+            if bytes.len() - start != length { fail Error { msg: "glTF decoded length mismatch" } }
+            resolved.insert(uri, i)
+        }
+        regions.push(Region { start, length })
+        i = i + 1u64
+    }
+    decode(root, bytes.view_of(), regions.view_of(), true)?
+}

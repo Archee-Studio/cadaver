@@ -1,0 +1,206 @@
+namespace dwg.dynamic
+
+pub enum DefinitionRecord {
+    Parameter(Parameter)
+    Grip(Grip)
+    Action(BlockAction)
+    Associative(model.assoc.Action)
+    Network(model.assoc.Action)
+    Variable(model.assoc.Variable)
+    Dependency(u64, model.assoc.Link)
+    Group(model.assoc.ConstraintGroup)
+    Graph(Graph)
+    History(Root)
+    Step(Step)
+    Representation(u64, str, i16, u64)
+    Component(u64, str, Component)
+    ModelerParameter(u64, str, i16, i32, str)
+}
+
+pub fn DefinitionRecord.handle(v: DefinitionRecord) -> u64 {
+    match v {
+        .Parameter(p) => p.handle, .Grip(g) => g.handle, .Action(a) => a.handle,
+        .Associative(a) => a.handle, .Network(a) => a.handle, .Variable(item) => item.action.handle,
+        .Dependency(h, _) => h, .Group(g) => g.action.handle,
+        .History(root) => root.handle, .Step(step) => step.handle,
+        .Graph(g) => g.handle, .Representation(h, _, _, _) => h, .Component(h, _, _) => h,
+        .ModelerParameter(h, _, _, _, _) => h,
+    }
+}
+
+fn DefinitionRecord.kind(v: DefinitionRecord) -> str {
+    match v {
+        .Parameter(p) => p.kind.clone(), .Grip(g) => g.kind.clone(), .Action(a) => a.kind.clone(),
+        .Associative(_) => "ASSOCACTION", .Network(_) => "ASSOCNETWORK", .Variable(_) => "ASSOCVARIABLE",
+        .Dependency(_, d) => link_kind(d), .Group(_) => "ASSOC2DCONSTRAINTGROUP",
+        .History(_) => "ACSH_HISTORY_CLASS", .Step(step) => feature_kind(step.operation),
+        .Graph(_) => "ACAD_EVALUATION_GRAPH", .Representation(_, name, _, _) => name.clone(), .Component(_, name, _) => name.clone(),
+        .ModelerParameter(_, name, _, _, _) => name.clone(),
+    }
+}
+
+fn DefinitionRecord.identity(v: DefinitionRecord) -> (i32, i32) {
+    match v {
+        .Parameter(p) => (p.header.parent, p.header.node),
+        .Grip(g) => (g.element.parent, g.element.node),
+        .Action(a) => (a.element.parent, a.element.node),
+        .Associative(a) => (a.version.to_i32(), a.index),
+        .Network(a) => (a.version.to_i32(), a.index),
+        .Variable(item) => (item.version, item.action.index),
+        .Dependency(_, d) => (d.version.to_i32(), d.body_id),
+        .Group(g) => (g.version, g.action.index),
+        .Graph(g) => (g.first, g.first_copy),
+        .History(root) => (root.major, root.node),
+        .Step(step) => (step.parent, step.node),
+        .Representation(_, _, _, _) => (0i32, 0i32),
+        .Component(_, _, c) => component_identity(c),
+        .ModelerParameter(_, _, marker, version, _) => (marker.to_i32(), version),
+    }
+}
+
+fn definition(mut r: bits.stream.MergedCursor, data: [u8], h: u64, kind: str) -> Option<DefinitionRecord> {
+    if kind.starts_with("ACSH_") { return read_history(mut r, data, h, kind) }
+    if kind == "ASSOCACTION" || kind == "ASSOCNETWORK" {
+        if read_action(mut r, data, h, kind == "ASSOCNETWORK") is .Some(a) {
+            if kind == "ASSOCNETWORK" { return .Some(.Network(move a)) }
+            return .Some(.Associative(move a))
+        }
+    } else if kind == "ASSOC2DCONSTRAINTGROUP" {
+        if read_constraints(mut r, data, h) is .Some(g) { return .Some(.Group(move g)) }
+    } else if kind == "ACAD_EVALUATION_GRAPH" {
+        if read_graph(mut r, data, h) is .Some(g) { return .Some(.Graph(move g)) }
+    } else if kind == "ACDB_BLOCKREPRESENTATION_DATA" || kind == "ACDB_DYNAMICBLOCKPURGEPREVENTER_VERSION" || kind == "DYNAMICBLOCKPURGEPREVENTER" {
+        let flag = r.read_bs(data)
+        let block = r.read_resolved(data)
+        if !damaged(r) { return .Some(.Representation(h, kind.clone(), flag, block)) }
+    } else if is_parameter(kind) {
+        if read_parameter(mut r, data, h, kind) is .Some(p) { return .Some(.Parameter(move p)) }
+    } else if read_grip(mut r, data, h, kind) is .Some(g) {
+        return .Some(.Grip(move g))
+    } else if read_block_action(mut r, data, h, kind) is .Some(a) {
+        return .Some(.Action(move a))
+    } else if kind == "ASSOCASMBODYACTIONPARAM" || kind == "ASSOCTRIMMINGBODYACTIONPARAM" {
+        let marker = r.read_bs(data)
+        let version = if r.version >= .AC1027 { r.read_bl(data) } else { 0i32 }
+        let name = r.read_text(data)
+        if !damaged(r) { return .Some(.ModelerParameter(h, kind.clone(), marker, version, move name)) }
+    } else if read_component(mut r, data, kind) is .Some(body) {
+        if body is .Variable(_) || body is .Dependency(_) {
+            match move body {
+                .Variable(v) => return .Some(.Variable(move v)),
+                .Dependency(d) => return .Some(.Dependency(h, move d)),
+                _ => return .None,
+            }
+        }
+        return .Some(.Component(h, kind.clone(), move body))
+    }
+    .None
+}
+
+struct Encoded {
+    main: bits.stream.BitWriter
+    text: bits.stream.BitWriter
+    references: Vec<u64>
+    valid: bool = true
+}
+
+priv fn label(mut w: Encoded, s: str) {
+    if s.len() > 32767u64 { w.valid = false; return }
+    if w.main.version < .AC1021 { w.main.write_text(s) }
+    else { w.text.write_text(s) }
+}
+
+priv fn scalar(mut w: Encoded, x: f64) {
+    if !std.f64.is_finite(x) { w.valid = false; return }
+    w.main.write_bd(x)
+}
+
+priv fn vector(mut w: Encoded, p: bits.version.Pt3) {
+    scalar(mut w, p.x)
+    scalar(mut w, p.y)
+    scalar(mut w, p.z)
+}
+
+priv fn raw_pair(mut w: Encoded, x: f64, y: f64) {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { w.valid = false; return }
+    w.main.write_rd(x)
+    w.main.write_rd(y)
+}
+
+priv fn length(mut w: Encoded, n: u64) {
+    if n > 1000000u64 { w.valid = false; return }
+    w.main.write_bl(n.to_i32())
+}
+
+priv fn write_refs(mut w: Encoded, refs: [u64]) {
+    length(mut w, refs.len())
+    let i = 0u64
+    while i < refs.len() { w.references.push(refs[i]); i = i + 1u64 }
+}
+
+priv fn write_value(mut w: Encoded, code: i16, v: model.assoc.Value, cell: bool) {
+    w.main.write_bs(code)
+    match v {
+        .Real(n) => if code == 40i16 { scalar(mut w, n) } else { w.valid = false },
+        .Point(x, y) => if !cell && (code == 10i16 || code == 11i16) { raw_pair(mut w, x, y) } else { w.valid = false },
+        .Text(s) => if code == 1i16 { label(mut w, s) } else { w.valid = false },
+        .Integer(n) => {
+            if code == 90i16 { w.main.write_bl(n) }
+            else if code == 70i16 && n >= -32768i32 && n <= 32767i32 { w.main.write_bs(n.to_i16()) }
+            else if cell && code == 290i16 && (n == 0i32 || n == 1i32) { w.main.write_bit(n == 1i32) }
+            else { w.valid = false }
+        }
+        .Handle(h) => if code == 91i16 { w.references.push(h) } else { w.valid = false },
+        .Empty => if code != -9999i16 && (cell || (code != -1i16 && code != 0i16)) { w.valid = false },
+    }
+}
+
+priv fn encode_element(mut w: Encoded, e: Element) {
+    w.main.write_bl(e.parent)
+    w.main.write_bl(e.expression_major)
+    w.main.write_bl(e.expression_minor)
+    write_value(mut w, e.code, e.value, false)
+    w.main.write_bl(e.node)
+    label(mut w, e.name)
+    w.main.write_bl(e.major)
+    w.main.write_bl(e.minor)
+    w.main.write_bl(e.flags)
+}
+
+priv fn write_grip(mut w: Encoded, g: Grip) {
+    encode_element(mut w, g.element)
+    w.main.write_bl(g.flags91)
+    w.main.write_bl(g.flags92)
+    vector(mut w, g.location)
+    w.main.write_bit(g.cycling)
+    w.main.write_bl(g.weight)
+    if g.kind == "BLOCKFLIPGRIP" { w.main.write_bl(g.state) }
+    if g.kind == "BLOCKFLIPGRIP" || g.kind == "BLOCKALIGNMENTGRIP" || g.kind == "BLOCKLINEARGRIP" {
+        vector(mut w, g.orientation)
+    }
+}
+
+fn encode_definition(v: DefinitionRecord, version: bits.version.Version) -> Option<Encoded> {
+    let w = Encoded { main: bits.stream.BitWriter.new(version), text: bits.stream.BitWriter.new(version), references: Vec.new<u64>() }
+    match v {
+        .Parameter(p) => write_parameter(mut w, p),
+        .Grip(g) => write_grip(mut w, g),
+        .Action(a) => write_operation(mut w, a),
+        .Associative(a) => write_associative(mut w, a, false),
+        .Network(a) => write_associative(mut w, a, true),
+        .Variable(item) => write_variable(mut w, item),
+        .Dependency(_, d) => write_link(mut w, d),
+        .Group(g) => write_group(mut w, g),
+        .Graph(g) => write_graph(mut w, g),
+        .History(root) => write_history(mut w, root),
+        .Step(step) => write_step(mut w, step),
+        .Representation(_, _, flag, block) => {
+            w.main.write_bs(flag)
+            w.references.push(block)
+        }
+        .Component(_, _, c) => write_component(mut w, c),
+        .ModelerParameter(_, _, marker, vclass, name) => write_parameter_name(mut w, marker, vclass, name),
+    }
+    if !w.valid { return .None }
+    .Some(move w)
+}

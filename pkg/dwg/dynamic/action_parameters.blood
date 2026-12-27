@@ -1,0 +1,169 @@
+namespace dwg.dynamic
+
+priv fn write_parameter_name(mut w: Encoded, marker: i16, version: i32, name: str) {
+    w.main.write_bs(marker)
+    if w.main.version >= .AC1027 { w.main.write_bl(version) }
+    label(mut w, name)
+}
+
+priv fn write_child(mut w: Encoded, c: model.assoc.Child) {
+    w.main.write_bs(c.status)
+    w.main.write_bl(c.id)
+    w.references.push(c.parameter)
+    if c.id != 0i32 {
+        w.references.push(c.secondary)
+        w.main.write_bl(c.marker)
+        w.references.push(c.tertiary)
+    }
+}
+
+priv fn write_curve(mut w: Encoded, curve: [model.assoc.CurveValue]) {
+    let i = 0u64
+    while i < curve.len() {
+        match curve[i] {
+            .Point(p) => vector(mut w, p),
+            .Integer(n) => w.main.write_bl(n),
+            .Real(x) => scalar(mut w, x),
+            .Flag(b) => w.main.write_bit(b),
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn write_action_parameter(mut w: Encoded, p: solid.assoc.ActionParameter) {
+    if p.modeler is .Some(_) && p.sab is .None { w.valid = false; return }
+    write_parameter_name(mut w, p.marker, p.version, p.name)
+    match p.target {
+        .Basic => {},
+        .Dependency(version, h, id) => {
+            w.main.write_bl(version)
+            w.references.push(h)
+            w.main.write_bl(id)
+        }
+        .Compound(version, status, handles, child) => {
+            w.main.write_bs(version)
+            w.main.write_bs(status)
+            write_refs(mut w, handles.view_of())
+            if child is .Some(c) { write_child(mut w, c) }
+        }
+    }
+    match p.value {
+        .Empty => if p.sab is .Some(bytes) { write_body(mut w, bytes.view_of()) },
+        .View(v) => w.main.write_bs(v),
+        .Path(v) => w.main.write_bl(v),
+        .Vertex(point) => vector(mut w, point),
+        .Face(v, index) => {
+            w.main.write_bit(false)
+            w.main.write_bl(v)
+            w.main.write_bl(index)
+        }
+        .Edge(h, code, curve) => {
+            w.references.push(h)
+            if code is .Some(n) {
+                w.main.write_bit(true)
+                w.main.write_bl(n)
+                write_curve(mut w, curve.view_of())
+            } else { w.main.write_bit(false) }
+        }
+        .Hatch(v, normal, index, state) => {
+            w.main.write_bs(v)
+            vector(mut w, normal)
+            w.main.write_bl(index)
+            w.main.write_bl(state)
+        }
+        .Label(v, version, offset, flag) => {
+            w.main.write_bs(v)
+            w.main.write_bs(version)
+            raw_pair(mut w, offset.x, offset.y)
+            w.main.write_byte(flag)
+        }
+        .HatchManager(v, entries) => {
+            w.main.write_bs(v)
+            length(mut w, entries.len())
+            let i = 0u64
+            while i < entries.len() {
+                let item = entries[i]
+                w.main.write_bll(item.0)
+                w.main.write_bll(item.1)
+                w.main.write_bl(item.2)
+                w.references.push(item.3)
+                i = i + 1u64
+            }
+        }
+        .Osnap(state, mode, distance) => {
+            w.main.write_bs(state)
+            w.main.write_byte(mode)
+            scalar(mut w, distance)
+        }
+        .TrimPath(v, version, direction, flag) => {
+            w.main.write_bl(v)
+            w.main.write_bl(version)
+            vector(mut w, direction)
+            w.main.write_byte(flag)
+        }
+        .TrimBody(face, index, class_version, option) => {
+            if p.sab is .Some(bytes) { write_body(mut w, bytes.view_of()) } else { w.valid = false }
+            w.main.write_bl(face)
+            w.main.write_bl(index)
+            w.main.write_bl(class_version)
+            w.main.write_byte(option)
+        }
+    }
+}
+
+priv fn write_body(mut w: Encoded, sab: [u8]) {
+    w.main.write_bit(!sab.is_empty())
+    if sab.is_empty() { return }
+    w.main.write_bit(false)
+    w.main.write_bit(false)
+    w.main.write_bs(2i16)
+    w.main.write_bytes(sab)
+}
+
+priv fn same_curve(a: [model.assoc.CurveValue], b: [model.assoc.CurveValue]) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        let valid = match a[i] {
+            .Point(_) => b[i] is .Point(_),
+            .Real(_) => b[i] is .Real(_),
+            .Flag(_) => b[i] is .Flag(_),
+            .Integer(n) => if b[i] is .Integer(m) { n == m } else { false },
+        }
+        if !valid { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn same_parameter_target(a: model.assoc.ParameterTarget, b: model.assoc.ParameterTarget) -> bool {
+    match a {
+        .Basic => b is .Basic,
+        .Dependency(v, _, id) => if b is .Dependency(w, _, n) { v == w && id == n } else { false },
+        .Compound(v, _, handles, child) => {
+            if b is .Compound(w, _, refs, next) {
+                if v != w || handles.len() != refs.len() { return false }
+                if child is .Some(x) { if next is .Some(y) { return x.id == y.id }; return false }
+                return next is .None
+            }
+            false
+        }
+    }
+}
+
+priv fn same_parameter_value(a: model.assoc.ParameterValue, b: model.assoc.ParameterValue) -> bool {
+    match a {
+        .Edge(_, code, curve) => if b is .Edge(_, next, values) { code == next && same_curve(curve.view_of(), values.view_of()) } else { false },
+        .View(_) => b is .View(_),
+        .Hatch(_, _, _, _) => b is .Hatch(_, _, _, _),
+        .Label(_, _, _, _) => b is .Label(_, _, _, _),
+        .HatchManager(_, entries) => if b is .HatchManager(_, other) { entries.len() == other.len() } else { false },
+        .Empty => b is .Empty,
+        .Osnap(_, _, _) => b is .Osnap(_, _, _),
+        .Path(_) => b is .Path(_),
+        .TrimPath(_, _, _, _) => b is .TrimPath(_, _, _, _),
+        .Face(_, _) => b is .Face(_, _),
+        .Vertex(_) => b is .Vertex(_),
+        .TrimBody(_, _, _, _) => false,
+    }
+}

@@ -1,0 +1,115 @@
+namespace civil.site
+
+priv fn revised_site(scan: civil.record.DwgScan, index: u64, p: Settings) -> Option<Vec<u8>> {
+    let row = scan.records[index]
+    let data = scan.object_bytes.view_of()
+    let r = civil.record.grading_record(scan, index, "AECC_PARCEL") ?? return .None
+    let raw = data[r.main.base..row.span_end.to_u64()]
+    let l = civil.record.face_layout(mut r.main, data) ?? return .None
+    if l.data_at > r.text.bit_position() { return .None }
+    let b = dwg.write.Body.new(row.dxf_name, row.handle)
+    dwg.delta.copy_bit_range(mut b.main, raw, l.start, l.count_at + 8u64)
+    let mask = 0u8
+    for key in l.keys {
+        if key.id == 0x0D00800Ai32 {
+            mask = mask | 1u8
+            b.main.write_bl(key.id)
+            b.main.write_bl(if p.flatten { 1i32 } else { 0i32 })
+        } else if key.id == 0x02008022i32 || key.id == 0x0200800Bi32 {
+            let elevation = key.id == 0x0200800Bi32
+            mask = mask | (if elevation { 2u8 } else { 4u8 })
+            b.main.write_bl(key.id)
+            b.main.write_bd(if elevation { p.elevation } else { p.tessellation })
+        } else { dwg.delta.copy_bit_range(mut b.main, raw, key.start, key.end) }
+    }
+    if mask != 7u8 { return .None }
+    dwg.delta.copy_bit_range(mut b.main, raw, l.end, r.text.bit_position())
+    let names = Vec.new<str>()
+    if !civil.record.texts(mut r.text, data, mut names) || names.len() < 4u64 || names[0u64] != "AeccImpFace" { return .None }
+    names[2u64] = p.name.clone()
+    names[3u64] = p.description.clone()
+    for name in names { b.text.write_text(name) }
+    if !civil.record.face_refs(mut r.handle, data, raw, 0u64, p.layers, row.handle, mut b.references) { return .None }
+    civil.record.native_body_record(data, row, b)
+}
+
+priv fn revised_site_node(scan: civil.record.DwgScan, site: model.network.Site, name: str) -> Option<Vec<u8>> {
+    let index = civil.record.record_index(scan, site.node) ?? return .None
+    let row = scan.records[index]
+    let data = scan.object_bytes.view_of()
+    let r = civil.record.grading_record(scan, index, "AECC_PARCEL_NODE") ?? return .None
+    let raw = data[r.main.base..row.span_end.to_u64()]
+    let start = r.main.bit_position()
+    let b = dwg.write.Body.new(row.dxf_name, row.handle)
+    if r.read_bs(data) != 0x04BEi16 || r.read_bl(data) != 2i32 || r.read_bl(data) != 0i32 { return .None }
+    let n = r.read_bl(data)
+    let names = Vec.new<str>()
+    if n < 1i32 || n > 100000i32 || !civil.record.texts(mut r.text, data, mut names) || names.len() != n.to_u64() + 1u64 { return .None }
+    let key = model.blocks.key(name)
+    let updated = false
+    let i = 1u64
+    let handles = r.handle
+    while i < names.len() {
+        let id = r.read_bl(data)
+        let h = r.read_resolved(data)
+        if h == site.handle {
+            if updated || id != site.id || names[i] != site.name { return .None }
+            names[i] = name.clone()
+            updated = true
+        } else if key == model.blocks.key(names[i]) || id == site.id { return .None }
+        i = i + 1u64
+    }
+    if !updated || r.read_bl(data) != 32i32 || r.main.read_3bits(data) != 1u8 || r.main.bit_position() != r.text.bit_position() ||
+        r.read_resolved(data) != 0u64 || r.handle.has_error || r.main.has_error { return .None }
+    dwg.delta.copy_bit_range(mut b.main, raw, start, r.main.bit_position())
+    for s in names { b.text.write_text(s) }
+    if !civil.record.face_refs(mut handles, data, raw, 0u64, [], row.handle, mut b.references) { return .None }
+    civil.record.native_body_record(data, row, b)
+}
+
+priv fn site_layers_ok(data: [u8], layers: [u64; 3]) -> bool {
+    try {
+        let index = dwg.lazy.Index.open(data)?
+        for h in layers {
+            if h != 0u64 {
+                let info = index.decode_record(h) ?? return false
+                if info.0 != 51u16 { return false }
+            }
+        }
+        true
+    } catch { dwg.headers.Error { msg: _ } => false }
+}
+
+pub fn patch_settings(data: [u8], handle: u64, settings: Settings) -> Vec<u8> fails { civil.record.Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail civil.record.Error { msg: "Site edits require R2018" } }
+    if !std.f64.is_finite(settings.elevation) || !std.f64.is_finite(settings.tessellation) || settings.tessellation <= 0.0 ||
+        settings.next_manual < 1i32 || settings.next_auto < 1i32 || settings.name.len() > 32767u64 || settings.description.len() > 32767u64 {
+        fail civil.record.Error { msg: "Invalid site settings" }
+    }
+    let scan = civil.record.scan(data)?
+    let index = civil.record.record_index(scan, handle) ?? fail civil.record.Error { msg: "Missing site" }
+    let i = civil.record.site_by_record(scan, index) ?? fail civil.record.Error { msg: "Expected a site" }
+    let site = scan.network.sites[i]
+    let before = scan.site_settings(index) ?? fail civil.record.Error { msg: "Missing site settings" }
+    if before.layers != settings.layers && !site_layers_ok(data, settings.layers) { fail civil.record.Error { msg: "Missing site layer" } }
+    let ops = Vec.new<dwg.delta.PatchOp>()
+    let records = Vec.new<Vec<u8>>()
+    let body = revised_site(scan, index, settings) ?? fail civil.record.Error { msg: "Unsupported site layout" }
+    ops.push(dwg.delta.PatchOp { handle })
+    records.push(move body)
+    if before.name != settings.name {
+        if settings.name == "" { fail civil.record.Error { msg: "A site rename requires a name" } }
+        if site.node != 0u64 {
+            let node = revised_site_node(scan, site, settings.name) ?? fail civil.record.Error { msg: "Duplicate name or unsupported site node" }
+            ops.push(dwg.delta.PatchOp { handle: site.node })
+            records.push(move node)
+        }
+    }
+    if before.next_manual != settings.next_manual || before.next_auto != settings.next_auto {
+        let record = civil.record.revised_counters(scan, site, settings, [], []) ?? fail civil.record.Error { msg: "Unsupported site counters" }
+        ops.push(dwg.delta.PatchOp { handle: site.container })
+        records.push(move record)
+    }
+    try { dwg.delta.patch_records(data, ops.view_of(), records.view_of())? }
+    catch { dwg.delta.Error { msg: m } => fail civil.record.Error { msg: m } }
+}

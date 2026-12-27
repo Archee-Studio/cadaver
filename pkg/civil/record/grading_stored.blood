@@ -1,0 +1,151 @@
+namespace civil.record
+
+const GRADING_GROUPS_KEY: i32 = 259i32
+const GRADING_TREE_TAIL: str = "0101000000000000000000000000000000000000000000000000000000010010001000000001101011011101011011110111111001111101001110011101010101000111111"
+
+priv fn grading_tree_body(tree: u64, owner: u64, members: [Member]) -> dwg.write.Body {
+    let b = dwg.write.Body.new("AECC_GRADING_GROUP", tree)
+    b.owner = owner
+    b.main.write_bs(0x04BEi16)
+    b.main.write_bl(GRADING_GROUPS_KEY)
+    b.main.write_bl(members.len().to_i32())
+    b.text.write_text("")
+    for child in members {
+        b.main.write_bl(child.key)
+        b.references.write_handle(2u8, child.handle)
+        b.text.write_text(child.name)
+    }
+    b.main.write_bl(0i32)
+    grade_tail(mut b.main, GRADING_TREE_TAIL)
+    b.references.write_handle(4u8, 0u64)
+    move b
+}
+
+fn Stored.grading_tree(mut s: Stored) -> Option<u64> {
+    if s.root_entry(GRADING_GROUPS_KEY) is .Some(tree) { return .Some(tree) }
+    let root = s.civil_root() ?? return .None
+    let tree = s.allocate()
+    let none = Vec.new<Member>()
+    if !s.add(grading_tree_body(tree, root, none.view_of()), Vec.new<u64>()) || !s.set_root_entry(GRADING_GROUPS_KEY, tree) { return .None }
+    .Some(tree)
+}
+
+priv fn Stored.group_tags(s: Stored, handle: u64, mut used: Map<u32, bool>) {
+    if s.class_of(handle) != "AECC_GRADING_GROUP" { return }
+    let b = s.body(handle) ?? return
+    let data = materialize(b.main)
+    let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+    r.set_end(b.main.bit_position())
+    if r.read_bs(data.view_of()) != 0x04BEi16 { return }
+    let head = r.read_bl(data.view_of())
+    if head == GRADING_GROUPS_KEY {
+        let n = r.read_bl(data.view_of())
+        for _ in 0i32..n {
+            let tag = r.read_bl(data.view_of())
+            if r.has_error || tag >= 0i32 { return }
+            used.insert(tag.to_u32() & 0x7FFFFFFFu32, true)
+        }
+    } else if head < 0i32 { used.insert(head.to_u32() & 0x7FFFFFFFu32, true) }
+}
+
+pub fn Stored.named_grading_group(mut s: Stored, name: str, members: [u64]) -> u64 fails { Error } {
+    if name == "" { fail Error { msg: "The grading group needs a name" } }
+    let parents = Map.new<u64, u64>()
+    for h in members {
+        if h == 0u64 || parents.contains(h) { fail Error { msg: "The member gradings need distinct non-null handles" } }
+        if s.class_of(h) != "AECC_GRADING" { fail Error { msg: "A member grading is not an AECC_GRADING entity of the drawing" } }
+        let body = s.body(h) ?? fail Error { msg: "A member grading cannot be read" }
+        let parcel = grade_parent(body) ?? fail Error { msg: "The member gradings carry no parcel" }
+        parents.insert(h, parcel)
+    }
+    let tree = s.grading_tree() ?? fail Error { msg: "The grading group tree cannot be written" }
+    let held = s.body(tree) ?? fail Error { msg: "The grading group tree cannot be read" }
+    let listed = collection(held) ?? fail Error { msg: "The grading group tree cannot be read" }
+    if listed.key != GRADING_GROUPS_KEY { fail Error { msg: "The grading group tree cannot be read" } }
+    let used = Map.new<u32, bool>()
+    for row in s.scan.records { s.group_tags(row.handle, mut used) }
+    for b in s.pending { s.group_tags(b.handle, mut used) }
+    let tag = 1u32
+    while used.contains(tag) { tag = tag + 1u32 }
+    let handle = s.allocate()
+    let draft = civil.grading.GroupDraft.new(handle, name)
+    for h in members { draft.members.push(h) }
+    let coded = (0x80000000u32 | tag).to_i32()
+    let group = named_group(draft, tree, coded, parents) ?? fail Error { msg: "The member gradings do not all grade from the same parcel" }
+    if !s.add(move group, Vec.new<u64>()) { fail Error { msg: "The grading group cannot be added" } }
+    let next = Vec.new<Member>()
+    let placed = false
+    for child in listed.children {
+        if !placed && (child.key.to_u32() & 0x7FFFFFFFu32) > tag {
+            next.push(Member { key: coded, handle, name: name.clone() })
+            placed = true
+        }
+        next.push(Member { key: child.key, handle: child.handle, name: child.name.clone() })
+    }
+    if !placed { next.push(Member { key: coded, handle, name: name.clone() }) }
+    if !s.put(grading_tree_body(tree, held.owner, next.view_of())) { fail Error { msg: "The grading group tree cannot be written" } }
+    handle
+}
+
+fn body_references(b: dwg.write.Body) -> Vec<(u8, u64)> {
+    let out = Vec.new<(u8, u64)>()
+    let data = b.references.buffer.view_of()
+    let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+    while r.remaining() >= 8u64 {
+        let held = r.read_handle(data)
+        if r.has_error { break }
+        out.push(held)
+    }
+    move out
+}
+
+fn Stored.handles_of(s: Stored, class: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for row in s.scan.records { if row.dxf_name == class { out.push(row.handle) } }
+    for b in s.pending { if b.dxf_name == class && !s.rows.contains(b.handle) { out.push(b.handle) } }
+    move out
+}
+
+fn Stored.first_string(s: Stored, handle: u64) -> str {
+    let b = s.body(handle) ?? return ""
+    let strings = style_strings(b) ?? return ""
+    if strings.is_empty() { "" } else { strings[0u64].clone() }
+}
+
+pub fn Stored.settings_named(s: Stored, name: str) -> Option<u64> {
+    for h in s.handles_of("AECC_SETTINGS_NODE") { if s.first_string(h) == name { return .Some(h) } }
+    .None
+}
+
+pub fn Stored.tools_criteria(s: Stored) -> Option<(u64, u64)> {
+    let node = s.body(s.settings_named("AeccGradingTools")?) ?? return .None
+    let set = 0u64
+    let criteria = 0u64
+    for held in body_references(node) {
+        let class = s.class_of(held.1)
+        if set == 0u64 && class == "AECC_GRADING_CRITERIA_SET" { set = held.1 }
+        if criteria == 0u64 && class == "AECC_GRADING_CRITERIA" { criteria = held.1 }
+    }
+    if set == 0u64 || criteria == 0u64 { return .None }
+    .Some((set, criteria))
+}
+
+fn Stored.record_bytes(s: Stored, handle: u64) -> Option<(Vec<u8>, u64, u64, u64)> {
+    let row = s.scan.records[s.rows.lookup(handle) ?? return .None]
+    let data = s.scan.object_bytes.view_of()
+    let rec = read_object_record_at(data, row.span_start.to_u64(), .AC1032)
+    if !rec.ok { return .None }
+    let refs = rec.mr.handle.bit_position()
+    if !native_start(mut rec.mr, data, row, .AC1032) { return .None }
+    let start = rec.mr.main.bit_position() + 18u64
+    let end = rec.mr.main.end_bit
+    let raw = data[rec.mr.main.base..row.span_end.to_u64()]
+    let held = Vec.with_capacity<u8>(raw.len())
+    for byte in raw { held.push(byte) }
+    .Some((move held, start, end, refs))
+}
+
+pub fn Stored.grading_style_of(s: Stored, handle: u64) -> civil.style.Display fails { Error } {
+    if s.class_of(handle) != "AECC_GRADING_STYLE" { fail Error { msg: "Not a grading style" } }
+    display_of(s.data.view_of(), handle)?
+}

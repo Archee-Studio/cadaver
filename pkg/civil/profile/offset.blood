@@ -1,0 +1,255 @@
+namespace civil.profile
+
+@derive(Copy)
+priv struct Row {
+    parent_start: f64
+    parent_end: f64
+    start: f64
+    end: f64
+    from: f64
+    to: f64
+    nominal: bool
+    transition: bool
+}
+
+priv fn low_of(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+priv fn high_of(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+priv fn element_spans(d: model.civil.AlignmentDesign, plan: civil.surface.Solution) -> Option<Vec<(i32, f64, f64)>> {
+    let order = d.order() ?? return .None
+    let out = Vec.new<(i32, f64, f64)>()
+    let at = 0.0f64
+    for i in order {
+        if i >= plan.ends.len() { return .None }
+        out.push((d.elements[i].id, at, plan.ends[i]))
+        at = plan.ends[i]
+    }
+    .Some(move out)
+}
+
+priv fn span_of(spans: [(i32, f64, f64)], id: i32) -> Option<(f64, f64)> {
+    for s in spans { if s.0 == id { return .Some((s.1, s.2)) } }
+    .None
+}
+
+priv fn station_rows(parent: model.civil.AlignmentDesign, child: model.civil.AlignmentDesign, o: model.civil.Offset) -> Option<Vec<Row>> {
+    if o.regions.is_empty() { return .None }
+    let parent_plan = civil.surface.solve(parent) ?? return .None
+    let own_plan = civil.surface.solve(child) ?? return .None
+    let parent_spans = element_spans(parent, parent_plan) ?? return .None
+    let own_spans = element_spans(child, own_plan) ?? return .None
+    let several = o.regions.len() > 1u64
+    let rows = Vec.new<Row>()
+    for band in o.regions {
+        let tol = 1e-9 * high_of(std.f64.abs(band.end), 1.0)
+        for pair in o.elements {
+            let span = span_of(parent_spans.view_of(), pair.0) ?? return .None
+            let s0 = high_of(span.0, band.parent_start)
+            let s1 = low_of(span.1, band.parent_end)
+            if s1 <= s0 + tol { continue }
+            let first = 0.0f64
+            let last = 0.0f64
+            let seen = false
+            for id in pair.1 {
+                let own = span_of(own_spans.view_of(), id) ?? return .None
+                let a = own_plan.start + own.0
+                let b = own_plan.start + own.1
+                if several && !(b > band.start + tol && a < band.end - tol) { continue }
+                if !seen { first = a; seen = true }
+                last = b
+            }
+            if !seen { return .None }
+            rows.push(Row { parent_start: s0, parent_end: s1, start: first, end: last, from: band.offset, to: band.offset, nominal: band.kind != 1i32, transition: false })
+        }
+    }
+    for i in 1u64..o.regions.len() {
+        let a = o.regions[i - 1u64]
+        let b = o.regions[i]
+        if b.parent_start > a.parent_end + 1e-9 * high_of(std.f64.abs(a.parent_end), 1.0) {
+            rows.push(Row { parent_start: a.parent_end, parent_end: b.parent_start, start: a.end, end: b.start, from: a.offset, to: b.offset, nominal: false, transition: true })
+        }
+    }
+    for i in 1u64..rows.len() {
+        let held = rows[i]
+        let k = i
+        while k > 0u64 && rows[k - 1u64].parent_start > held.parent_start {
+            rows[k] = rows[k - 1u64]
+            k = k - 1u64
+        }
+        rows[k] = held
+    }
+    .Some(move rows)
+}
+
+priv fn row_at(rows: [Row], station: f64, tol: f64) -> Option<Row> {
+    for r in rows { if r.nominal && station >= r.parent_start - tol && station <= r.parent_end + tol { return .Some(r) } }
+    for r in rows { if station >= r.parent_start - tol && station <= r.parent_end + tol { return .Some(r) } }
+    .None
+}
+
+priv fn raised(rows: [Row], tol: f64, slope: f64, seg: model.profile.Segment, x: f64) -> Option<model.types.Vec2> {
+    let m = row_at(rows, x, tol) ?? return .None
+    let t = (x - m.parent_start) / (m.parent_end - m.parent_start)
+    .Some(model.types.Vec2 { x: m.start + t * (m.end - m.start), y: seg.elevation_at(x) + slope * std.f64.abs(m.from + t * (m.to - m.from)) })
+}
+
+priv fn offset_entities(segments: [model.profile.Segment], rows: [Row], slope: f64) -> Option<(Vec<model.profile.FixedEntity>, Vec<(i32, Vec<i32>)>)> {
+    if rows.is_empty() { return .None }
+    let tol = 1e-9 * high_of(std.f64.abs(rows[rows.len() - 1u64].parent_end), 1.0)
+    let lo = rows[0u64].parent_start
+    let hi = rows[0u64].parent_end
+    for r in rows {
+        lo = low_of(lo, r.parent_start)
+        hi = high_of(hi, r.parent_end)
+    }
+    let entities = Vec.new<model.profile.FixedEntity>()
+    let ids = Vec.new<(i32, Vec<i32>)>()
+    let unsourced = Vec.new<i32>()
+    for seg in segments {
+        let ax = high_of(seg.start.x, lo)
+        let bx = low_of(seg.end.x, hi)
+        if bx - ax <= tol { continue }
+        let cuts = Vec.new<f64>()
+        cuts.push(ax)
+        for r in rows { if r.parent_start > ax + tol && r.parent_start < bx - tol { cuts.push(r.parent_start) } }
+        if seg.joint() is .Some(joint) { if joint > ax + tol && joint < bx - tol { cuts.push(joint) } }
+        for i in 1u64..cuts.len() {
+            let held = cuts[i]
+            let k = i
+            while k > 0u64 && cuts[k - 1u64] > held {
+                cuts[k] = cuts[k - 1u64]
+                k = k - 1u64
+            }
+            cuts[k] = held
+        }
+        cuts.push(bx)
+        let made = Vec.new<i32>()
+        for i in 1u64..cuts.len() {
+            let w0 = cuts[i - 1u64]
+            let w1 = cuts[i]
+            let start = raised(rows, tol, slope, seg, w0) ?? return .None
+            let end = raised(rows, tol, slope, seg, w1) ?? return .None
+            let m = row_at(rows, (w0 + w1) / 2.0, tol) ?? return .None
+            if m.transition {
+                let span = m.parent_end - m.parent_start
+                let sign = if m.from + m.to < 0.0 { -1.0 } else { 1.0 }
+                let rise = slope * sign * (m.to - m.from) / span
+                let grade = (seg.grade_at(w0) + rise) / ((m.end - m.start) / span)
+                entities.push(.ParabolaTwoPointsGrade(start, end, grade, false))
+            } else {
+                let middle = raised(rows, tol, slope, seg, (w0 + w1) / 2.0) ?? return .None
+                if seg.piece == .Tangent { entities.push(.Tangent(start, end)) }
+                else if seg.piece == .Circular { entities.push(.CircularThreePoints(start, middle, end)) }
+                else { entities.push(.ParabolaThreePoints(start, middle, end)) }
+            }
+            if m.transition && seg.piece == .Tangent { unsourced.push(entities.len().to_i32()) } else { made.push(entities.len().to_i32()) }
+        }
+        ids.push((seg.id, move made))
+    }
+    if !unsourced.is_empty() { ids.push((0i32, move unsourced)) }
+    for i in 1u64..ids.len() {
+        let held = ids[i].clone()
+        let k = i
+        while k > 0u64 && ids[k - 1u64].0 > held.0 {
+            ids[k] = ids[k - 1u64].clone()
+            k = k - 1u64
+        }
+        ids[k] = move held
+    }
+    .Some((move entities, move ids))
+}
+
+priv fn profile_companion(mut s: civil.record.Stored, profile: u64) -> u64 fails { civil.record.Error } {
+    let node = civil.surface.siteless_node(s) ?? fail civil.surface.deny("The drawing has no node for siteless alignments")
+    let tag = civil.surface.free_tag(s, node) ?? fail civil.surface.deny("The drawing has no free feature style key")
+    let handle = s.allocate()
+    let b = dwg.write.Body.new("AECC_FEATURE_STYLE", handle)
+    b.owner = node
+    b.key = civil.surface.feature_name(handle)
+    b.text.write_text(b.key)
+    b.text.write_text("")
+    b.main.write_bs(0x04BEi16)
+    b.main.write_bl(tag.to_i32())
+    b.main.write_bl(0i32)
+    civil.record.feature_header(mut b.main)
+    for v in [1i32, 0i32, 0i32, 2i32, 1i32, 0i32, 1i32, 48i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 2i32, 0i32, 0i32] { b.main.write_bl(v) }
+    for _ in [0u8; 6] {
+        b.main.write_bl(1i32)
+        b.main.write_bl(100i32)
+    }
+    for v in [0i32; 6] { b.main.write_bl(v) }
+    b.references.write_handle(4u8, profile)
+    b.references.write_handle(4u8, 0u64)
+    let label = b.key.clone()
+    if !s.add(move b, Vec.new<u64>()) || !s.node_add(node, tag, handle, label) { fail civil.surface.deny("The profile's feature style cannot be written") }
+    handle
+}
+
+pub fn add_offset(data: [u8], source: u64, alignment: u64, name: str, slope: f64, layer: str) -> civil.record.Added fails { civil.record.Error } {
+    if name == "" || !std.f64.is_finite(slope) { fail civil.surface.deny("An offset profile needs a name and a finite slope") }
+    let s = civil.record.open_stored(data)?
+    let on = civil.surface.alignment_layer(s, layer)?
+    let held = civil.surface.written_alignment(s, alignment)?
+    let o = held.design.offset ?? fail civil.surface.deny("The alignment is not an offset alignment")
+    if held.design.curb is .Some(_) { fail civil.surface.deny("The alignment is not an offset alignment") }
+    if s.container_on_site(alignment) is .Some(_) { fail civil.surface.deny("An offset alignment on a site takes no offset profile") }
+    let parent = civil.surface.written_alignment(s, o.parent)?
+    if s.class_of(source) != "AECC_PROFILE" { fail civil.surface.deny("The source profile does not exist") }
+    let links = s.links(source)
+    if links.len() <= 12u64 || links[12u64] != o.parent { fail civil.surface.deny("The source is not a profile of the offset alignment's parent") }
+    let segments = Vec.new<model.profile.Segment>()
+    let found = false
+    for chain in s.scan.profiles.profiles {
+        if chain.handle != source { continue }
+        found = true
+        for run in chain.solve() ?? fail civil.surface.deny("The source profile cannot be solved") {
+            for seg in run.segments { segments.push(seg.clone()) }
+        }
+    }
+    if !found || segments.is_empty() { fail civil.surface.deny("The source profile cannot be read") }
+    let rows = station_rows(parent.design, held.design, o) ?? fail civil.surface.deny("The offset alignment's stations cannot be followed")
+    let parent_plan = civil.surface.solve(parent.design) ?? fail civil.surface.deny("The parent cannot be solved")
+    let lo = rows[0u64].parent_start
+    let hi = rows[0u64].parent_end
+    for r in rows {
+        lo = low_of(lo, r.parent_start)
+        hi = high_of(hi, r.parent_end)
+    }
+    let first = high_of(segments[0u64].start.x, lo)
+    let last = low_of(segments[segments.len() - 1u64].end.x, hi)
+    let (entities, map) = offset_entities(segments.view_of(), rows.view_of(), slope) ?? fail civil.surface.deny("The source must lie within the offset alignment's stations")
+    let style = civil.surface.profile_style_of(mut s, 0u64)?
+    let handle = s.allocate()
+    let chain = model.profile.Chain.from_entities(handle, entities.view_of()) ?? fail civil.surface.deny("The offset entities do not form a profile")
+    chain.name = name.clone()
+    chain.style = style
+    chain.alignment = alignment
+    chain.offset = o.distance
+    chain.identifier = civil.surface.offset_guid(handle, 4u32)
+    let anchors = [(first, civil.surface.offset_guid(handle, 5u32)), (last, civil.surface.offset_guid(handle, 6u32))]
+    let reactor = add_offset_action(mut s, source, alignment, handle)?
+    let feature = profile_companion(mut s, handle)?
+    let plan = civil.surface.solve(held.design) ?? fail civil.surface.deny("The offset alignment cannot be solved")
+    let order = held.design.order() ?? fail civil.surface.deny("The offset alignment cannot be solved")
+    let parent_order = parent.design.order() ?? fail civil.surface.deny("The parent cannot be solved")
+    let start = civil.surface.anchor_on(parent.design, parent_plan, parent_order.view_of(), 9i32, anchors[0u64].1, first) ?? fail civil.surface.deny("The parent has no station for the profile's start")
+    let end = civil.surface.anchor_on(parent.design, parent_plan, parent_order.view_of(), 0i32, anchors[1u64].1, last) ?? fail civil.surface.deny("The parent has no station for the profile's end")
+    parent.design.anchors.push(move start)
+    parent.design.anchors.push(move end)
+    if !civil.surface.order_anchors(mut parent.design) { fail civil.surface.deny("The parent's anchors cannot be ordered") }
+    let tie = civil.surface.anchor_on(held.design, plan, order.view_of(), civil.surface.PROFILE_ANCHOR, chain.identifier, plan.start) ?? fail civil.surface.deny("The offset alignment's start cannot be placed")
+    held.design.anchors.push(move tie)
+    if !civil.surface.order_anchors(mut held.design) { fail civil.surface.deny("The offset alignment's anchors cannot be ordered") }
+    held.profiles.push(handle)
+    let owner = held.design.handle
+    if !civil.surface.put_alignment(mut s, mut parent) || !civil.surface.put_alignment(mut s, mut held) { fail civil.surface.deny("The offset profile cannot be written") }
+    let helpers_at = s.next
+    if !civil.surface.helpers(mut s, handle) { fail civil.surface.deny("The offset profile cannot be written") }
+    let tail = OffsetTail {
+        slope, parent_length: civil.surface.plan_length(parent_plan), map: move map, anchors: [(first, anchors[0u64].1), (last, anchors[1u64].1)].to_vec(), feature, source,
+    }
+    let record = offset_profile(chain, helpers_at, owner, 0u32, tail) ?? fail civil.surface.deny("The offset profile cannot be written")
+    if !s.add(move record, [reactor]) { fail civil.surface.deny("The offset profile cannot be written") }
+    s.layers.insert(handle, on)
+    civil.record.Added { drawing: s.finish()?, handle }
+}

@@ -1,0 +1,219 @@
+namespace civil.surface
+
+priv struct PasteNode {
+    row: u64
+    parents: Vec<u64> = Vec.new<u64>()
+    children: Vec<u64> = Vec.new<u64>()
+    composite: bool = false
+    grid: bool = false
+    mesh: Option<u64> = .None
+}
+
+priv struct PasteGraph {
+    ids: Map<u64, u64> = Map.new<u64, u64>()
+    nodes: Vec<PasteNode> = Vec.new<PasteNode>()
+}
+
+pub fn terrain_graph(scan: civil.record.DwgScan) -> Option<PasteGraph> {
+    let g = PasteGraph {}
+    let i = 0u64
+    for row in scan.records {
+        if row.kind == .TinSurface || row.kind == .GridSurface {
+            if g.ids.contains(row.handle) { return .None }
+            g.ids.insert(row.handle, g.nodes.len())
+            g.nodes.push(move PasteNode { row: i, grid: row.kind == .GridSurface })
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    for id in scan.civil.tin_surfaces.view_of().handle {
+        if g.ids.lookup(id) is .Some(j) && !g.nodes[j].grid { g.nodes[j].mesh = .Some(i) }
+        i = i + 1u64
+    }
+    i = 0u64
+    for grid in scan.civil.grids {
+        if g.ids.lookup(grid.handle) is .Some(j) && g.nodes[j].grid { g.nodes[j].mesh = .Some(i) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < g.nodes.len() {
+        let j = i
+        i = i + 1u64
+        if g.nodes[j].grid { continue }
+        let history = linked_history(scan, g.nodes[j].row, false) ?? continue
+        let composite = history.auto_rebuild && history.definitions.len() != 0u64
+        for d in history.definitions {
+            if d.operation is .PasteSurface {
+                if d.sources.len() != 1u64 { return .None }
+                let h = d.sources[0u64]
+                g.nodes[j].parents.push(h)
+                if history.auto_rebuild && g.ids.lookup(h) is .Some(k) { g.nodes[k].children.push(j) }
+            } else { composite = false }
+        }
+        g.nodes[j].composite = composite
+    }
+    .Some(move g)
+}
+
+pub fn rebuild_order(g: PasteGraph, scan: civil.record.DwgScan, changed: u64) -> Option<Vec<u64>> {
+    let root = g.ids.lookup(changed) ?? return .None
+    let seen = Vec.filled<bool>(g.nodes.len(), false)
+    let queue = Vec.new<u64>()
+    queue.push(root)
+    seen[root] = true
+    let i = 0u64
+    while i < queue.len() {
+        for child in g.nodes[queue[i]].children {
+            if child == root { return .None }
+            if seen[child] { continue }
+            seen[child] = true
+            queue.push(child)
+        }
+        i = i + 1u64
+    }
+    let pending = Vec.filled<u64>(g.nodes.len(), 0u64)
+    let wave = Vec.new<u64>()
+    seen[root] = false
+    for j in queue {
+        if j == root { continue }
+        for h in g.nodes[j].parents {
+            let parent = g.ids.lookup(h) ?? return .None
+            if seen[parent] { pending[j] = pending[j] + 1u64 }
+        }
+        if pending[j] == 0u64 { wave.push(scan.records[g.nodes[j].row].handle) }
+    }
+    let order = Vec.new<u64>()
+    let next = Vec.new<u64>()
+    while wave.len() > 0u64 {
+        wave.sort()
+        for handle in wave {
+            order.push(handle)
+            let j = g.ids.lookup(handle) ?? return .None
+            for child in g.nodes[j].children {
+                if pending[child] == 0u64 { return .None }
+                pending[child] = pending[child] - 1u64
+                if pending[child] == 0u64 { next.push(scan.records[g.nodes[child].row].handle) }
+            }
+        }
+        let old = move wave
+        wave = move next
+        next = move old
+        next.clear()
+    }
+    if order.len() + 1u64 != queue.len() { return .None }
+    .Some(move order)
+}
+
+pub fn append_leaves(g: PasteGraph, root: u64, compact: bool, mut out: Vec<u64>) -> bool {
+    let finished = Map.new<u64, bool>()
+    let stack = Vec.new<(u64, u64)>()
+    stack.push((root, 0u64))
+    while stack.len() > 0u64 {
+        if stack.len() > g.nodes.len() { return false }
+        let top = stack.len() - 1u64
+        let (j, pos) = stack[top]
+        let node = g.nodes[j]
+        if node.composite && pos < node.parents.len() {
+            let index = if compact { node.parents.len() - pos - 1u64 } else { pos }
+            let child = g.ids.lookup(node.parents[index]) ?? return false
+            stack[top] = (j, pos + 1u64)
+            if !compact || !finished.contains(child) { stack.push((child, 0u64)) }
+        } else {
+            if compact { finished.insert(j, true) }
+            if !node.composite { out.push(j) }
+            let _ = stack.pop() ?? return false
+        }
+    }
+    true
+}
+
+priv fn source_at(scan: civil.record.DwgScan, node: PasteNode) -> Option<model.tin.Mesh> {
+    let index = node.mesh ?? return .None
+    if node.grid {
+        let store = scan.civil.grids[index].to_tin() ?? return .None
+        return model.tin.Store.source_mesh(store, 0u64, true)
+    }
+    model.tin.Store.source_mesh(scan.civil, index, true)
+}
+
+pub fn rebuild_pastes(data: [u8], changed: u64, units: i32) -> Vec<u8> needs { model.tin.SurfaceOverlay } fails { civil.record.Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail civil.record.Error { msg: "Surface edits require R2018" } }
+    let scan = civil.record.scan(data)?
+    let g = terrain_graph(scan) ?? fail civil.record.Error { msg: "Invalid surface graph" }
+    let order = rebuild_order(g, scan, changed) ?? fail civil.record.Error { msg: "Invalid or cyclic paste dependency" }
+    let ops = Vec.new<dwg.delta.PatchOp>()
+    let records = Vec.new<Vec<u8>>()
+    for handle in order {
+        let j = g.ids.lookup(handle) ?? fail civil.record.Error { msg: "Missing composite" }
+        if !g.nodes[j].composite { fail civil.record.Error { msg: "A dependent surface also uses non-paste operations" } }
+        let leaves = Vec.new<u64>()
+        if !append_leaves(g, j, true, mut leaves) { fail civil.record.Error { msg: "Invalid paste chain" } }
+        let inputs = Vec.new<model.tin.Mesh>()
+        while leaves.len() != 0u64 {
+            let k = leaves.pop() ?? fail civil.record.Error { msg: "Missing source" }
+            let source = source_at(scan, g.nodes[k]) ?? fail civil.record.Error { msg: "Missing source geometry" }
+            inputs.push(move source)
+        }
+        let mesh = paste_mesh(mut inputs, units) ?? fail civil.record.Error { msg: "Unsupported surface overlap" }
+        let terrain = mesh.store(handle) ?? fail civil.record.Error { msg: "Invalid composite mesh" }
+        let rec = replace_geometry(scan, g.nodes[j].row, terrain, 0u64) ?? fail civil.record.Error { msg: "Cannot replace composite geometry" }
+        ops.push(dwg.delta.PatchOp { handle })
+        records.push(move rec)
+    }
+    if ops.len() == 0u64 {
+        let out = Vec.filled<u8>(data.len(), 0u8)
+        std.Vec.copy_from_slice(mut out, 0u64, data, 0u64, data.len())
+        return out
+    }
+    try { dwg.delta.patch_records(data, ops.view_of(), records.view_of())? }
+    catch { dwg.delta.Error { msg: m } => fail civil.record.Error { msg: m } }
+}
+
+priv fn paste_mesh(mut inputs: Vec<model.tin.Mesh>, units: i32) -> Option<model.tin.Mesh> needs { model.tin.SurfaceOverlay } {
+    if inputs.len() == 0u64 { return .None }
+    if inputs.len() == 1u64 {
+        let only = inputs.pop() ?? return .None
+        return .Some(move only)
+    }
+    model.tin.SurfaceOverlay.apply(inputs.view_of(), .Last, model.geo.metres(units))
+}
+
+pub fn write_composite(mut objects: dwg.write.NamedObjects, handle: u64, name: str, members: [(u64, [u8; 16])], units: i32, layer: u32) -> bool needs { model.tin.SurfaceOverlay } {
+    if handle == 0u64 || members.len() == 0u64 || name == "" { return false }
+    let ids = Map.new<u64, u64>()
+    let i = 0u64
+    for b in objects.aec {
+        if b.handle == handle || ids.contains(b.handle) { return false }
+        ids.insert(b.handle, i)
+        i = i + 1u64
+    }
+    let seen = Map.new<u64, bool>()
+    let history = History.new()
+    history.auto_rebuild = true
+    let inputs = Vec.new<model.tin.Mesh>()
+    for (h, id) in members {
+        if seen.contains(h) || id == [0u8; 16] { return false }
+        seen.insert(h, true)
+        let j = ids.lookup(h) ?? return false
+        let body = objects.aec[j]
+        let mesh = civil.view.Body.staged_mesh(body, true) ?? return false
+        let data = civil.record.materialize(body.text)
+        let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+        r.set_end(body.text.bit_position())
+        r.text_stream_pos = 0i64
+        r.text_stream_end_pos = body.text.bit_position().to_i64()
+        let names = Vec.new<str>()
+        if !civil.record.texts(mut r, data.view_of(), mut names) || names.len() < 3u64 { return false }
+        let step = Definition.new(id, .PasteSurface)
+        step.sources.push(h)
+        step.texts.push(names[names.len() - 3u64].clone())
+        history.definitions.push(move step)
+        inputs.push(move mesh)
+    }
+    let mesh = paste_mesh(mut inputs, units) ?? return false
+    let store = mesh.store(handle) ?? return false
+    let b = tin_history(store, 0u64, .None, name, "", history) ?? return false
+    b.layer = layer
+    objects.aec.push(move b)
+    true
+}

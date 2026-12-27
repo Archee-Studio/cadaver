@@ -1,0 +1,182 @@
+namespace model.civil
+
+@derive(Copy, Eq)
+pub enum Form {
+    Segment,
+    FreeLine,
+    LineTo,
+    LineFrom,
+    FloatLine,
+    NextLine,
+    NextArc,
+    FixedArc,
+    FloatArc,
+    Circle,
+    ArcFrom,
+    ArcTo,
+    FreeThrough,
+    FloatThrough,
+    Toward,
+    Fillet,
+    Offset,
+    Compound,
+    Placed,
+    SpiralIn,
+    SpiralOut,
+    Transition,
+    SpiralCurve,
+    CurveSpiral,
+    Spiral,
+    Between,
+    Paired,
+    CurveTo,
+    Joined,
+    Bridged,
+    SpiralLine,
+    Triple,
+    Widening,
+    Reversal,
+    Into,
+    ReverseThrough,
+    Returning,
+    Points,
+    Group,
+    Reverses,
+    Fitted,
+    Unknown,
+}
+
+pub struct Span {
+    pub id: i32
+    pub previous: i32 = 0i32
+    pub next: i32 = 0i32
+    pub form: Form = .Unknown
+    pub a: model.types.Vec2 = model.types.Vec2 {}
+    pub b: model.types.Vec2 = model.types.Vec2 {}
+    pub c: model.types.Vec2 = model.types.Vec2 {}
+    pub v: [f64; 7] = [0.0; 7]
+    pub turned: bool = false
+    pub flag: bool = false
+    pub shape: i32 = 256i32
+    pub points: Vec<model.types.Vec2> = Vec.new<model.types.Vec2>()
+}
+
+@derive(Copy, Eq)
+pub enum Stroke {
+    Line,
+    Curve,
+    Spiral,
+}
+
+pub struct Piece {
+    pub stroke: Stroke
+    pub curvature: f64
+    pub points: Vec<model.types.Vec2>
+}
+
+pub struct GeometryPoint {
+    pub point: model.types.Vec2
+    pub distance: f64
+    pub name: str
+}
+
+priv const STEP: f64 = 1.0
+priv const TOLERANCE: f64 = 0.01
+
+priv fn cross(a: model.types.Vec2, b: model.types.Vec2) -> f64 { a.x * b.y - a.y * b.x }
+
+priv fn unit(v: model.types.Vec2) -> Option<model.types.Vec2> {
+    let length = std.f64.hypot(v.x, v.y)
+    if !(length > 1.0e-12) { return .None }
+    .Some(model.types.Vec2 { x: v.x / length, y: v.y / length })
+}
+
+priv fn heading(v: model.types.Vec2) -> f64 { std.f64.atan2(v.y, v.x) }
+
+priv fn direction(h: f64) -> model.types.Vec2 { heading_point(h) }
+
+priv fn around(angle: f64) -> f64 { std.f64.rem_euclid(angle, 2.0 * PI) }
+
+priv fn normalize(angle: f64) -> f64 { around(angle + PI) - PI }
+
+priv fn left(u: model.types.Vec2) -> model.types.Vec2 { model.types.Vec2 { x: -u.y, y: u.x } }
+
+priv fn intersect(p: model.types.Vec2, u: model.types.Vec2, q: model.types.Vec2, v: model.types.Vec2) -> Option<model.types.Vec2> {
+    let den = cross(u, v)
+    if std.f64.abs(den) < 1.0e-12 { return .None }
+    let t = cross(q.subtract(p), v) / den
+    .Some(p.add(u.scale(t)))
+}
+
+priv fn sign_of(x: f64) -> f64 { if x < 0.0 { -1.0 } else { 1.0 } }
+
+priv fn bend(radius: f64, clockwise: bool) -> f64 {
+    if clockwise { -1.0 / radius } else { 1.0 / radius }
+}
+
+priv fn finite(p: model.types.Vec2) -> bool { std.f64.is_finite(p.x) && std.f64.is_finite(p.y) }
+
+priv fn steps(length: f64, floor: u64) -> u64 {
+    let whole = std.f64.ceil(length / STEP)
+    if !(whole > floor.to_f64()) { floor } else if whole >= 20000.0 { 20000u64 } else { whole.to_u64() }
+}
+
+@derive(Copy)
+struct Shape {
+    pub code: i32
+}
+
+fn Shape.solved(s: Shape) -> bool { s.code >= 256i32 && s.code <= 262i32 }
+
+fn Shape.along(s: Shape) -> bool { s.code == 256i32 || s.code == 259i32 || s.code == 261i32 || s.code == 262i32 }
+
+fn Shape.allows(s: Shape, length: f64, radius: f64) -> bool {
+    if s.code == 257i32 { return 3.0 * ((1.0 / 3.0 - 1.5 / (PI * PI)) / 8.0) * length * length < radius * radius }
+    s.solved()
+}
+
+fn Shape.parent(s: Shape) -> Shape {
+    if s.code > 0x100000i32 { Shape { code: s.code - 0x100000i32 } } else { s }
+}
+
+fn Shape.reach(s: Shape, length: f64, radius: f64) -> Option<(model.types.Vec2, f64)> {
+    if s.along() {
+        let p = spiral_end(s.code, length, radius) ?? return .None
+        return .Some((p, length / radius * integral(s.code, 1.0)))
+    }
+    let x = tangent_extent(s.code, length, radius) ?? return .None
+    let local = tangent_offset(s.code, length, radius, x, x)
+    .Some((model.types.Vec2 { x: x, y: local.0 }, std.f64.atan(local.1)))
+}
+
+fn Shape.turn(s: Shape, length: f64, k: f64) -> f64 {
+    if length <= 1.0e-9 || k == 0.0 { return 0.0 }
+    if !s.along() {
+        if s.reach(length, 1.0 / std.f64.abs(k)) is .Some(r) { return sign_of(k) * r.1 }
+    }
+    k * length / 2.0
+}
+
+fn Shape.curvature_for(s: Shape, turn: f64, lengths: [f64]) -> f64 {
+    let total = 0.0
+    for l in lengths { total = total + l }
+    let k = 2.0 * turn / total
+    if !s.along() {
+        for _ in 0u64..60u64 {
+            let sum = 0.0
+            for l in lengths { sum = sum + s.turn(l, k) }
+            k = k * (turn / sum)
+        }
+    }
+    k
+}
+
+fn Shape.length_for(s: Shape, turn: f64, k: f64) -> f64 {
+    let length = 2.0 * turn / k
+    if !s.along() && length > 0.0 {
+        for _ in 0u64..60u64 { length = length * (turn / s.turn(length, k)) }
+    }
+    length
+}
+
+fn Shape.fraction(s: Shape, t: f64) -> f64 { integral(s.code, t) }

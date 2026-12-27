@@ -1,0 +1,112 @@
+namespace civil.label
+
+@derive(Copy, Eq)
+pub enum SegmentPosition {
+    Station(f64),
+    Ratio(f64),
+}
+
+priv fn label_vertices(objects: dwg.write.NamedObjects, target: dwg.write.Body) -> Option<Vec<model.network.Vertex>> {
+    let figure = target.dxf_name == "AECC_SVFIGURE"
+    let refs = target.references.buffer.view_of()
+    let h = bits.stream.BitCursor.slice(0u64, refs.len(), .AC1032)
+    let _ = h.read_handle(refs)
+    let _ = h.read_handle(refs)
+    let (_, container) = h.read_handle(refs)
+    if h.has_error || container == 0u64 { return .None }
+    let id = 0i32
+    if !figure {
+        let raw = civil.record.materialize(target.main)
+        let cursor = bits.stream.BitCursor.slice(0u64, raw.len(), .AC1032)
+        cursor.set_end(target.main.bit_position())
+        let (_, edge) = civil.pipe.feature_edge(mut cursor, raw.view_of()) ?? return .None
+        id = edge
+    }
+    for b in objects.aec {
+        if b.handle != container || b.dxf_name != "AECC_FEATURE_STYLE" { continue }
+        let raw = civil.record.materialize(b.main)
+        let cursor = bits.stream.BitCursor.slice(0u64, raw.len(), .AC1032)
+        cursor.set_end(b.main.bit_position())
+        let graph = civil.site.read_topology(cursor, raw.view_of(), b.handle, b.owner) ?? return .None
+        if figure && graph.edges.len() != 1u64 { return .None }
+        for edge in graph.edges { if figure || edge.id == id { return .Some(edge.vertices.clone()) } }
+    }
+    .None
+}
+
+pub fn add_general(mut objects: dwg.write.NamedObjects, d: Segment, label: GeneralSegment, position: SegmentPosition) -> bool {
+    if d.state != 0x20u8 || d.handle == 0u64 || label.geometry is .Inserted { return false }
+    let body = dwg.write.Body.new("AECC_GENERAL_SEGMENT_LABEL", d.handle)
+    body.layer = d.layer
+    for target in objects.aec {
+        if target.handle != d.target { continue }
+        let name = target.dxf_name
+        if name != "AECC_FEATURE_LINE" && name != "AECC_AUTO_CORRIDOR_FEATURE_LINE" && name != "AECC_SVFIGURE" { return false }
+        if label.geometry is .Distance(_) && name != "AECC_FEATURE_LINE" { return false }
+        if label.geometry is .Note(_) && name != "AECC_SVFIGURE" { return false }
+        if !civil.record.label_targets(objects, d.handle, d.target, name, d.style, 0u64) ||
+            !civil.record.label_targets(objects, d.handle, d.target, name, d.alternate, 0u64) { return false }
+        let vertices = label_vertices(objects, target) ?? return false
+        let (ratio, distance, point) = civil.record.along_segment(vertices.view_of(), position) ?? return false
+        let geometry = match label.geometry {
+            .Distance(_) => SegmentGeometry.Distance(distance)
+            .Figure(_) => SegmentGeometry.Figure(point)
+            .Note(p) => SegmentGeometry.Note(p)
+            .Inserted => return false
+        }
+        let revision = if geometry is .Note(_) { label.revision } else { 2u8 }
+        if !write_general(mut body.main, label, ratio, geometry, revision) { return false }
+        break
+    }
+    if body.main.bit_position() == 0u64 { return false }
+    for h in [0u64, 0u64, d.target] { body.references.write_handle(4u8, h) }
+    for h in [0u64, d.handle] { body.references.write_handle(5u8, h) }
+    body.references.write_handle(4u8, 0u64)
+    for h in [0u64, d.style, d.alternate] { body.references.write_handle(5u8, h) }
+    for s in ["AeccImpGeneralLabel", "", "", ""] { body.text.write_text(s) }
+    objects.aec.push(move body)
+    true
+}
+
+priv fn shifted_segment(scan: civil.record.DwgScan, i: u64, position: SegmentPosition) -> Option<Vec<u8>> {
+    let d = scan.segment_label(i) ?? return .None
+    if d.state != 0x20u8 { return .None }
+    let target = civil.record.record_index(scan, d.target) ?? return .None
+    let line = scan.corridor_feature(target) ?? return .None
+    let vertices = line.vertices(scan) ?? return .None
+    let (ratio, _, point) = civil.record.along_segment(vertices.view_of(), position) ?? return .None
+    let label = scan.general_segment(i) ?? return .None
+    let geometry = match label.geometry {
+        .Figure(_) => SegmentGeometry.Figure(point)
+        .Note(_) => SegmentGeometry.Note(point)
+        _ => return .None
+    }
+    let row = scan.records[i]
+    let data = scan.object_bytes.view_of()
+    let rec = civil.record.read_object_record_at(data, row.span_start.to_u64(), scan.version)
+    let refs = rec.mr.handle.bit_position()
+    if !rec.ok || !civil.record.native_start(mut rec.mr, data, row, scan.version) { return .None }
+    let raw = data[rec.mr.main.base..row.span_end.to_u64()]
+    let start = rec.mr.main.bit_position()
+    let end = rec.mr.main.end_bit
+    if start > end || end > refs { return .None }
+    let saved = bits.stream.BitWriter.new(.AC1032)
+    dwg.delta.copy_bit_range(mut saved, raw, start, end)
+    let check = bits.stream.BitWriter.new(.AC1032)
+    if !write_general(mut check, label, label.ratio, label.geometry, label.revision) ||
+        check.bit_position() != end - start || saved.into_bytes() != check.into_bytes() { return .None }
+    let out = bits.stream.BitWriter.new(.AC1032)
+    dwg.delta.copy_bit_range(mut out, raw, 0u64, start)
+    if !write_general(mut out, label, ratio, geometry, label.revision) || out.bit_position() != end { return .None }
+    let limit = raw.len() * 8u64 - (raw.len() * 8u64 - refs) % 8u64
+    dwg.delta.copy_bit_range(mut out, raw, end, limit)
+    .Some(move dwg.delta.wrap_body(move out.into_bytes(), refs))
+}
+
+pub fn move_general(data: [u8], handle: u64, position: SegmentPosition) -> Vec<u8> fails { civil.record.Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail civil.record.Error { msg: "General label edits require R2018" } }
+    let scan = civil.record.scan(data)?
+    let i = civil.record.record_index(scan, handle) ?? fail civil.record.Error { msg: "Missing segment label" }
+    let record = shifted_segment(scan, i, position) ?? fail civil.record.Error { msg: "Unsupported corridor label or invalid position" }
+    civil.record.write_grade(data, handle, move record)?
+}

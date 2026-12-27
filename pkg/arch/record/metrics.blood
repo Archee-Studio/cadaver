@@ -1,0 +1,226 @@
+namespace arch.record
+
+@derive(Copy, Eq)
+pub enum NumberRole {
+    ProfileX,
+    ProfileY,
+    Width,
+    Height,
+    Length,
+    Section,
+}
+
+@derive(Copy, Eq)
+pub struct StoredNumber {
+    pub bit: u64
+    pub value: f64
+    pub role: NumberRole
+}
+
+priv struct Opening {
+    origin: bits.version.Pt3
+    along: bits.version.Pt3
+    across: bits.version.Pt3
+    width: f64
+    height: f64
+    width_at: u64
+    lines: Vec<Vec<model.types.Vec3>>
+}
+
+priv fn measured_frame(mut r: bits.stream.MergedCursor, data: [u8], schema: i16) -> Option<[bits.version.Pt3; 4]> {
+    let marker = r.read_bs(data)
+    if (marker != 50i16 && marker != 60i16 && marker != 70i16 && marker != 80i16) || !r.read_bit(data) || !r.read_bit(data) { return .None }
+    if r.read_bs(data) != schema || r.read_bs(data) != marker { return .None }
+    let _ = r.read_text(data)
+    let second = if marker == 50i16 { 51i16 } else { marker }
+    if r.read_bs(data) != second || r.read_bs(data) != 0i16 { return .None }
+    let flag = r.read_byte(data)
+    let _ = r.read_bit(data)
+    if flag == 0u8 {
+        if civil.record.frame_points(mut r, data) is .None { return .None }
+        let _ = r.read_bit(data)
+    }
+    if r.read_bs(data) != marker { return .None }
+    let _ = r.read_text(data)
+    let v = civil.record.frame_points(mut r, data) ?? return .None
+    if r.read_text(data).len() != 0u64 { return .None }
+    let _ = r.read_resolved(data)
+    if r.read_bs(data) != marker || r.main.has_error || r.handle.has_error || (r.has_text && r.text.has_error) { return .None }
+    let a = v[1u64]
+    let b = v[2u64]
+    let turn = bits.version.Pt3 { x: b.x + a.y, y: b.y - a.x, z: b.z }
+    let up = bits.version.Pt3 { x: v[3u64].x, y: v[3u64].y, z: v[3u64].z - 1.0 }
+    if std.f64.abs(a.z) > 1e-9 || std.f64.abs(b.z) > 1e-9 || std.f64.abs(std.f64.sqrt(civil.record.dot(a, a)) - 1.0) > 1e-6
+        || std.f64.sqrt(civil.record.dot(turn, turn)) > 1e-6 || std.f64.sqrt(civil.record.dot(up, up)) > 1e-6 { return .None }
+    if std.f64.abs(std.f64.sqrt(civil.record.dot(b, b)) - 1.0) > 1e-6 || std.f64.abs(civil.record.dot(a, b)) > 1e-6 { return .None }
+    .Some(v)
+}
+
+pub fn opening_read(scan: civil.record.DwgScan, index: u64) -> Option<Opening> {
+    if index >= scan.records.len() || scan.version != .AC1032 { return .None }
+    let row = scan.records[index]
+    let (kind, _) = civil.record.object_class(row.dxf_name) ?? return .None
+    let schema = if kind == .Door { 558i16 } else if kind == .Window { 559i16 } else if kind == .Opening { 560i16 } else { return .None }
+    if row.is_object { return .None }
+    let data = scan.object_bytes.view_of()
+    let preview = bits.stream.BitCursor.empty(.AC1032)
+    let r = civil.record.class_record(scan, index, row.dxf_name, mut preview) ?? return .None
+    let lines = civil.record.profile_lines(preview, data) ?? return .None
+    let v = measured_frame(mut r, data, schema) ?? return .None
+    let width_at = r.main.bit_position()
+    let at = r.main
+    let width = civil.record.full_double(mut at, data, width_at, 0u64)
+    let height = civil.record.full_double(mut at, data, width_at, 66u64)
+    if at.has_error || !civil.record.measured(width) || !civil.record.measured(height) { return .None }
+    if lines.len() == 0u64 { return .None }
+    .Some(move Opening { origin: v[0u64], along: v[1u64], across: v[2u64], width, height, width_at, lines: move lines })
+}
+
+pub fn sizes(scan: civil.record.DwgScan, index: u64) -> Vec<StoredNumber> {
+    let sizes = Vec.new<StoredNumber>()
+    if opening_read(scan, index) is .Some(o) {
+        sizes.push(StoredNumber { bit: o.width_at, value: o.width, role: .Width })
+        sizes.push(StoredNumber { bit: o.width_at + 66u64, value: o.height, role: .Height })
+        return sizes
+    }
+    if index >= scan.records.len() || scan.version != .AC1032 { return sizes }
+    let row = scan.records[index]
+    let (kind, _) = civil.record.object_class(row.dxf_name) ?? return sizes
+    if row.is_object || (kind != .Stair && kind != .StructuralMember) { return sizes }
+    let data = scan.object_bytes.view_of()
+    let preview = bits.stream.BitCursor.empty(.AC1032)
+    let r = civil.record.class_record(scan, index, row.dxf_name, mut preview) ?? return sizes
+    let base = preview.end_bit
+    if base == 0u64 || civil.record.profile_lines(preview, data) is .None { return sizes }
+    if kind == .Stair {
+        let any = bits.version.Pt3.zero()
+        let frame = civil.record.Placement {
+            handle: row.handle, schema: 0i16, marker: 0i16, description: "", identifier: "", rigid: true, local_box: .None,
+            origin: any, x_axis: any, y_axis: any, z_axis: any,
+        }
+        let s = civil.record.stair(r.main, data, base, frame, 0.0) ?? return sizes
+        if !civil.record.measured(s.run) || !civil.record.measured(s.width) || !civil.record.measured(s.height) { return sizes }
+        sizes.push(StoredNumber { bit: base + 482u64, value: s.run, role: .Length })
+        sizes.push(StoredNumber { bit: base + 3040u64, value: s.width, role: .Width })
+        sizes.push(StoredNumber { bit: base + 350u64, value: s.height, role: .Height })
+        return sizes
+    }
+    let m = civil.record.member_extent(r.main, data, base) ?? return sizes
+    if !civil.record.measured(m.0) || !civil.record.measured(m.1) || !civil.record.measured(m.2) { return sizes }
+    sizes.push(StoredNumber { bit: base + 232u64, value: m.0, role: .Length })
+    sizes.push(StoredNumber { bit: base + 304u64, value: m.1, role: .Section })
+    sizes.push(StoredNumber { bit: base + 376u64, value: m.2, role: .Section })
+    sizes
+}
+
+pub struct Layout {
+    pub origin: bits.version.Pt3
+    pub along: bits.version.Pt3
+    pub across: bits.version.Pt3
+    pub length: f64
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub spacing: f64 = 0.0
+}
+
+pub fn layout(scan: civil.record.DwgScan, index: u64) -> Option<Layout> {
+    if index >= scan.records.len() { return .None }
+    let row = scan.records[index]
+    let (kind, _) = civil.record.object_class(row.dxf_name) ?? return .None
+    if row.is_object || (kind != .Stair && kind != .Railing && kind != .CurtainWall && kind != .ColumnGrid && kind != .CeilingGrid) { return .None }
+    let data = scan.object_bytes.view_of()
+    let preview = bits.stream.BitCursor.empty(.AC1032)
+    let r = civil.record.class_record(scan, index, row.dxf_name, mut preview) ?? return .None
+    let p = civil.record.placement(mut r, data, row.handle) ?? return .None
+    if !p.rigid || !civil.record.pt3_finite(p.origin.x, p.origin.y, p.origin.z) { return .None }
+    let along = civil.record.plan_axis(p.x_axis) ?? return .None
+    let across = civil.record.plan_axis(p.y_axis) ?? return .None
+    if kind == .Stair {
+        if scan.version != .AC1032 || civil.record.profile_lines(preview, data) is .None { return .None }
+        let s = civil.record.stair(r.main, data, preview.end_bit, p, 0.0) ?? return .None
+        return .Some(Layout { origin: p.origin, along, across, length: s.run, width: s.width, height: s.height })
+    }
+    let lines = civil.record.profile_lines(preview, data) ?? return .None
+    let length = civil.record.profile_extent(lines.view_of(), along) ?? return .None
+    if kind == .Railing {
+        if !civil.record.positive(length) { return .None }
+        if p.marker < 60i16 { let _ = r.read_text(data) }
+        if r.read_text(data).len() != 0u64 { return .None }
+        let _ = r.read_resolved(data)
+        if r.read_bs(data) != p.marker { return .None }
+        let x = r.read_bd(data)
+        let y = r.read_bd(data)
+        let z = r.read_bd(data)
+        if r.main.has_error || r.handle.has_error || r.text.has_error || !civil.record.positive(x) || !civil.record.positive(y) || !civil.record.positive(z) { return .None }
+        let top = if x > y { x } else { y }
+        let low = if x < y { x } else { y }
+        let middle = if z > top { top } else if z < low { low } else { z }
+        let spacing = if middle < length { middle } else { length }
+        return .Some(Layout { origin: p.origin, along, across, length, height: if z > top { z } else { top }, spacing: if spacing < 1.0 { 1.0 } else { spacing } })
+    }
+    if kind == .CurtainWall {
+        let depth = civil.record.profile_extent(lines.view_of(), across) ?? 0.0
+        if !civil.record.positive(length) { return .None }
+        let tall = civil.record.profile_extent(lines.view_of(), bits.version.Pt3.z_axis()) ?? 0.0
+        return .Some(Layout {
+            origin: p.origin, along, across, length,
+            width: if depth < 1.0 { 1.0 } else { depth }, height: if civil.record.positive(tall) { tall } else { 2500.0 },
+        })
+    }
+    let width = civil.record.profile_extent(lines.view_of(), across) ?? return .None
+    if !civil.record.positive(length) || !civil.record.positive(width) { return .None }
+    let span = if width > length { width } else { length }
+    let step = if kind == .ColumnGrid { 6000.0 } else { 600.0 }
+    let spacing = if span < step { span } else { step }
+    .Some(Layout { origin: p.origin, along, across, length, width, spacing: if spacing < 1.0 { 1.0 } else { spacing } })
+}
+
+pub fn member(scan: civil.record.DwgScan, index: u64) -> Option<model.arch.Member> {
+    if index >= scan.records.len() || scan.version != .AC1032 { return .None }
+    let row = scan.records[index]
+    let (kind, _) = civil.record.object_class(row.dxf_name) ?? return .None
+    if row.is_object || kind != .StructuralMember { return .None }
+    let data = scan.object_bytes.view_of()
+    let preview = bits.stream.BitCursor.empty(.AC1032)
+    let r = civil.record.class_record(scan, index, row.dxf_name, mut preview) ?? return .None
+    if preview.end_bit == 0u64 || civil.record.profile_lines(preview, data) is .None { return .None }
+    civil.record.structural_member(r.main, data, preview.end_bit, row.handle)
+}
+
+pub fn numbers(scan: civil.record.DwgScan, index: u64) -> Vec<StoredNumber> {
+    let numbers = Vec.new<StoredNumber>()
+    if index >= scan.records.len() || scan.records[index].is_object { return numbers }
+    let row = scan.records[index]
+    let data = scan.object_bytes.view_of()
+    let preview = bits.stream.BitCursor.empty(.AC1032)
+    let r = civil.record.class_record(scan, index, row.dxf_name, mut preview) ?? return numbers
+    let base = preview.end_bit
+    if row.dxf_name == "AECS_MEMBER" && scan.version == .AC1032 && base != 0u64 {
+        let m = civil.record.structural_member(r.main, data, base, row.handle) ?? return numbers
+        numbers.push(StoredNumber { bit: base + 232u64, value: m.length, role: .Length })
+        numbers.push(StoredNumber { bit: base + 304u64, value: m.breadth, role: .Section })
+        numbers.push(StoredNumber { bit: base + 376u64, value: m.depth, role: .Section })
+        return numbers
+    }
+    let p = civil.record.placement(mut r, data, row.handle) ?? return numbers
+    if row.kind == .Stair && scan.version == .AC1032 && base != 0u64 {
+        let s = civil.record.stair(r.main, data, base, p, 0.0) ?? return numbers
+        numbers.push(StoredNumber { bit: base + 482u64, value: s.run, role: .Length })
+        numbers.push(StoredNumber { bit: base + 3040u64, value: s.width, role: .Width })
+        numbers.push(StoredNumber { bit: base + 350u64, value: s.height, role: .Height })
+        return numbers
+    }
+    let size = civil.record.plan_size(mut r, data, mut p, row.kind) ?? return numbers
+    if row.kind == .Wall {
+        let frame = r.main
+        frame.seek(data, p.frame_bit)
+        let _ = frame.read_bd(data)
+        if frame.has_error { return numbers }
+        numbers.push(StoredNumber { bit: p.frame_bit, value: p.origin.x, role: .ProfileX })
+        numbers.push(StoredNumber { bit: frame.bit_position(), value: p.origin.y, role: .ProfileY })
+    }
+    numbers.push(StoredNumber { bit: size.width_at, value: size.width, role: .Width })
+    if row.kind == .Wall { numbers.push(StoredNumber { bit: size.length_at, value: size.length, role: .Length }) }
+    numbers.push(StoredNumber { bit: size.height_at, value: size.height, role: .Height })
+    numbers
+}

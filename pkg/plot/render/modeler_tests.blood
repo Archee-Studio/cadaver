@@ -1,0 +1,130 @@
+namespace plot.render
+
+priv fn add_solid(mut e: model.extended.Entities, m: solid.brep.AcisModel, binary: bool, owner: u64) fails { solid.brep.Error } {
+    let bytes = if binary { m.write_sab(false)? } else { std.bytes.of_str(m.write_sat()?) }
+    let (start, count) = e.push_acis(bytes.view_of())
+    e.solid3ds.push(move model.extended.Solid3D {
+        handle: 80u64 + e.solid3ds.len(), owner, color_aci: 1i16, acis_kind: model.extended.ACIS_SOLID3D,
+        acis_start: start, acis_len: count, is_binary: binary,
+    })
+}
+
+test "a box projects once per edge without face diagonals and skips a damaged sibling" {
+    let d = model.doc.CadDocument.new()
+    let e = model.extended.Entities.new()
+    e.solid3ds.push(move model.extended.Solid3D { handle: 60u64, acis_start: 55u32, acis_len: 8000u32 })
+    let m = solid.brep.build_box(model.types.Vec3.zero(), 3.0, 4.0, 5.0)
+    add_solid(mut e, m, true, 0u64)?
+    let scene = Scene.new()
+    scene.collect_sources = true
+    compile_extended(d, e, 0.01, mut scene)
+    assert scene.sources.len() == 1u64 && scene.sources[0u64].handle == 81u64
+    assert scene.segment_count() == 4u64 && scene.tri_idx.len() == 0u64
+    assert scene.bounds.min_x == -1.5 && scene.bounds.max_y == 2.0
+    let shaded = Scene.new()
+    shaded.visual_style = .Shaded
+    compile_extended(d, e, 0.01, mut shaded)
+    assert shaded.tri_idx.len() == 6u64 && shaded.segment_count() == 0u64
+}
+
+test "SAT sphere outlines follow chord tolerance inside a block" {
+    let d = model.doc.CadDocument.new()
+    let _ = d.tables.block_records.alloc(move model.tables.BlockRecord { handle: 211u64, name: "Tank" })
+    let _ = d.push_insert(move model.entities.InsertRow {
+        handle: 213u64, block_name: "Tank", x: 100.0, y: 200.0, sx: 2.0, sy: 3.0,
+    })
+    let e = model.extended.Entities.new()
+    let m = solid.brep.build_sphere(model.types.Vec3.zero(), 5.0)
+    add_solid(mut e, m, false, 211u64)?
+    let coarse = Scene.new()
+    let fine = Scene.new()
+    compile_extended(d, e, 0.25, mut coarse)
+    compile_extended(d, e, 0.01, mut fine)
+    assert fine.segment_count() > coarse.segment_count()
+    assert fine.bounds.min_x == 90.0 && fine.bounds.max_x == 110.0
+    assert fine.bounds.min_y == 185.0 && fine.bounds.max_y == 215.0
+}
+
+test "analytic round bodies have a visible outline" {
+    let d = model.doc.CadDocument.new()
+    let e = model.extended.Entities.new()
+    let p = model.types.Vec3.zero()
+    add_solid(mut e, solid.brep.build_cylinder(p, 2.0, 4.0), true, 0u64)?
+    add_solid(mut e, solid.brep.build_cone(p, 3.0, 7.0), false, 0u64)?
+    add_solid(mut e, solid.brep.build_torus(p, 5.0, 2.0), true, 0u64)?
+    let scene = Scene.new()
+    scene.collect_sources = true
+    compile_extended(d, e, 0.01, mut scene)
+    assert scene.sources.len() == 3u64
+    assert scene.sources[1u64].first_segment > 0u64
+    assert scene.sources[2u64].first_segment > scene.sources[1u64].first_segment
+    assert scene.bounds.min_x == -7.0 && scene.bounds.max_x == 7.0
+}
+
+test "Modeler wireframe restores a transformed edge when the body is missing" {
+    let d = model.doc.CadDocument.new()
+    let e = model.extended.Entities.new()
+    let v = model.modeler.Record { frame: true }
+    for kind in [2u8, 3u8] {
+        let wire = model.modeler.Wire {
+            kind, color: 3i32, transform: true, x_axis: model.types.Vec3 { y: 1.0 }, y_axis: model.types.Vec3 { x: -1.0 },
+            translation: model.types.Vec3 { x: 10.0 }, scale: 2.0,
+        }
+        wire.points.push(model.types.Vec3 { x: 1.0, y: 2.0 })
+        wire.points.push(model.types.Vec3 { x: 3.0, y: 4.0 })
+        v.wires.push(move wire)
+    }
+    e.solid3ds.push(move model.extended.Solid3D { handle: 0x83u64 })
+    e.modeler.insert(0u64, move v)
+    let scene = Scene.new()
+    scene.collect_sources = true
+    compile_extended(d, e, 0.01, mut scene)
+    assert scene.sources.len() == 1u64 && scene.sources[0u64].handle == 0x83u64 && scene.sources[0u64].geometry == .Body
+    assert scene.segment_count() == 1u64 && scene.seg_rgba[0u64] == aci_rgba(3i16)
+    assert scene.bounds.min_x == 2.0 && scene.bounds.max_x == 6.0 && scene.bounds.min_y == 2.0 && scene.bounds.max_y == 6.0
+}
+
+test "modeler side windows cull faces and merge coincident edges after projection" {
+    let d = model.doc.CadDocument.new()
+    let e = model.extended.Entities.new()
+    add_solid(mut e, solid.brep.build_box(model.types.Vec3.zero(), 3.0, 4.0, 5.0), true, 0u64)?
+    e.viewports.push(move model.extended.ViewportRow {
+        vp_id: 2i16, width: 50.0, height: 50.0, view_height: 50.0, dir_x: 1.0, dir_z: 0.0, render_mode: 5u8,
+    })
+    let sheet = plot.viewport.project(d, e, 0u64, plot.viewport.aci_table(), 0.1) ?? { assert false; return }
+    assert sheet.scene.segment_count() == 4u64
+    assert sheet.scene.triangle_count() == 2u64
+    for i in 0u64..sheet.scene.vertex_count() { assert std.f64.abs(sheet.scene.vertex(i).0) == 2.0 }
+    for i in 0u64..sheet.scene.vertex_count() { assert std.f64.abs(sheet.scene.vertex(i).1) == 2.5 }
+}
+
+test "modeler isometric windows retain the twelve edges of a mirrored box" {
+    let d = model.doc.CadDocument.new()
+    let _ = d.tables.block_records.alloc(move model.tables.BlockRecord { name:"Column", handle: 11u64 })
+    let _ = d.push_insert(move model.entities.InsertRow { handle:12u64, block_name:"Column", sx:-1.0 })
+    let e = model.extended.Entities.new()
+    add_solid(mut e, solid.brep.build_box(model.types.Vec3.zero(), 3.0, 4.0, 5.0), false, 11u64)?
+    e.viewports.push(move model.extended.ViewportRow {
+        vp_id: 2i16, width: 50.0, height: 50.0, view_height: 50.0, dir_x: 1.0, dir_y:1.0, dir_z:1.0, render_mode: 5u8,
+    })
+    let sheet = plot.viewport.project(d, e, 0u64, plot.viewport.aci_table(), 0.1) ?? { assert false; return }
+    assert sheet.scene.segment_count() == 12u64 && sheet.scene.triangle_count() == 6u64
+}
+
+test "modeler vertical cached wire is visible from the side" {
+    let d = model.doc.CadDocument.new()
+    let e = model.extended.Entities.new()
+    let cache = model.modeler.Record { frame:true }
+    let wire = model.modeler.Wire { kind:2u8 }
+    wire.points.push(model.types.Vec3 { z:1.0 })
+    wire.points.push(model.types.Vec3 { z:7.0 })
+    cache.wires.push(move wire)
+    e.solid3ds.push(move model.extended.Solid3D { handle:0x83u64 })
+    e.modeler.insert(0u64, move cache)
+    e.viewports.push(move model.extended.ViewportRow {
+        vp_id: 2i16, width: 50.0, height: 50.0, view_height: 50.0, dir_y: 1.0, dir_z: 0.0,
+    })
+    let sheet = plot.viewport.project(d, e, 0u64, plot.viewport.aci_table(), 0.1) ?? { assert false; return }
+    assert sheet.scene.segment_count() == 1u64
+    assert sheet.scene.segment(0u64).1 == 1.0 && sheet.scene.segment(0u64).3 == 7.0
+}

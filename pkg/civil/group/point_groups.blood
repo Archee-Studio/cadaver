@@ -1,0 +1,260 @@
+namespace civil.group
+
+priv fn default_settings() -> civil.record.GroupSettings {
+    let tail = "10100101010111101010101010100000000000000000000000000000000000000000000000000000000000000000101010000000000000000000000000000000000000000000000000000000000000000010"
+    let rest = bits.stream.BitWriter.new(.AC1032)
+    for i in 14u64..tail.len() { rest.write_bit(tail.byte(i) == 49u8) }
+    civil.record.GroupSettings { rest: move rest }
+}
+
+priv struct Listed {
+    tag: i32
+    handle: u64
+    title: str
+}
+
+priv struct Outer {
+    handle: u64
+    owner: u64
+    list: Vec<Listed>
+}
+
+priv fn outer_query(s: civil.record.Stored) -> Option<Outer> {
+    for row in s.scan.records {
+        if row.dxf_name != "AECC_QUERY_STATEMENT" { continue }
+        let b = s.body(row.handle) ?? continue
+        let r = civil.record.main_fields(b) ?? continue
+        if (r.long() ?? return .None) != 75i32 { continue }
+        let count = r.long() ?? return .None
+        if count < 0i32 || count.to_u64() > r.at.remaining() { return .None }
+        let held = civil.record.handles_of(b)
+        let strings = civil.record.style_strings(b) ?? return .None
+        if held.len() < count.to_u64() || strings.len() <= count.to_u64() { return .None }
+        let list = Vec.new<Listed>()
+        for i in 0i32..count {
+            let tag = r.long() ?? return .None
+            list.push(move Listed { tag, handle: held[i.to_u64()], title: strings[i.to_u64() + 1u64].clone() })
+        }
+        return .Some(move Outer { handle: row.handle, owner: b.owner, list: move list })
+    }
+    .None
+}
+
+priv fn write_outer(mut s: civil.record.Stored, outer: Outer) -> bool {
+    let b = dwg.write.Body.new("AECC_QUERY_STATEMENT", outer.handle)
+    b.owner = outer.owner
+    b.main.write_bs(0x04BEi16)
+    b.main.write_bl(75i32)
+    b.main.write_bl(outer.list.len().to_i32())
+    for q in outer.list { b.main.write_bl(q.tag) }
+    let tail = "100100010"
+    for i in 0u64..tail.len() { b.main.write_bit(tail.byte(i) == 49u8) }
+    b.text.write_text("")
+    for q in outer.list {
+        b.text.write_text(q.title)
+        b.references.write_handle(2u8, q.handle)
+    }
+    b.text.write_text("")
+    s.put(move b)
+}
+
+priv fn bucket(key: i32) -> u32 { key.to_u32() % 8u32 }
+
+priv fn group_bodies(s: civil.record.Stored) -> Vec<civil.record.GroupRecord> {
+    let out = Vec.new<civil.record.GroupRecord>()
+    for row in s.scan.records {
+        if row.dxf_name != "AECC_POINT_PG" { continue }
+        let b = s.body(row.handle) ?? continue
+        if civil.record.parse_group(b) is .Some(g) { out.push(g) }
+    }
+    move out
+}
+
+priv fn override_tag(s: civil.record.Stored, text: str) -> i32 {
+    let top = 0x80040000u32
+    for g in group_bodies(s) {
+        if g.settings.raw is .Some(raw) {
+            if (raw.0.to_u32() & 0x80000000u32) != 0u32 {
+                if raw.1 == text { return raw.0 }
+                top = std.num.max(top, raw.0.to_u32())
+            }
+        }
+        if (g.settings.classification.to_u32() & 0x80000000u32) != 0u32 {
+            if g.settings.class_name is .Some(name) { if name == text { return g.settings.classification } }
+            top = std.num.max(top, g.settings.classification.to_u32())
+        }
+    }
+    (top + 1u32).to_i32()
+}
+
+priv fn point_database(s: civil.record.Stored) -> model.cogo.Database fails { civil.record.Error } {
+    let db = s.scan.civil.database ?? fail civil.record.Error { msg: "The drawing has no point database" }
+    let out = model.cogo.Database.new(db.handle, db.root)
+    for p in db.points {
+        let q = model.cogo.Point.new(p.handle, p.number, p.position)
+        q.name = if p.name is .Some(name) { .Some(name.clone()) } else { .None }
+        q.description = if p.description is .Some(text) { .Some(text.clone()) } else { .None }
+        let _ = out.add(move q)
+    }
+    move out
+}
+
+priv fn group_name_taken(node: civil.record.PointNode, name: str, other: u64) -> bool {
+    for e in node.entries { if e.handle != other && model.objects.eq_ignore_ascii_case(e.name, name) { return true } }
+    false
+}
+
+priv fn write_point_group(mut s: civil.record.Stored, node: civil.record.PointNode, handle: u64, id: i32, serial: i32, name: str, description: str, query: model.cogo.Query) fails { civil.record.Error } {
+    let db = point_database(s)?
+    let taken = Vec.new<(str, model.cogo.Query)>()
+    if !s.scan.collect_queries(query.groups.view_of(), mut taken, 0u32) { fail civil.record.Error { msg: "A point group taken in needs a query this library reads" } }
+    let numbers_taken = Map.new<u32, bool>()
+    for other in query.groups {
+        for group in s.scan.civil.groups { if group.name == other { for n in group.numbers { numbers_taken.insert(n, true) } } }
+    }
+    let numbers = query.members_with(db, numbers_taken)
+    let bounds: [f64; 6] = [1.0e20, 1.0e20, 1.0e20, -1.0e20, -1.0e20, -1.0e20]
+    let first = true
+    for n in numbers {
+        if db.index(n) is .Some(i) {
+            let p = db.points[i].position
+            if first { bounds = [p.x, p.y, p.z, p.x, p.y, p.z]; first = false }
+            else {
+                bounds = [std.f64.min(bounds[0u64], p.x), std.f64.min(bounds[1u64], p.y), std.f64.min(bounds[2u64], p.z), std.f64.max(bounds[3u64], p.x), std.f64.max(bounds[4u64], p.y), std.f64.max(bounds[5u64], p.z)]
+            }
+        }
+    }
+    let outer = outer_query(s) ?? fail civil.record.Error { msg: "The drawing has no point query" }
+    let all = civil.record.node_all(s, node) ?? fail civil.record.Error { msg: "The point group node has no group of all points" }
+    let tag = id.wrapping_add(1i32)
+    let title = "Point Group Query - $name"
+    let at = 0u64
+    while at < outer.list.len() && outer.list[at].tag != tag { at = at + 1u64 }
+    let statement_handle = 0u64
+    let fresh = at == outer.list.len()
+    if fresh {
+        statement_handle = s.allocate()
+        let place = 0u64
+        while place < outer.list.len() && bucket(outer.list[place].tag) <= bucket(tag) { place = place + 1u64 }
+        try { outer.list.insert(place, move Listed { tag, handle: statement_handle, title: title.clone() })? } catch { std.NotFound { .. } => fail civil.record.Error { msg: "The query cannot be listed" } }
+    } else {
+        outer.list[at].title = title.clone()
+        statement_handle = outer.list[at].handle
+    }
+    let body = statement(statement_handle, outer.handle, tag, title, query, false, taken.view_of()) ?? fail civil.record.Error { msg: "The query cannot be written" }
+    let written = if fresh { s.add(move body, Vec.new<u64>()) } else { s.put(move body) }
+    if !written || !write_outer(mut s, outer) { fail civil.record.Error { msg: "The query cannot be written" } }
+    let record = civil.record.GroupRecord {
+        handle, id, serial, numbers: move numbers, bounds, all: false, name: name.clone(), description: description.clone(),
+        refs: [node.label_style, node.point_style, statement_handle, db.handle, node.handle, all.refs[5u64]],
+        settings: default_settings(),
+    }
+    let made = civil.record.group_record_body(record, node.handle)
+    let done = if s.has(handle) { s.put(move made) } else { s.add(move made, Vec.new<u64>()) }
+    if !done { fail civil.record.Error { msg: "The point group cannot be written" } }
+}
+
+pub fn add(data: [u8], name: str, description: str, numbers: [u32]) -> civil.record.Added fails { civil.record.Error } {
+    add_query(data, name, description, numbers_query(numbers)?)?
+}
+
+priv fn numbers_query(numbers: [u32]) -> model.cogo.Query fails { civil.record.Error } {
+    let values = Vec.new<u32>()
+    for n in numbers {
+        if n == 0u32 || n > 2147483647u32 { fail civil.record.Error { msg: "A point group needs point numbers" } }
+        if values.len() == 0u64 || values[values.len() - 1u64] != n { values.push(n) }
+    }
+    if values.len() == 0u64 { fail civil.record.Error { msg: "A point group needs point numbers" } }
+    model.cogo.Query { include: .Some(.Numbers(move values)) }
+}
+
+pub fn add_query(data: [u8], name: str, description: str, query: model.cogo.Query) -> civil.record.Added fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    if civil.record.point_node(s) is .None {
+        let supported = civil.point.prepare(data)?
+        s = civil.record.open_stored(supported.view_of())?
+    }
+    let node = civil.record.point_node(s) ?? fail civil.record.Error { msg: "The drawing has no point groups" }
+    if name == "" || group_name_taken(node, name, 0u64) { fail civil.record.Error { msg: "A point group name is empty or already used" } }
+    let top = 0u32
+    for e in node.entries { if (e.id.to_u32() & 0x80000000u32) != 0u32 { top = std.num.max(top, e.id.to_u32()) } }
+    if outer_query(s) is .Some(outer) {
+        for q in outer.list { if (q.tag.to_u32() & 0x80000000u32) != 0u32 { top = std.num.max(top, q.tag.to_u32()) } }
+    }
+    let id = (if top == 0u32 { 0x80010001u32 } else { std.num.max(top + 1u32, 0x80010001u32) }).to_i32()
+    let handle = s.allocate()
+    let serial = node.entries.len().to_i32()
+    for e in node.entries { if civil.record.group_serial(s, e.handle) is .Some(n) { serial = std.num.max(serial, n) } }
+    serial = serial + 1i32
+    let place = 0u64
+    while place < node.entries.len() && bucket(node.entries[place].id) <= bucket(id) { place = place + 1u64 }
+    try { node.entries.insert(place, move civil.record.Entry { id, handle, name: name.clone() })? } catch { std.NotFound { .. } => fail civil.record.Error { msg: "The point group cannot be listed" } }
+    write_point_group(mut s, node, handle, id, serial, name, description, query)?
+    if !civil.record.write_point_node(mut s, node) { fail civil.record.Error { msg: "The point group node cannot be written" } }
+    civil.record.Added { drawing: s.finish()?, handle }
+}
+
+pub fn set(data: [u8], group: u64, name: str, description: str, numbers: [u32]) -> Vec<u8> fails { civil.record.Error } {
+    set_query(data, group, name, description, numbers_query(numbers)?)?
+}
+
+pub fn set_query(data: [u8], group: u64, name: str, description: str, query: model.cogo.Query) -> Vec<u8> fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    let node = civil.record.point_node(s) ?? fail civil.record.Error { msg: "The drawing has no point groups" }
+    let at = 0u64
+    while at < node.entries.len() && node.entries[at].handle != group { at = at + 1u64 }
+    let all = civil.record.node_all(s, node) ?? fail civil.record.Error { msg: "The point group node has no group of all points" }
+    if at == node.entries.len() || group == all.handle { fail civil.record.Error { msg: "Not a named point group" } }
+    let body = s.body(group) ?? fail civil.record.Error { msg: "The point group cannot be read" }
+    if civil.record.plain_group(body) is .None || name == "" || group_name_taken(node, name, group) {
+        fail civil.record.Error { msg: "The point group has overrides, or the name is empty or already used" }
+    }
+    node.entries[at].name = name.clone()
+    let id = node.entries[at].id
+    let serial = civil.record.group_serial(s, group) ?? fail civil.record.Error { msg: "The point group cannot be read" }
+    write_point_group(mut s, node, group, id, serial, name, description, query)?
+    if !civil.record.write_point_node(mut s, node) { fail civil.record.Error { msg: "The point group node cannot be written" } }
+    s.finish()?
+}
+
+pub fn set_overrides(data: [u8], group: u64, overrides: model.cogo.Overrides) -> Vec<u8> fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    let body = s.body(group) ?? fail civil.record.Error { msg: "The point group cannot be read" }
+    if body.dxf_name != "AECC_POINT_PG" { fail civil.record.Error { msg: "Not a point group" } }
+    let g = civil.record.parse_group(body) ?? fail civil.record.Error { msg: "The point group record cannot be rewritten" }
+    if overrides.label_style is .Some(h) { g.refs[0u64] = h }
+    if overrides.point_style is .Some(h) { g.refs[1u64] = h }
+    if overrides.elevation is .Some(z) {
+        if !std.f64.is_finite(z) { fail civil.record.Error { msg: "The override elevation must be finite" } }
+        g.settings.elevation = z
+    }
+    g.settings.run = (if overrides.label_style is .Some(_) { 16u8 } else { 0u8 }) | (if overrides.point_style is .Some(_) { 8u8 } else { 0u8 })
+        | (g.settings.run & 6u8) | (if overrides.locked { 1u8 } else { 0u8 })
+    g.settings.flags = (g.settings.flags & 252u8) | (if overrides.elevation is .Some(_) { 2u8 } else { 0u8 }) | (if overrides.raw_description is .Some(_) { 1u8 } else { 0u8 })
+    if overrides.raw_description is .Some(text) {
+        let same = if g.settings.raw is .Some(raw) { if raw.1 == text { raw.0 } else { 0i32 } } else { 0i32 }
+        let tag = if same != 0i32 { same } else { override_tag(s, text) }
+        g.settings.raw = .Some((tag, text.clone()))
+    }
+    match overrides.classification {
+        .Unclassified => { g.settings.classification = 87i32; g.settings.class_name = .None }
+        .All => { g.settings.classification = 0xEA7i32; g.settings.class_name = .None }
+        .Custom(name) => {
+            if std.text.trim(name) == "" { fail civil.record.Error { msg: "A classification needs a name" } }
+            g.settings.classification = override_tag(s, name)
+            g.settings.class_name = .Some(name.clone())
+        }
+    }
+    let made = civil.record.group_record_body(g, body.owner)
+    if !s.put(move made) { fail civil.record.Error { msg: "The point group cannot be written" } }
+    s.finish()?
+}
+
+pub fn query(data: [u8], group: u64) -> Option<model.cogo.Query> fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    let body = s.body(group) ?? return .None
+    if body.dxf_name != "AECC_POINT_PG" { return .None }
+    let g = civil.record.parse_group(body) ?? return .None
+    if g.all { return .None }
+    s.scan.query_at(g.refs[2u64])
+}

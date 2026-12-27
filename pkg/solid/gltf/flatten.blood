@@ -1,0 +1,116 @@
+namespace solid.gltf
+
+priv fn cofactor_matrix(m: [f64; 16]) -> [f64; 9] {
+    [
+        m[5u64] * m[10u64] - m[6u64] * m[9u64],
+        m[6u64] * m[8u64] - m[4u64] * m[10u64],
+        m[4u64] * m[9u64] - m[5u64] * m[8u64],
+        m[9u64] * m[2u64] - m[10u64] * m[1u64],
+        m[10u64] * m[0u64] - m[8u64] * m[2u64],
+        m[8u64] * m[1u64] - m[9u64] * m[0u64],
+        m[1u64] * m[6u64] - m[2u64] * m[5u64],
+        m[2u64] * m[4u64] - m[0u64] * m[6u64],
+        m[0u64] * m[5u64] - m[1u64] * m[4u64],
+    ]
+}
+
+priv fn placed_vertex(v: solid.mesh.Vertex, m: [f64; 16], normal: [f64; 9], sign: f64) -> solid.mesh.Vertex fails { Error } {
+    let a = v.x.to_f64()
+    let b = v.y.to_f64()
+    let c = v.z.to_f64()
+    let x = (m[0u64] * a + m[4u64] * b + m[8u64] * c + m[12u64]).to_f32()
+    let y = (m[1u64] * a + m[5u64] * b + m[9u64] * c + m[13u64]).to_f32()
+    let z = (m[2u64] * a + m[6u64] * b + m[10u64] * c + m[14u64]).to_f32()
+    if !std.f64.is_finite(x.to_f64()) || !std.f64.is_finite(y.to_f64()) || !std.f64.is_finite(z.to_f64()) {
+        fail Error { msg: "glTF transformed vertex outside f32 range" }
+    }
+    let u = v.nx.to_f64()
+    let t = v.ny.to_f64()
+    let w = v.nz.to_f64()
+    let nx = normal[0u64] * u + normal[3u64] * t + normal[6u64] * w
+    let ny = normal[1u64] * u + normal[4u64] * t + normal[7u64] * w
+    let nz = normal[2u64] * u + normal[5u64] * t + normal[8u64] * w
+    let len = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+    if !std.f64.is_finite(len) { fail Error { msg: "glTF transformed normal overflow" } }
+    let inv = if len > 0.0 { sign / len } else { 0.0 }
+    solid.mesh.Vertex { x, y, z, nx: (nx * inv).to_f32(), ny: (ny * inv).to_f32(), nz: (nz * inv).to_f32() }
+}
+
+priv fn place_range(a: Assembly, node: u64, first: u64, end: u64, mut out: Scene) fails { Error } {
+    let m = a.world[node]
+    let normal = cofactor_matrix(m)
+    let det = m[0u64] * normal[0u64] + m[1u64] * normal[1u64] + m[2u64] * normal[2u64]
+    if !std.f64.is_finite(det) { fail Error { msg: "glTF non-finite determinant" } }
+    let sign = if det < 0.0 { -1.0 } else { 1.0 }
+    let remap = Map.new<u32, u32>()
+    let i = first
+    while i < end {
+        let p = a.source.primitives[i]
+        let start = out.mesh.indices.len()
+        let k = 0u64
+        while k < p.count {
+            let idx = a.source.mesh.indices[p.first + k]
+            if remap.lookup(idx) is .Some(id) {
+                out.mesh.indices.push(id)
+            } else {
+                let v = placed_vertex(vertex(a.source.mesh, p.first + k)?, m, normal, sign)?
+                let id = out.mesh.verts.len().to_u32()
+                remap.insert(idx, id)
+                out.mesh.indices.push(id)
+                out.mesh.bounds.expand_point(v.x.to_f64(), v.y.to_f64(), v.z.to_f64())
+                out.mesh.verts.push(move v)
+            }
+            if det < 0.0 && k % 3u64 == 2u64 {
+                let last = start + k
+                let tmp = out.mesh.indices[last]
+                out.mesh.indices[last] = out.mesh.indices[last - 1u64]
+                out.mesh.indices[last - 1u64] = tmp
+            }
+            k = k + 1u64
+        }
+        out.primitives.push(Primitive { mesh_index: node, first: start, count: p.count, material: p.material })
+        i = i + 1u64
+    }
+}
+
+pub fn Assembly.flatten(a: Assembly, max_triangles: u64) -> Scene fails { Error } {
+    if a.nodes.len() != a.world.len() { fail Error { msg: "glTF world matrix count mismatch" } }
+    let ranges = Map.new<u64, (u64, u64, u64)>()
+    let i = 0u64
+    let n = a.source.mesh.indices.len()
+    while i < a.source.primitives.len() {
+        let p = a.source.primitives[i]
+        if p.first > n || p.count > n - p.first || p.count % 3u64 != 0u64 { fail Error { msg: "glTF invalid primitive range" } }
+        let (first, end, triangles) = ranges.lookup(p.mesh_index) ?? (i, i, 0u64)
+        if end != i { fail Error { msg: "glTF mesh primitives not contiguous" } }
+        let count = add_checked(triangles, p.count / 3u64) ?? 18446744073709551615u64
+        ranges.insert(p.mesh_index, (first, i + 1u64, count))
+        i = i + 1u64
+    }
+    let limit = if max_triangles < 1431655765u64 { max_triangles } else { 1431655765u64 }
+    let total = 0u64
+    i = 0u64
+    while i < a.nodes.len() {
+        if a.nodes[i].mesh is .Some(id) {
+            if ranges.lookup(id) is .Some(range) {
+                if range.2 > limit - total { fail Error { msg: "glTF triangle budget exceeded" } }
+                total = total + range.2
+            }
+        }
+        i = i + 1u64
+    }
+    let out = Scene { mesh: solid.mesh.Buffer.new(), materials: Vec.new<Material>(), primitives: Vec.new<Primitive>() }
+    i = 0u64
+    while i < a.source.materials.len() {
+        out.materials.push(a.source.materials[i])
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < a.nodes.len() {
+        if a.nodes[i].mesh is .Some(id) {
+            if ranges.lookup(id) is .Some(range) { place_range(a, i, range.0, range.1, mut out)? }
+        }
+        i = i + 1u64
+    }
+    out
+}

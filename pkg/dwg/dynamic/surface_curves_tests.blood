@@ -1,0 +1,134 @@
+namespace dwg.dynamic
+
+test "Surface curves share exact embedded profiles with solid history" {
+    let a = bits.version.Pt3 { x: 4.0, y: 5.0, z: 6.0 }
+    let b = bits.version.Pt3 { x: 8.0, y: 10.0, z: 12.0 }
+    let z = bits.version.Pt3.z_axis()
+    let curves = Vec.new<ProfileCurve>()
+    curves.push(.Point(a, 3.0, z, 0.5))
+    curves.push(.Line(a, b, z))
+    curves.push(.Arc(a, 2.0, z, 0.5, 1.5))
+    curves.push(.Circle(a, 2.0, z))
+    curves.push(.Ellipse(a, z, b, 0.5, 0.0, 3.0))
+    curves.push(.Ray(a, b))
+    curves.push(.XLine(b, a))
+    let poly = PolylineProfile {
+        flags: 512i16, width: 0.75, elevation: 1.25, thickness: 2.5, normal: a,
+        points: Vec.new<bits.version.Pt2>(), bulges: Vec.new<f64>(), ids: Vec.new<i32>(), widths: Vec.new<(f64, f64)>(),
+    }
+    poly.points.push(bits.version.Pt2 { x: 2.0, y: 5.0 })
+    poly.points.push(bits.version.Pt2 { x: 4.0, y: 8.0 })
+    poly.bulges.push(0.5)
+    poly.ids.push(111i32)
+    poly.widths.push((0.5, 2.5))
+    curves.push(.Polyline(move poly))
+    for curve in curves {
+        let p = curve.encode_surface(.AC1032)
+        let profile = curve.encode_profile(.AC1032)
+        assert p.bits == profile.bit_count() && p.type_code == profile.type_code()
+        if surface_curve(p) is .Some(decoded) {
+            let fresh = decoded.encode_profile(.AC1032)
+            assert same_profile(fresh, profile)
+        } else { assert false }
+        p.bits = p.bits - 1u64
+        assert surface_curve(p) is .None
+        p.bits = p.bytes.len() * 8u64 + 1u64
+        assert surface_curve(p) is .None
+    }
+}
+
+test "Surface curve upgrades rewrite pre-R2013 fit and control splines" {
+    let s = model.surfaces.Surface {}
+    for scenario in [1i32, 2i32] {
+        let spec = SplineProfile {
+            scenario, degree: 7i32, flags: 0i32, knot_parameter: 0i32, closed: false,
+            knots: Vec.new<f64>(), points: Vec.new<bits.version.Pt3>(), weights: Vec.new<f64>(),
+        }
+        spec.points.push(bits.version.Pt3 { x: 4.0 })
+        spec.points.push(bits.version.Pt3 { x: 6.0, y: 8.0 })
+        spec.points.push(bits.version.Pt3 { x: 10.0 })
+        if scenario == 1i32 {
+            spec.rational = true
+            spec.weights.push(2.5)
+        } else { spec.start_tangent = bits.version.Pt3.z_axis() }
+        let curve: ProfileCurve = .Spline(move spec)
+        s.profiles.push(curve.encode_surface(.AC1024))
+    }
+    let e = model.extended.Entities.new()
+    e.solid3ds.push(move model.extended.Solid3D { acis_kind: model.extended.ACIS_SURFACE, surface_kind: model.extended.SURFACE_LOFTED })
+    e.surfaces.push(move s)
+    let raw = dwg.write.encode(model.doc.CadDocument.new(), e, .AC1032)?
+    let result = dwg.extended.read(raw.view_of())?
+    let v = result.surfaces[0u64]
+    assert v.profiles.len() == 2u64
+    if surface_curve(v.profiles[0u64]) is .Some(.Spline(curve)) {
+        assert curve.points.len() == 3u64 && curve.points[1u64].y == 8.0 && curve.degree == 2i32
+        assert curve.knots.len() == 6u64 && curve.knots[2u64] == 0.0 && curve.knots[3u64] == 1.0
+        assert curve.weights[0u64] == 2.5 && curve.weights[2u64] == 1.0
+    } else { assert false }
+    if surface_curve(v.profiles[1u64]) is .Some(.Spline(curve)) {
+        assert curve.scenario == 2i32 && curve.start_tangent.z == 1.0 && curve.points[2u64].x == 10.0
+    } else { assert false }
+}
+
+test "Older surface extension groups preserve typed loft and NURBS data and reject trailing bytes" {
+    for kind in [model.extended.SURFACE_NURB, model.extended.SURFACE_LOFTED] {
+        let w = bits.stream.BitWriter.new(.AC1018)
+        w.write_bs(7i16)
+        w.write_bs(3i16)
+        w.write_byte(0u8)
+        let key = if kind == model.extended.SURFACE_NURB {
+            w.write_bs(2i16)
+            w.write_bit(true)
+            for x in [1.0f64, 2.0f64, 3.0f64, 4.0f64] { w.write_3bd(bits.version.Pt3 { x }) }
+            "AcadNurbSurfaceData"
+        } else {
+            let i = 0u64
+            while i < 16u64 {
+                w.write_bd(if i % 5u64 == 0u64 { 1.0 } else { 0.0 })
+                i = i + 1u64
+            }
+            w.write_bs(0i16)
+            w.write_bs(0i16)
+            w.write_bit(false)
+            for angle in [0.25f64, 0.5f64, 1.5f64, 2.0f64] { w.write_bd(angle) }
+            for value in [false, true, false, true, false, false, false, true] { w.write_bit(value) }
+            w.write_bl(5i32)
+            "AcadLoftedSurfaceData"
+        }
+        let bytes = w.into_bytes()
+        let r = model.objects.XRecord.new(0x22u64, 0x21u64)
+        r.entries.push((102i32, .Str("OtherGroup")))
+        r.entries.push((102i32, .Str(key)))
+        r.entries.push((90i32, .I32(bytes.len().to_i32())))
+        r.entries.push((310i32, .Chunk(move bytes)))
+        if dwg.extended.surface_record(r) is .Some(s) {
+            assert s.u_isolines == 7i16 && s.v_isolines == 3i16 && s.kind == kind
+            if kind == model.extended.SURFACE_NURB {
+                assert s.data.cv_hull_display && s.data.u_vector1.x == 1.0 && s.data.v_vector2.x == 4.0
+            } else {
+                assert s.data.no_twist && s.data.virtual_guide && s.data.plane_normal_lofting_type == 5i32
+                assert s.data.start_draft_angle == 0.25 && s.data.end_draft_magnitude == 2.0
+            }
+        } else { assert false }
+        let extra = Vec.new<u8>()
+        extra.push(255u8)
+        r.entries.push((310i32, .Chunk(move extra)))
+        assert dwg.extended.surface_record(r) is .None
+    }
+}
+
+test "Surface dictionary links resolve across extended DXF writes" {
+    let t = std.bytes.Bytes.new()
+    t.push_str("0\nSECTION\n2\nENTITIES\n0\nSURFACE\n5\n20\n102\n{ACAD_XDICTIONARY\n360\n21\n102\n}\n8\n0\n100\nAcDbSurface\n71\n4\n72\n4\n0\nENDSEC\n")
+    t.push_str("0\nSECTION\n2\nOBJECTS\n0\nDICTIONARY\n5\n21\n330\n20\n100\nAcDbDictionary\n3\nACAD_XREC_ROUNDTRIP\n360\n22\n")
+    t.push_str("0\nXRECORD\n5\n22\n330\n21\n100\nAcDbXrecord\n280\n1\n102\nAcadNurbSurfaceData\n90\n1\n310\nFF\n0\nENDSEC\n0\nEOF\n")
+    let doc = dxf.extended.read(t.view_of())
+    let out = std.bytes.Bytes.new()
+    doc.write(mut out)
+    let saved = dxf.extended.read(out.view_of())
+    if dxf.extended.Doc.surface_record(saved, 0x20u64) is .Some(r) {
+        assert r.handle == 0x22u64
+        assert dwg.extended.surface_record(r) is .None
+    } else { assert false }
+}

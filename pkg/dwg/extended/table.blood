@@ -1,0 +1,110 @@
+namespace dwg.extended
+
+priv fn project_cell(t: model.cells.TableContent, src: model.cells.TableCell) -> model.cells.Cell {
+    let cell = model.cells.Cell.new()
+    cell.state = src.state
+    if src.style is .Explicit(idx) && idx.to_u64() < t.styles.len() {
+        model.cells.ContentFormat.assign(t.styles[idx.to_u64()].content, mut cell)
+    }
+    if src.contents.len() > 0u64 {
+        let first = src.contents[0u64]
+        if first.format_index is .Some(index) && index.to_u64() < t.formats.len() {
+            model.cells.ContentFormat.assign(t.formats[index.to_u64()], mut cell)
+        }
+        match first.item {
+            .Value(v) => v.assign(mut cell)
+            .Block(h) => { cell.kind = 2i16; cell.block = h }
+            .Field(h) => { cell.field = h }
+            .Unknown(_) => {}
+        }
+    }
+    cell
+}
+
+priv fn apply_ranges(ranges: [model.cells.Range], rows: u64, cols: u64, mut grid: model.cells.Grid) {
+    let budget = rows * cols
+    for r in ranges {
+        if r.top < 0i32 || r.left < 0i32 || r.bottom < r.top || r.right < r.left || r.bottom.to_u64() >= rows || r.right.to_u64() >= cols { continue }
+        let h = (r.bottom - r.top + 1i32).to_u64()
+        let w = (r.right - r.left + 1i32).to_u64()
+        if h * w > budget { continue }
+        budget = budget - h * w
+        let anchor = r.top.to_u64() * cols + r.left.to_u64()
+        grid.cells[anchor].merge_width = w.to_u32()
+        grid.cells[anchor].merge_height = h.to_u32()
+        let y = 0u64
+        while y < h {
+            let x = 0u64
+            while x < w {
+                if x != 0u64 || y != 0u64 { grid.cells[anchor + y * cols + x].merged = true }
+                x = x + 1u64
+            }
+            y = y + 1u64
+        }
+    }
+}
+
+priv fn decode_table(
+    mut r: bits.stream.MergedCursor, data: [u8], ver: model.types.DxfVersion, ec: EntityCommon, layer: u32,
+    blocks: Map<u64, str>, styles: Map<u64, str>, start: u32, end: u32, mut ext: model.extended.Entities,
+) {
+    if !is_r2004_plus(ver) { return }
+    let origin = r.read_3bd(data)
+    let scale = r.main.read_2bits(data)
+    let sx = if scale == 0u8 || scale == 2u8 { r.read_rd(data) } else { 1.0 }
+    if scale < 2u8 {
+        let _ = r.read_dd(data, sx)
+        let _ = r.read_dd(data, sx)
+    }
+    let _ = r.read_bd(data)
+    let normal = r.read_3bd(data)
+    if r.main.read_bit(data) { let _ = r.read_bl(data) }
+    let block = r.read_resolved(data)
+    let row = model.extended.TableRow {
+        handle: ec.handle, owner: ec.owner_handle, layer, color_aci: ec.color_aci, color_rgb: ec.color_rgb,
+        line_weight: ec.line_weight, flags: ec.flags, x: origin.x, y: origin.y, z: origin.z,
+        nx: normal.x, ny: normal.y, nz: normal.z, block_handle: block, block_name: blocks.lookup(block) ?? "",
+        cell_start: ext.table_cells.len().to_u32(), span_start: start, span_end: end,
+    }
+    if !is_r2010_plus(ver) {
+        read_flat_table(mut r, data, styles, move row, mut ext)
+        return
+    }
+    let _ = r.read_byte(data)
+    let _ = r.read_resolved(data)
+    let _ = r.read_bl(data)
+    if is_r2013_plus(ver) { let _ = r.read_bl(data) } else { let _ = r.main.read_bit(data) }
+    if dwg.objects.table_content(mut r, data, false) is .Some(.TableContent(t)) {
+        let version = r.read_bs(data)
+        let dir = r.read_3bd(data)
+        let nr = t.rows.len()
+        let nc = t.columns.len()
+        if r.main.has_error || nr == 0u64 || nc == 0u64 || nr * nc > 1000000u64 { return }
+        let grid = model.cells.Grid.new()
+        for col in t.columns { grid.widths.push(col.width) }
+        for source in t.rows {
+            grid.heights.push(source.height)
+            let j = 0u64
+            while j < nc {
+                let cell = if j < source.cells.len() { project_cell(t, source.cells[j]) } else { model.cells.Cell.new() }
+                ext.table_cells.push(cell.display())
+                grid.cells.push(move cell)
+                j = j + 1u64
+            }
+        }
+        apply_ranges(t.merged_ranges.view_of(), nr, nc, mut grid)
+        row.hx = dir.x
+        row.hy = dir.y
+        row.hz = dir.z
+        row.row_count = nr.to_u32()
+        row.col_count = nc.to_u32()
+        row.style_handle = t.style_handle
+        row.name = t.name.clone()
+        grid.content = .Some(move t)
+        ext.table_grids.push(move grid)
+        row.data_version = version
+        row.cell_len = (nc * nr).to_u32()
+        row.grid_index = ext.table_grids.len().to_u32()
+        ext.tables.push(move row)
+    }
+}

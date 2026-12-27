@@ -28,8 +28,7 @@ function parse() {
     const last = rows.at(-1);
     if (last && last.rust >= rust) bad("is out of order or listed twice");
     for (const name of row.blood) {
-      const [pkg, file] = name.split("/");
-      if (!existsSync(join(root, pkg === "app" ? "app" : `pkg/${pkg}`, `${file}.blood`))) bad(`names ${name}, which does not exist`);
+      if (!existsSync(join(root, name.startsWith("app/") ? "" : "pkg", `${name}.blood`))) bad(`names ${name}, which does not exist`);
     }
     if (["done", "partial", "built"].includes(state) && row.blood.length === 0) bad("needs its Blood modules");
     if (state === "done" && !proof) bad("needs the comparison that proves it");

@@ -1,0 +1,243 @@
+namespace edit.fields
+
+enum Input {
+    Blank
+    Unknown
+    Number(Operand)
+    Formula(str)
+}
+
+struct Sheet {
+    rows: u64
+    cols: u64
+    cells: Vec<Input>
+}
+
+pub struct TableResolver {
+    sheets: Vec<Sheet>
+    ids: Map<u64, u64>
+}
+
+pub fn TableResolver.new() -> TableResolver {
+    TableResolver { sheets: Vec.new<Sheet>(), ids: Map.new<u64, u64>() }
+}
+
+priv fn cell_input(c: model.cells.Cell, store: model.objects.Store) -> Input {
+    if c.field != 0u64 {
+        let h = c.field
+        if store.field(h) is .Some(f) {
+            if f.evaluator_id == "_text" && trim_str(f.code) == "%<\\_FldIdx 0>%" && f.child_fields.len() > 0u64 {
+                h = f.child_fields[0u64]
+            }
+        }
+        if store.field(h) is .Some(f) {
+            if f.evaluator_id != "AcExpr" { return .Unknown }
+            if indexed_links(f.code, f.referenced_objects.view_of()) is .Some(code) {
+                let (expr, _) = formula_parts(code)
+                return .Formula(move expr)
+            }
+        }
+        return .Unknown
+    }
+    if c.value.kind == 1i32 { return .Number(Operand { n: c.value.integer.to_f64(), real: false }) }
+    if c.value.kind == 2i32 { return .Number(Operand { n: c.value.number, real: true }) }
+    let text = trim_str(c.display())
+    if text.len() == 0u64 { return .Blank }
+    let n = std.num.parse_f64(text) ?? return .Blank
+    let int = std.num.parse_i64(text) ?? return .Number(Operand { n, real: true })
+    .Number(Operand { n, real: int < -2147483648i64 || int > 2147483647i64 })
+}
+
+pub fn TableResolver.bind(mut book: TableResolver, handle: u64, grid: model.cells.Grid, store: model.objects.Store) -> bool {
+    let rows = grid.heights.len()
+    let cols = grid.widths.len()
+    if rows == 0u64 || cols == 0u64 || rows != grid.cells.len() / cols || grid.cells.len() % cols != 0u64 || book.ids.contains(handle) { return false }
+    let cells = Vec.with_capacity<Input>(grid.cells.len())
+    for c in grid.cells { cells.push(move cell_input(c, store)) }
+    book.sheets.push(Sheet { rows, cols, cells: move cells })
+    book.ids.insert(handle, book.sheets.len())
+    true
+}
+
+priv fn formula_parts(code: str) -> (str, str) {
+    let s = trim_str(code)
+    let start = if starts_with_at(s, 0u64, "\\AcExpr") { 7u64 } else { 0u64 }
+    split_format(slice_str(s, start, s.len()))
+}
+
+@derive(Copy)
+struct Address { row: u64, col: u64 }
+
+priv fn cell_address(mut st: ExprState) -> Option<Address> {
+    let col = 0u64
+    while st.pos < st.src.len() {
+        let b = to_lower_ascii(st.src[st.pos])
+        if b < 97u8 || b > 122u8 { break }
+        if col > 4294967295u64 { return .None }
+        col = col * 26u64 + (b - 96u8).to_u64()
+        st.pos = st.pos + 1u64
+    }
+    if col == 0u64 { return .None }
+    let row = 0u64
+    while st.pos < st.src.len() && is_digit(st.src[st.pos]) {
+        if row > 4294967295u64 { return .None }
+        row = row * 10u64 + (st.src[st.pos] - 48u8).to_u64()
+        st.pos = st.pos + 1u64
+    }
+    if row == 0u64 { return .None }
+    .Some(Address { row: row - 1u64, col: col - 1u64 })
+}
+
+priv fn read_operand(mut st: ExprState, book: TableResolver, addr: Address) -> Option<Operand> {
+    if !st.foreign { st.used_cells = true }
+    let sheet = book.sheets[st.sheet - 1u64]
+    if addr.row >= sheet.rows || addr.col >= sheet.cols { return .None }
+    if st.remaining == 0u64 { st.unresolved = true; st.ok = false; return .None }
+    st.remaining = st.remaining - 1u64
+    let index = addr.row * sheet.cols + addr.col
+    match sheet.cells[index] {
+        .Blank => .None
+        .Number(v) => .Some(v)
+        .Unknown => { st.unresolved = true; st.ok = false; .None }
+        .Formula(expr) => {
+            if st.level >= 8u8 || expr.len() > st.remaining {
+                st.unresolved = true
+                st.ok = false
+                return .None
+            }
+            let child = ExprState {
+                src: std.bytes.of_str(expr), values: Vec.new<f64>(), sheet: st.sheet,
+                foreign: true, level: st.level + 1u8, remaining: st.remaining - expr.len(),
+            }
+            let result = expr_parse_add(mut child, book)
+            expr_skip_ws(mut child)
+            st.remaining = child.remaining
+            if child.unresolved { st.unresolved = true; st.ok = false }
+            if child.ok && child.pos == child.src.len() { .Some(result) } else { .None }
+        }
+    }
+}
+
+@derive(Copy)
+struct Totals {
+    n: u64 = 0u64
+    real: bool = false
+    sum: f64 = 0.0
+    product: f64 = 1.0
+    lo: f64 = 0.0
+    hi: f64 = 0.0
+}
+
+priv fn add_value(mut t: Totals, v: Operand) {
+    if t.n == 0u64 || v.n < t.lo { t.lo = v.n }
+    if t.n == 0u64 || v.n > t.hi { t.hi = v.n }
+    t.sum = t.sum + v.n
+    t.product = t.product * v.n
+    t.real = t.real || v.real
+    t.n = t.n + 1u64
+}
+
+priv fn add_range(mut st: ExprState, book: TableResolver, mut t: Totals, a: Address, b: Address) {
+    if !st.foreign { st.used_cells = true }
+    let sheet = book.sheets[st.sheet - 1u64]
+    let r = if a.row <= b.row { a.row } else { b.row }
+    let c0 = if a.col <= b.col { a.col } else { b.col }
+    let r1 = if a.row > b.row { a.row } else { b.row }
+    let c1 = if a.col > b.col { a.col } else { b.col }
+    if c0 >= sheet.cols { return }
+    while st.ok && r <= r1 && r < sheet.rows {
+        let c = c0
+        while st.ok && c <= c1 && c < sheet.cols {
+            if read_operand(mut st, book, Address { row: r, col: c }) is .Some(v) { add_value(mut t, v) }
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+}
+
+priv fn aggregate(mut st: ExprState, book: TableResolver, op: str) -> Operand {
+    let t = Totals {}
+    while st.ok {
+        expr_skip_ws(mut st)
+        let start = st.pos
+        let range = false
+        if cell_address(mut st) is .Some(first) {
+            if expr_eat(mut st, 58u8) {
+                expr_skip_ws(mut st)
+                if cell_address(mut st) is .Some(last) { add_range(mut st, book, mut t, first, last) }
+                else { return invalid_operand(mut st) }
+                range = true
+            }
+        }
+        if !range {
+            st.pos = start
+            let v = expr_parse_add(mut st, book)
+            add_value(mut t, v)
+        }
+        if !expr_eat(mut st, 44u8) { break }
+    }
+    if !st.ok || !expr_eat(mut st, 41u8) { return invalid_operand(mut st) }
+    if op == "sum" { return operand(mut st, t.sum, t.real) }
+    if op == "count" { return operand(mut st, t.n.to_f64(), false) }
+    if op == "product" { return operand(mut st, t.product, true) }
+    if t.n == 0u64 { return invalid_operand(mut st) }
+    if op == "min" { return operand(mut st, t.lo, true) }
+    if op == "max" { return operand(mut st, t.hi, true) }
+    if op == "mean" || op == "average" { return operand(mut st, t.sum / t.n.to_f64(), true) }
+    if t.n != 1u64 { return invalid_operand(mut st) }
+    if op == "abs" { return operand(mut st, std.f64.abs(t.lo), true) }
+    if op == "round" { return operand(mut st, std.f64.round(t.lo), false) }
+    if op == "sqrt" && t.lo >= 0.0 { return operand(mut st, std.f64.sqrt(t.lo), true) }
+    invalid_operand(mut st)
+}
+
+priv fn token(mut st: ExprState, name: str) -> bool {
+    if name.len() > st.src.len() - st.pos { return false }
+    let i = 0u64
+    while i < name.len() {
+        if to_lower_ascii(st.src[st.pos + i]) != name.byte(i) { return false }
+        i = i + 1u64
+    }
+    st.pos = st.pos + i
+    true
+}
+
+priv fn other_table(mut st: ExprState, book: TableResolver) -> Operand {
+    expr_skip_ws(mut st)
+    if !token(mut st, "%<\\_objid ") { return invalid_operand(mut st) }
+    expr_skip_ws(mut st)
+    let start = st.pos
+    if digits(mut st) == 0u64 { return invalid_operand(mut st) }
+    let s = std.text.from_utf8_slice(st.src[start..st.pos]) ?? ""
+    let h = std.num.parse_u64(s) ?? return invalid_operand(mut st)
+    expr_skip_ws(mut st)
+    if !token(mut st, ">%") || !expr_eat(mut st, 41u8) || !expr_eat(mut st, 46u8) { return invalid_operand(mut st) }
+    let selected = book.ids.lookup(h) ?? 0u64
+    if selected == 0u64 { st.unresolved = true; return invalid_operand(mut st) }
+    let old = st.sheet
+    let foreign = st.foreign
+    st.sheet = selected
+    st.foreign = true
+    let evaluate = token(mut st, "evaluate(")
+    let v = if evaluate { expr_parse_add(mut st, book) } else { expr_parse_primary(mut st, book) }
+    st.sheet = old
+    st.foreign = foreign
+    if evaluate && !expr_eat(mut st, 41u8) { return invalid_operand(mut st) }
+    v
+}
+
+pub fn TableResolver.evaluate(book: TableResolver, host: u64, code: str, refs: [u64], hdr: model.header.Variables) -> Option<str> {
+    let sheet = book.ids.lookup(host) ?? return .None
+    let body = match indexed_links(code, refs) { .Some(s) => s, .None => return .None }
+    let (expr, fmt) = formula_parts(body)
+    let st = ExprState { src: std.bytes.of_str(expr), values: Vec.new<f64>(), sheet }
+    let v = expr_parse_add(mut st, book)
+    expr_skip_ws(mut st)
+    if st.unresolved { return .None }
+    if !st.ok || st.pos != st.src.len() { return .Some("####") }
+    if fmt == "" && v.real {
+        if !st.used_cells { return .Some(format_fixed_f64(v.n, 6u32)) }
+        return .Some(compact_decimal(v.n))
+    }
+    .Some(format_number_with_fmt(v.n, !v.real, fmt, hdr))
+}

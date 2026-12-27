@@ -1,0 +1,217 @@
+namespace plot.render
+
+@derive(Copy)
+enum Annotation {
+    Text(u64),
+    Paragraph(u64),
+    Tolerance(u64, f64, f64),
+    Leader(u64, f64),
+    MultiLeader(u64),
+    Hatch(u64),
+}
+
+fn annotation_rows(d: model.doc.CadDocument, e: model.extended.Entities) -> Map<u64,Annotation> {
+    let rows = Map.new<u64,Annotation>()
+    let hosts = e.annotations.hosts
+    if hosts.is_empty() { return rows }
+    let i = 0u64
+    for h in d.texts.view_of().handle {
+        if hosts.contains(h) { rows.insert(h, .Text(i)) }
+        i = i + 1u64
+    }
+    i = 0u64
+    for h in d.mtexts.view_of().handle {
+        if hosts.contains(h) { rows.insert(h, .Paragraph(i)) }
+        i = i + 1u64
+    }
+    i = 0u64
+    for h in e.hatches.view_of().handle {
+        if hosts.contains(h) { rows.insert(h, .Hatch(i)) }
+        i = i + 1u64
+    }
+    i = 0u64
+    for h in e.multileaders.view_of().handle {
+        if hosts.contains(h) { rows.insert(h, .MultiLeader(i)) }
+        i = i + 1u64
+    }
+    if e.leaders.len() == 0u64 && e.tolerances.len() == 0u64 { return rows }
+    let sizes = annotation_sizes(d)
+    let t = e.tolerances.view_of()
+    i = 0u64
+    while i < e.tolerances.len() {
+        if hosts.contains(t.handle[i]) {
+            let size = sizes.lookup(model.blocks.key(t.dimstyle_name[i])) ?? (0.18, 0.09, 0.18)
+            rows.insert(t.handle[i], .Tolerance(i,size.0,size.1))
+        }
+        i = i + 1u64
+    }
+    let l = e.leaders.view_of()
+    i = 0u64
+    while i < e.leaders.len() {
+        if hosts.contains(l.handle[i]) {
+            let size = sizes.lookup(model.blocks.key(l.dimstyle[i])) ?? (0.0,0.0,-1.0)
+            rows.insert(l.handle[i], .Leader(i,size.2))
+        }
+        i = i + 1u64
+    }
+    rows
+}
+
+priv fn leader_at(
+    e: model.extended.Entities, i: u64, points: model.extended.Point3Row.SoA,
+    first: u64, count: u64, arrow: f64, color: u32, mut out: Scene,
+) {
+    if count < 2u64 || first > points.len() || count > points.len() - first { return }
+    let p = points.view_of()
+    let x = p.x[first + 1u64] - p.x[first]
+    let y = p.y[first + 1u64] - p.y[first]
+    let z = p.z[first + 1u64] - p.z[first]
+    let show = e.leaders.view_of().arrow_enabled[i] && x*x + y*y + z*z >= 4.0*arrow*arrow
+    let line = model.extended.LeaderLine { first, count, arrow_size: if show { arrow } else { 0.0 } }
+    let hook = e.leader_hook(i, points, count, first + count, arrow)
+    let heads = Vec.new<Head>()
+    leader_path(points, line, 0.0, .None, hook, color, mut heads, mut out)
+    for head in heads { triangle(mut out, head, false, color) }
+}
+
+fn transform_annotation(mut s: Scene, m: model.transform.Mat4) {
+    let segs = Segments.with_capacity(s.segment_count())
+    let i = 0u64
+    while i < s.segment_count() {
+        let (z0,z1) = s.segment_height(i)
+        let (x0,y0,x1,y1) = s.segment(i)
+        let a = m.transform_point(model.types.Vec3 { x:x0, y:y0, z:z0 })
+        let b = m.transform_point(model.types.Vec3 { x:x1, y:y1, z:z1 })
+        let _ = segs.push(a.x, a.y, b.x, b.y)
+        let heights = (a.z.to_f32(), b.z.to_f32())
+        if i < s.depth.len() { s.depth[i] = heights } else { s.depth.push(heights) }
+        i = i + 1u64
+    }
+    let verts = Vertices.with_capacity(s.vertex_count())
+    i = 0u64
+    while i < s.vertex_count() {
+        let p = m.transform_point(s.world_vertex(i))
+        let _ = verts.push(p.x, p.y)
+        if i < s.face_z.len() { s.face_z[i] = p.z.to_f32() } else { s.face_z.push(p.z.to_f32()) }
+        i = i + 1u64
+    }
+    s.segs = move segs
+    s.verts = move verts
+}
+
+priv fn annotated_text(
+    d: model.doc.CadDocument, i: u64, label: model.context.Label, factor: f64, angle: f64,
+    original: bool, color: u32, mut out: Scene,
+) {
+    let t = d.texts.view_of()
+    let x = t.x[i]
+    let y = t.y[i]
+    let ax = t.ax[i]
+    let ay = t.ay[i]
+    let height = t.height[i]
+    if !original {
+        height = height * factor
+        let dx = (x - ax) * factor
+        let dy = (y - ay) * factor
+        ax = label.alignment.x
+        ay = label.alignment.y
+        if t.halign[i] != 0i16 || t.valign[i] != 0i16 {
+            let (sn, cs) = std.f64.sin_cos(angle - t.rotation[i] * DEG_TO_RAD)
+            x = ax + dx * cs - dy * sn
+            y = ay + dx * sn + dy * cs
+        } else {
+            x = label.insertion.x
+            y = label.insertion.y
+        }
+    }
+    let frame = t.layout[i]
+    emit_label(mut out, Label {
+        insert: model.types.Vec3 { x, y, z: t.z[i] }, align: model.types.Vec3 { x: ax, y: ay, z: t.az[i] },
+        normal: model.types.Vec3 { x: frame.nx, y: frame.ny, z: frame.nz },
+        height, angle: angle / DEG_TO_RAD, width: t.width_factor[i], oblique: t.oblique[i],
+        horizontal: t.halign[i], vertical: t.valign[i], generation: frame.generation, style: t.style[i].clone(),
+    }, t.value[i], color)
+}
+
+fn draw_annotation(
+    d: model.doc.CadDocument, e: model.extended.Entities, choice: model.context.Choice,
+    row: Annotation, placed: f64, tol: f64, color: u32, mut out: Scene,
+) -> bool {
+    let set = e.annotations.sets[choice.set]
+    let leaf = set.leaves[choice.leaf]
+    if row is .MultiLeader(i) && !leaf.is_default && leaf.placement is .MultiLeader(c) && c.layout is .Some(layout) {
+        let m = e.multileaders.view_of()
+        let heads = Vec.new<Head>()
+        leader_branches(layout.roots.view_of(), layout.points, c.arrow_size, m.enable_dogleg[i] && m.enable_landing[i], color, mut heads, mut out)
+        for head in heads { triangle(mut out, head, true, color) }
+        let attachment = if layout.attachment > 0i16 && layout.attachment <= 9i16 { layout.attachment.to_u8() } else { 1u8 }
+        emit_mtext(mut out, layout.text, layout.at.x, layout.at.y, c.text_height, layout.width, layout.rotation / DEG_TO_RAD, attachment, color, "")
+        return true
+    }
+    if row is .Leader(i, size) && leaf.placement is .Leader(l) {
+        let v = e.leaders.view_of()
+        let arrow = if size >= 0.0 { (set.paper_arrow ?? size) * choice.ratio } else { leader_size(d, e, i) }
+        if !leaf.is_default && l.points.len() >= 2u64 {
+            let points = model.extended.Point3Row.SoA.new()
+            for p in l.points { points.push(move model.extended.Point3Row { x: p.x, y: p.y, z: p.z }) }
+            leader_at(e, i, points, 0u64, points.len(), arrow, color, mut out)
+        } else {
+            leader_at(e, i, e.leader_verts, v.vert_start[i].to_u64(), v.vert_len[i].to_u64(), arrow, color, mut out)
+        }
+        return true
+    }
+    if row is .Hatch(i) && leaf.placement is .Hatch(h) && !h.lines.is_empty() {
+        if e.hatches.view_of().is_solid[i] { return false }
+        let path = Scene.new()
+        let rings = hatch_rings(e, i, tol, mut path)
+        stroke_pattern(hatch_plane(e, i), plot.patterns.context_pattern(h), 1.0, 0.0, rings, color, mut out)
+        return true
+    }
+    if row is .Tolerance(i, height, gap) && !leaf.is_default && leaf.placement is .FeatureControlFrame(p,v) {
+        tolerance_at(e, i, (height,gap), p.x, p.y, model.types.Vec3 { x:v.x, y:v.y, z:v.z }, color, mut out)
+        return true
+    }
+    if leaf.is_default && !choice.level { return false }
+    if row is .Text(i) && leaf.placement is .Text(label) {
+        let angle = if choice.level { 0.0 - placed } else { label.rotation }
+        annotated_text(d, i, label, choice.factor, angle, leaf.is_default, color, mut out)
+        return true
+    }
+    if row is .Paragraph(i) && leaf.placement is .MText(p) {
+        let t = d.mtexts.view_of()
+        let angle = if choice.level { 0.0 - placed } else { std.f64.atan2(p.x_axis.y, p.x_axis.x) }
+        let factor = if leaf.is_default { 1.0 } else { choice.factor }
+        let x = if leaf.is_default { t.x[i] } else { p.insertion.x }
+        let y = if leaf.is_default { t.y[i] } else { p.insertion.y }
+        let width = if !leaf.is_default && p.rect_width > 0.0 { p.rect_width } else { t.rect_width[i] * factor }
+        let attachment = if t.attachment[i] >= 1i16 && t.attachment[i] <= 9i16 { t.attachment[i].to_u8() } else { 1u8 }
+        let first = out.segment_count()
+        emit_spaced_mtext(mut out, t.value[i], x, y, t.height[i] * factor, width, angle / DEG_TO_RAD, attachment, color, t.layout[i].spacing_factor, factor, t.style[i], plot.mtext.Flow.of(t.layout[i], width))
+        out.elevate(first, if leaf.is_default { t.z[i] } else { p.insertion.z })
+        return true
+    }
+    false
+}
+
+priv fn dimension_picture(
+    e: model.extended.Entities, i: u64, target: u64, plan: model.blocks.Plan, occupied: Map<u64,u8>,
+    representation: Option<Representation>, mut pictures: Vec<Picture>,
+) -> bool {
+    let v = e.dimensions.view_of()
+    let block = plan.records[target]
+    if !occupied.contains(block.handle) || block.handle == v.owner[i] || (block.flags & 12u16) != 0u16 { return false }
+    let point = model.types.Vec3 { x: v.ins_x[i], y: v.ins_y[i], z: v.ins_z[i] }
+    let normal = model.types.Vec3 { x: v.nx[i], y: v.ny[i], z: v.nz[i] }
+    let scale = model.transform.Mat4.scaling(v.ins_scale_x[i], v.ins_scale_y[i], v.ins_scale_z[i])
+    let rotation = model.transform.Mat4.rotation_z(v.insertion_rotation[i] * DEG_TO_RAD)
+    pictures.push(Picture {
+        representation,
+        basis: .Some(rotation.mul(scale)),
+        pen: SourceRange {
+            first_segment: 0u64, first_triangle: 0u64, handle: v.handle[i], owner: v.owner[i],
+            layer: v.layer[i], aci: v.color_aci[i], rgb: v.color_rgb[i], weight: v.line_weight[i], flags: v.flags[i],
+        },
+        target, offset: point.to_wcs(normal),
+    })
+    true
+}

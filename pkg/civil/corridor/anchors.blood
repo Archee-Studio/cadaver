@@ -1,0 +1,104 @@
+namespace civil.corridor
+
+priv fn lock_anchor(d: model.civil.AlignmentDesign, plan: civil.surface.Solution, order: [u64], station: f64, id: [u8; 16]) -> Option<model.civil.Anchor> {
+    let total = plan.ends[order[order.len() - 1u64]]
+    let tol = 1e-9 * if total > 1.0 { total } else { 1.0 }
+    let delta = station - plan.start
+    if !std.f64.is_finite(delta) || delta < -tol || delta > total + tol { return .None }
+    let i = civil.surface.offset_span(plan, order, delta + tol)
+    let first = if i == 0u64 { 0u64 } else { plan.boundaries[i - 1u64] }
+    let last = plan.boundaries[i] - 1u64
+    let start = if i == 0u64 { 0.0 } else { plan.ends[order[i - 1u64]] }
+    let length = plan.ends[order[i]] - start
+    let along = delta - start
+    if along < 0.0 { along = 0.0 }
+    if along > length { along = length }
+    let j = first
+    let at = along
+    while j < last && at > plan.segments[j].length { at = at - plan.segments[j].length; j = j + 1u64 }
+    let p = plan.segments[j]
+    if at > p.length { at = p.length }
+    let point = if p.seg_kind == model.civil.SEG_SPIRAL { p.spiral_point(at) ?? return .None } else { civil.surface.parallel_at(p, at, 0.0) }
+    let e = d.elements[order[i]]
+    .Some(model.civil.Anchor {
+        id, flag: true, kind: 582i32, value: 0.0, station, along, remaining: length - along, point,
+        element: e.id, previous: e.previous, next: e.next,
+        start: model.types.Vec2 { x: plan.segments[first].x1, y: plan.segments[first].y1 },
+        end: model.types.Vec2 { x: plan.segments[last].x2, y: plan.segments[last].y2 },
+    })
+}
+
+pub fn anchor(mut d: model.civil.AlignmentDesign, c: model.profile.CorridorHeader) -> bool {
+    if c.handle == 0u64 || c.baselines.len() > 31u64 || !c.geometry_lock { return false }
+    let plan = civil.surface.solve(d) ?? return false
+    let order = d.order() ?? return false
+    if order.len() == 0u64 { return false }
+    let pending = model.civil.AlignmentDesign.new(d.handle)
+    pending.anchors = d.anchors.clone()
+    let key = 0x3000u32
+    for line in c.baselines {
+        if line.regions.len() > 63u64 { return false }
+        for r in line.regions {
+            if line.alignment == d.handle {
+                if r.start >= r.end { return false }
+                for x in [r.start, r.end] {
+                    let prior = if x == r.start { r.start_anchor } else { r.end_anchor }
+                    let id = if prior == [0u8; 16] { civil.surface.offset_guid(c.handle, key) } else { prior }
+                    let lock = lock_anchor(d, plan, order.view_of(), x, id) ?? return false
+                    pending.anchors.push(move lock)
+                    key = key + 1u32
+                }
+            } else { key = key + 2u32 }
+        }
+    }
+    if pending.anchors.len() == d.anchors.len() || !civil.surface.order_anchors(mut pending) { return false }
+    d.anchors = move pending.anchors
+    true
+}
+
+priv fn anchor_texts(mut body: dwg.write.Body, held: u64, added: u64) -> bool {
+    let strings = civil.record.style_strings(body) ?? return false
+    let wanted = std.num.max(2u64 * held, 1u64)
+    let place = 0u64
+    let runs = 0u64
+    let i = 3u64
+    while i < strings.len() {
+        let end = i
+        while end < strings.len() && strings[end] == "" { end = end + 1u64 }
+        if end - i >= wanted { place = i; runs = runs + 1u64 }
+        i = if end > i { end } else { i + 1u64 }
+    }
+    if runs != 1u64 { return false }
+    let text = bits.stream.BitWriter.new(.AC1032)
+    let k = 0u64
+    while k < strings.len() {
+        if k == place { for _ in 0u64..2u64 * added { text.write_text("") } }
+        text.write_text(strings[k])
+        k = k + 1u64
+    }
+    body.text = move text
+    true
+}
+
+fn insert_anchors(mut s: civil.record.Stored, alignment: u64, kind: i32, wanted: [([u8; 16], f64)]) -> bool {
+    let d = civil.surface.design_of(s, alignment) ?? return false
+    let plan = civil.surface.solve(d) ?? return false
+    let order = d.order() ?? return false
+    if order.len() == 0u64 { return false }
+    let body = s.body(alignment) ?? return false
+    let data = civil.record.materialize(body.main)
+    let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+    r.set_end(body.main.bit_position())
+    let held = anchor_place(r, data.view_of()) ?? return false
+    let main = bits.stream.BitWriter.new(.AC1032)
+    dwg.delta.copy_bit_range(mut main, data.view_of(), 0u64, held.at)
+    main.write_bl(held.count + wanted.len().to_i32())
+    dwg.delta.copy_bit_range(mut main, data.view_of(), held.first, held.after)
+    for item in wanted {
+        let anchor = civil.surface.anchor_on(d, plan, order.view_of(), kind, item.0, item.1) ?? return false
+        civil.surface.put_anchor(mut main, anchor)
+    }
+    dwg.delta.copy_bit_range(mut main, data.view_of(), held.after, body.main.bit_position())
+    body.main = move main
+    anchor_texts(mut body, held.count.to_u64(), wanted.len()) && s.put(move body)
+}

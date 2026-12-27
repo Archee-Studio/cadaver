@@ -1,0 +1,139 @@
+namespace dwg.dependencies
+
+priv fn unicode_text(raw: [u8]) -> Option<str> {
+    if raw.len() % 2u64 != 0u64 { return .None }
+    let wide = raw.len() > 0u64 && raw.len() % 4u64 == 0u64
+    let i = 2u64
+    while wide && i < raw.len() {
+        wide = raw[i] == 0u8 && raw[i + 1u64] == 0u8
+        i = i + 4u64
+    }
+    let step = if wide { 4u64 } else { 2u64 }
+    let end = raw.len()
+    if end >= step && raw[end - step] == 0u8 && raw[end - step + 1u64] == 0u8 { end = end - step }
+    let compact = Vec.new<u8>()
+    let pending = false
+    i = 0u64
+    while i < end {
+        let high = raw[i + 1u64]
+        if pending != (high >= 220u8 && high < 224u8) { return .None }
+        pending = high >= 216u8 && high < 220u8
+        if wide {
+            compact.push(raw[i])
+            compact.push(high)
+        }
+        i = i + step
+    }
+    if pending { return .None }
+    if wide { return .Some(bits.stream.decode_utf16le(compact.view_of())) }
+    .Some(bits.stream.decode_utf16le(raw[0u64..end]))
+}
+
+priv fn text(raw: [u8], mut pos: u64, wide: bool, page: u16) -> Option<str> {
+    if pos + 4u64 > raw.len() { return .None }
+    let n = dwg.headers.read_u32_le(raw, pos).to_u64()
+    let start = pos + 4u64
+    pos = start + n
+    if pos > raw.len() { return .None }
+    if wide { return unicode_text(raw[start..pos]) }
+    let end = if n > 0u64 && raw[pos - 1u64] == 0u8 { pos - 1u64 } else { pos }
+    let decoded = dwg.eed.legacy(raw[start..end], page) ?? return .None
+    .Some(bits.cjk.decoded(move decoded))
+}
+
+pub fn read(raw: [u8], ver: model.types.DxfVersion, page: u16) -> Option<Vec<model.doc.FileDependency>> {
+    if raw.len() < 8u64 { return .None }
+    let wide = ver >= .AC1021
+    let count = dwg.headers.read_u32_le(raw, 0u64).to_u64()
+    if count > (raw.len() - 8u64) / 4u64 { return .None }
+    let features = Vec.new<str>()
+    let pos = 4u64
+    while features.len() < count {
+        let name = text(raw, mut pos, wide, page) ?? return .None
+        features.push(move name)
+    }
+    if pos + 4u64 > raw.len() { return .None }
+    let n = dwg.headers.read_u32_le(raw, pos).to_u64()
+    pos = pos + 4u64
+    if n > (raw.len() - pos) / 34u64 { return .None }
+    let files = Vec.new<model.doc.FileDependency>()
+    let budget = 67108864u64
+    while files.len() < n {
+        let file_name = text(raw, mut pos, wide, page) ?? return .None
+        let found_path = text(raw, mut pos, wide, page) ?? return .None
+        let fingerprint_guid = text(raw, mut pos, wide, page) ?? return .None
+        let version_guid = text(raw, mut pos, wide, page) ?? return .None
+        if pos + 18u64 > raw.len() || raw[pos + 12u64] > 1u8 { return .None }
+        let key = dwg.headers.read_u32_le(raw, pos).to_u64()
+        if key >= count || features[key].len() > budget { return .None }
+        budget = budget - features[key].len()
+        files.push(model.doc.FileDependency {
+            feature: features[key].clone(), file_name: move file_name, found_path: move found_path,
+            fingerprint_guid: move fingerprint_guid, version_guid: move version_guid,
+            timestamp: dwg.headers.read_u32_le(raw, pos + 4u64),
+            file_size: dwg.headers.read_u32_le(raw, pos + 8u64),
+            affects_graphics: raw[pos + 12u64] == 1u8,
+            reference_count: dwg.headers.read_u32_le(raw, pos + 14u64),
+        })
+        pos = pos + 18u64
+    }
+    while pos < raw.len() {
+        if raw[pos] != 0u8 { return .None }
+        pos = pos + 1u64
+    }
+    .Some(move files)
+}
+
+priv fn put(mut out: std.bytes.Bytes, value: str, wide: bool, page: u16) -> bool {
+    let i = 0u64
+    while i < value.len() {
+        if value.byte(i) == 0u8 { return false }
+        i = i + 1u64
+    }
+    if wide {
+        let units = bits.stream.encode_utf16le(value)
+        if units.len() > 2147483647u64 { return false }
+        out.push_u32_le((units.len() * 2u64).to_u32())
+        for unit in units { out.push_u16_le(unit) }
+    } else {
+        let bytes = bits.legacy.encode(value, page)
+        if bytes.len() > 4294967295u64 { return false }
+        out.push_u32_le(bytes.len().to_u32())
+        out.push_bytes(bytes.view_of())
+    }
+    true
+}
+
+pub fn write(files: Vec<model.doc.FileDependency>, wide: bool) -> Option<Vec<u8>> {
+    write_page(files, wide, 30u16)
+}
+
+fn write_page(files: Vec<model.doc.FileDependency>, wide: bool, page: u16) -> Option<Vec<u8>> {
+    if files.len() > 4294967295u64 { return .None }
+    let keys = Map.new<str, u32>()
+    let order = Vec.new<u64>()
+    let i = 0u64
+    while i < files.len() {
+        if !keys.contains(files[i].feature) {
+            keys.insert(files[i].feature.clone(), order.len().to_u32())
+            order.push(i)
+        }
+        i = i + 1u64
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(order.len().to_u32())
+    for id in order {
+        if !put(mut out, files[id].feature, wide, page) { return .None }
+    }
+    out.push_u32_le(files.len().to_u32())
+    for f in files {
+        if !put(mut out, f.file_name, wide, page) || !put(mut out, f.found_path, wide, page) { return .None }
+        if !put(mut out, f.fingerprint_guid, wide, page) || !put(mut out, f.version_guid, wide, page) { return .None }
+        out.push_u32_le(keys.lookup(f.feature) ?? return .None)
+        out.push_u32_le(f.timestamp)
+        out.push_u32_le(f.file_size)
+        out.push_u16_le(if f.affects_graphics { 1u16 } else { 0u16 })
+        out.push_u32_le(f.reference_count)
+    }
+    .Some(out.into_vec())
+}

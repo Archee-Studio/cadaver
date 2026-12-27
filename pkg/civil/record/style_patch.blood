@@ -1,0 +1,218 @@
+namespace civil.record
+
+priv fn writable_field(key: u32, v: civil.style.Value) -> bool {
+    let tag = key >> 24u32
+    if v is .Integer(i) {
+        if key == 0x0D030301u32 { return i >= 0i32 && i <= 2i32 }
+        return tag == 1u32 || tag == 10u32 || tag == 13u32
+    }
+    if v is .Number(n) {
+        if tag != 2u32 || !std.f64.is_finite(n) { return false }
+        if key == 0x02016001u32 || key == 0x0201460Cu32 || key == 0x02014621u32 { return n > 0.0 }
+        if key >= 0x02016100u32 && key < 0x02016500u32 && (key & 0xFDu32) == 12u32 { return n > 0.0 }
+        if key == 0x0200900Eu32 { return n >= 0.0 }
+        if key >= 0x02030302u32 && key <= 0x02030304u32 || key == 0x02030404u32 || key == 0x02030405u32 { return n > 0.0 }
+        return true
+    }
+    if v is .Byte(b) {
+        if key == 0x0300900Du32 || key == 0x03030403u32 || key == 0x0300520Fu32 { return b <= 1u8 }
+        return tag == 3u32 || tag == 26u32
+    }
+    if v is .Text(t) { return (tag == 4u32 || tag == 24u32) && t.len() <= 32767u64 }
+    if v is .Vector(p) { return tag == 9u32 && pt3_finite(p[0u64], p[1u64], p[2u64]) }
+    if v is .Point(p) { return tag == 6u32 && std.f64.is_finite(p[0u64]) && std.f64.is_finite(p[1u64]) }
+    if v is .Color(_, _, _) { return tag == 14u32 }
+    if v is .Identifier(_) { return tag == 21u32 }
+    if v is .Integers(xs) { return (tag == 11u32 || tag == 25u32) && xs.len() < 2147483648u64 }
+    if v is .Numbers(xs) {
+        for x in xs { if !std.f64.is_finite(x) { return false } }
+        return tag == 12u32 && xs.len() < 2147483648u64
+    }
+    if v is .Reference(_) { return style_pointer(key) }
+    if v is .Stamp(_) { return tag == 19u32 || tag == 22u32 }
+    false
+}
+
+priv fn replace_style_keys(mut l: StyleLayout, style: civil.style.Display, raw: [u8], mut w: bits.stream.BitWriter) -> Option<u64> {
+    if style.fields.len() != l.keys.len() || style.components.len() != l.parts.len() { return .None }
+    let at = 0u64
+    let i = 0u64
+    while i < l.keys.len() {
+        let slot = l.keys[i]
+        let item = style.fields[i]
+        let prior = l.style.fields[i]
+        i = i + 1u64
+        if item.key != prior.key { return .None }
+        if item.value == prior.value { continue }
+        if !writable_field(item.key, item.value) { return .None }
+        dwg.delta.copy_bit_range(mut w, raw, at, slot.start)
+        match item.value {
+            .Integer(x) => w.write_bl(x)
+            .Number(x) => w.write_bd(x)
+            .Byte(x) => w.write_byte(x)
+            .Stamp(x) => w.write_rull(x)
+            .Reference(x) => { l.handles[slot.index] = x }
+            .Text(x) => {
+                if item.key >> 24u32 == 4u32 { l.strings[slot.index] = x.clone() }
+                else {
+                    let units = bits.stream.encode_utf16le(x)
+                    w.write_bl(2i32 * (units.len().to_i32() + 1i32))
+                    for u in units { w.write_rus(u) }
+                    w.write_rus(0u16)
+                }
+            }
+            .Vector(p) => { for x in p { w.write_bd(x) } }
+            .Point(p) => { for x in p { w.write_rd(x) } }
+            .Color(index, color, flags) => {
+                w.write_bs(index)
+                w.write_bl(color.to_i32())
+                w.write_byte(flags)
+            }
+            .Identifier(id) => { for x in id { w.write_byte(x) } }
+            .Numbers(xs) => {
+                w.write_bl(xs.len().to_i32())
+                for x in xs { w.write_bd(x) }
+            }
+            .Integers(xs) => {
+                w.write_bl(xs.len().to_i32())
+                for x in xs { w.write_bl(x) }
+            }
+        }
+        at = slot.end
+    }
+    .Some(at)
+}
+
+priv fn replace_component(mut r: bits.stream.BitCursor, raw: [u8], c: civil.style.Component, mut w: bits.stream.BitWriter) -> bool {
+    if !style_color(c.color) || !std.f64.is_finite(c.scale) { return false }
+    let _ = r.read_bit(raw)
+    w.write_bit(c.visible)
+    let a = r.bit_position()
+    let _ = r.read_bs(raw)
+    dwg.delta.copy_bit_range(mut w, raw, a, r.bit_position())
+    let _ = r.read_bl(raw)
+    w.write_bl(c.color.to_i32())
+    w.write_byte(r.read_byte(raw))
+    let _ = r.read_bs(raw)
+    let _ = civil_number(mut r, raw)
+    w.write_bs(c.lineweight)
+    w.write_bd(c.scale)
+    if c.hatch is .Some(h) {
+        if h.name.len() > 32767u64 || !std.f64.is_finite(h.scale) || !std.f64.is_finite(h.angle) || !std.f64.is_finite(h.spacing) { return false }
+        let t = r.bit_position()
+        for _ in [0u8; 5] { let _ = r.read_bl(raw) }
+        dwg.delta.copy_bit_range(mut w, raw, t, r.bit_position())
+        let _ = r.read_bl(raw)
+        let _ = civil_number(mut r, raw)
+        let _ = civil_number(mut r, raw)
+        w.write_bl(h.kind)
+        w.write_bd(h.scale)
+        w.write_bd(h.angle)
+        w.write_bit(r.read_bit(raw))
+        let _ = civil_number(mut r, raw)
+        w.write_bd(h.spacing)
+    }
+    !r.has_error
+}
+
+priv fn replace_marker(mut r: bits.stream.BitCursor, raw: [u8], m: civil.style.Marker, mut w: bits.stream.BitWriter) -> bool {
+    if m.kind < 0i16 || !positive(m.size) || !std.f64.is_finite(m.rotation) { return false }
+    let _ = r.read_bs(raw)
+    let _ = civil_number(mut r, raw)
+    let _ = civil_number(mut r, raw)
+    let _ = r.read_byte(raw)
+    let _ = r.read_byte(raw)
+    w.write_bs(m.kind)
+    w.write_bd(m.rotation)
+    w.write_bd(m.size)
+    w.write_byte(m.size_type)
+    w.write_byte(m.marker_type)
+    for v in m.fixed_scale {
+        if !std.f64.is_finite(v) { return false }
+        let _ = civil_number(mut r, raw)
+        w.write_bd(v)
+    }
+    let a = r.bit_position()
+    let _ = r.read_byte(raw)
+    let _ = civil_number(mut r, raw)
+    dwg.delta.copy_bit_range(mut w, raw, a, r.bit_position())
+    let _ = r.read_byte(raw)
+    w.write_byte(m.orientation)
+    !r.has_error
+}
+
+priv fn replace_style_body(mut l: StyleLayout, style: civil.style.Display, raw: [u8], end: u64, mut w: bits.stream.BitWriter) -> bool {
+    let at = replace_style_keys(mut l, style, raw, mut w) ?? return false
+    let r = bits.stream.BitCursor.slice(0u64, raw.len(), .AC1032)
+    let i = 0u64
+    while i < l.parts.len() {
+        let k = i
+        i = i + 1u64
+        let c = style.components[k]
+        let old = l.style.components[k]
+        if c == old { continue }
+        if c.list != old.list || c.index != old.index { return false }
+        if c.hatch is .Some(h) {
+            if old.hatch is .None { return false }
+            let slot = hatch_slot(l, k)
+            l.strings[slot] = h.name.clone()
+        } else if old.hatch is .Some(_) { return false }
+        l.handles[l.first + 3u64 * k] = c.layer
+        l.handles[l.first + 3u64 * k + 1u64] = c.linetype
+        dwg.delta.copy_bit_range(mut w, raw, at, l.parts[k])
+        r.seek(raw, l.parts[k])
+        if !replace_component(mut r, raw, c, mut w) { return false }
+        at = r.bit_position()
+    }
+    if style.marker != l.style.marker {
+        let m = style.marker ?? return false
+        if l.style.marker is .None { return false }
+        let last = l.handles.len() - 1u64
+        l.handles[last] = m.symbol
+        dwg.delta.copy_bit_range(mut w, raw, at, l.extra)
+        r.seek(raw, l.extra)
+        if !replace_marker(mut r, raw, m, mut w) { return false }
+        at = r.bit_position()
+    }
+    if end < at { return false }
+    dwg.delta.copy_bit_range(mut w, raw, at, end)
+    true
+}
+
+pub fn updated_style(data: [u8], row: DwgRecord, style: civil.style.Display) -> Option<Vec<u8>> {
+    let rec = read_object_record_at(data, row.span_start.to_u64(), .AC1032)
+    let refs = rec.mr.handle.bit_position()
+    let text = rec.mr.text.bit_position()
+    if !row.is_object || !rec.ok || rec.type_code != row.class_number || rec.span_end != row.span_end || !native_start(mut rec.mr, data, row, .AC1032) { return .None }
+    let handles = rec.mr.handle
+    let text_start = rec.mr.text.text_stream_pos
+    if text_start < 0i64 { return .None }
+    let l = style_layout(mut rec.mr, data, row) ?? return .None
+    let raw = data[rec.mr.main.base..row.span_end.to_u64()]
+    let b = dwg.write.ObjBuilder32.new()
+    if !replace_style_body(mut l, style, raw, text, mut b.main) { return .None }
+    dwg.delta.copy_bit_range(mut b.text, raw, text, text_start.to_u64())
+    for name in l.strings { b.text.write_text(name) }
+    let at = refs
+    for target in l.handles {
+        let start = handles.bit_position()
+        let (code, h) = handles.read_handle(data)
+        if bits.stream.resolve_handle(code, h, row.handle) != target {
+            if code < 2u8 || code > 5u8 { return .None }
+            dwg.delta.copy_bit_range(mut b.handle, raw, at, start)
+            b.handle.write_handle(code, target)
+            at = handles.bit_position()
+        }
+    }
+    if handles.has_error { return .None }
+    dwg.delta.copy_bit_range(mut b.handle, raw, at, handles.bit_position())
+    let (payload, tail) = b.finish_three_stream()
+    let start = payload.len() * 8u64 - tail
+    let out = dwg.delta.wrap_body(move payload, start)
+    let after = out.view_of()
+    let check = read_object_record_at(after, 0u64, .AC1032)
+    if !check.ok || !native_start(mut check.mr, after, row, .AC1032) { return .None }
+    let verify = style_layout(mut check.mr, after, row) ?? return .None
+    if verify.style != style { return .None }
+    .Some(move out)
+}

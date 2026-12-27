@@ -1,0 +1,168 @@
+namespace solid.brep
+
+pub fn read_body(e: model.extended.Entities, j: u64) -> Option<Solid> {
+    if j >= e.solid3ds.len() { return .None }
+    let v = e.solid3ds.view_of()
+    let start = v.acis_start[j].to_u64()
+    let end = start + v.acis_len[j].to_u64()
+    if start == end || end > e.acis_bytes.len() { return .None }
+    let data = e.acis_bytes.view_of()[start..end]
+    let parsed = try {
+        if v.is_binary[j] { parse_sab(data)? }
+        else { parse_sat(std.text.from_utf8_slice(data) ?? "")? }
+    } catch { Error { .. } => return .None }
+    .Some(parsed.to_brep())
+}
+
+pub struct Parts {
+    pub curves: model.doc.CadDocument = model.doc.CadDocument.new()
+    pub extended: model.extended.Entities = model.extended.Entities.new()
+}
+
+@derive(Copy)
+priv struct Pen {
+    owner:u64
+    layer:u32
+    aci:i16
+    rgb:i32
+    flags:u16
+    weight:i16
+}
+
+priv fn part_line(mut d:model.doc.CadDocument, pen:Pen, a:model.types.Vec3, b:model.types.Vec3) {
+    let _ = d.push_line(move model.entities.LineRow {
+        handle:d.handseed, owner:pen.owner, layer:pen.layer, flags:pen.flags,
+        color_aci:pen.aci, color_rgb:pen.rgb, line_weight:pen.weight,
+        x1:a.x, y1:a.y, z1:a.z, x2:b.x, y2:b.y, z2:b.z,
+    })
+    d.handseed = d.handseed + 1u64
+}
+
+priv fn wire_parts(wires:[model.modeler.Wire], pen:Pen, limit:u64, mut d:model.doc.CadDocument) -> bool {
+    for w in wires {
+        let n = w.points.len()
+        if n < 2u64 { continue }
+        let count = if n == 2u64 { 1u64 } else { n }
+        if count > limit - d.order_kind.len() { return false }
+        let i = 0u64
+        while i < count {
+            part_line(mut d,pen,w.position(w.points[i]),w.position(w.points[(i+1u64)%n]))
+            i = i + 1u64
+        }
+    }
+    true
+}
+
+priv fn part_curve(
+    b:Solid, edge:Edge, forward:bool, tf:Transform, pen:Pen, mut d:model.doc.CadDocument,
+) -> bool {
+    if edge.curve_idx < 0i64 || edge.curve_idx.to_u64() >= b.curves.len() { return false }
+    let curve = b.curves[edge.curve_idx.to_u64()]
+    if curve.kind is .Straight {
+        if edge.start_vertex < 0i64 || edge.start_vertex.to_u64() >= b.vertices.len() ||
+            edge.end_vertex < 0i64 || edge.end_vertex.to_u64() >= b.vertices.len() { return false }
+        let a = apply_tf_point(tf,b.vertices[edge.start_vertex.to_u64()].position)
+        let z = apply_tf_point(tf,b.vertices[edge.end_vertex.to_u64()].position)
+        if forward { part_line(mut d,pen,a,z) }
+        else { part_line(mut d,pen,z,a) }
+        return true
+    }
+    if !(curve.kind is .Ellipse) { return false }
+    let c = apply_tf_point(tf,curve.origin)
+    let scale = if std.f64.abs(tf.scale) > 1e-12 { tf.scale } else { 1.0 }
+    let axis = v3_scale(apply_tf_vec(tf,curve.major_axis),scale)
+    let n = normal_at_pose(placement(tf),v3_norm(curve.dir,model.types.Vec3.z_axis()))
+    if std.f64.abs(curve.ratio-1.0) <= 1e-9 && std.f64.abs(edge.end_param-edge.start_param) >= 6.283185307179586 - 1e-8 {
+        let _ = d.push_circle(move model.entities.CircleRow {
+            handle:d.handseed, owner:pen.owner, layer:pen.layer, flags:pen.flags,
+            color_aci:pen.aci, color_rgb:pen.rgb, line_weight:pen.weight,
+            cx:c.x, cy:c.y, cz:c.z, nx:n.x, ny:n.y, nz:n.z, radius:v3_len(axis),
+        })
+    } else {
+        let _ = d.push_ellipse(move model.entities.EllipseRow {
+            handle:d.handseed, owner:pen.owner, layer:pen.layer, flags:pen.flags,
+            color_aci:pen.aci, color_rgb:pen.rgb, line_weight:pen.weight,
+            cx:c.x, cy:c.y, cz:c.z, nx:n.x, ny:n.y, nz:n.z, mx:axis.x, my:axis.y, mz:axis.z,
+            ratio:curve.ratio,
+            start_param:if forward { edge.start_param } else { edge.end_param },
+            end_param:if forward { edge.end_param } else { edge.start_param },
+        })
+    }
+    d.handseed = d.handseed + 1u64
+    true
+}
+
+priv fn part_face(
+    b:Solid, face:Face, tf:Transform, pen:Pen, limit:u64, mut out:Parts,
+) -> bool {
+    if face.loops.is_empty() { return true }
+    let first = face.loops[0u64]
+    if first < 0i64 || first.to_u64() >= b.loops.len() { return false }
+    let wire = model.modeler.Wire {}
+    for k in b.loops[first.to_u64()].coedges {
+        if k < 0i64 || k.to_u64() >= b.coedges.len() { return false }
+        let co = b.coedges[k.to_u64()]
+        if co.edge_idx < 0i64 || co.edge_idx.to_u64() >= b.edges.len() { return false }
+        let edge = b.edges[co.edge_idx.to_u64()]
+        let index = if co.sense { edge.start_vertex } else { edge.end_vertex }
+        if index < 0i64 || index.to_u64() >= b.vertices.len() { return false }
+        wire.points.push(apply_tf_point(tf,b.vertices[index.to_u64()].position))
+    }
+    if wire.points.is_empty() { return true }
+    let row = out.extended.solid3ds.len()
+    if row >= limit { return false }
+    let kind = model.extended.ACIS_REGION
+    let surface_index = out.extended.surfaces.len()
+    if face.surface_idx >= 0i64 && face.surface_idx.to_u64() < b.surfaces.len() &&
+        !(b.surfaces[face.surface_idx.to_u64()].kind is .Plane) {
+        kind = model.extended.ACIS_SURFACE
+        out.extended.surfaces.push(move model.surfaces.Surface {})
+    }
+    let cache = model.modeler.Record { frame:true }
+    cache.wires.push(move wire)
+    out.extended.modeler.insert(row,move cache)
+    out.extended.solid3ds.push(move model.extended.Solid3D {
+        handle:out.curves.handseed, owner:pen.owner, layer:pen.layer, flags:pen.flags, acis_kind:kind, surface_index,
+        color_aci:pen.aci, color_rgb:pen.rgb, line_weight:pen.weight,
+    })
+    out.curves.handseed = out.curves.handseed + 1u64
+    true
+}
+
+pub fn explode(e:model.extended.Entities, i:u64, limit:u64) -> Option<Parts> {
+    if i >= e.solid3ds.len() { return .None }
+    let s = e.solid3ds.view_of()
+    let kind = s.acis_kind[i]
+    if kind > model.extended.ACIS_SURFACE || (kind == model.extended.ACIS_SURFACE && s.surface_kind[i] != model.extended.SURFACE_PLANE) { return .None }
+    let pen = Pen { owner:s.owner[i], layer:s.layer[i], aci:s.color_aci[i], rgb:s.color_rgb[i], flags:s.flags[i], weight:s.line_weight[i] }
+    let out = Parts {}
+    let is_region = kind == model.extended.ACIS_REGION
+    if is_region && e.modeler.get_view(i) is .Some(cache) && !cache.wires.is_empty() {
+        if !wire_parts(cache.wires.view_of(),pen,limit,mut out.curves) { return .None }
+        if !out.curves.order_kind.is_empty() { return .Some(move out) }
+    }
+    let body = read_body(e,i) ?? return .None
+    for face in body.faces {
+        let tf = resolve_face_transform(body,face)
+        if !is_region {
+            if !part_face(body,face,tf,pen,limit,mut out) { return .None }
+            continue
+        }
+        for l in face.loops {
+            if l < 0i64 || l.to_u64() >= body.loops.len() { return .None }
+            for k in body.loops[l.to_u64()].coedges {
+                if k < 0i64 || k.to_u64() >= body.coedges.len() { return .None }
+                let co = body.coedges[k.to_u64()]
+                if co.edge_idx < 0i64 || co.edge_idx.to_u64() >= body.edges.len() { return .None }
+                let edge = body.edges[co.edge_idx.to_u64()]
+                if edge.curve_idx < 0i64 && edge.start_vertex >= 0i64 && edge.start_vertex == edge.end_vertex { continue }
+                if out.curves.order_kind.len() + out.extended.splines.len() >= limit { return .None }
+                if edge.curve_idx >= 0i64 && edge.curve_idx.to_u64() < body.curves.len() &&
+                    body.curves[edge.curve_idx.to_u64()].kind is .IntCurve {
+                    if !part_spline(body,edge,co.sense,tf,pen,mut out) { return .None }
+                } else if !part_curve(body,edge,co.sense,tf,pen,mut out.curves) { return .None }
+            }
+        }
+    }
+    .Some(move out)
+}

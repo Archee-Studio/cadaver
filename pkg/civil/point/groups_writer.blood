@@ -1,0 +1,131 @@
+namespace civil.point
+
+priv struct Entry {
+    id: i32
+    handle: u64
+    query: u64
+    name: str
+    tag: i32
+    title: str
+}
+
+priv fn directory(owner: u64, first: u64, entries: [Entry], outer: bool) -> dwg.write.Body {
+    let name = if outer { "AECC_QUERY_STATEMENT" } else { "AECC_POINT_GROUP_NODE" }
+    let b = dwg.write.Body.new(name, if outer { first + 2u64 } else { first })
+    b.owner = owner
+    b.main.write_bs(0x04BEi16)
+    b.main.write_bl(if outer { 75i32 } else { 32i32 })
+    b.main.write_bl(entries.len().to_i32())
+    b.text.write_text("")
+    let bucket = 0u32
+    while bucket < 8u32 {
+        for e in entries {
+            let key = if outer { e.tag } else { e.id }
+            if (key.to_u32() & 7u32) != bucket { continue }
+            b.main.write_bl(key)
+            b.references.write_handle(2u8, if outer { e.query } else { e.handle })
+            if outer { b.text.write_text(e.title) }
+            else if e.id != 33i32 { b.text.write_text(e.name) }
+        }
+        bucket = bucket + 1u32
+    }
+    if outer {
+        digits(mut b.main, "100100010")
+        b.text.write_text("")
+    } else {
+        b.main.write_bl(0i32)
+        b.main.write_3bits(2u8)
+        b.references.write_handle(5u8, 0u64)
+        b.references.write_handle(5u8, 0u64)
+    }
+    b
+}
+
+fn write_numbers(mut w: bits.stream.BitWriter, numbers: [u32], db: model.cogo.Database, all: bool) -> model.types.BBox3 {
+    let bounds = model.types.BBox3.empty()
+    w.write_bl(numbers.len().to_i32())
+    for n in numbers {
+        w.write_rl(n.to_i32())
+        if !all {
+            if db.index(n) is .Some(i) {
+                let p = db.points[i].position
+                bounds.expand_point(p.x, p.y, p.z)
+            }
+        }
+    }
+    if !bounds.valid { bounds = model.types.BBox3.from_bounds(1.0e20, 1.0e20, 1.0e20, -1.0e20, -1.0e20, -1.0e20) }
+    bounds
+}
+
+fn write_bounds(mut w: bits.stream.BitWriter, bounds: model.types.BBox3) {
+    for v in [bounds.min_x, bounds.min_y, bounds.min_z, bounds.max_x, bounds.max_y, bounds.max_z] { w.write_bd(v) }
+}
+
+priv fn group_body(first: u64, e: Entry, db: model.cogo.Database, selection: model.cogo.Selection, serial: i32) -> dwg.write.Body {
+    let b = dwg.write.Body.new("AECC_POINT_PG", e.handle)
+    b.owner = first
+    b.main.write_bs(0x04BEi16)
+    b.main.write_bl(e.id)
+    b.main.write_bl(0i32)
+    b.main.write_bl(0i32)
+    digits(mut b.main, "010000000000000100000")
+    b.main.write_bl(serial)
+    let numbers = selection.query.members(db)
+    let bounds = write_numbers(mut b.main, numbers.view_of(), db, e.id == 33i32)
+    b.main.write_2bits(0u8)
+    b.main.write_bd(0.0)
+    write_bounds(mut b.main, bounds)
+    b.main.write_bd(0.0)
+    b.main.write_bl(0i32)
+    b.main.write_bl(87i32)
+    digits(mut b.main, "101010101010100000000000000000000000000000000000000000000000000000000000000000101010000000000000000000000000000000000000000000000000000000000000000010")
+    if e.id == 33i32 {
+        b.text.write_text("")
+        b.text.write_text("AeccImpAllPointsPG")
+    } else {
+        b.text.write_text(e.name)
+        b.text.write_text(selection.description)
+        b.text.write_text("AeccImpPG")
+    }
+    for h in [0u64, 0u64, e.query, db.handle, first, 0u64, 0u64, 0u64] { b.references.write_handle(5u8, h) }
+    b
+}
+
+priv fn group_pair(mut rows: Vec<dwg.write.Body>, mut entries: Vec<Entry>, first: u64, db: model.cogo.Database, selection: model.cogo.Selection) -> bool {
+    let i = entries.len()
+    let id = if i == 0u64 { 33i32 } else { (0x8000FFFFu32 + i.to_u32() * 2u32).to_i32() }
+    let tag = if i == 0u64 { -2147483647i32 } else { id + 1i32 }
+    let name = selection.name.clone()
+    let title = "Point Group Query - $name"
+    let handle = if i == 0u64 { first + 1u64 } else { first + 2u64 + i * 2u64 }
+    let at = first + 3u64 + i * 2u64
+    let query = statement(at, first + 2u64, tag, title, selection.query, i == 0u64) ?? return false
+    let e = Entry { id, handle, query: at, name, tag, title }
+    rows.push(move group_body(first, e, db, selection, if i == 0u64 { 0i32 } else { i.to_i32() + 1i32 }))
+    rows.push(move query)
+    entries.push(move e)
+    true
+}
+
+pub fn add_grouped(mut objects: dwg.write.NamedObjects, db: model.cogo.Database, layer: u32, first: u64, groups: [model.cogo.Selection]) -> bool {
+    if first == 0u64 || groups.len() > 0x3FFF7FFFu64 || first > 0xFFFFFFFFFFFFFFFCu64 - groups.len() * 2u64 { return false }
+    let entries = Vec.new<Entry>()
+    let rows = Vec.new<dwg.write.Body>()
+    let seen = Map.new<str, bool>()
+    let all = model.cogo.Selection { name: "_All Points", query: model.cogo.Query {} }
+    seen.insert(model.blocks.key(all.name), true)
+    if !group_pair(mut rows, mut entries, first, db, all) { return false }
+    for g in groups {
+        let key = model.blocks.key(g.name)
+        if g.name == "" || seen.contains(key) || !group_pair(mut rows, mut entries, first, db, g) { return false }
+        seen.insert(move key, true)
+    }
+    if !store_points(mut objects, db, layer, first) { return false }
+    objects.aec.push(move directory(db.root, first, entries.view_of(), false))
+    objects.aec.push(move directory(db.root, first, entries.view_of(), true))
+    while rows.len() > 0u64 {
+        let b = rows.pop() ?? return false
+        objects.aec.push(move b)
+    }
+    true
+}

@@ -1,0 +1,122 @@
+namespace plot.render
+
+pub struct Linked {
+    input: Scene
+    pictures: Vec<Picture>
+    plan: model.blocks.Plan
+    occupied: Map<u64, u8>
+    remaining: u64 = MAX_EXPANSION
+}
+
+pub fn Linked.new(d: model.doc.CadDocument, e: Option<model.extended.Entities>, tol: f64, mut out: Scene) -> Linked {
+    let input = Scene.new()
+    input.collect_sources = true
+    input.collect_representations = out.collect_representations
+    input.visual_style = out.visual_style
+    input.use_active_style = out.use_active_style
+    let pictures = Vec.new<Picture>()
+    let plan = model.blocks.Plan.from_tables(d.tables)
+    input.book = std.mem.take(mut out.book)
+    input.linked = std.mem.take(mut out.linked)
+    if e is .Some(ext) { compile_full(d, ext, tol, plan, mut pictures, mut input) }
+    else { compile_core(d, [], tol, mut input) }
+    out.book = std.mem.take(mut input.book)
+    out.linked = std.mem.take(mut input.linked)
+    let occupied = Map.new<u64, u8>()
+    for src in input.sources {
+        if src.owner != 0u64 { occupied.insert(src.owner, 1u8) }
+    }
+    for owner in d.inserts.view_of().owner {
+        if owner != 0u64 { occupied.insert(owner, 1u8) }
+    }
+    Linked { input: move input, plan: move plan, pictures: move pictures, occupied: move occupied }
+}
+
+@derive(Copy)
+priv struct PenMap {
+    id: u32 = 0xFFFFFFFFu32
+    own: bool = true
+    hidden: bool = false
+}
+
+priv fn layer_map(d: model.doc.CadDocument, child: model.doc.CadDocument, block: str) -> Vec<PenMap> {
+    let layers = Vec.new<PenMap>()
+    let names = Map.new<str, u32>()
+    let i = 0u64
+    while i < d.tables.layers.len() {
+        names.insert(model.blocks.key(d.tables.layer_name(i.to_u32())), i.to_u32())
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < child.tables.layers.len() {
+        let name = child.tables.layer_name(i.to_u32())
+        let key = model.blocks.key(name)
+        let shared = key == "0" || key == "DEFPOINTS"
+        let prefixed = shared
+        let j = 0u64
+        while !prefixed && j < key.len() {
+            prefixed = key.byte(j) == 124u8
+            j = j + 1u64
+        }
+        let target = if prefixed { key.clone() } else { model.blocks.key("$block|$name") }
+        let pen = PenMap {}
+        if names.lookup(target) is .Some(id) {
+            pen.id = id
+            if d.tables.layers.get_view(model.tables.LayerId { id }) is .Some(row) {
+                pen.own = !shared && (!d.visretain || (row.flags & 16u16) == 0u16)
+                if !pen.own { pen.hidden = !row.is_on || !row.is_plottable || (row.flags & 1u16) != 0u16 }
+            }
+        }
+        if pen.own {
+            if child.tables.layers.get_view(model.tables.LayerId { id: i.to_u32() }) is .Some(row) {
+                pen.hidden = !row.is_on || !row.is_plottable || (row.flags & 1u16) != 0u16
+            }
+        }
+        layers.push(pen)
+        i = i + 1u64
+    }
+    layers
+}
+
+pub fn Linked.attach(mut links: Linked, d: model.doc.CadDocument, handle: u64, child: model.doc.CadDocument, move scene: Scene) {
+    let idx = links.plan.by_handle.lookup(handle) ?? return
+    if links.occupied.contains(handle) { return }
+    links.plan.records[idx].base_point = child.insbase
+    let layers = layer_map(d, child, links.plan.records[idx].name)
+    let identity = model.transform.Mat4.identity()
+    let i = 0u64
+    while i < scene.sources.len() {
+        let src = scene.sources[i]
+        let j = i
+        i = i + 1u64
+        if (src.flags & 3u16) != 0u16 { continue }
+        let style = src
+        style.owner = handle
+        if src.layer.to_u64() < layers.len() {
+            let pen = layers[src.layer.to_u64()]
+            if pen.hidden { continue }
+            style.layer = pen.id
+            if pen.own {
+                if child.tables.layers.get_view(model.tables.LayerId { id: src.layer }) is .Some(row) {
+                    if style.aci == 256i16 && style.rgb < 0i32 {
+                        style.aci = row.color_aci
+                        style.rgb = row.color_rgb
+                    }
+                    if style.weight == -1i16 { style.weight = row.line_weight }
+                }
+            }
+        }
+        if !project_member(child, d, scene, j, style, identity, mut links.remaining, mut links.input) {
+            links.input.skipped_inserts = links.input.skipped_inserts + 1u64
+            break
+        }
+    }
+    links.input.skipped_inserts = links.input.skipped_inserts + scene.skipped_inserts
+    links.input.images.append_move(move scene.images)
+}
+
+pub fn Linked.finish(move links: Linked, d: model.doc.CadDocument, mut out: Scene) {
+    expand_blocks(d, links.input, links.pictures, mut links.plan, mut out)
+    out.skipped_inserts = out.skipped_inserts + links.input.skipped_inserts
+    out.images.append_move(move links.input.images)
+}

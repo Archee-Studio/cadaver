@@ -1,0 +1,97 @@
+namespace civil.parcel
+
+priv fn parcel_number_record(scan: civil.record.DwgScan, index: u64, old: i32, number: i32) -> Option<Vec<u8>> {
+    let row = scan.records[index]
+    let data = scan.object_bytes.view_of()
+    let rec = civil.record.read_object_record_at(data, row.span_start.to_u64(), .AC1032)
+    if !rec.ok || rec.span_end != row.span_end || rec.type_code != row.class_number { return .None }
+    let handles = rec.mr.handle.bit_position()
+    if !civil.record.native_start(mut rec.mr, data, row, .AC1032) { return .None }
+    let r = rec.mr.main
+    let layout = civil.record.face_layout(mut r, data) ?? return .None
+    if r.read_bl(data) != old || r.has_error || r.bit_position() > handles { return .None }
+    let raw = data[r.base..row.span_end.to_u64()]
+    let w = bits.stream.BitWriter.new(.AC1032)
+    dwg.delta.copy_bit_range(mut w, raw, 0u64, layout.data_at)
+    w.write_bl(number)
+    dwg.delta.copy_bit_range(mut w, raw, r.bit_position(), handles)
+    let at = w.bit_position()
+    dwg.delta.copy_bit_range(mut w, raw, handles, raw.len() * 8u64 - (raw.len() * 8u64 - handles) % 8u64)
+    .Some(dwg.delta.wrap_body(move w.into_bytes(), at))
+}
+
+priv fn new_numbers(scan: civil.record.DwgScan, site: model.network.Site, order: [u64], start: i32, increment: i32, mut settings: civil.site.Settings,
+    mut ops: Vec<dwg.delta.PatchOp>, mut records: Vec<Vec<u8>>) -> bool {
+    let by_handle = Map.new<u64, u64>()
+    let by_number = Map.new<i32, u64>()
+    let old = Vec.new<i32>()
+    let numbers = Vec.new<i32>()
+    let unions = Vec.new<bool>()
+    if settings.next_manual < 1i32 || settings.next_auto < 1i32 { return false }
+    let last = settings.next_auto - 1i32
+    let occupied = false
+    for p in scan.network.parcels {
+        if p.site != site.handle { continue }
+        if by_handle.lookup(p.handle) is .Some(_) || by_number.lookup(p.number) is .Some(_) { return false }
+        by_handle.insert(p.handle, old.len())
+        old.push(p.number)
+        numbers.push(p.number)
+        unions.push(p.parts.len() > 1u64)
+        by_number.insert(p.number, old.len())
+        if p.number == last { occupied = true }
+    }
+    let n = start.to_i64()
+    for h in order {
+        let i = by_handle.lookup(h) ?? return false
+        if unions[i] || n < 1i64 || n > 2147483647i64 { return false }
+        let value = n.to_i32()
+        let other = by_number.lookup(value) ?? 0u64
+        let prior = numbers[i]
+        if other != 0u64 {
+            if unions[other - 1u64] { return false }
+            numbers[other - 1u64] = prior
+        }
+        by_number.insert(prior, other)
+        by_number.insert(value, i + 1u64)
+        numbers[i] = value
+        n = n + increment.to_i64()
+    }
+    if settings.next_manual != 1i32 {
+        if n < 1i64 || n > 2147483647i64 { return false }
+        settings.next_manual = n.to_i32()
+        if last >= 1i32 && occupied && (by_number.lookup(last) ?? 0u64) == 0u64 { settings.next_auto = last }
+    }
+    let index = 0u64
+    for row in scan.records {
+        if row.dxf_name == "AECC_PARCEL" {
+            if by_handle.lookup(row.handle) is .Some(i) {
+                if numbers[i] != old[i] {
+                    let record = parcel_number_record(scan, index, old[i], numbers[i]) ?? return false
+                    ops.push(dwg.delta.PatchOp { handle: row.handle })
+                    records.push(move record)
+                }
+            }
+        }
+        index = index + 1u64
+    }
+    let container = civil.record.revised_counters(scan, site, settings, old.view_of(), numbers.view_of()) ?? return false
+    ops.push(dwg.delta.PatchOp { handle: site.container })
+    records.push(move container)
+    true
+}
+
+pub fn renumber(data: [u8], handle: u64, order: [u64], start: i32, increment: i32) -> Vec<u8> fails { civil.record.Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail civil.record.Error { msg: "Parcel numbering requires R2018" } }
+    if order.len() == 0u64 || start < 1i32 || increment == 0i32 { fail civil.record.Error { msg: "Invalid parcel sequence" } }
+    let scan = civil.record.scan(data)?
+    let index = civil.record.record_index(scan, handle) ?? fail civil.record.Error { msg: "Missing site" }
+    let i = civil.record.site_by_record(scan, index) ?? fail civil.record.Error { msg: "Expected a site" }
+    let settings = scan.site_settings(index) ?? fail civil.record.Error { msg: "Missing site settings" }
+    let ops = Vec.new<dwg.delta.PatchOp>()
+    let records = Vec.new<Vec<u8>>()
+    if !new_numbers(scan, scan.network.sites[i], order, start, increment, mut settings, mut ops, mut records) {
+        fail civil.record.Error { msg: "Invalid parcel order or unsupported site registry" }
+    }
+    try { dwg.delta.patch_records(data, ops.view_of(), records.view_of())? }
+    catch { dwg.delta.Error { msg: m } => fail civil.record.Error { msg: m } }
+}

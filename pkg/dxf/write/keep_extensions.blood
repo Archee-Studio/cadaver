@@ -1,0 +1,491 @@
+namespace dxf.write
+
+@derive(Copy)
+priv struct KeptGroup {
+    code: i64
+    at: u64
+    from: u64
+    to: u64
+}
+
+@derive(Copy)
+priv struct KeptRecord {
+    first: u64
+    end: u64
+    stop: u64
+    area: u8
+    handle: u64
+    dictionary: u64
+    owner: u64
+}
+
+priv struct KeptFile {
+    groups: Vec<KeptGroup>
+    records: Vec<KeptRecord>
+}
+
+@derive(Copy)
+priv struct Insertion {
+    at: u64
+    until: u64
+    handle: u64
+    tail: u64
+}
+
+priv fn kept_line(src: [u8], mut at: u64) -> (u64, u64) {
+    let from = at
+    while at < src.len() && src[at] != 10u8 { at = at + 1u64 }
+    let to = at
+    if at < src.len() { at = at + 1u64 }
+    while to > from && (src[to - 1u64] == 13u8 || src[to - 1u64] == 32u8 || src[to - 1u64] == 9u8) { to = to - 1u64 }
+    let start = from
+    while start < to && (src[start] == 32u8 || src[start] == 9u8) { start = start + 1u64 }
+    (start, to)
+}
+
+priv fn kept_code(src: [u8], from: u64, to: u64) -> i64 {
+    let value = 0i64
+    let k = from
+    while k < to {
+        let c = src[k]
+        if c < 48u8 || c > 57u8 || value > 100000i64 { return -1i64 }
+        value = value * 10i64 + (c - 48u8).to_u64().to_i64()
+        k = k + 1u64
+    }
+    if from == to { return -1i64 }
+    value
+}
+
+priv fn kept_hex(src: [u8], from: u64, to: u64) -> u64 {
+    let value = 0u64
+    let k = from
+    while k < to {
+        let c = src[k]
+        let digit = if c >= 48u8 && c <= 57u8 { c - 48u8 } else if c >= 65u8 && c <= 70u8 { c - 55u8 } else if c >= 97u8 && c <= 102u8 { c - 87u8 } else { return 0u64 }
+        if value > 0x0FFFFFFFFFFFFFFFu64 { return 0u64 }
+        value = value * 16u64 + digit.to_u64()
+        k = k + 1u64
+    }
+    value
+}
+
+priv fn kept_is(src: [u8], group: KeptGroup, word: str) -> bool {
+    model.types.is_same(src[group.from..group.to], word)
+}
+
+priv fn kept_file(src: [u8], lean: bool) -> KeptFile {
+    let groups = Vec.new<KeptGroup>()
+    let records = Vec.new<KeptRecord>()
+    let area = 0u8
+    let first = 0u64
+    let open = false
+    let at = 0u64
+    while at < src.len() {
+        let start = at
+        let (a, b) = kept_line(src, mut at)
+        if at >= src.len() { break }
+        let (from, to) = kept_line(src, mut at)
+        let group = KeptGroup { code: kept_code(src, a, b), at: start, from: from, to: to }
+        if group.code == 0i64 {
+            if open { close_record(src, mut groups, mut records, mut area, first, start, lean) }
+            first = groups.len()
+            open = true
+        }
+        groups.push(group)
+    }
+    if open { close_record(src, mut groups, mut records, mut area, first, src.len(), lean) }
+    KeptFile { groups: groups, records: records }
+}
+
+priv fn close_record(src: [u8], mut groups: Vec<KeptGroup>, mut records: Vec<KeptRecord>, mut area: u8, first: u64, stop: u64, lean: bool) {
+    let end = groups.len()
+    let section = kept_is(src, groups[first], "SECTION")
+    if section && first + 1u64 < end {
+        let name = groups[first + 1u64]
+        area = if kept_is(src, name, "ENTITIES") || kept_is(src, name, "BLOCKS") { 1u8 } else if kept_is(src, name, "OBJECTS") { 2u8 } else { 0u8 }
+    }
+    let record = KeptRecord { first: first, end: end, stop: stop, area: area, handle: 0u64, dictionary: 0u64, owner: 0u64 }
+    let braced = false
+    let extension = false
+    let data = false
+    let k = first + 1u64
+    while k < end {
+        let g = groups[k]
+        if g.code == 1001i64 { data = true }
+        if g.code == 102i64 {
+            braced = g.from < g.to && src[g.from] == 123u8
+            extension = braced && kept_is(src, g, "{ACAD_XDICTIONARY")
+        } else if braced {
+            if extension && g.code == 360i64 { record.dictionary = kept_hex(src, g.from, g.to) }
+        } else if (g.code == 5i64 || g.code == 105i64) && record.handle == 0u64 {
+            record.handle = kept_hex(src, g.from, g.to)
+        } else if g.code == 330i64 && record.owner == 0u64 {
+            record.owner = kept_hex(src, g.from, g.to)
+        }
+        k = k + 1u64
+    }
+    if section { record.handle = 0u64 }
+    if lean && area != 2u8 && !data && record.dictionary == 0u64 { groups.truncate(first) }
+    else { records.push(record) }
+}
+
+priv fn owned_tree(src: [u8], file: KeptFile, objects: Map<u64, u64>, used: Map<u64, u64>, root: u64, entity: u64, plain: bool) -> Option<Vec<u64>> {
+    let first = objects.lookup(root) ?? return .None
+    let head = file.records[first]
+    if head.owner != entity { return .None }
+    let found = Vec.new<u64>()
+    let seen = Map.new<u64, u64>()
+    found.push(first)
+    seen.insert(root, first)
+    let next = 0u64
+    while next < found.len() {
+        let record = file.records[found[next]]
+        next = next + 1u64
+        if used.lookup(record.handle) is .Some(_) { return .None }
+        let dictionary = kept_is(src, file.groups[record.first], "DICTIONARY")
+        let children = Vec.new<u64>()
+        if record.dictionary != 0u64 { children.push(record.dictionary) }
+        let braced = false
+        let k = record.first + 1u64
+        while k < record.end {
+            let g = file.groups[k]
+            if g.code == 102i64 { braced = g.from < g.to && src[g.from] == 123u8 }
+            if dictionary && !braced && (g.code == 350i64 || g.code == 360i64) { children.push(kept_hex(src, g.from, g.to)) }
+            k = k + 1u64
+        }
+        for child in children {
+            if child == 0u64 || seen.lookup(child) is .Some(_) { continue }
+            let index = objects.lookup(child) ?? continue
+            if file.records[index].owner != record.handle {
+                if used.lookup(child) is .Some(_) { continue }
+                return .None
+            }
+            seen.insert(child, index)
+            found.push(index)
+        }
+        if plain {
+            let k = record.first + 1u64
+            while k < record.end {
+                let g = file.groups[k]
+                let j = g.from
+                while j < g.to {
+                    if src[j] >= 128u8 { return .None }
+                    j = j + 1u64
+                }
+                k = k + 1u64
+            }
+        }
+    }
+    .Some(found)
+}
+
+@derive(Copy)
+priv struct RootEntry {
+    name_from: u64
+    name_to: u64
+    handle: u64
+}
+
+priv fn root_dictionary(src: [u8], file: KeptFile) -> Option<u64> {
+    let i = 0u64
+    while i < file.records.len() {
+        let record = file.records[i]
+        if record.area == 2u8 && record.owner == 0u64 && kept_is(src, file.groups[record.first], "DICTIONARY") { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn entries_of(src: [u8], file: KeptFile, record: KeptRecord) -> Vec<RootEntry> {
+    let found = Vec.new<RootEntry>()
+    let k = record.first + 1u64
+    while k + 1u64 < record.end {
+        let name = file.groups[k]
+        let target = file.groups[k + 1u64]
+        if name.code == 3i64 && (target.code == 350i64 || target.code == 360i64) {
+            found.push(RootEntry { name_from: name.from, name_to: name.to, handle: kept_hex(src, target.from, target.to) })
+        }
+        k = k + 1u64
+    }
+    found
+}
+
+priv fn reserved(name: str) -> bool {
+    let upper = model.blocks.key(name)
+    upper.starts_with("ACAD") || upper.starts_with("ACDB") || upper.starts_with("AEC")
+}
+
+priv fn only_data(src: [u8], file: KeptFile, tree: [u64]) -> bool {
+    for index in tree {
+        let kind = file.groups[file.records[index].first]
+        if !kept_is(src, kind, "DICTIONARY") && !kept_is(src, kind, "XRECORD") && !kept_is(src, kind, "ACDBDICTIONARYWDFLT") { return false }
+    }
+    true
+}
+
+priv fn ascii(raw: [u8]) -> bool {
+    for c in raw { if c >= 128u8 { return false } }
+    true
+}
+
+priv fn data_start(file: KeptFile, record: KeptRecord) -> Option<u64> {
+    let k = record.first + 1u64
+    while k < record.end {
+        if file.groups[k].code == 1001i64 { return .Some(k) }
+        k = k + 1u64
+    }
+    .None
+}
+
+priv fn push_hex_line(mut out: Vec<u8>, value: u64) {
+    let text = std.bytes.Bytes.new()
+    model.types.push_hex(mut text, value)
+    for c in text.view_of() { out.push(c) }
+}
+
+priv fn code_page(src: [u8]) -> (u64, u64) {
+    let at = 0u64
+    let next = false
+    while at < src.len() {
+        let _ = kept_line(src, mut at)
+        if at >= src.len() { break }
+        let (from, to) = kept_line(src, mut at)
+        if next { return (from, to) }
+        let value = src[from..to]
+        if model.types.is_same(value, "ENDSEC") { break }
+        next = model.types.is_same(value, "$$DWGCODEPAGE")
+    }
+    (0u64, 0u64)
+}
+
+priv fn same_page(source: [u8], written: [u8]) -> bool {
+    let (a, b) = code_page(source)
+    let (c, d) = code_page(written)
+    if a == b || b - a != d - c { return false }
+    let k = 0u64
+    while k < b - a {
+        if source[a + k] != written[c + k] { return false }
+        k = k + 1u64
+    }
+    true
+}
+
+pub fn keep_extensions(source: [u8], move written: Vec<u8>, narrow: bool) -> Vec<u8> {
+    let start = 0u64
+    let (a, b) = kept_line(source, mut start)
+    if !(model.types.is_same(source[a..b], "0") || model.types.is_same(source[a..b], "999")) { return written }
+    let plain = narrow && !same_page(source, written.view_of())
+    let from = kept_file(source, true)
+    let wanted = Map.new<u64, u64>()
+    let i = 0u64
+    while i < from.records.len() {
+        let record = from.records[i]
+        if record.area == 1u8 && record.handle != 0u64 && record.dictionary != 0u64 {
+            wanted.insert(record.handle, record.dictionary)
+        }
+        i = i + 1u64
+    }
+    let tails = Map.new<u64, u64>()
+    let t = 0u64
+    while t < from.records.len() {
+        let record = from.records[t]
+        if record.area == 1u8 && record.handle != 0u64 && data_start(from, record) is .Some(_) { tails.insert(record.handle, t) }
+        t = t + 1u64
+    }
+    let named = Vec.new<RootEntry>()
+    let source_root = root_dictionary(source, from)
+    if source_root is .Some(at) {
+        for entry in entries_of(source, from, from.records[at]) {
+            let name = std.bytes.to_str(source[entry.name_from..entry.name_to]) ?? ""
+            if name != "" && !reserved(name) { named.push(RootEntry { name_from: entry.name_from, name_to: entry.name_to, handle: entry.handle }) }
+        }
+    }
+    if wanted.len() == 0u64 && named.is_empty() && tails.len() == 0u64 { return written }
+    let into = kept_file(written.view_of(), false)
+    let used = Map.new<u64, u64>()
+    i = 0u64
+    while i < into.records.len() {
+        let record = into.records[i]
+        if record.handle != 0u64 { used.insert(record.handle, i) }
+        i = i + 1u64
+    }
+    let edits = Vec.new<Insertion>()
+    let trailing = Vec.new<Insertion>()
+    let added = Vec.new<u8>()
+    let copied = Vec.new<u64>()
+    let largest = 0u64
+    let objects = Map.new<u64, u64>()
+    i = 0u64
+    while i < from.records.len() {
+        let record = from.records[i]
+        if record.area == 2u8 && record.handle != 0u64 { objects.insert(record.handle, i) }
+        i = i + 1u64
+    }
+    for record in into.records {
+        if record.area != 1u8 { continue }
+        if tails.lookup(record.handle) is .Some(source_record) && data_start(into, record) is .None {
+            let original = from.records[source_record]
+            let first = data_start(from, original) ?? original.first
+            if !plain || ascii(source[from.groups[first].at..original.stop]) {
+                let at = record.stop
+                trailing.push(Insertion { at: at, until: at, handle: 0u64, tail: source_record + 1u64 })
+            }
+        }
+        let dictionary = wanted.lookup(record.handle) ?? continue
+        if record.dictionary != 0u64 && record.dictionary != dictionary { continue }
+        let held = false
+        if used.lookup(dictionary) is .Some(at) {
+            held = into.records[at].owner == record.handle
+        } else if owned_tree(source, from, objects, used, dictionary, record.handle, plain) is .Some(tree) {
+            for index in tree {
+                let handle = from.records[index].handle
+                used.insert(handle, 0u64)
+                copied.push(index)
+                largest = std.num.max(largest, handle)
+            }
+            held = true
+        }
+        if held && record.dictionary == 0u64 {
+            let k = record.first + 1u64
+            let braced = false
+            while k < record.end {
+                let g = into.groups[k]
+                if g.code == 102i64 { braced = g.from < g.to && written[g.from] == 123u8 }
+                if !braced && (g.code == 330i64 || g.code == 100i64) {
+                    edits.push(Insertion { at: g.at, until: g.at, handle: dictionary, tail: 0u64 })
+                    break
+                }
+                k = k + 1u64
+            }
+        }
+        if !held && record.dictionary != 0u64 {
+            let k = record.first + 1u64
+            while k + 2u64 < record.end {
+                if into.groups[k].code == 102i64 && kept_is(written.view_of(), into.groups[k], "{ACAD_XDICTIONARY") {
+                    edits.push(Insertion { at: into.groups[k].at, until: into.groups[k + 3u64].at, handle: 0u64, tail: 0u64 })
+                    break
+                }
+                k = k + 1u64
+            }
+        }
+    }
+    let moved = Map.new<u64, u64>()
+    let root = 0u64
+    if source_root is .Some(from_at) && root_dictionary(written.view_of(), into) is .Some(to_at) {
+        let top = from.records[from_at].handle
+        let target = into.records[to_at]
+        let present = Map.new<str, u64>()
+        for entry in entries_of(written.view_of(), into, target) {
+            present.insert(model.blocks.key(std.bytes.to_str(written.view_of()[entry.name_from..entry.name_to]) ?? ""), 0u64)
+        }
+        for entry in named {
+            let name = std.bytes.to_str(source[entry.name_from..entry.name_to]) ?? ""
+            if present.lookup(model.blocks.key(name)) is .Some(_) { continue }
+            if plain && !ascii(source[entry.name_from..entry.name_to]) { continue }
+            let tree = owned_tree(source, from, objects, used, entry.handle, top, plain) ?? continue
+            if !only_data(source, from, tree.view_of()) { continue }
+            for index in tree {
+                let handle = from.records[index].handle
+                used.insert(handle, 0u64)
+                copied.push(index)
+                moved.insert(index, target.handle)
+                largest = std.num.max(largest, handle)
+            }
+            root = top
+            for c in std.bytes.of_str("3\n").view_of() { added.push(c) }
+            for c in source[entry.name_from..entry.name_to] { added.push(c) }
+            for c in std.bytes.of_str("\n350\n").view_of() { added.push(c) }
+            push_hex_line(mut added, entry.handle)
+            added.push(10u8)
+        }
+        if !added.is_empty() {
+            let at = target.stop
+            edits.push(Insertion { at: at, until: at, handle: 0u64, tail: 0u64 })
+        }
+    }
+    if edits.is_empty() && trailing.is_empty() && copied.is_empty() { return written }
+    let objects_end = written.len()
+    for record in into.records {
+        if record.area == 2u8 && kept_is(written.view_of(), into.groups[record.first], "ENDSEC") {
+            objects_end = into.groups[record.first].at
+            break
+        }
+    }
+    if !copied.is_empty() && objects_end == written.len() { return written }
+    let ordered = Vec.new<Insertion>()
+    let k = 1u64
+    while k < into.groups.len() && !copied.is_empty() {
+        if kept_is(written.view_of(), into.groups[k - 1u64], "$$HANDSEED") {
+            let seed = into.groups[k]
+            if kept_hex(written.view_of(), seed.from, seed.to) <= largest {
+                ordered.push(Insertion { at: seed.from, until: seed.to, handle: largest + 1u64, tail: 0u64 })
+            }
+            break
+        }
+        k = k + 1u64
+    }
+    let e = 0u64
+    let r = 0u64
+    while e < edits.len() || r < trailing.len() {
+        if r >= trailing.len() || (e < edits.len() && edits[e].at <= trailing[r].at) {
+            ordered.push(edits[e])
+            e = e + 1u64
+        } else {
+            ordered.push(trailing[r])
+            r = r + 1u64
+        }
+    }
+    let out = Vec.with_capacity<u8>(written.len() + 4096u64)
+    let done = 0u64
+    for edit in ordered {
+        while done < edit.at {
+            out.push(written[done])
+            done = done + 1u64
+        }
+        if edit.tail != 0u64 {
+            let original = from.records[edit.tail - 1u64]
+            let first = data_start(from, original) ?? original.first
+            let at = from.groups[first].at
+            let end = original.stop
+            while at < end {
+                if source[at] != 13u8 { out.push(source[at]) }
+                at = at + 1u64
+            }
+        } else if edit.until > edit.at && edit.handle != 0u64 {
+            push_hex_line(mut out, edit.handle)
+        } else if edit.handle != 0u64 {
+            for c in std.bytes.of_str("102\n{ACAD_XDICTIONARY\n360\n").view_of() { out.push(c) }
+            push_hex_line(mut out, edit.handle)
+            for c in std.bytes.of_str("\n102\n}\n").view_of() { out.push(c) }
+        } else if edit.until == edit.at {
+            for c in added { out.push(c) }
+        }
+        done = edit.until
+    }
+    while done < objects_end {
+        out.push(written[done])
+        done = done + 1u64
+    }
+    for index in copied {
+        let record = from.records[index]
+        let at = from.groups[record.first].at
+        let end = record.stop
+        let owner = moved.lookup(index) ?? 0u64
+        let k = record.first
+        while at < end {
+            while k < record.end && from.groups[k].from < at { k = k + 1u64 }
+            if owner != 0u64 && k < record.end && at == from.groups[k].from && from.groups[k].code == 330i64 && kept_hex(source, from.groups[k].from, from.groups[k].to) == root {
+                push_hex_line(mut out, owner)
+                at = from.groups[k].to
+                continue
+            }
+            if source[at] != 13u8 { out.push(source[at]) }
+            at = at + 1u64
+        }
+    }
+    while done < written.len() {
+        out.push(written[done])
+        done = done + 1u64
+    }
+    out
+}

@@ -1,0 +1,169 @@
+namespace civil.grading
+
+@derive(Copy)
+pub struct CriteriaEdit {
+    pub key: Criterion
+    pub value: Option<Value> = .None
+    pub locked: Option<bool> = .None
+}
+
+priv fn valid_edit(s: Setting, edit: CriteriaEdit) -> bool {
+    if edit.locked == .Some(false) && (s.word & 0x40000000u32) != 0u32 { return false }
+    if edit.value is .Some(v) {
+        if v is .Number(x) {
+            return s.value is .Number(_) && std.f64.is_finite(x)
+                && (s.key == .CutSlope || s.key == .FillSlope || s.key == .Slope || s.key == .Distance || s.key == .Elevation || s.key == .RelativeElevation)
+        }
+        if v is .Mode(_) {
+            return s.value is .Mode(_) && (s.key == .SlopeFormat || s.key == .CutSlopeFormat || s.key == .FillSlopeFormat
+                || s.key == .InteriorCornerOverlap || s.key == .SearchOrder)
+        }
+        if v is .Surface(_) { return s.key == .TargetSurface && s.reference != 0u64 }
+        return false
+    }
+    edit.locked is .Some(_)
+}
+
+priv fn matches_edit(c: Criteria, edit: CriteriaEdit) -> bool {
+    let s = c.find(edit.key) ?? return false
+    if edit.locked is .Some(b) && s.locked != b { return false }
+    if edit.value is .Some(v) {
+        if v is .Surface(0u64) { return s.value == .Default }
+        if s.value != v { return false }
+        for field in c.settings {
+            if field.copy && field.key == edit.key && field.value != .Default && field.value != v { return false }
+        }
+    }
+    true
+}
+
+priv fn updated_criteria(data: [u8], row: civil.record.DwgRecord, edits: [CriteriaEdit]) -> Option<Vec<u8>> {
+    if edits.len() == 0u64 || edits.len() > 21u64 || row.dxf_name != "AECC_GRADING_CRITERIA" { return .None }
+    let rec = civil.record.read_object_record_at(data, row.span_start.to_u64(), .AC1032)
+    let refs = rec.mr.handle.bit_position()
+    if !rec.ok || rec.type_code != row.class_number || rec.span_end != row.span_end || !civil.record.native_start(mut rec.mr, data, row, .AC1032) { return .None }
+    let c = grading_criteria(mut rec.mr, data, row.handle) ?? return .None
+    let i = 0u64
+    while i < edits.len() {
+        let e = edits[i]
+        let field = c.find(e.key) ?? return .None
+        if !valid_edit(field, e) { return .None }
+        let j = 0u64
+        while j < i {
+            if edits[j].key == e.key { return .None }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    let raw = data[rec.mr.main.base..row.span_end.to_u64()]
+    let w = bits.stream.BitWriter.new(.AC1032)
+    let at = 0u64
+    let surface = 0u64
+    let target = 0u64
+    for s in c.settings {
+        for e in edits {
+            if e.key != s.key { continue }
+            if !s.copy && e.locked is .Some(lock) {
+                dwg.delta.copy_bit_range(mut w, raw, at, s.start)
+                let key = if lock { s.word | 0x400000u32 } else { s.word & 0xFFBFFFFFu32 }
+                w.write_bl(key.to_i32())
+                at = s.payload
+            }
+            if e.value is .Some(v) {
+                if v is .Surface(h) {
+                    if surface != 0u64 { return .None }
+                    surface = s.reference
+                    target = h
+                } else {
+                    if s.copy && s.value == .Default { continue }
+                    if !valid_edit(s, e) { return .None }
+                    dwg.delta.copy_bit_range(mut w, raw, at, s.payload)
+                    if v is .Number(x) { w.write_bd(x) }
+                    else if v is .Mode(k) { w.write_bl(k) }
+                    else { return .None }
+                    at = s.end
+                }
+            }
+        }
+    }
+    dwg.delta.copy_bit_range(mut w, raw, at, refs)
+    let start = w.bit_position()
+    let rest = refs
+    if surface != 0u64 {
+        let cursor = rec.mr.handle
+        cursor.seek(data, surface)
+        let code = cursor.read_handle(data).0
+        if code < 2u8 || code > 5u8 || cursor.has_error { return .None }
+        dwg.delta.copy_bit_range(mut w, raw, refs, surface)
+        w.write_handle(code, target)
+        rest = cursor.bit_position()
+    }
+    dwg.delta.copy_bit_range(mut w, raw, rest, raw.len() * 8u64)
+    let out = dwg.delta.wrap_body(move w.into_bytes(), start)
+    let after = out.view_of()
+    let check = civil.record.read_object_record_at(after, 0u64, .AC1032)
+    if !check.ok || !civil.record.native_start(mut check.mr, after, row, .AC1032) { return .None }
+    let result = grading_criteria(mut check.mr, after, row.handle) ?? return .None
+    for e in edits { if !matches_edit(result, e) { return .None } }
+    .Some(move out)
+}
+
+priv fn updated_group(data: [u8], row: civil.record.DwgRecord, description: str, spacing: f64, angle: f64) -> Option<Vec<u8>> {
+    if !civil.record.positive(spacing) || !civil.record.positive(angle) || description.len() > 32767u64 || row.dxf_name != "AECC_GRADING_GROUP" { return .None }
+    let rec = civil.record.read_object_record_at(data, row.span_start.to_u64(), .AC1032)
+    let refs = rec.mr.handle.bit_position()
+    let text = rec.mr.text.bit_position()
+    if !rec.ok || rec.type_code != row.class_number || rec.span_end != row.span_end || !civil.record.native_start(mut rec.mr, data, row, .AC1032) { return .None }
+    let names = Vec.new<str>()
+    let r = rec.mr.text
+    if !civil.record.texts(mut r, data, mut names) || names.len() == 0u64 { return .None }
+    let text_start = rec.mr.text.text_stream_pos
+    if text_start < 0i64 { return .None }
+    let group = group_record(mut rec.mr, data) ?? return .None
+    if group is .Group(g) {
+        let v = g.settings ?? return .None
+        let raw = data[rec.mr.main.base..row.span_end.to_u64()]
+        let b = dwg.write.ObjBuilder32.new()
+        dwg.delta.copy_bit_range(mut b.main, raw, 0u64, v.start)
+        b.main.write_bd(spacing)
+        b.main.write_bd(angle)
+        dwg.delta.copy_bit_range(mut b.text, raw, text, text_start.to_u64())
+        b.text.write_text(g.name)
+        b.text.write_text(description)
+        let i = 2u64
+        while i < names.len() {
+            b.text.write_text(names[i])
+            i = i + 1u64
+        }
+        dwg.delta.copy_bit_range(mut b.handle, raw, refs, rec.mr.handle.bit_position())
+        let (payload, tail) = b.finish_three_stream()
+        let start = payload.len() * 8u64 - tail
+        let out = dwg.delta.wrap_body(move payload, start)
+        let after = out.view_of()
+        let check = civil.record.read_object_record_at(after, 0u64, .AC1032)
+        if !check.ok || !civil.record.native_start(mut check.mr, after, row, .AC1032) { return .None }
+        let result = group_record(mut check.mr, after) ?? return .None
+        if result is .Group(n) {
+            let updated = n.settings ?? return .None
+            if n.name == g.name && n.description == description && n.members == g.members && n.parcel == g.parcel && n.tag == g.tag
+                && updated.angle == angle && updated.spacing == spacing { return .Some(move out) }
+        }
+    }
+    .None
+}
+
+pub fn patch_criteria(data: [u8], handle: u64, edits: [CriteriaEdit]) -> Vec<u8> fails { civil.record.Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail civil.record.Error { msg: "Grading edits require R2018" } }
+    let scan = civil.record.scan(data)?
+    let index = civil.record.record_index(scan, handle) ?? fail civil.record.Error { msg: "Missing grading criteria" }
+    let out = updated_criteria(scan.object_bytes.view_of(), scan.records[index], edits) ?? fail civil.record.Error { msg: "Unsupported grading criteria edit" }
+    civil.record.write_grade(data, handle, move out)?
+}
+
+pub fn patch_group(data: [u8], handle: u64, description: str, spacing: f64, angle: f64) -> Vec<u8> fails { civil.record.Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail civil.record.Error { msg: "Grading edits require R2018" } }
+    let scan = civil.record.scan(data)?
+    let index = civil.record.record_index(scan, handle) ?? fail civil.record.Error { msg: "Missing grading group" }
+    let out = updated_group(scan.object_bytes.view_of(), scan.records[index], description, spacing, angle) ?? fail civil.record.Error { msg: "Unsupported grading group settings" }
+    civil.record.write_grade(data, handle, move out)?
+}

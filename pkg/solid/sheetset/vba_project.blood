@@ -1,0 +1,307 @@
+namespace solid.sheetset
+
+pub enum VbaValue {
+    Marker,
+    U16(u16),
+    U32(u32),
+    Version(u32, u16),
+    Ansi(str, str, u16, Vec<u8>),
+    Unicode(str, str, Vec<u8>),
+    Binary(Vec<u8>),
+}
+
+pub struct VbaRecord {
+    pub id: u16
+    pub value: VbaValue
+}
+
+pub struct VbaDirectory {
+    pub code_page: u16
+    pub records: Vec<VbaRecord>
+    original_code_page: u16
+    original_records: Vec<u8>
+    compressed: Vec<u8>
+}
+
+pub struct ModuleDescriptor {
+    pub name: str
+    pub stream_name: str
+    pub source_offset: u32
+    pub code_page: u16
+}
+
+pub struct ModuleStream {
+    pub source_offset: u32
+    pub code_page: u16
+    pub performance_cache: Vec<u8>
+    pub source: str
+    original_source_offset: u32
+    original_code_page: u16
+    original_source: str
+    compressed_source: Vec<u8>
+}
+
+fn vba_page(code_page: u16) -> u16 {
+    if code_page == 65001u16 { return 43u16 }
+    if code_page == 932u16 { return 22u16 }
+    if code_page == 936u16 { return 39u16 }
+    if code_page == 949u16 { return 25u16 }
+    if code_page == 950u16 { return 24u16 }
+    if code_page == 874u16 { return 37u16 }
+    if code_page == 1250u16 { return 28u16 }
+    if code_page == 1251u16 { return 29u16 }
+    if code_page == 1253u16 { return 32u16 }
+    if code_page == 1254u16 { return 33u16 }
+    if code_page == 1255u16 { return 34u16 }
+    if code_page == 1256u16 { return 35u16 }
+    if code_page == 1257u16 { return 36u16 }
+    if code_page == 1258u16 { return 44u16 }
+    if code_page == 866u16 { return 27u16 }
+    30u16
+}
+
+fn encode_page(text: str, code_page: u16) -> Vec<u8> {
+    let page = vba_page(code_page)
+    let source = std.bytes.of_str(text)
+    if page == 43u16 { return source }
+    let out = Vec.with_capacity<u8>(source.len())
+    let i = 0u64
+    while i < source.len() {
+        if source[i] < 128u8 {
+            out.push(source[i])
+            i = i + 1u64
+            continue
+        }
+        let end = i + 1u64
+        while end < source.len() && source[end] >= 128u8 && source[end] < 192u8 { end = end + 1u64 }
+        let one = std.text.from_utf8_slice(source.view_of()[i..end]) ?? ""
+        let bytes = bits.legacy.encode(one, page)
+        if bytes.len() > 0u64 && bytes[0u64] != 92u8 && bytes[0u64] != 63u8 {
+            for b in bytes { out.push(b) }
+        } else {
+            let scalar = scalar_of(source.view_of()[i..end])
+            for b in std.bytes.of_str("&#$scalar;") { out.push(b) }
+        }
+        i = end
+    }
+    out
+}
+
+fn scalar_of(unit: [u8]) -> u32 {
+    if unit.is_empty() { return 0u32 }
+    let lead = unit[0u64].to_u32()
+    let value = if lead < 0x80u32 { lead } else if lead < 0xE0u32 { lead & 0x1Fu32 } else if lead < 0xF0u32 { lead & 0x0Fu32 } else { lead & 0x07u32 }
+    for i in 1u64..unit.len() { value = (value << 6u32) | (unit[i].to_u32() & 0x3Fu32) }
+    value
+}
+
+fn utf16_text(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let i = 0u64
+    while i + 1u64 < data.len() {
+        let unit = read_u16_le(data, i).to_u32()
+        if unit == 0u32 { break }
+        i = i + 2u64
+        let scalar = unit
+        if unit >= 0xD800u32 && unit < 0xDC00u32 && i + 1u64 < data.len() {
+            let low = read_u16_le(data, i).to_u32()
+            if low >= 0xDC00u32 && low < 0xE000u32 {
+                scalar = 0x10000u32 + ((unit - 0xD800u32) << 10u32) + (low - 0xDC00u32)
+                i = i + 2u64
+            }
+        }
+        if scalar >= 0xD800u32 && scalar < 0xE000u32 { scalar = 0xFFFDu32 }
+        let _ = out.push_scalar(scalar)
+    }
+    out.to_str() ?? ""
+}
+
+fn utf16_bytes(text: str, mut out: Vec<u8>) {
+    let source = std.bytes.of_str(text)
+    let i = 0u64
+    while i < source.len() {
+        let end = i + 1u64
+        while end < source.len() && source[end] >= 128u8 && source[end] < 192u8 { end = end + 1u64 }
+        let scalar = scalar_of(source.view_of()[i..end])
+        if scalar < 0x10000u32 { put_u16(mut out, scalar.to_u16()) } else {
+            let rest = scalar - 0x10000u32
+            put_u16(mut out, (0xD800u32 + (rest >> 10u32)).to_u16())
+            put_u16(mut out, (0xDC00u32 + (rest & 0x3FFu32)).to_u16())
+        }
+        i = end
+    }
+    put_u16(mut out, 0u16)
+}
+
+fn put_u16(mut out: Vec<u8>, value: u16) {
+    out.push((value & 0xFFu16).to_u8())
+    out.push((value >> 8u16).to_u8())
+}
+
+fn put_u32(mut out: Vec<u8>, value: u32) {
+    put_u16(mut out, (value & 0xFFFFu32).to_u16())
+    put_u16(mut out, (value >> 16u32).to_u16())
+}
+
+fn copied(data: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(data.len())
+    for b in data { out.push(b) }
+    out
+}
+
+priv fn directory_value(id: u16, data: [u8], code_page: u16) -> VbaValue {
+    if id == 0x0009u16 && data.len() >= 6u64 { return .Version(read_u32_le(data, 0u64), read_u16_le(data, 4u64)) }
+    if id == 0x0004u16 || id == 0x0005u16 || id == 0x0006u16 || id == 0x000Cu16 || id == 0x0016u16
+        || id == 0x0019u16 || id == 0x001Au16 || id == 0x001Cu16 || id == 0x003Du16 {
+        let end = if !data.is_empty() && data[data.len() - 1u64] == 0u8 { data.len() - 1u64 } else { data.len() }
+        let value = bits.legacy.decode(data[0u64..end], vba_page(code_page))
+        return .Ansi(value.clone(), value, code_page, copied(data))
+    }
+    if id == 0x0032u16 || id == 0x003Cu16 || id == 0x003Eu16 || id == 0x0040u16 || id == 0x0047u16 || id == 0x0048u16 {
+        let value = utf16_text(data)
+        return .Unicode(value.clone(), value, copied(data))
+    }
+    if (id == 0x0003u16 || id == 0x000Fu16 || id == 0x0013u16 || id == 0x002Cu16) && data.len() == 2u64 { return .U16(read_u16_le(data, 0u64)) }
+    if (id == 0x0001u16 || id == 0x0002u16 || id == 0x0007u16 || id == 0x0008u16 || id == 0x0014u16 || id == 0x001Eu16 || id == 0x0031u16)
+        && data.len() == 4u64 { return .U32(read_u32_le(data, 0u64)) }
+    if (id == 0x0010u16 || id == 0x0021u16 || id == 0x0022u16 || id == 0x0025u16 || id == 0x0028u16 || id == 0x002Bu16) && data.is_empty() { return .Marker }
+    .Binary(copied(data))
+}
+
+priv fn directory_records(records: [VbaRecord], code_page: u16) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for record in records {
+        put_u16(mut out, record.id)
+        if record.value is .Version(major, minor) {
+            put_u32(mut out, 4u32)
+            put_u32(mut out, major)
+            put_u16(mut out, minor)
+            continue
+        }
+        let data = Vec.new<u8>()
+        match record.value {
+            .Marker => {}
+            .U16(v) => put_u16(mut data, v),
+            .U32(v) => put_u32(mut data, v),
+            .Version(_, _) => {}
+            .Ansi(value, original, page, encoded) => {
+                if value == original && code_page == page { for b in encoded { data.push(b) } }
+                else {
+                    for b in encode_page(value, code_page) { data.push(b) }
+                    data.push(0u8)
+                }
+            }
+            .Unicode(value, original, encoded) => {
+                if value == original { for b in encoded { data.push(b) } }
+                else { utf16_bytes(value, mut data) }
+            }
+            .Binary(bytes) => { for b in bytes { data.push(b) } }
+        }
+        put_u32(mut out, data.len().to_u32())
+        for b in data { out.push(b) }
+    }
+    out
+}
+
+fn compress_container(data: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push(1u8)
+    let at = 0u64
+    while at < data.len() {
+        let size = std.num.min(4096u64, data.len() - at)
+        put_u16(mut out, 0x3000u16 | (size - 1u64).to_u16())
+        for i in at..at + size { out.push(data[i]) }
+        at = at + size
+    }
+    out
+}
+
+pub fn VbaDirectory.decode(data: [u8]) -> Option<VbaDirectory> {
+    let raw = try { Option.Some(move decompress_ovba(data)?) } catch { VbaError { .. } => .None }
+    let plain = raw ?? return .None
+    let spans = Vec.new<(u16, u64, u64)>()
+    let at = 0u64
+    while at < plain.len() {
+        if all_zero(plain.view_of()[at..plain.len()]) { break }
+        if at + 6u64 > plain.len() { return .None }
+        let id = read_u16_le(plain.view_of(), at)
+        let size = read_u32_le(plain.view_of(), at + 2u64).to_u64() + if id == 0x0009u16 { 2u64 } else { 0u64 }
+        at = at + 6u64
+        if size > plain.len() - at { return .None }
+        spans.push((id, at, at + size))
+        at = at + size
+    }
+    let code_page = 1252u16
+    for span in spans {
+        if span.0 == 0x0003u16 {
+            if span.2 - span.1 >= 2u64 { code_page = read_u16_le(plain.view_of(), span.1) }
+            break
+        }
+    }
+    let records = Vec.new<VbaRecord>()
+    for span in spans { records.push(move VbaRecord { id: span.0, value: directory_value(span.0, plain.view_of()[span.1..span.2], code_page) }) }
+    let original = directory_records(records.view_of(), code_page)
+    .Some(VbaDirectory { code_page, records: move records, original_code_page: code_page, original_records: move original, compressed: copied(data) })
+}
+
+pub fn VbaDirectory.encode(d: VbaDirectory) -> Vec<u8> {
+    let bytes = directory_records(d.records.view_of(), d.code_page)
+    if d.code_page == d.original_code_page && model.types.is_same(bytes.view_of(), d.original_records.view_of()) { return copied(d.compressed.view_of()) }
+    compress_container(bytes.view_of())
+}
+
+pub fn VbaDirectory.module_descriptors(d: VbaDirectory) -> Vec<ModuleDescriptor> {
+    let out = Vec.new<ModuleDescriptor>()
+    let name = ""
+    let stream_name = ""
+    let source_offset = 0u32
+    for record in d.records {
+        if record.id == 0x0019u16 || record.id == 0x0047u16 || record.id == 0x001Au16 || record.id == 0x0032u16 {
+            let text = Option<str>.None
+            if record.value is .Ansi(value, _, _, _) { text = Option.Some(value.clone()) }
+            if record.value is .Unicode(value, _, _) { text = Option.Some(value.clone()) }
+            if text is .Some(value) {
+                if record.id == 0x0019u16 || record.id == 0x0047u16 { name = value.clone() } else { stream_name = value.clone() }
+            }
+        } else if record.id == 0x0031u16 {
+            if record.value is .U32(value) { source_offset = value }
+        } else if record.id == 0x002Bu16 {
+            if stream_name.len() > 0u64 {
+                out.push(move ModuleDescriptor { name: name.clone(), stream_name: stream_name.clone(), source_offset, code_page: d.code_page })
+            }
+            name = ""
+            stream_name = ""
+            source_offset = 0u32
+        }
+    }
+    out
+}
+
+pub fn ModuleStream.decode(data: [u8], source_offset: u32, code_page: u16) -> Option<ModuleStream> {
+    let offset = source_offset.to_u64()
+    if offset > data.len() { return .None }
+    let tail = data[offset..data.len()]
+    let raw = try { Option.Some(move decompress_ovba(tail)?) } catch { VbaError { .. } => .None }
+    let plain = raw ?? return .None
+    let source = bits.legacy.decode(plain.view_of(), vba_page(code_page))
+    .Some(ModuleStream {
+        source_offset, code_page, performance_cache: copied(data[0u64..offset]), source: source.clone(),
+        original_source_offset: source_offset, original_code_page: code_page, original_source: source, compressed_source: copied(tail),
+    })
+}
+
+pub fn ModuleStream.encode(m: ModuleStream) -> Vec<u8> {
+    let offset = m.source_offset.to_u64()
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < offset {
+        out.push(if i < m.performance_cache.len() { m.performance_cache[i] } else { 0u8 })
+        i = i + 1u64
+    }
+    if m.source == m.original_source && m.code_page == m.original_code_page && m.source_offset == m.original_source_offset {
+        for b in m.compressed_source { out.push(b) }
+    } else {
+        for b in compress_container(encode_page(m.source, m.code_page).view_of()) { out.push(b) }
+    }
+    out
+}

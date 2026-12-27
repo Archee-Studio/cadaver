@@ -1,0 +1,149 @@
+namespace dwg.r12
+
+priv fn set_word(mut data: Vec<u8>, pos: u64, word: u64) {
+    data[pos] = (word & 255u64).to_u8()
+    data[pos + 1u64] = ((word >> 8u64) & 255u64).to_u8()
+}
+
+priv fn r10_bytes(start: u64, size: u64) -> Vec<u8> {
+    let raw = Vec.filled<u8>(start + size, 0u8)
+    let i = 0u64
+    while i < 6u64 {
+        raw[i] = SIG_AC1006[i]
+        i = i + 1u64
+    }
+    raw[0x11u64] = if start == R10_HEADER_VARS_END { 158u8 } else { 160u8 }
+    set_word(mut raw, 0x14u64, start)
+    set_word(mut raw, 0x18u64, start + size)
+    raw
+}
+
+priv fn r10_line(mut raw: Vec<u8>, start: u64, handle: u8, x: f64) {
+    let explicit = handle != 0u8
+    raw[start] = 1u8
+    raw[start + 1u64] = if explicit { 36u8 } else { 4u8 }
+    raw[start + 2u64] = if explicit { 42u8 } else { 40u8 }
+    let cursor = start + 8u64
+    if explicit {
+        raw[cursor] = 1u8
+        raw[cursor + 1u64] = handle
+        cursor = cursor + 2u64
+    }
+    let bits = std.f64.to_bits(x)
+    let i = 0u64
+    while i < 8u64 {
+        raw[cursor + i] = ((bits >> (i * 8u64)) & 255u64).to_u8()
+        i = i + 1u64
+    }
+}
+
+priv fn r10_rejected(raw: [u8]) -> bool {
+    try {
+        let _ = dwg.read.bytes(raw)?
+        false
+    } catch {
+        dwg.read.Error { msg: _ } => true
+    }
+}
+
+test "AC1006 dispatch preserves native and imported handles for both header lengths" {
+    let variants: [u64; 2] = [R10_HEADER_VARS_END, R10_APPID_HEADER_VARS_END]
+    for start in variants {
+        let raw = r10_bytes(start, 82u64)
+        raw[0x4F5u64] = 5u8
+        r10_line(mut raw, start, 2u8, 3.5)
+        r10_line(mut raw, start + 42u64, 0u8, 4.0)
+        assert dwg.headers.detect_version(raw) == .AC1006
+        let doc = dwg.read.bytes(raw)?
+        assert doc.version.as_str() == "AC1006"
+        assert doc.lines.len() == 2u64
+        assert doc.lines.view_of().handle[0u64] == 2u64
+        assert doc.lines.view_of().handle[1u64] == 124u64
+        assert doc.line_sum() == 7.5
+        assert doc.handseed == 125u64
+    }
+}
+
+test "AC1006 JUMP visits extras in logical order and assigns handles in physical order" {
+    let p = R10_HEADER_VARS_END
+    let raw = r10_bytes(p, 96u64)
+    set_word(mut raw, 0x18u64, p + 48u64)
+    set_word(mut raw, 0x24u64, p + 48u64)
+    set_word(mut raw, 0x28u64, 48u64)
+    raw[p] = 18u8
+    raw[p + 2u64] = 8u8
+    raw[p + 7u64] = 128u8
+    r10_line(mut raw, p + 8u64, 0u8, 2.0)
+    r10_line(mut raw, p + 48u64, 0u8, 6.0)
+    raw[p + 88u64] = 18u8
+    raw[p + 90u64] = 8u8
+    set_word(mut raw, p + 92u64, p + 8u64)
+    let doc = dwg.read.bytes(raw)?
+    assert doc.lines.len() == 2u64
+    assert doc.lines.view_of().x1[0u64] == 6.0
+    assert doc.lines.view_of().handle[0u64] == 121u64
+    assert doc.lines.view_of().handle[1u64] == 120u64
+    set_word(mut raw, p + 92u64, p)
+    assert r10_rejected(raw)
+    set_word(mut raw, p + 92u64, p + 9u64)
+    assert r10_rejected(raw)
+}
+
+test "AC1006 permits empty drawings and rejects truncated records and handle overflow" {
+    let p = R10_HEADER_VARS_END
+    let empty = r10_bytes(p, 0u64)
+    assert dwg.read.bytes(empty)?.entity_count() == 0u64
+    assert r10_rejected(empty[0..6])
+    let raw = r10_bytes(p, 6u64)
+    raw[p] = 18u8
+    raw[p + 2u64] = 6u8
+    assert r10_rejected(raw)
+    let i = 0x4EEu64
+    while i < 0x4F6u64 {
+        empty[i] = 255u8
+        i = i + 1u64
+    }
+    assert r10_rejected(empty)
+}
+
+test "R10 skips the R11 user unit extension and retains the current snap settings" {
+    for start in [R10_HEADER_VARS_END, R10_APPID_HEADER_VARS_END] {
+        let raw = r10_bytes(start, 0u64)
+        set_word(mut raw, 0xE8u64, 1u64)
+        let d = read(raw)?
+        if d.legacy_header is .Some(h) {
+            assert h.snap_mode == 1i16 && h.unit_mode == 0i16
+            assert h.user_unit_ratios[3u64] == 1.0 && !h.r11
+        } else { assert false }
+    }
+}
+
+test "R11 and R12 retain both signatures, header sizes and fixed width unit labels" {
+    let i = 0u64
+    while i < 8u64 {
+        let d = model.doc.CadDocument.new()
+        let r11 = (i & 1u64) != 0u64
+        let ad = (i & 2u64) != 0u64
+        let h = model.header.Legacy { r11, ad1009: ad, maintenance: 6u8, snap_angle: 0.125, circle_zoom: 50i16, view_height: 17.0 }
+        h.user_unit_ratios[2u64] = 25.4
+        assert h.set_unit(0u64, "Ž™„äö")
+        assert h.set_unit(2u64, "12345678901234567890123456789012")
+        assert !h.set_unit(2u64, "123456789012345678901234567890123")
+        assert !h.set_unit(4u64, "mm")
+        d.legacy_header = .Some(move h)
+        d.visretain = (i & 4u64) != 0u64
+        let raw = dwg.write.r12(d)
+        let end = if r11 { R11_HEADER_VARS_END } else { R12_HEADER_VARS_END }
+        assert read_u32_le(raw.view_of(), 0x14u64).to_u64() == end + 18u64
+        let check = dwg.read.bytes(raw)?
+        assert r11 || check.visretain == d.visretain
+        if check.legacy_header is .Some(state) {
+            assert state.r11 == r11 && state.ad1009 == ad && state.maintenance == 6u8
+            assert state.view_height == 17.0 && state.snap_angle == 0.125 && state.circle_zoom == 50i16
+            assert state.user_unit_ratios[2u64] == 25.4
+            assert (state.unit(0u64) ?? "") == "Ž™„äö"
+            assert (state.unit(2u64) ?? "") == "12345678901234567890123456789012"
+        } else { assert false }
+        i = i + 1u64
+    }
+}

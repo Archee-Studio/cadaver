@@ -1,0 +1,115 @@
+namespace civil.surface
+
+fn offset_guid(handle: u64, ordinal: u32) -> [u8; 16] {
+    let bytes = [0u8; 16]
+    let i = 0u64
+    while i < 8u64 {
+        bytes[i] = (handle >> (i * 8u64)).to_u8()
+        i = i + 1u64
+    }
+    bytes[8u64] = 0x80u8 | (bytes[7u64] >> 4u8)
+    bytes[7u64] = 0x40u8 | (bytes[7u64] & 15u8)
+    bytes[9u64] = 0xA1u8
+    for j in [0u32, 1u32, 2u32, 3u32] { bytes[12u64 + j.to_u64()] = (ordinal >> (j * 8u32)).to_u8() }
+    bytes
+}
+
+pub fn parallel_at(p: model.civil.SegmentRow, s: f64, d: f64) -> model.types.Vec2 {
+    let x = p.x2 - p.x1
+    let y = p.y2 - p.y1
+    if p.seg_kind == model.civil.SEG_LINE {
+        return model.types.Vec2 { x: p.x1 + (s * x + d * y) / p.length, y: p.y1 + (s * y - d * x) / p.length }
+    }
+    let radius = if p.clockwise { -p.radius } else { p.radius }
+    let theta = std.f64.atan2(y, x) - 0.5 * p.length / radius
+    let (sy, cx) = std.f64.sin_cos(theta)
+    let (vy, ux) = std.f64.sin_cos(theta + s / radius)
+    model.types.Vec2 {
+        x: p.x1 - sy * radius + vy * (radius + d),
+        y: p.y1 + cx * radius - ux * (radius + d),
+    }
+}
+
+priv fn station_anchor(parent: model.civil.AlignmentDesign, plan: Solution, order: [u64], station: f64, tolerance: f64, id: [u8; 16]) -> model.civil.Anchor {
+    let i = offset_span(plan, order, station + tolerance)
+    let p = plan.segments[i]
+    let start = if i == 0u64 { 0.0 } else { plan.ends[order[i - 1u64]] }
+    let along = station - start
+    if along < 0.0 { along = 0.0 }
+    if along > p.length { along = p.length }
+    let e = parent.elements[order[i]]
+    model.civil.Anchor {
+        id, flag: true, kind: 6i32, value: 0.0, station, along, remaining: p.length - along,
+        element: e.id, previous: e.previous, next: e.next, start: model.types.Vec2 { x: p.x1, y: p.y1 },
+        end: model.types.Vec2 { x: p.x2, y: p.y2 }, point: parallel_at(p, along, 0.0),
+    }
+}
+
+pub fn parallel_child(mut parent: model.civil.AlignmentDesign, plan: Solution, order: [u64], draft: model.civil.OffsetDraft) -> Option<model.civil.AlignmentDesign> {
+    let d = draft.distance
+    if parent.handle == 0u64 || parent.handle == draft.handle || draft.handle == 0u64 || !std.f64.is_finite(d) || d == 0.0 || draft.name == "" { return .None }
+    if parent.offset is .Some(_) || order.len() != plan.segments.len() || order.len() == 0u64 { return .None }
+    let total = plan.ends[order[order.len() - 1u64]]
+    let tol = 1e-9 * if total > 1.0 { total } else { 1.0 }
+    let (lo, hi) = draft.range ?? (0.0, total)
+    if !std.f64.is_finite(lo) || !std.f64.is_finite(hi) || lo < -tol || hi > total + tol || hi - lo <= tol { return .None }
+    let base = 1i32
+    for e in parent.elements {
+        if e.kind != .Line && e.kind != .Arc && e.kind != .FreeArc { return .None }
+        if 2i32 * e.id >= base { base = 2i32 * e.id + 1i32 }
+    }
+    let child = model.civil.AlignmentDesign.new(draft.handle)
+    child.kind = 2i32
+    child.style = draft.style
+    child.station = lo
+    let info = model.civil.Offset { distance: d, parent: parent.handle, left: d < 0.0 }
+    let spans = strips(draft, lo, hi, tol) ?? return .None
+    let pieces = offset_pieces(parent, plan, order, mut spans, tol) ?? return .None
+    if !number_offsets(mut pieces, spans.view_of(), base, mut info) { return .None }
+    let first = pieces.parts[0u64]
+    child.reference = first.id
+    let own_id = offset_guid(draft.handle, 3u32)
+    child.anchors.push(move model.civil.Anchor {
+        id: own_id, flag: true, kind: 2i32, value: 0.0, station: lo, along: 0.0, remaining: pieces.own[1u64] - lo,
+        element: first.id, previous: 0i32, next: first.next, start: first.a, end: first.b, point: first.a,
+    })
+    child.speeds.push(model.civil.DesignSpeed { station: lo, speed: 0.0, id: own_id })
+    let previous = lo
+    for span in spans {
+        let begin = pieces.parts[span.first].id
+        if span.ramp is .Some(_) {
+            info.transitions.push(move model.civil.Transition {
+                kind: 1i32, length: span.high - span.low, element: begin, radii: Vec.new<f64>(),
+            })
+        } else {
+            info.regions.push(move model.civil.OffsetRegion {
+                offset: span.offset, parent_start: span.low, parent_end: span.high,
+                start: pieces.own[span.first], end: pieces.own[span.end], kind: if span.wide { 1i32 } else { 2i32 },
+                first: begin, last: pieces.parts[span.end - 1u64].id,
+            })
+        }
+        for s in [span.low, span.high] {
+            if info.anchors.len() > 0u64 && std.f64.abs(s - previous) <= tol { continue }
+            let id = offset_guid(draft.handle, 16u32 + info.anchors.len().to_u32())
+            let a = station_anchor(parent, plan, order, s, tol, id)
+            parent.anchors.push(move a)
+            info.anchors.push((s, id))
+            previous = s
+        }
+    }
+    if info.transitions.len() > 1000u64 || info.regions.len() > 1000u64 { return .None }
+    if info.transitions.len() == 0u64 {
+        child.elements = move pieces.parts
+    } else {
+        let indices = Vec.new<u64>()
+        let i = 0u64
+        for e in pieces.parts {
+            indices.push((e.id.to_u64() << 32u64) | i)
+            i = i + 1u64
+        }
+        indices.sort()
+        for at in indices { child.elements.push(move pieces.parts[at & 0xFFFFFFFFu64].clone()) }
+    }
+    child.offset = .Some(move info)
+    .Some(move child)
+}

@@ -1,0 +1,486 @@
+namespace edit.hatch
+
+pub const HATCH_STYLE_NORMAL: u8 = 0u8
+pub const HATCH_STYLE_OUTER: u8 = 1u8
+pub const HATCH_STYLE_IGNORE: u8 = 2u8
+
+pub const HATCH_FLAG_TEXTBOX: u32 = 8u32
+pub const HATCH_FLAG_NOT_CLOSED: u32 = 32u32
+
+@derive(Copy, std.SoA)
+pub struct BulgeVertex {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub bulge: f64 = 0.0
+}
+
+@derive(std.SoA)
+pub struct Loop {
+    pub vert_start: u32 = 0u32
+    pub vert_len: u32 = 0u32
+    pub flags: u32 = 0u32
+    pub signed_area: f64 = 0.0
+    pub abs_area: f64 = 0.0
+    pub cx: f64 = 0.0
+    pub cy: f64 = 0.0
+    pub min_x: f64 = 0.0
+    pub min_y: f64 = 0.0
+    pub max_x: f64 = 0.0
+    pub max_y: f64 = 0.0
+    pub parent_idx: i32 = -1i32
+    pub depth: u32 = 0u32
+}
+
+pub struct Area {
+    pub style: u8
+    pub xs: Vec<f64>
+    pub ys: Vec<f64>
+    pub loops: Loop.SoA
+    pub net_area: f64
+    pub min_x: f64
+    pub min_y: f64
+    pub max_x: f64
+    pub max_y: f64
+}
+
+pub fn edge_sweep(start_angle: f64, end_angle: f64, ccw: bool) -> (f64, f64) {
+    let s: f64 = if ccw { start_angle } else { 0.0 - start_angle }
+    let e: f64 = if ccw { end_angle } else { 0.0 - end_angle }
+    let sweep: f64 = e - s
+    if ccw {
+        if sweep <= edit.xref.EPS {
+            sweep = sweep + edit.xref.TAU
+        }
+    } else if sweep >= 0.0 - edit.xref.EPS {
+        sweep = sweep - edit.xref.TAU
+    }
+    (s, sweep)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn point_on_ring_boundary(px: f64, py: f64, xs: [f64], ys: [f64]) -> bool {
+    let n: u64 = xs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let j: u64 = if i + 1u64 < n { i + 1u64 } else { 0u64 }
+        let ax: f64 = xs[i]
+        let ay: f64 = ys[i]
+        let dx: f64 = xs[j] - ax
+        let dy: f64 = ys[j] - ay
+        let len_sq: f64 = dx * dx + dy * dy
+        let t: f64 = if len_sq > 0.0 {
+            let raw: f64 = ((px - ax) * dx + (py - ay) * dy) / len_sq
+            if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+        } else {
+            0.0
+        }
+        let ex: f64 = ax + t * dx - px
+        let ey: f64 = ay + t * dy - py
+        let tol_base: f64 = len_sq * edit.xref.EPS
+        let tol: f64 = if tol_base > edit.xref.EPS { tol_base } else { edit.xref.EPS }
+        if ex * ex + ey * ey <= tol {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn clear_probe_point(
+    ring_x: [f64],
+    ring_y: [f64],
+    other_x: [f64],
+    other_y: [f64],
+) -> model.types.Vec2 {
+    let n: u64 = ring_x.len()
+    let i: u64 = 0u64
+    while i < n {
+        if !point_on_ring_boundary(ring_x[i], ring_y[i], other_x, other_y) {
+            return model.types.Vec2 { x: ring_x[i], y: ring_y[i] }
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < n {
+        let j: u64 = if i + 1u64 < n { i + 1u64 } else { 0u64 }
+        let mx: f64 = (ring_x[i] + ring_x[j]) * 0.5
+        let my: f64 = (ring_y[i] + ring_y[j]) * 0.5
+        if !point_on_ring_boundary(mx, my, other_x, other_y) {
+            return model.types.Vec2 { x: mx, y: my }
+        }
+        i = i + 1u64
+    }
+    model.types.Vec2 { x: ring_x[0u64], y: ring_y[0u64] }
+}
+
+pub fn evaluate_loops(
+    xs: [f64],
+    ys: [f64],
+    loop_starts: [u32],
+    loop_lens: [u32],
+    loop_flags: [u32],
+    style: u8,
+) -> Area {
+    let n_loops: u64 = loop_starts.len()
+    let out_xs: Vec<f64> = Vec.with_capacity<f64>(xs.len())
+    let out_ys: Vec<f64> = Vec.with_capacity<f64>(ys.len())
+    let xi: u64 = 0u64
+    while xi < xs.len() && xi < ys.len() {
+        out_xs.push(xs[xi])
+        out_ys.push(ys[xi])
+        xi = xi + 1u64
+    }
+
+    let loops: Loop.SoA = Loop.SoA.with_capacity(n_loops)
+    let g_min_x: f64 = 0.0
+    let g_min_y: f64 = 0.0
+    let g_max_x: f64 = 0.0
+    let g_max_y: f64 = 0.0
+    let have_bbox: bool = false
+
+    let li: u64 = 0u64
+    while li < n_loops {
+        let st: u64 = loop_starts[li].to_u64()
+        let ln: u64 = loop_lens[li].to_u64()
+        let fl: u32 = if li < loop_flags.len() { loop_flags[li] } else { 0u32 }
+        let safe_ln: u64 = if st < out_xs.len() {
+            let rem: u64 = out_xs.len() - st
+            if ln < rem { ln } else { rem }
+        } else {
+            0u64
+        }
+        let sa: f64 = 0.0
+        let c: model.types.Vec2 = model.types.Vec2 { x: 0.0, y: 0.0 }
+        let lmin_x: f64 = 0.0
+        let lmin_y: f64 = 0.0
+        let lmax_x: f64 = 0.0
+        let lmax_y: f64 = 0.0
+        if safe_ln > 0u64 {
+            let en: u64 = st + safe_ln
+            sa = edit.geom.signed_area(out_xs[st..en], out_ys[st..en])
+            c = edit.geom.polygon_centroid(out_xs[st..en], out_ys[st..en])
+            lmin_x = out_xs[st]
+            lmax_x = out_xs[st]
+            lmin_y = out_ys[st]
+            lmax_y = out_ys[st]
+            let p: u64 = st + 1u64
+            while p < en {
+                let px: f64 = out_xs[p]
+                let py: f64 = out_ys[p]
+                if px < lmin_x { lmin_x = px }
+                if px > lmax_x { lmax_x = px }
+                if py < lmin_y { lmin_y = py }
+                if py > lmax_y { lmax_y = py }
+                p = p + 1u64
+            }
+            if !have_bbox {
+                g_min_x = lmin_x
+                g_max_x = lmax_x
+                g_min_y = lmin_y
+                g_max_y = lmax_y
+                have_bbox = true
+            } else {
+                if lmin_x < g_min_x { g_min_x = lmin_x }
+                if lmax_x > g_max_x { g_max_x = lmax_x }
+                if lmin_y < g_min_y { g_min_y = lmin_y }
+                if lmax_y > g_max_y { g_max_y = lmax_y }
+            }
+        }
+        loops.push(move Loop {
+            vert_start: st.to_u32(),
+            vert_len: safe_ln.to_u32(),
+            flags: fl,
+            signed_area: sa,
+            abs_area: std.f64.abs(sa),
+            cx: c.x,
+            cy: c.y,
+            min_x: lmin_x,
+            min_y: lmin_y,
+            max_x: lmax_x,
+            max_y: lmax_y,
+            parent_idx: -1i32,
+            depth: 0u32,
+        })
+        li = li + 1u64
+    }
+
+    let i: u64 = 0u64
+    while i < n_loops {
+        let len_i: u64 = loops.vert_len[i].to_u64()
+        if len_i >= 3u64 {
+            let st_i: u64 = loops.vert_start[i].to_u64()
+            let en_i: u64 = st_i + len_i
+            let area_i: f64 = loops.abs_area[i]
+            let best_parent: i32 = -1i32
+            let best_area: f64 = 0.0
+            let has_parent: bool = false
+            let j: u64 = 0u64
+            while j < n_loops {
+                if j != i && (loops.flags[j] & HATCH_FLAG_TEXTBOX) == 0u32 && loops.vert_len[j] >= 3u32 {
+                    let area_j: f64 = loops.abs_area[j]
+                    if area_j > area_i && (!has_parent || area_j < best_area) {
+                        let st_j: u64 = loops.vert_start[j].to_u64()
+                        let en_j: u64 = st_j + loops.vert_len[j].to_u64()
+                        let probe: model.types.Vec2 = clear_probe_point(
+                            out_xs[st_i..en_i],
+                            out_ys[st_i..en_i],
+                            out_xs[st_j..en_j],
+                            out_ys[st_j..en_j],
+                        )
+                        if edit.geom.is_inside(probe.x, probe.y, out_xs[st_j..en_j], out_ys[st_j..en_j]) {
+                            best_parent = j.to_i32()
+                            best_area = area_j
+                            has_parent = true
+                        }
+                    }
+                }
+                j = j + 1u64
+            }
+            loops.parent_idx[i] = best_parent
+        }
+        i = i + 1u64
+    }
+
+    i = 0u64
+    while i < n_loops {
+        let d: u32 = 0u32
+        let cur: i32 = loops.parent_idx[i]
+        let guard: u64 = 0u64
+        while cur >= 0i32 && guard < n_loops {
+            d = d + 1u32
+            cur = loops.parent_idx[cur.to_u64()]
+            guard = guard + 1u64
+        }
+        loops.depth[i] = d
+        i = i + 1u64
+    }
+
+    let net_area: f64 = 0.0
+    i = 0u64
+    while i < n_loops {
+        if loops.vert_len[i] >= 3u32 {
+            let a: f64 = loops.abs_area[i]
+            let is_tb: bool = (loops.flags[i] & HATCH_FLAG_TEXTBOX) != 0u32
+            let d: u32 = loops.depth[i]
+            if is_tb {
+                if style == HATCH_STYLE_NORMAL && d > 0u32 && (d % 2u32) == 1u32 {
+                    net_area = net_area - a
+                } else if style == HATCH_STYLE_OUTER && d == 1u32 {
+                    net_area = net_area - a
+                }
+            } else {
+                if style == HATCH_STYLE_IGNORE {
+                    if d == 0u32 {
+                        net_area = net_area + a
+                    }
+                } else if style == HATCH_STYLE_OUTER {
+                    if d == 0u32 {
+                        net_area = net_area + a
+                    } else if d == 1u32 {
+                        net_area = net_area - a
+                    }
+                } else {
+                    if (d % 2u32) == 0u32 {
+                        net_area = net_area + a
+                    } else {
+                        net_area = net_area - a
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if net_area < 0.0 {
+        net_area = 0.0
+    }
+
+    Area {
+        style: style,
+        xs: move out_xs,
+        ys: move out_ys,
+        loops: move loops,
+        net_area: net_area,
+        min_x: g_min_x,
+        min_y: g_min_y,
+        max_x: g_max_x,
+        max_y: g_max_y,
+    }
+}
+
+pub fn evaluate(
+    ext: model.extended.Entities,
+    hatch_idx: u64,
+    max_step_deg: f64,
+    max_steps: u32,
+) -> Area {
+    let hv = ext.hatches.view_of()
+    let pv = ext.hatch_paths.view_of()
+    let ev = ext.hatch_edges.view_of()
+    let cv = ext.hatch_ctrls.view_of()
+
+    let style: u8 = hv.style[hatch_idx]
+    let pstart: u64 = hv.path_start[hatch_idx].to_u64()
+    let plen: u64 = hv.path_len[hatch_idx].to_u64()
+
+    let all_x: Vec<f64> = Vec.new<f64>()
+    let all_y: Vec<f64> = Vec.new<f64>()
+    let l_starts: Vec<u32> = Vec.with_capacity<u32>(plen)
+    let l_lens: Vec<u32> = Vec.with_capacity<u32>(plen)
+    let l_flags: Vec<u32> = Vec.with_capacity<u32>(plen)
+
+    let p: u64 = 0u64
+    while p < plen {
+        let pi: u64 = pstart + p
+        let pflags: u32 = pv.path_flags[pi]
+        let estart: u64 = pv.edge_start[pi].to_u64()
+        let elen: u64 = pv.edge_len[pi].to_u64()
+        let lstart: u64 = all_x.len()
+        let e: u64 = 0u64
+        while e < elen {
+            let ei: u64 = estart + e
+            let et: u8 = ev.edge_type[ei]
+            if et == model.extended.HATCH_EDGE_LINE {
+                edit.xref.push_unique_2d(mut all_x, mut all_y, ev.x1[ei], ev.y1[ei])
+                edit.xref.push_unique_2d(mut all_x, mut all_y, ev.x2[ei], ev.y2[ei])
+            } else if et == model.extended.HATCH_EDGE_ARC {
+                let _ = edit.geom.tessellate_arc(
+                    ev.cx[ei],
+                    ev.cy[ei],
+                    ev.radius[ei],
+                    ev.start_angle[ei],
+                    ev.end_angle[ei],
+                    ev.ccw[ei],
+                    max_step_deg,
+                    max_steps,
+                    mut all_x,
+                    mut all_y,
+                )
+            } else if et == model.extended.HATCH_EDGE_ELLIPSE {
+                let _ = edit.geom.tessellate_ellipse(
+                    ev.cx[ei],
+                    ev.cy[ei],
+                    ev.mx[ei],
+                    ev.my[ei],
+                    ev.ratio[ei],
+                    ev.start_angle[ei],
+                    ev.end_angle[ei],
+                    ev.ccw[ei],
+                    max_step_deg,
+                    max_steps,
+                    mut all_x,
+                    mut all_y,
+                )
+            } else if et == model.extended.HATCH_EDGE_POLYLINE {
+                let cs: u64 = ev.ctrl_start[ei].to_u64()
+                let cl: u64 = ev.ctrl_len[ei].to_u64()
+                if cl >= 2u64 {
+                    let closed: bool = (pflags & HATCH_FLAG_NOT_CLOSED) == 0u32
+                    let segs: u64 = if closed { cl } else { cl - 1u64 }
+                    let k: u64 = 0u64
+                    while k < segs {
+                        let k2: u64 = if k + 1u64 < cl { k + 1u64 } else { 0u64 }
+                        edit.xref.tessellate_bulge_seg(
+                            cv.x[cs + k],
+                            cv.y[cs + k],
+                            cv.x[cs + k2],
+                            cv.y[cs + k2],
+                            cv.w[cs + k],
+                            max_step_deg,
+                            max_steps,
+                            mut all_x,
+                            mut all_y,
+                        )
+                        k = k + 1u64
+                    }
+                }
+            } else if et == model.extended.HATCH_EDGE_SPLINE {
+                if edit.geom.hatch_spline(ext, ei) is .Some(points) {
+                    for pt in points { edit.xref.push_unique_2d(mut all_x, mut all_y, pt.x, pt.y) }
+                }
+            }
+            e = e + 1u64
+        }
+        edit.xref.trim_closing_dup(mut all_x, mut all_y, lstart)
+        let llen: u64 = all_x.len() - lstart
+        if llen >= 3u64 {
+            l_starts.push(lstart.to_u32())
+            l_lens.push(llen.to_u32())
+            l_flags.push(pflags)
+        }
+        p = p + 1u64
+    }
+
+    let n_out: u64 = l_starts.len()
+    evaluate_loops(
+        all_x[0u64..all_x.len()],
+        all_y[0u64..all_y.len()],
+        l_starts[0u64..n_out],
+        l_lens[0u64..n_out],
+        l_flags[0u64..n_out],
+        style,
+    )
+}
+
+pub fn Area.bbox(ev: Area) -> model.types.BBox3 {
+    if ev.loops.len() == 0u64 {
+        return model.types.BBox3.empty()
+    }
+    model.types.BBox3.from_bounds(ev.min_x, ev.min_y, 0.0, ev.max_x, ev.max_y, 0.0)
+}
+
+pub fn Area.contains(ev: Area, px: f64, py: f64) -> bool {
+    let n: u64 = ev.loops.len()
+    if n == 0u64 {
+        return false
+    }
+    if px < ev.min_x || px > ev.max_x || py < ev.min_y || py > ev.max_y {
+        return false
+    }
+    let solid_depth_hits: u32 = 0u32
+    let in_outer_root: bool = false
+    let in_outer_hole: bool = false
+    let in_textbox_hole: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let ln: u64 = ev.loops.vert_len[i].to_u64()
+        if ln >= 3u64
+            && px >= ev.loops.min_x[i]
+            && px <= ev.loops.max_x[i]
+            && py >= ev.loops.min_y[i]
+            && py <= ev.loops.max_y[i]
+        {
+            let st: u64 = ev.loops.vert_start[i].to_u64()
+            let en: u64 = st + ln
+            if edit.geom.is_inside(px, py, ev.xs[st..en], ev.ys[st..en]) {
+                let is_tb: bool = (ev.loops.flags[i] & HATCH_FLAG_TEXTBOX) != 0u32
+                let d: u32 = ev.loops.depth[i]
+                if is_tb {
+                    if ev.style == HATCH_STYLE_NORMAL && d > 0u32 && (d % 2u32) == 1u32 {
+                        in_textbox_hole = true
+                    } else if ev.style == HATCH_STYLE_OUTER && d == 1u32 {
+                        in_textbox_hole = true
+                    }
+                } else {
+                    solid_depth_hits = solid_depth_hits + 1u32
+                    if d == 0u32 {
+                        in_outer_root = true
+                    } else if d == 1u32 {
+                        in_outer_hole = true
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    if in_textbox_hole {
+        return false
+    }
+    if ev.style == HATCH_STYLE_IGNORE {
+        in_outer_root
+    } else if ev.style == HATCH_STYLE_OUTER {
+        in_outer_root && !in_outer_hole
+    } else {
+        (solid_depth_hits % 2u32) == 1u32
+    }
+}

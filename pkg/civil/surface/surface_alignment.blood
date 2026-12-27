@@ -1,0 +1,235 @@
+namespace civil.surface
+
+pub fn skip(mut r: bits.stream.BitCursor, data: [u8], count: u64) -> bool {
+    if r.has_error || count > r.remaining() { return false }
+    r.seek(data, r.bit_position() + count)
+    !r.has_error
+}
+
+fn key(mut r: bits.stream.BitCursor, data: [u8]) -> bool {
+    let tag = bl(mut r, data).to_u32() >> 24u32
+    if tag == 1u32 || tag == 10u32 || tag == 13u32 {
+        let _ = bl(mut r, data)
+    } else if tag == 2u32 {
+        let _ = bd(mut r, data)
+    } else if tag == 3u32 || tag == 26u32 {
+        return skip(mut r, data, 8u64)
+    } else if tag == 4u32 || tag == 15u32 || tag == 16u32 || tag == 18u32 {
+        return !r.has_error
+    } else if tag == 6u32 || tag == 21u32 {
+        return skip(mut r, data, 128u64)
+    } else if tag == 9u32 {
+        let _ = bd(mut r, data)
+        let _ = bd(mut r, data)
+        let _ = bd(mut r, data)
+    } else if tag == 11u32 || tag == 25u32 || tag == 12u32 {
+        let count = bl(mut r, data)
+        if count < 0i32 || count.to_u64() > r.remaining() / 2u64 { return false }
+        let i = 0i32
+        while i < count && !r.has_error {
+            if tag == 12u32 { let _ = bd(mut r, data) } else { let _ = bl(mut r, data) }
+            i = i + 1i32
+        }
+    } else if tag == 14u32 {
+        let _ = r.read_bs(data)
+        let _ = bl(mut r, data)
+        let _ = r.read_byte(data)
+    } else if tag == 19u32 || tag == 22u32 {
+        return skip(mut r, data, 64u64)
+    } else if tag == 24u32 {
+        let n = bl(mut r, data)
+        return n >= 0i32 && n % 2i32 == 0i32 && skip(mut r, data, n.to_u64() * 8u64)
+    } else { return false }
+    !r.has_error
+}
+
+pub fn arc(start: model.types.Vec2, middle: model.types.Vec2, end: model.types.Vec2) -> Option<model.civil.SegmentRow> {
+    let ax = middle.x - start.x
+    let ay = middle.y - start.y
+    let bx = end.x - start.x
+    let by = end.y - start.y
+    let det = 2.0 * (ax * by - ay * bx)
+    if det == 0.0 { return .None }
+    let a2 = ax * ax + ay * ay
+    let b2 = bx * bx + by * by
+    let cx = (a2 * by - b2 * ay) / det
+    let cy = (b2 * ax - a2 * bx) / det
+    let radius = std.f64.sqrt(cx * cx + cy * cy)
+    let theta = std.f64.atan2(cy * bx - cx * by, radius * radius - cx * bx - cy * by)
+    if det < 0.0 { theta = 0.0 - theta }
+    if theta < 0.0 { theta = theta + 2.0 * model.transform.PI }
+    if !std.f64.is_finite(radius) || !std.f64.is_finite(theta) { return .None }
+    .Some(model.civil.SegmentRow {
+        seg_kind: model.civil.SEG_ARC, x1: start.x, y1: start.y, x2: end.x, y2: end.y,
+        radius: radius, length: radius * theta, clockwise: det < 0.0,
+    })
+}
+
+priv fn read_point(mut r: bits.stream.BitCursor, data: [u8]) -> model.types.Vec2 {
+    let x = r.read_rd(data)
+    let y = r.read_rd(data)
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) { r.has_error = true }
+    model.types.Vec2 { x: x, y: y }
+}
+
+priv fn element(mut r: bits.stream.BitCursor, data: [u8], last: bool) -> Option<model.civil.Element> {
+    if r.read_2bits(data) != 0u8 { return .None }
+    let kind = r.read_rl(data)
+    let version = r.read_bs(data)
+    if kind < 257i32 || (kind > 260i32 && kind != 267i32) || (version != 0i16 && version != 2i16) { return .None }
+    let _ = r.read_bit(data)
+    let constraint = 0i32
+    let speed: Option<f64> = .None
+    if kind == 257i32 {
+        constraint = r.read_bs(data).to_i32()
+    } else {
+        let governed = r.read_bit(data)
+        let value = bd(mut r, data)
+        if governed { speed = .Some(value) }
+        let _ = bd(mut r, data)
+        let n = r.read_bs(data)
+        if n < 0i16 || n > 64i16 { return .None }
+        let i = 0i16
+        while i < n { let _ = bd(mut r, data); i = i + 1i16 }
+        constraint = bl(mut r, data) & 65535i32
+        if kind == 258i32 { let _ = r.read_bit(data) }
+    }
+    let e = model.civil.Element {
+        id: bl(mut r, data), previous: bl(mut r, data), next: bl(mut r, data), kind: .Line, speed: speed,
+    }
+    if kind == 257i32 && constraint == 0i32 {
+        e.a = read_point(mut r, data)
+        e.b = read_point(mut r, data)
+    } else if kind == 258i32 && constraint == 2i32 {
+        e.kind = .Arc
+        e.a = read_point(mut r, data)
+        e.mid = read_point(mut r, data)
+        e.b = read_point(mut r, data)
+    } else if kind == 258i32 && (constraint == 29i32 || constraint == 30i32) {
+        e.kind = .FreeArc
+        e.radius = bd(mut r, data)
+        if !last {
+            let probe = r
+            let i = 0u64
+            while i < 5u64 && bd(mut probe, data) == 0.0 { i = i + 1u64 }
+            if i == 5u64 && bl(mut probe, data) == 1i32 && bd(mut probe, data) == 1.0 { r = probe }
+        }
+    } else if kind == 267i32 && constraint == 3i32 {
+        e.kind = .Points
+        let sets = bl(mut r, data)
+        if sets <= 0i32 || sets > 64i32 { return .None }
+        let i = 0i32
+        while i < sets {
+            let _ = bl(mut r, data)
+            let n = bl(mut r, data)
+            if n <= 0i32 || n > 4096i32 || n.to_u64() > r.remaining() / 128u64 { return .None }
+            let j = 0i32
+            while j < n {
+                let p = read_point(mut r, data)
+                if r.has_error { return .None }
+                if e.points.len() == 0u64 || distance(e.points[e.points.len() - 1u64], p) > 1e-9 { e.points.push(p) }
+                j = j + 1i32
+            }
+            i = i + 1i32
+        }
+        if e.points.len() < 2u64 { return .None }
+        e.a = e.points[0u64]
+        e.b = e.points[e.points.len() - 1u64]
+    } else if kind == 267i32 && constraint == 1i32 {
+        if bl(mut r, data) != 0i32 || bl(mut r, data) != 1i32 || bl(mut r, data) != 3i32 { return .None }
+        e.kind = .ThreeCentered
+        e.start_radius = bd(mut r, data)
+        e.length = bd(mut r, data)
+        e.radius = bd(mut r, data)
+        if bd(mut r, data) != 0.0 { return .None }
+        e.exit_radius = bd(mut r, data)
+        e.exit_length = bd(mut r, data)
+    } else if kind == 260i32 && constraint == 0i32 {
+        e.kind = .SpiralCurveSpiral
+        e.shape = bl(mut r, data)
+        e.length = bd(mut r, data)
+        e.radius = bd(mut r, data)
+        e.exit_length = bd(mut r, data)
+    } else if kind == 259i32 && constraint >= 0i32 && constraint <= 2i32 {
+        e.shape = bl(mut r, data)
+        e.clockwise = r.read_bit(data)
+        if constraint == 1i32 {
+            e.kind = .SpiralOut
+            e.radius = bd(mut r, data)
+            e.length = bd(mut r, data)
+            e.a = read_point(mut r, data)
+            e.b = read_point(mut r, data)
+        } else {
+            e.kind = if constraint == 2i32 { .Compound } else { .SpiralIn }
+            e.a = read_point(mut r, data)
+            e.b = read_point(mut r, data)
+            if constraint == 2i32 { e.start_radius = bd(mut r, data) }
+            e.length = bd(mut r, data)
+            e.radius = bd(mut r, data)
+        }
+        let probe = r
+        if bd(mut probe, data) == 0.0 && bd(mut probe, data) == 0.0 && bd(mut probe, data) == 1.0 {
+            r = probe
+        } else if !last { return .None }
+    } else { return .None }
+    if r.has_error { return .None }
+    .Some(move e)
+}
+
+pub fn guid(mut r: bits.stream.BitCursor, data: [u8]) -> [u8; 16] {
+    let id: [u8; 16] = [0u8; 16]
+    let i = 0u64
+    while i < 16u64 { id[i] = r.read_byte(data); i = i + 1u64 }
+    id
+}
+
+pub fn read_anchors(mut r: bits.stream.BitCursor, data: [u8], count: i32) -> Option<Vec<model.civil.Anchor>> {
+    if count < 0i32 || count.to_u64() > r.remaining() / 529u64 { return .None }
+    let anchors = Vec.with_capacity<model.civil.Anchor>(count.to_u64())
+    while anchors.len() < count.to_u64() {
+        anchors.push(model.civil.Anchor {
+            id: guid(mut r, data), flag: r.read_bit(data), kind: bl(mut r, data),
+            value: bd(mut r, data), station: bd(mut r, data), along: bd(mut r, data), remaining: bd(mut r, data),
+            element: bl(mut r, data), previous: bl(mut r, data), next: bl(mut r, data),
+            start: read_point(mut r, data), end: read_point(mut r, data), point: read_point(mut r, data),
+        })
+        if r.has_error { return .None }
+    }
+    .Some(move anchors)
+}
+
+pub fn alignment_head(mut r: bits.stream.BitCursor, data: [u8], handle: u64, run: u64) -> Option<model.civil.AlignmentDesign> {
+    if !skip(mut r, data, run + 58u64) { return .None }
+    let design = model.civil.AlignmentDesign.new(handle)
+    design.kind = 0i32
+    design.edge = ((r.read_byte(data) & 63u8) << 2u8) | r.read_2bits(data)
+    if !skip(mut r, data, 5u64) { return .None }
+    design.reference = bl(mut r, data)
+    design.fraction = bd(mut r, data)
+    design.station = bd(mut r, data)
+    design.criteria = (r.read_3bits(data) << 4u8) | (r.read_2bits(data) << 2u8) | r.read_2bits(data)
+    design.gauge = bd(mut r, data)
+    let _ = r.read_bit(data)
+    let _ = bl(mut r, data)
+    let count = bl(mut r, data)
+    if count <= 0i32 || count >= 10000i32 || count.to_u64() > r.remaining() / 40u64 { return .None }
+    while design.elements.len() < count.to_u64() {
+        let e = element(mut r, data, design.elements.len() + 1u64 == count.to_u64()) ?? return .None
+        design.elements.push(move e)
+    }
+    .Some(move design)
+}
+
+pub fn alignment_start(mut r: bits.stream.BitCursor, data: [u8]) -> Option<bool> {
+    if !seek(mut r, data, 0x150950542u64, 34u64) { return .None }
+    let associative = (bl(mut r, data) & 0x10000000i32) != 0i32
+    if r.read_3bits(data) != 2u8 || r.read_3bits(data) != 5u8 { return .None }
+    let n = r.read_byte(data)
+    let i = 0u8
+    while i < n {
+        if !key(mut r, data) { return .None }
+        i = i + 1u8
+    }
+    let _ = bl(mut r, data)
+    .Some(associative)
+}

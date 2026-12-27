@@ -1,0 +1,573 @@
+namespace solid.gltf
+
+@derive(Show)
+pub struct Error {
+    pub msg: str
+}
+
+const COMP_U8: u64 = 5121u64
+const COMP_U16: u64 = 5123u64
+const COMP_U32: u64 = 5125u64
+const COMP_F32: u64 = 5126u64
+
+const MODE_TRIANGLES: u64 = 4u64
+const MODE_TRIANGLE_STRIP: u64 = 5u64
+const MODE_TRIANGLE_FAN: u64 = 6u64
+
+@inline
+fn read_u16_le(data: [u8], pos: u64) -> u16 {
+    data[pos].to_u16() | (data[pos + 1u64].to_u16() << 8u16)
+}
+
+@inline
+fn read_u32_le(data: [u8], pos: u64) -> u32 {
+    data[pos].to_u32()
+        | (data[pos + 1u64].to_u32() << 8u32)
+        | (data[pos + 2u64].to_u32() << 16u32)
+        | (data[pos + 3u64].to_u32() << 24u32)
+}
+
+@inline
+fn read_f32_le(data: [u8], pos: u64) -> f32 {
+    std.f32.from_bits(read_u32_le(data, pos))
+}
+
+@inline
+fn compute_face_normal(
+    ax: f64, ay: f64, az: f64,
+    bx: f64, by: f64, bz: f64,
+    cx: f64, cy: f64, cz: f64,
+) -> (f32, f32, f32) {
+    let e1x: f64 = bx - ax
+    let e1y: f64 = by - ay
+    let e1z: f64 = bz - az
+    let e2x: f64 = cx - ax
+    let e2y: f64 = cy - ay
+    let e2z: f64 = cz - az
+    let nx: f64 = e1y * e2z - e1z * e2y
+    let ny: f64 = e1z * e2x - e1x * e2z
+    let nz: f64 = e1x * e2y - e1y * e2x
+    let len_sq: f64 = nx * nx + ny * ny + nz * nz
+    if len_sq > 0.000000000000000000000001 {
+        let inv: f64 = 1.0 / std.f64.sqrt(len_sq)
+        ((nx * inv).to_f32(), (ny * inv).to_f32(), (nz * inv).to_f32())
+    } else {
+        (0.0f32, 0.0f32, 0.0f32)
+    }
+}
+
+@inline
+fn add_checked(a: u64, b: u64) -> Option<u64> {
+    if b > 18446744073709551615u64 - a {
+        return .None
+    }
+    .Some(a + b)
+}
+
+@inline
+fn mul_checked(a: u64, b: u64) -> Option<u64> {
+    if a == 0u64 || b == 0u64 {
+        return .Some(0u64)
+    }
+    if b > 18446744073709551615u64 / a {
+        return .None
+    }
+    .Some(a * b)
+}
+
+fn json_field_u64(obj: view std.json.Value, key: str) -> Option<u64> {
+    if std.json.Value.get_view(obj, key) is .Some(v) {
+        if std.json.Value.as_u64(v) is .Some(n) {
+            return .Some(n)
+        }
+        if std.json.Value.as_i64(v) is .Some(i) {
+            if i >= 0i64 {
+                return .Some(i.to_u64())
+            }
+        }
+    }
+    .None
+}
+
+fn json_field_str_eq(obj: view std.json.Value, key: str, expected: str) -> bool {
+    if std.json.Value.get_view(obj, key) is .Some(v) {
+        if std.json.Value.as_str_view(v) is .Some(s) {
+            return s == expected
+        }
+    }
+    false
+}
+
+@derive(Copy)
+struct AccessorSpan {
+    offset: u64
+    stride: u64
+    count: u64
+    comp_type: u64
+}
+
+fn resolve_accessor(
+    accessor_idx: u64,
+    accessors: view std.json.Value,
+    buffer_views: view std.json.Value,
+    regions: [Region],
+    elem_size: u64,
+) -> AccessorSpan fails { Error } {
+    if accessor_idx >= std.json.Value.len(accessors) {
+        fail Error { msg: "glTF accessor index out of bounds" }
+    }
+    if std.json.Value.at_view(accessors, accessor_idx) is .Some(acc) {
+        let bv_idx: u64 = match json_field_u64(acc, "bufferView") {
+            .Some(v) => v,
+            .None => fail Error { msg: "glTF accessor missing bufferView" },
+        }
+        let comp_type: u64 = match json_field_u64(acc, "componentType") {
+            .Some(v) => v,
+            .None => fail Error { msg: "glTF accessor missing componentType" },
+        }
+        let count: u64 = match json_field_u64(acc, "count") {
+            .Some(v) => v,
+            .None => fail Error { msg: "glTF accessor missing count" },
+        }
+        let acc_off: u64 = match json_field_u64(acc, "byteOffset") {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        if bv_idx >= std.json.Value.len(buffer_views) {
+            fail Error { msg: "glTF bufferView index out of bounds" }
+        }
+        if std.json.Value.at_view(buffer_views, bv_idx) is .Some(bv) {
+            let buf_idx: u64 = match json_field_u64(bv, "buffer") {
+                .Some(v) => v,
+                .None => 0u64,
+            }
+            if buf_idx >= regions.len() {
+                fail Error { msg: "glTF buffer index out of range" }
+            }
+            let bv_off: u64 = match json_field_u64(bv, "byteOffset") {
+                .Some(v) => v,
+                .None => 0u64,
+            }
+            let bv_len: u64 = match json_field_u64(bv, "byteLength") {
+                .Some(v) => v,
+                .None => fail Error { msg: "glTF bufferView missing byteLength" },
+            }
+            let raw_stride: u64 = match json_field_u64(bv, "byteStride") {
+                .Some(v) => v,
+                .None => 0u64,
+            }
+            let stride: u64 = if raw_stride == 0u64 { elem_size } else { raw_stride }
+            if stride < elem_size {
+                fail Error { msg: "glTF bufferView byteStride smaller than element size" }
+            }
+            let bv_end: u64 = match add_checked(bv_off, bv_len) {
+                .Some(v) => v,
+                .None => fail Error { msg: "glTF bufferView byteOffset overflow" },
+            }
+            if bv_end > regions[buf_idx].length {
+                fail Error { msg: "glTF bufferView exceeds BIN chunk length" }
+            }
+            if acc_off > bv_len {
+                fail Error { msg: "glTF accessor byteOffset exceeds bufferView length" }
+            }
+            if count > 0u64 {
+                let tail_span: u64 = match mul_checked(count - 1u64, stride) {
+                    .Some(v) => v,
+                    .None => fail Error { msg: "glTF accessor byte span overflow" },
+                }
+                let needed_from_acc: u64 = match add_checked(tail_span, elem_size) {
+                    .Some(v) => v,
+                    .None => fail Error { msg: "glTF accessor byte span overflow" },
+                }
+                if needed_from_acc > bv_len - acc_off {
+                    fail Error { msg: "glTF accessor exceeds bufferView length" }
+                }
+            }
+            let start: u64 = match add_checked(bv_off, acc_off) {
+                .Some(v) => v,
+                .None => fail Error { msg: "glTF accessor offset overflow" },
+            }
+            return AccessorSpan {
+                offset: regions[buf_idx].start + start,
+                stride: stride,
+                count: count,
+                comp_type: comp_type,
+            }
+        }
+        fail Error { msg: "glTF bufferView entry unreadable" }
+    }
+    fail Error { msg: "glTF accessor entry unreadable" }
+}
+
+fn read_vec3_f32_accessor(
+    accessor_idx: u64,
+    accessors: view std.json.Value,
+    buffer_views: view std.json.Value,
+    bin: [u8],
+    regions: [Region],
+    mut out_x: Vec<f32>,
+    mut out_y: Vec<f32>,
+    mut out_z: Vec<f32>,
+) -> u64 fails { Error } {
+    if std.json.Value.at_view(accessors, accessor_idx) is .Some(acc) {
+        if !json_field_str_eq(acc, "type", "VEC3") {
+            fail Error { msg: "glTF attribute accessor type must be VEC3" }
+        }
+    } else {
+        fail Error { msg: "glTF accessor index out of bounds" }
+    }
+    let span: AccessorSpan = resolve_accessor(accessor_idx, accessors, buffer_views, regions, 12u64)?
+    if span.comp_type != COMP_F32 {
+        fail Error { msg: "glTF VEC3 accessor componentType must be 5126 (f32)" }
+    }
+    let i: u64 = 0u64
+    let pos: u64 = span.offset
+    while i < span.count {
+        out_x.push(read_f32_le(bin, pos))
+        out_y.push(read_f32_le(bin, pos + 4u64))
+        out_z.push(read_f32_le(bin, pos + 8u64))
+        if i + 1u64 < span.count { pos = pos + span.stride }
+        i = i + 1u64
+    }
+    span.count
+}
+
+fn read_indices_accessor(
+    accessor_idx: u64,
+    accessors: view std.json.Value,
+    buffer_views: view std.json.Value,
+    bin: [u8],
+    regions: [Region],
+    mut out_idx: Vec<u32>,
+) fails { Error } {
+    if accessor_idx >= std.json.Value.len(accessors) {
+        fail Error { msg: "glTF indices accessor index out of bounds" }
+    }
+    let comp_type: u64 = if std.json.Value.at_view(accessors, accessor_idx) is .Some(acc) {
+        if std.json.Value.get_view(acc, "type") is .Some(_) {
+            if !json_field_str_eq(acc, "type", "SCALAR") {
+                fail Error { msg: "glTF indices accessor type must be SCALAR" }
+            }
+        }
+        match json_field_u64(acc, "componentType") {
+            .Some(v) => v,
+            .None => fail Error { msg: "glTF indices accessor missing componentType" },
+        }
+    } else {
+        fail Error { msg: "glTF indices accessor unreadable" }
+    }
+    let elem_size: u64 = if comp_type == COMP_U8 {
+        1u64
+    } else if comp_type == COMP_U16 {
+        2u64
+    } else if comp_type == COMP_U32 {
+        4u64
+    } else {
+        fail Error { msg: "unsupported glTF indices componentType" }
+    }
+    let span: AccessorSpan = resolve_accessor(accessor_idx, accessors, buffer_views, regions, elem_size)?
+    let i: u64 = 0u64
+    let pos: u64 = span.offset
+    while i < span.count {
+        if comp_type == COMP_U8 {
+            out_idx.push(bin[pos].to_u32())
+        } else if comp_type == COMP_U16 {
+            out_idx.push(read_u16_le(bin, pos).to_u32())
+        } else {
+            out_idx.push(read_u32_le(bin, pos))
+        }
+        if i + 1u64 < span.count { pos = pos + span.stride }
+        i = i + 1u64
+    }
+}
+
+fn expand_triangle_indices(raw: [u32], mode: u64, mut out_tris: Vec<u32>) {
+    let n: u64 = raw.len()
+    if mode == MODE_TRIANGLES {
+        let i: u64 = 0u64
+        while i + 2u64 < n {
+            out_tris.push(raw[i])
+            out_tris.push(raw[i + 1u64])
+            out_tris.push(raw[i + 2u64])
+            i = i + 3u64
+        }
+    } else if mode == MODE_TRIANGLE_STRIP {
+        let i: u64 = 0u64
+        while i + 2u64 < n {
+            if (i % 2u64) == 0u64 {
+                out_tris.push(raw[i])
+                out_tris.push(raw[i + 1u64])
+                out_tris.push(raw[i + 2u64])
+            } else {
+                out_tris.push(raw[i + 1u64])
+                out_tris.push(raw[i])
+                out_tris.push(raw[i + 2u64])
+            }
+            i = i + 1u64
+        }
+    } else if mode == MODE_TRIANGLE_FAN {
+        let i: u64 = 1u64
+        while i + 1u64 < n {
+            out_tris.push(raw[0u64])
+            out_tris.push(raw[i])
+            out_tris.push(raw[i + 1u64])
+            i = i + 1u64
+        }
+    }
+}
+
+fn append_primitive(
+    prim: view std.json.Value,
+    accessors: view std.json.Value,
+    buffer_views: view std.json.Value,
+    bin: [u8],
+    regions: [Region],
+    mut mesh: solid.mesh.Buffer,
+) fails { Error } {
+    let mode: u64 = match json_field_u64(prim, "mode") {
+        .Some(v) => v,
+        .None => MODE_TRIANGLES,
+    }
+    if mode != MODE_TRIANGLES && mode != MODE_TRIANGLE_STRIP && mode != MODE_TRIANGLE_FAN {
+        return
+    }
+    let attrs: view std.json.Value = match std.json.Value.get_view(prim, "attributes") {
+        .Some(a) => a,
+        .None => return,
+    }
+    let pos_acc: u64 = match json_field_u64(attrs, "POSITION") {
+        .Some(v) => v,
+        .None => return,
+    }
+
+    let px: Vec<f32> = Vec.new<f32>()
+    let py: Vec<f32> = Vec.new<f32>()
+    let pz: Vec<f32> = Vec.new<f32>()
+    let nv: u64 = read_vec3_f32_accessor(pos_acc, accessors, buffer_views, bin, regions, mut px, mut py, mut pz)?
+    if nv == 0u64 {
+        return
+    }
+
+    let nx: Vec<f32> = Vec.new<f32>()
+    let ny: Vec<f32> = Vec.new<f32>()
+    let nz: Vec<f32> = Vec.new<f32>()
+    let has_normals: bool = false
+    if json_field_u64(attrs, "NORMAL") is .Some(norm_acc) {
+        let nn: u64 = read_vec3_f32_accessor(norm_acc, accessors, buffer_views, bin, regions, mut nx, mut ny, mut nz)?
+        if nn >= nv {
+            has_normals = true
+        }
+    }
+
+    let raw_idx: Vec<u32> = Vec.new<u32>()
+    if json_field_u64(prim, "indices") is .Some(idx_acc) {
+        read_indices_accessor(idx_acc, accessors, buffer_views, bin, regions, mut raw_idx)?
+    } else {
+        let k: u64 = 0u64
+        while k < nv {
+            raw_idx.push(k.to_u32())
+            k = k + 1u64
+        }
+    }
+
+    let tris: Vec<u32> = Vec.new<u32>()
+    expand_triangle_indices(raw_idx.view_of(), mode, mut tris)
+    if tris.len() == 0u64 {
+        return
+    }
+
+    let ti: u64 = 0u64
+    let nt_idx: u64 = tris.len()
+    while ti < nt_idx {
+        if tris[ti].to_u64() >= nv {
+            fail Error { msg: "glTF primitive index out of bounds" }
+        }
+        ti = ti + 1u64
+    }
+
+    if has_normals {
+        let base: u32 = mesh.verts.len().to_u32()
+        let v: u64 = 0u64
+        while v < nv {
+            let vx: f32 = px[v]
+            let vy: f32 = py[v]
+            let vz: f32 = pz[v]
+            mesh.verts.push(move solid.mesh.Vertex {
+                x: vx,
+                y: vy,
+                z: vz,
+                nx: nx[v],
+                ny: ny[v],
+                nz: nz[v],
+            })
+            model.types.BBox3.expand_point(mut mesh.bounds, vx.to_f64(), vy.to_f64(), vz.to_f64())
+            v = v + 1u64
+        }
+        let k: u64 = 0u64
+        while k < nt_idx {
+            mesh.indices.push(base + tris[k])
+            k = k + 1u64
+        }
+    } else {
+        let k: u64 = 0u64
+        while k + 2u64 < nt_idx {
+            let i0: u64 = tris[k].to_u64()
+            let i1: u64 = tris[k + 1u64].to_u64()
+            let i2: u64 = tris[k + 2u64].to_u64()
+            let ax: f32 = px[i0]
+            let ay: f32 = py[i0]
+            let az: f32 = pz[i0]
+            let bx: f32 = px[i1]
+            let by: f32 = py[i1]
+            let bz: f32 = pz[i1]
+            let cx: f32 = px[i2]
+            let cy: f32 = py[i2]
+            let cz: f32 = pz[i2]
+            let (fnx, fny, fnz) = compute_face_normal(
+                ax.to_f64(), ay.to_f64(), az.to_f64(),
+                bx.to_f64(), by.to_f64(), bz.to_f64(),
+                cx.to_f64(), cy.to_f64(), cz.to_f64(),
+            )
+            let base: u32 = mesh.verts.len().to_u32()
+            mesh.verts.push(move solid.mesh.Vertex { x: ax, y: ay, z: az, nx: fnx, ny: fny, nz: fnz })
+            mesh.verts.push(move solid.mesh.Vertex { x: bx, y: by, z: bz, nx: fnx, ny: fny, nz: fnz })
+            mesh.verts.push(move solid.mesh.Vertex { x: cx, y: cy, z: cz, nx: fnx, ny: fny, nz: fnz })
+            model.types.BBox3.expand_point(mut mesh.bounds, ax.to_f64(), ay.to_f64(), az.to_f64())
+            model.types.BBox3.expand_point(mut mesh.bounds, bx.to_f64(), by.to_f64(), bz.to_f64())
+            model.types.BBox3.expand_point(mut mesh.bounds, cx.to_f64(), cy.to_f64(), cz.to_f64())
+            mesh.indices.push(base)
+            mesh.indices.push(base + 1u32)
+            mesh.indices.push(base + 2u32)
+            k = k + 3u64
+        }
+    }
+}
+
+struct GlbParts {
+    root: std.json.Value
+    start: u64
+    length: u64
+    has_bin: bool
+}
+
+priv fn parse_glb(data: [u8]) -> GlbParts fails { Error } {
+    if data.len() < 12u64 {
+        fail Error { msg: "GLB header truncated" }
+    }
+    let magic: u32 = read_u32_le(data, 0u64)
+    if magic != solid.mesh.GLB_MAGIC {
+        fail Error { msg: "invalid GLB magic" }
+    }
+    let version: u32 = read_u32_le(data, 4u64)
+    if version != solid.mesh.GLB_VERSION {
+        fail Error { msg: "unsupported GLB version" }
+    }
+    let total_len: u64 = read_u32_le(data, 8u64).to_u64()
+    if total_len < 12u64 || total_len > data.len() {
+        fail Error { msg: "invalid GLB length" }
+    }
+
+    let has_json: bool = false
+    let json_start: u64 = 0u64
+    let json_len: u64 = 0u64
+    let has_bin: bool = false
+    let bin_start: u64 = 0u64
+    let bin_len: u64 = 0u64
+
+    let pos: u64 = 12u64
+    while total_len - pos >= 8u64 {
+        let chunk_len: u64 = read_u32_le(data, pos).to_u64()
+        let chunk_type: u32 = read_u32_le(data, pos + 4u64)
+        let chunk_start: u64 = pos + 8u64
+        if chunk_len > total_len - chunk_start {
+            fail Error { msg: "truncated GLB chunk" }
+        }
+        if chunk_type == solid.mesh.GLB_CHUNK_JSON && !has_json {
+            has_json = true
+            json_start = chunk_start
+            json_len = chunk_len
+        } else if chunk_type == solid.mesh.GLB_CHUNK_BIN && !has_bin {
+            has_bin = true
+            bin_start = chunk_start
+            bin_len = chunk_len
+        }
+        pos = chunk_start + chunk_len
+    }
+
+    if !has_json {
+        fail Error { msg: "GLB missing JSON chunk" }
+    }
+
+    let json_slice: [u8] = data[json_start..(json_start + json_len)]
+    let root: std.json.Value = try {
+        std.json.Value.parse_bytes(json_slice)?
+    } catch {
+        _ => fail Error { msg: "invalid GLB JSON chunk" },
+    }
+
+    GlbParts { root: move root, start: bin_start, length: bin_len, has_bin }
+}
+
+priv fn decode_glb(parts: GlbParts, data: [u8]) -> Scene fails { Error } {
+    let bin = data[parts.start..parts.start + parts.length]
+    let regions = [Region { start: 0u64, length: parts.length }]
+    decode(parts.root, bin, regions, parts.has_bin)?
+}
+
+pub fn read_buffer(data: [u8]) -> solid.mesh.Buffer fails { Error } {
+    let parts = parse_glb(data)?
+    let scene = decode_glb(parts, data)?
+    scene.mesh
+}
+
+priv fn decode(root: view std.json.Value, bin: [u8], regions: [Region], has_bin: bool) -> Scene fails { Error } {
+    let scene = Scene { mesh: solid.mesh.Buffer.new(), materials: materials(root)?, primitives: Vec.new<Primitive>() }
+    let meshes: view std.json.Value = match std.json.Value.get_view(root, "meshes") {
+        .Some(v) => v,
+        .None => return scene,
+    }
+    let mesh_count: u64 = std.json.Value.len(meshes)
+    if mesh_count == 0u64 {
+        return scene
+    }
+    if !has_bin {
+        fail Error { msg: "GLB missing BIN chunk" }
+    }
+    let accessors: view std.json.Value = match std.json.Value.get_view(root, "accessors") {
+        .Some(v) => v,
+        .None => fail Error { msg: "glTF missing accessors array" },
+    }
+    let buffer_views: view std.json.Value = match std.json.Value.get_view(root, "bufferViews") {
+        .Some(v) => v,
+        .None => fail Error { msg: "glTF missing bufferViews array" },
+    }
+
+
+    let mi: u64 = 0u64
+    while mi < mesh_count {
+        if std.json.Value.at_view(meshes, mi) is .Some(m) {
+            if std.json.Value.get_view(m, "primitives") is .Some(prims) {
+                let np: u64 = std.json.Value.len(prims)
+                let pi: u64 = 0u64
+                while pi < np {
+                    if std.json.Value.at_view(prims, pi) is .Some(p) {
+                        let first = scene.mesh.indices.len()
+                        append_primitive(p, accessors, buffer_views, bin, regions, mut scene.mesh)?
+                        let count = scene.mesh.indices.len() - first
+                        if count != 0u64 {
+                            let material = json_field_u64(p, "material")
+                            if material is .Some(id) {
+                                if id >= scene.materials.len() { fail Error { msg: "glTF material index out of range" } }
+                            }
+                            scene.primitives.push(Primitive { mesh_index: mi, first, count, material })
+                        }
+                    }
+                    pi = pi + 1u64
+                }
+            }
+        }
+        mi = mi + 1u64
+    }
+
+    scene
+}
