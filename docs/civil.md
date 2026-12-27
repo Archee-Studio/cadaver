@@ -256,6 +256,12 @@ Use `model.aec.profile.CorridorHeader.new`, `Baseline.new` and `Region.new` to c
 
 For geometry locks, set `geometry_lock` and call `dwg.civil_surface.corridor_anchors(mut design, corridor)` once per participating alignment before `add_profiles`. Each endpoint receives a station anchor on the alignment. Keep the region order unchanged after this call. Then append `dwg.profile.corridor_body(corridor, assemblies, styles)` to the drawing's AEC records. Pass the same assemblies used to write the drawing and the styles from `roadway_styles`. The caller supplies the linked records and any surface style and material handles. The body writer checks local target and boundary references. It rejects built sections and feature caches.
 
+### Editing corridor regions
+
+`dwg.aec.patch_corridor_stations` changes an interior station boundary in an R2018 drawing. Number regions from zero across the baselines. The outer endpoints of each baseline stay fixed. Adjacent regions sharing the old boundary follow the move. The edit only changes full-width station words. Values of zero and one use a shorter encoding and cannot be moved by this operation.
+
+`dwg.aec.patch_corridor_targets` replaces all targets of a region. Pass an empty list to clear them. The target subassembly must belong to the region's assembly and target objects must exist in the drawing. Before changing targets the writer checks that it can reproduce the original record byte for byte apart from its checksum. Baseline, region and surface identifiers survive the rewrite. Both operations reject built or geometry-locked corridors.
+
 ## Architecture
 
 `dwg.architecture.standard` installs the Standard material and style objects for a list of classes in `dwg.writer_ac32.NamedObjects`. Call it once per drawing. Reserve seven consecutive source handles starting at the supplied handle. Each wall, door or window needs its own distinct source handle. `default_layer` returns the layer ID for the class, adding the standard layer if needed.
