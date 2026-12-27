@@ -55,7 +55,7 @@ priv fn project_point(m: model.transform.Mat4, x: f64, y: f64) -> (f64, f64) {
     (m.m00 * x + m.m01 * y + m.m03, m.m10 * x + m.m11 * y + m.m13)
 }
 
-priv fn hidden(d: model.doc.CadDocument, style: SourceRange) -> bool {
+fn hidden(d: model.doc.CadDocument, style: SourceRange) -> bool {
     if (style.flags & 2u16) != 0u16 { return true }
     if d.tables.layers.get_view(model.tables.LayerId { id: style.layer }) is .Some(layer) {
         return unplotted(layer.is_on, layer.is_plottable, layer.flags, layer.name)
@@ -220,6 +220,17 @@ priv fn project_member(
     true
 }
 
+priv fn Scene.rank(mut out: Scene, d: model.doc.CadDocument, pictures: Vec<Picture>, stack: Vec<Frame>, leaf: u64) {
+    if !out.ranked || out.ranks.len() >= out.sources.len() { return }
+    let chain = Vec.new<u64>()
+    for frame in stack {
+        chain.push(if frame.index < d.inserts.len() { d.inserts.view_of().handle[frame.index] } else { pictures[frame.index - d.inserts.len()].pen.handle })
+    }
+    chain.push(leaf)
+    while out.ranks.len() + 1u64 < out.sources.len() { out.ranks.push(Vec.new<u64>()) }
+    out.ranks.push(move chain)
+}
+
 priv fn enter(
     d: model.doc.CadDocument, pictures: Vec<Picture>, i: u64, target: u64, zero: u32,
     mut active: Vec<bool>, mut stack: Vec<Frame>, mut out: Scene,
@@ -275,7 +286,10 @@ priv fn walk_blocks(d: model.doc.CadDocument, input: Scene, pictures: Vec<Pictur
             plan.members[target].push(i)
         } else if out.wants(paper, first, src.owner, src.flags) {
             if sink.active { sink.place(d, src, identity, false) }
-            else { let _ = project_member(d, d, input, i, src, identity, mut plain, mut out) }
+            else {
+                let _ = project_member(d, d, input, i, src, identity, mut plain, mut out)
+                out.rank(d, pictures, stack, src.handle)
+            }
         }
         i = i + 1u64
     }
@@ -354,6 +368,7 @@ priv fn walk_blocks(d: model.doc.CadDocument, input: Scene, pictures: Vec<Pictur
                         out.skipped_inserts = out.skipped_inserts + 1u64
                         return
                     }
+                    out.rank(d, pictures, stack, input.sources[source].handle)
                     if start < out.sources.len() && stack[k].representation is .Some(rep) {
                         out.pictures.insert(start, rep)
                     }
@@ -447,9 +462,30 @@ pub fn compile_into(d: model.doc.CadDocument, tol: f64, mut out: Scene) {
 }
 
 pub fn compile_extended_into(d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities, tol: f64, mut out: Scene) {
+    if e.wipeouts.len() == 0u64 || out.ranked {
+        compile_placed(d, e, tol, mut out)
+        return
+    }
+    let collected = out.collect_sources
+    let first = out.sources.len()
+    out.collect_sources = true
+    out.ranked = true
+    while out.ranks.len() < first { out.ranks.push(Vec.new<u64>()) }
+    compile_placed(d, e, tol, mut out)
+    out.mask(d, e.draw_order, first)
+    out.ranked = false
+    out.ranks.clear()
+    if !collected {
+        out.sources.truncate(first)
+        out.annotation_frames.clear()
+        out.collect_sources = false
+    }
+}
+
+priv fn compile_placed(d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities, tol: f64, mut out: Scene) {
     let pictures = Vec.new<Picture>()
     let plan = model.blocks.Plan.from_tables(d.tables)
-    if plan.records.is_empty() && d.raw_entities.is_empty() && !may_hide(d) && out.only_sheet == 0u64 && (!out.model_only || out.unused()) {
+    if !out.ranked && plan.records.is_empty() && d.raw_entities.is_empty() && !may_hide(d) && out.only_sheet == 0u64 && (!out.model_only || out.unused()) {
         out.watch_sheets(d)
         out.skipped_inserts = out.skipped_inserts + d.inserts.len()
         compile_full(d, e, tol, plan, mut pictures, mut out)
@@ -464,9 +500,12 @@ pub fn compile_extended_into(d: model.doc.CadDocument, e: model.entities_ext.Ext
     input.collect_sources = true
     input.enlarged = enlargements(d, plan)
     input.collect_representations = out.collect_representations
+    input.ranked = out.ranked
+    input.linked = std.mem.take(mut out.linked)
     input.book = std.mem.take(mut out.book)
     compile_full(d, e, tol, plan, mut pictures, mut input)
     out.book = std.mem.take(mut input.book)
+    out.linked = std.mem.take(mut input.linked)
     if out.collect_sources && !e.annotations.hosts.is_empty() {
         let i = 0u64
         while i < input.sources.len() {

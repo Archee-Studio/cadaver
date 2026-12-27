@@ -1,0 +1,149 @@
+namespace dwg.aec
+
+priv struct Removal {
+    scan: DwgScan
+    rows: Map<u64, u64> = Map.new<u64, u64>()
+    gone: Map<u64, bool> = Map.new<u64, bool>()
+    order: Vec<u64> = Vec.new<u64>()
+}
+
+priv fn open_removal(data: [u8]) -> Removal fails { Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail Error { msg: "Network part removal requires R2018" } }
+    let scan = scan_dwg_aec(data)?
+    let out = Removal { scan: move scan }
+    let i = 0u64
+    while i < out.scan.records.len() {
+        out.rows.insert(out.scan.records[i].handle, i)
+        i = i + 1u64
+    }
+    move out
+}
+
+priv fn Removal.class_of(r: Removal, handle: u64) -> str {
+    let row = r.rows.lookup(handle) ?? return ""
+    r.scan.records[row].dxf_name.clone()
+}
+
+priv fn Removal.record(r: Removal, row: u64) -> Vec<u8> {
+    let held = r.scan.records[row]
+    let out = Vec.with_capacity<u8>((held.span_end - held.span_start).to_u64())
+    for byte in r.scan.object_bytes[held.span_start.to_u64()..held.span_end.to_u64()] { out.push(byte) }
+    move out
+}
+
+priv fn Removal.take(mut r: Removal, handle: u64) {
+    if r.gone.contains(handle) { return }
+    r.gone.insert(handle, true)
+    r.order.push(handle)
+}
+
+priv fn Removal.part(mut r: Removal, handle: u64, class: str) fails { Error } {
+    if r.class_of(handle) != class { fail Error { msg: if class == "AECC_PIPE" { "Missing pipe" } else { "Missing structure" } } }
+    let links = r.scan.network.links.lookup(handle) ?? fail Error { msg: "Unsupported network part layout" }
+    r.take(handle)
+    for i in 0u64..links.connector_count {
+        let connector = r.scan.network.connector_ids[links.first_connector + i]
+        if r.class_of(connector) != "AECC_NETWORK_PART_CONNECTOR" { fail Error { msg: "Missing part connector" } }
+        r.take(connector)
+    }
+}
+
+priv fn Removal.graph_parts(mut r: Removal) fails { Error } {
+    let grew = true
+    while grew {
+        grew = false
+        let i = 0u64
+        while i < r.scan.records.len() {
+            let h = r.scan.records[i].handle
+            if r.scan.records[i].dxf_name == "AECC_GRAPH_PROFILE_NETWORK_PART" && !r.gone.contains(h) {
+                let record = r.record(i)
+                if try { dwg.delta.record_refers(record.view_of(), r.scan.version, h, r.gone)? }
+                    catch { dwg.delta.Error { msg } => fail Error { msg } } {
+                    r.take(h)
+                    grew = true
+                }
+            }
+            i = i + 1u64
+        }
+    }
+}
+
+priv fn Removal.listed(r: Removal, handle: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for system in r.scan.network.systems {
+        if system.handle != handle { continue }
+        for part in system.pipes { out.push(part) }
+        for part in system.structures { out.push(part) }
+        for part in system.unresolved { if part != 0u64 { out.push(part) } }
+    }
+    move out
+}
+
+priv fn counted(summary: model.civil_network.Summary, left: i32, structure: bool) -> Vec<dwg.delta.BitWrite> {
+    let out = Vec.new<dwg.delta.BitWrite>()
+    if left < 0i32 || left > 255i32 || left + (if structure { 1i32 } else { 0i32 }) != summary.structure_count { return move out }
+    if !structure && !summary.deleted_pipe { out.push(dwg.delta.BitWrite { at: summary.counter_at, width: 2u32, value: 1u64 }) }
+    out.push(dwg.delta.BitWrite { at: summary.counter_at + 2u64, width: 10u32, value: 256u64 + left.to_i64().to_u64() })
+    move out
+}
+
+priv fn Removal.network_counts(r: Removal, handle: u64, structure: bool) -> Vec<dwg.delta.BitWrite> {
+    for summary in r.scan.network.summaries {
+        if summary.handle != handle { continue }
+        let left = 0i32
+        for part in r.listed(handle) {
+            if !r.gone.contains(part) && r.class_of(part) == "AECC_STRUCTURE" { left = left + 1i32 }
+        }
+        return counted(summary, left, structure)
+    }
+    Vec.new<dwg.delta.BitWrite>()
+}
+
+priv fn Removal.finish(mut r: Removal, data: [u8], structure: bool) -> Vec<u8> fails { Error } {
+    r.graph_parts()?
+    let plan = dwg.delta.RecordPlan.new()
+    for h in r.order {
+        if !plan.remove(h) { fail Error { msg: "A part is listed twice" } }
+    }
+    let i = 0u64
+    while i < r.scan.records.len() {
+        let h = r.scan.records[i].handle
+        let class = r.scan.records[i].dxf_name.clone()
+        let record = r.record(i)
+        i = i + 1u64
+        if r.gone.contains(h) { continue }
+        let changed = try {
+            if !dwg.delta.record_refers(record.view_of(), r.scan.version, h, r.gone)? { continue }
+            if class == "AECC_PROFILE_VIEW" { fail dwg.delta.Error { msg: "a profile view shows a removed part, which cannot be changed yet" } }
+            if class != "AECC_NETWORK" && class != "AECC_NETWORK_PART_CONNECTOR" { continue }
+            let writes = if class == "AECC_NETWORK" { r.network_counts(h, structure) } else { Vec.new<dwg.delta.BitWrite>() }
+            dwg.delta.revise_record(record.view_of(), r.scan.version, h, r.gone, class == "AECC_NETWORK_PART_CONNECTOR", writes.view_of())?
+        } catch { dwg.delta.Error { msg } => fail Error { msg } }
+        if !plan.change(h, move changed) { fail Error { msg: "A record is listed twice" } }
+    }
+    try { dwg.delta.patch_record_plan(data, plan)? } catch { dwg.delta.Error { msg } => fail Error { msg } }
+}
+
+pub fn remove_pipe(data: [u8], handle: u64) -> Vec<u8> fails { Error } {
+    let r = open_removal(data)?
+    r.part(handle, "AECC_PIPE")?
+    r.finish(data, false)?
+}
+
+pub fn remove_structure(data: [u8], handle: u64) -> Vec<u8> fails { Error } {
+    let r = open_removal(data)?
+    r.part(handle, "AECC_STRUCTURE")?
+    r.finish(data, true)?
+}
+
+pub fn remove_network(data: [u8], handle: u64) -> Vec<u8> fails { Error } {
+    let r = open_removal(data)?
+    if r.class_of(handle) != "AECC_NETWORK" { fail Error { msg: "Missing network" } }
+    r.take(handle)
+    for part in r.listed(handle) {
+        let class = r.class_of(part)
+        if class != "AECC_PIPE" && class != "AECC_STRUCTURE" { fail Error { msg: "The network lists a record that is not a part" } }
+        if !r.gone.contains(part) { r.part(part, class)? }
+    }
+    r.finish(data, false)?
+}
