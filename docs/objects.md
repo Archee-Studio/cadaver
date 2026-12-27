@@ -438,6 +438,8 @@ Use `model.cells.TableStyle.from_settings` to build a table style with title, he
 
 Use `set_edge_hidden` on the named cell for a grid edge and `set_merge_all` or `set_margins` on its style. Push the finished style into `NamedObjects.native_table_styles`. Fresh R2018 files list basic `table_styles` first, then native styles. Nonzero text style and linetype handles must identify symbols in the input drawing. Template references and legacy cell maps require the source drawing.
 
+Set `settings.annotative` on a native table style or a member of `ExtendedDxfDoc.named_table_styles`. Basic DWG styles expose `annotative` directly. The marker follows the same absent, enabled and disabled states as text styles. Extended DXF saves update the stored object while preserving other applications. R2018 DWG saves register `AcadAnnotative`. A DWG object patch can change the marker alongside cell edits if that application is already registered.
+
 Use `ObjectEdit.TableStyle` with a decoded modern style to append cells, rename custom cells and add grid edges in an existing drawing. A new cell with no font uses the drawing’s Standard text style or its first available text style. A copied cell keeps its source font. Existing cell IDs, row names, font references and border linetypes stay fixed. Removing cells from a source drawing is rejected because tables may reference them by ID.
 
 ## Linked table data
