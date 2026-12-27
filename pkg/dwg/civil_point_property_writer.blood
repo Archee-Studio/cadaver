@@ -1,0 +1,180 @@
+namespace dwg.aec
+
+priv fn attribute_type(code: u32) -> str {
+    if code == 1u32 { return "AeccAttributeTypeInfoInt" }
+    if code == 2u32 { return "AeccAttributeTypeInfoDouble" }
+    if code == 3u32 { return "AeccAttributeTypeInfoBool" }
+    if code == 13u32 { return "AeccAttributeTypeInfoUserDefinedEnum" }
+    "AeccAttributeTypeInfoString"
+}
+
+priv fn attribute_default(mut b: Body, value: model.cogo.Value) {
+    match value {
+        .Integer(x) => b.main.write_bit_long(x)
+        .Double(x) => b.main.write_bit_double(x)
+        .Boolean(x) => b.main.write_byte(if x { 1u8 } else { 0u8 })
+        .Choice(x) => b.main.write_bit_long(x.to_i32())
+        .Text(s) => b.text.write_variable_text(s)
+    }
+}
+
+priv fn attribute_node(class: str, handle: u64, owner: u64, key: u32, name: str, n: u64) -> Body {
+    let b = Body.new(class, handle)
+    b.owner = owner
+    b.main.write_bit_short(0x04BEi16)
+    b.main.write_bit_long(key.to_i32())
+    b.main.write_bit_long(n.to_i32())
+    b.text.write_variable_text(name)
+    if (key & 0x80000000u32) != 0u32 { b.text.write_variable_text("") }
+    b
+}
+
+priv fn child_attribute(mut b: Body, key: u32, child: u64, name: str) {
+    b.main.write_bit_long(key.to_i32())
+    b.references.write_handle(2u8, child)
+    if (key & 0x80000000u32) != 0u32 { b.text.write_variable_text(name) }
+}
+
+priv fn end_attribute(mut b: Body) {
+    b.main.write_bit_long(0i32)
+    b.main.write_3bits(2u8)
+}
+
+priv fn write_bound(mut b: Body, bound: model.cogo.Bound) {
+    let code = bound.value.code() << 24u32
+    b.main.write_bit_long((if bound.inclusive { code | 0x00400000u32 } else { code }).to_i32())
+    attribute_default(mut b, bound.value)
+}
+
+priv fn property_body(owner: u64, p: model.cogo.Property) -> Body {
+    let b = attribute_node("AECC_USER_DEFINED_ATTRIBUTE", p.handle, owner, p.key, p.text, 0u64)
+    end_attribute(mut b)
+    b.main.write_bit_long(p.key.to_i32())
+    b.text.write_variable_text(p.text)
+    attribute_default(mut b, p.initial)
+    b.main.write_bit_long(p.key.to_i32())
+    b.text.write_variable_text(p.text)
+    b.text.write_variable_text(attribute_type(p.initial.code()))
+    b.main.write_bit(p.use_default)
+    b.main.write_bit(p.bounds is .Some(_))
+    if p.bounds is .Some(bounds) {
+        write_bound(mut b, bounds.0)
+        write_bound(mut b, bounds.1)
+    }
+    if p.initial is .Choice(_) {
+        b.main.write_bit_long(p.choices.len().to_i32())
+        for choice in p.choices { b.text.write_variable_text(choice) }
+    }
+    b.main.write_bit_long(0x4000806Bi32)
+    b.main.write_3bits(2u8)
+    b.references.write_handle(5u8, p.handle)
+    b.text.write_variable_text(p.name)
+    b.text.write_variable_text(p.description)
+    b.text.write_variable_text(p.classification)
+    b
+}
+
+priv fn property_user(mut b: Body, p: model.cogo.Property, handle: u64) {
+    b.main.write_bit_long(p.key.to_i32())
+    b.text.write_variable_text(p.text)
+    b.references.write_handle(4u8, handle)
+}
+
+priv fn property_class(schema: model.cogo.Schema, database: u64, populated: Map<u32, bool>, users: u64) -> Body {
+    let b = attribute_node("AECC_CLASS_NODE", schema.class_node, schema.handle, 0x80020001u32, "AeccDbCogoPoint", schema.classifications.len() + 1u64)
+    child_attribute(mut b, 0xEA6u32, schema.unclassified, "")
+    let id = 0x80030007u32
+    for group in schema.classifications {
+        child_attribute(mut b, id, group.0, group.1)
+        id = id + 8u32
+    }
+    b.main.write_bit_long(0i32)
+    b.main.write_bit(schema.properties.len() > 0u64)
+    if schema.properties.len() > 0u64 {
+        b.main.write_bit_long(schema.properties.len().to_i32())
+        for p in schema.properties {
+            b.main.write_bit_long(p.key.to_i32())
+            b.text.write_variable_text(p.text)
+            attribute_default(mut b, p.initial)
+        }
+        b.main.write_bit(false)
+    }
+    b.main.write_bit_long((schema.properties.len() + users).to_i32())
+    for p in schema.properties {
+        if populated.contains(p.key) { property_user(mut b, p, database) }
+        property_user(mut b, p, p.handle)
+    }
+    b.references.write_handle(3u8, 0u64)
+    b.text.write_variable_text("AeccDbCogoPoint")
+    b
+}
+
+pub fn install_point_schema(mut objects: dwg.writer_ac32.NamedObjects, db: model.cogo.Database, schema: model.cogo.Schema) -> bool {
+    if schema.class_node != db.class_node || schema.classifications.len() > 100000u64 { return false }
+    let taken = Map.new<u64, bool>()
+    let found = false
+    for b in objects.aec {
+        if b.dxf_name == "AECC_POINT_NODE" && b.handle == db.handle && b.owner == db.root { found = true }
+        taken.insert(b.handle, true)
+    }
+    if !found { return false }
+    for id in [schema.handle, schema.class_node, schema.unclassified] {
+        if id == 0u64 || taken.contains(id) { return false }
+        taken.insert(id, true)
+    }
+    let groups = Map.new<str, u64>()
+    let members = Vec.new<Vec<u64>>()
+    for group in schema.classifications {
+        if group.0 == 0u64 || taken.contains(group.0) || groups.contains(group.1) { return false }
+        taken.insert(group.0, true)
+        groups.insert(group.1.clone(), members.len())
+        members.push(Vec.new<u64>())
+    }
+    let by_code = Map.new<u32, u64>()
+    let i = 0u64
+    for p in schema.properties {
+        let at = groups.lookup(p.classification) ?? return false
+        if p.handle == 0u64 || taken.contains(p.handle) || p.text == "" || !p.accepts(p.initial) || by_code.contains(p.key)
+            || p.key >> 24u32 != (128u32 | p.initial.code()) { return false }
+        taken.insert(p.handle, true)
+        by_code.insert(p.key, i)
+        members[at].push(i)
+        i = i + 1u64
+    }
+    let populated = Map.new<u32, bool>()
+    let users = 0u64
+    for col in db.columns {
+        let j = by_code.lookup(col.key) ?? return false
+        let p = schema.properties[j]
+        if p.text != col.name || populated.contains(p.key) || col.values.len() == 0u64 { return false }
+        for item in col.values { if !p.accepts(item.1) { return false } }
+        populated.insert(p.key, true)
+        users = users + 1u64
+    }
+    if !attach_root(mut objects, db.root, 5i32, schema.handle) { return false }
+    let root = attribute_node("AECC_CLASS_NODE", schema.handle, db.root, 5u32, "", 1u64)
+    child_attribute(mut root, 0x80020001u32, schema.class_node, "AeccDbCogoPoint")
+    end_attribute(mut root)
+    root.references.write_handle(3u8, 0u64)
+    objects.aec.push(move root)
+    objects.aec.push(move property_class(schema, db.handle, populated, users))
+    let base = attribute_node("AECC_USER_DEFINED_ATTRIBUTE_CLASSIFICATION", schema.unclassified, schema.class_node, 0xEA6u32, "", 0u64)
+    end_attribute(mut base)
+    objects.aec.push(move base)
+    i = 0u64
+    for group in schema.classifications {
+        let key = 0x80030007u32 + 8u32 * i.to_u32()
+        let node = attribute_node("AECC_USER_DEFINED_ATTRIBUTE_CLASSIFICATION", group.0, schema.class_node, key, group.1, members[i].len())
+        for bucket in [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32] {
+            for index in members[i] {
+                let p = schema.properties[index]
+                if (p.key & 7u32) == bucket { child_attribute(mut node, p.key, p.handle, p.text) }
+            }
+        }
+        end_attribute(mut node)
+        objects.aec.push(move node)
+        for index in members[i] { objects.aec.push(move property_body(group.0, schema.properties[index])) }
+        i = i + 1u64
+    }
+    true
+}
