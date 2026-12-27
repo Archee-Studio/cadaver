@@ -33,7 +33,7 @@ Change the documentation in the same pull request when a decision changes.
 | what a record keeps | [docs/entities.md](docs/entities.md), [docs/solids.md](docs/solids.md) |
 | a record | [docs/records.md](docs/records.md) |
 | Civil 3D, Architecture or subassemblies | [docs/civil.md](docs/civil.md), [docs/architecture.md](docs/architecture.md), [docs/subassembly.md](docs/subassembly.md) |
-| anything ported from acadrust | [docs/port.md](docs/port.md) |
+| anything ported from acadrust | [docs/port.md](docs/port.md), and run `just progress` |
 | a version or a release | [docs/release.md](docs/release.md) |
 
 ## Around it
@@ -56,6 +56,10 @@ Change the documentation in the same pull request when a decision changes.
 - A `.gitkeep` leaves with the first real file in its folder.
 - Commits and pull request titles read `type(scope): what changed`, for example `fix(dwg): keep the handle of a deleted layer`.
 - Commits, pull requests and issues credit people only.
+
+## Progress
+
+`just progress` is the only source for how far the port is. A pull request that changes a file's state changes its row in `docs/port.tsv`. Do not prove a `done` row again.
 
 ## Check
 
