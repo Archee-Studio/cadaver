@@ -206,6 +206,10 @@ Use `scan.intersection_label(index)` to resolve the intersection and style handl
 
 ### Label styles
 
+Use `model.civil_labels.parse_format(text)` for Civil templates or call `style.contents()` on a text label style. The result separates literal text, line breaks and fields with their numeric property IDs and options. Keep unknown properties until a matching data source is available. Invalid field syntax remains literal text.
+
+`model.civil_labels.format_value(options, value)` formats a number for the field. Precision codes 2385 through 2393 select zero through eight decimal places. The default is two. Option 2467 formats a percentage. Station option 2474 uses thousands by default. Combine it with 2674 for hundreds or 2705 for whole stations. For example, 99.999 with 2474 and 2674 becomes `1+00.00`.
+
 Use `scan.label_style(index)` for collectors, text, property fields, text iterators, radial lines, blocks, ticks and direction arrows. A collector's `components` lists its component handles in display order. Resolve those handles against the same scan. `references` includes the style's own reference at index 0.
 
 Read a stored field with `style.get("height")`. Call `style.overridden("height")` to distinguish an explicit value from one inherited from the defaults. The field names and override bits live in `records/aec/label_fields.blood`. A blank name skips a reserved field.
@@ -235,6 +239,8 @@ Use `dwg.aec.add_sites(mut objects, root, node, sites)` to register a batch unde
 Read `scan.site_settings(index)` by record index. The returned layers are drawing handles in the same order. `dwg.aec.patch_site_settings(data, handle, settings)` edits an R2018 site's name, description, display mode, elevation, tessellation, layers and parcel counters. Renaming a registered site also updates its node. Tessellation must be positive. Counters start at one.
 
 Use `dwg.aec.parcel_body(parcel, properties, name_id)` to write a parcel with a name, description, address, tax ID, style and label style. Supply a unique negative name ID for a stored name or zero for an unnamed parcel. The properties control pinning and tooltips. For compatibility with readers that only accept one label for named parcels, leave the name empty on multipart parcels.
+
+Read `scan.parcel_name(index)` to resolve the stored name or the parcel style template. Templates can include the style name, uppercase conversion, a line break and the parcel number. A missing template or an unknown field returns `.None`.
 
 Read `scan.parcel_properties(index)` by record index. Pass the edited properties and the parcel handle to `dwg.aec.patch_parcel_properties(data, handle, properties)` for R2018. An empty name clears the stored name. Set the address or tax ID to `.None` to remove that key. Each part retains its label and face list.
 
