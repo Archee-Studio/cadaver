@@ -215,7 +215,7 @@ pub fn Drawing.keep_styles(mut drw: Drawing) {
 priv fn holds_styles(named: [(str, u64)]) -> bool {
     for entry in named {
         let key = std.text.upper(entry.0)
-        if key == "ACAD_SCALELIST" || key == "ACAD_MLEADERSTYLE" || key == "ACAD_TABLESTYLE" || key == "ACAD_VISUALSTYLE" { return true }
+        if key == "ACAD_SCALELIST" || key == "ACAD_MLEADERSTYLE" || key == "ACAD_TABLESTYLE" || key == "ACAD_VISUALSTYLE" || key == "ACAD_DETAILVIEWSTYLE" { return true }
     }
     false
 }
@@ -278,6 +278,7 @@ priv fn Drawing.read_attached(mut drw: Drawing) {
     if drw.format != .Dwg {
         drw.doc.controls = dxf.ext.read_attached(drw.doc.raw_source.view_of(), mut drw.doc.attached)
         if drw.doc.named_dictionaries.is_empty() { drw.doc.named_dictionaries = drw.doc.attached.named() }
+        drw.seal_definitions()
         return
     }
     if drw.doc.attached.hosts.is_empty() && drw.doc.tables.additional_app_ids().len() == 0u64 && !custom_dictionaries(drw.doc.named_dictionaries.view_of()) { return }
@@ -312,11 +313,15 @@ pub fn Drawing.source_data_store(drw: Drawing) -> Vec<u8> {
     }
 }
 
-pub fn Drawing.save_dwg(drw: Drawing, fmt: str) -> Vec<u8> {
-    if fmt == "dwg-ac15" { drw.save_dwg_ac15() }
-    else if fmt == "dwg-ac18" { drw.save_dwg_ac18() }
-    else if fmt == "dwg-ac21" { drw.save_dwg_ac21() }
-    else { drw.save_dwg_ac32() }
+pub fn Drawing.save_dwg(drw: Drawing, fmt: str) -> Vec<u8> fails { Error } {
+    let version = if fmt == "dwg-ac15" { bits.version.Version.AC1015 }
+        else if fmt == "dwg-ac18" { bits.version.Version.AC1018 }
+        else if fmt == "dwg-ac21" { bits.version.Version.AC1021 }
+        else { bits.version.Version.AC1032 }
+    try {
+        if drw.extended is .Some(ext) { return dwg.writer_ac32.encode(drw.doc, ext, version)? }
+        dwg.writer_ac32.encode(drw.doc, model.entities_ext.ExtendedEntities.new(), version)?
+    } catch { dwg.writer_ac32.Error { msg } => fail Error { msg: "Drawing could not be encoded for this DWG version: $msg" } }
 }
 
 pub struct Written {
@@ -619,13 +624,6 @@ pub fn Drawing.kept(drw: Drawing) -> u64 {
     n
 }
 
-pub fn Drawing.save_dwg_ac32(drw: Drawing) -> Vec<u8> {
-    if drw.extended is .Some(ext) {
-        return dwg.writer_ac32_ext.write_dwg_ac32_ext(drw.doc, ext)
-    }
-    dwg.writer_ac32.write_dwg_ac32(drw.doc)
-}
-
 pub fn Drawing.convert_dxf(move drw: Drawing, binary: bool) -> Vec<u8> fails { Error } {
     if drw.format != .Dwg {
         if binary { return drw.save_dxf_binary()? }
@@ -642,27 +640,6 @@ pub fn Drawing.convert_dxf(move drw: Drawing, binary: bool) -> Vec<u8> fails { E
     if !binary { return ascii }
     try { dxf.binary.ascii_to_binary_dxf(ascii.view_of())? }
     catch { dxf.binary.BinaryDxfError { msg } => fail Error { msg } }
-}
-
-pub fn Drawing.save_dwg_ac15(drw: Drawing) -> Vec<u8> {
-    if drw.extended is .Some(ext) {
-        return dwg.writer_ac15_21.write_dwg_ac15_ext(drw.doc, ext)
-    }
-    dwg.writer_ac15_21.write_dwg_ac15(drw.doc)
-}
-
-pub fn Drawing.save_dwg_ac21(drw: Drawing) -> Vec<u8> {
-    if drw.extended is .Some(ext) {
-        return dwg.writer_ac15_21.write_dwg_ac21_ext(drw.doc, ext)
-    }
-    dwg.writer_ac15_21.write_dwg_ac21(drw.doc)
-}
-
-pub fn Drawing.save_dwg_ac18(drw: Drawing) -> Vec<u8> {
-    if drw.extended is .Some(ext) {
-        return dwg.writer.write_dwg_ac18_ext(drw.doc, ext)
-    }
-    dwg.writer.write_dwg_ac18(drw.doc)
 }
 
 pub fn Drawing.save_dwg_r12(drw: Drawing) -> Vec<u8> {
@@ -756,9 +733,22 @@ pub fn Drawing.open_source(move raw: Vec<u8>, budget: Option<dwg.ext_entities.Me
         if drw.needs_objects() {
             drw.load_objects(raw.view_of())
         }
+        drw.shape_figures(raw.view_of())
     }
     drw.source = .Some(move source)
     drw
+}
+
+priv fn Drawing.shape_figures(mut drw: Drawing, data: [u8]) {
+    let held = match move drw.extended {
+        .Some(entities) => entities,
+        .None => {
+            drw.extended = .None
+            return
+        }
+    }
+    dwg.aec.figures(data, mut held.cached_graphics)
+    drw.extended = .Some(move held)
 }
 
 priv fn Drawing.needs_objects(drw: Drawing) -> bool {
@@ -873,12 +863,15 @@ priv fn compile_local(drw: Drawing, tol: f64, mut scene: plot.render.Scene) {
 }
 
 priv fn plot_scene(drw: Drawing, sheet: u64, tol: f64, styled: bool) -> plot.render.Scene {
-    if sheet == 0u64 && drw.selection.is_empty() && drw.xref_files.is_empty() && drw.fonts.is_empty() && drw.extended is .None { return plot.render.compile_model(drw.doc, tol) }
+    let weighted = drw.doc.drafting.flag("$$LWDISPLAY", false)
+    if !weighted && sheet == 0u64 && drw.selection.is_empty() && drw.xref_files.is_empty() && drw.fonts.is_empty() && drw.extended is .None { return plot.render.compile_model(drw.doc, tol) }
     let scene = plot.render.Scene.new()
     scene.model_only = true
     scene.only_sheet = sheet
     scene.use_active_style = styled
+    scene.collect_sources = weighted
     drw.compile_into(tol, mut scene)
+    if weighted { plot.viewport.weigh(drw.doc, drw.extended, mut scene) }
     scene
 }
 

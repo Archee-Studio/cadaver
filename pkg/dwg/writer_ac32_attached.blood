@@ -205,6 +205,7 @@ priv fn worth(a: model.attached.Attached, h: u64, mut keep: Map<u64, bool>, dept
     if a.items[at].body is .Scale(_) { found = true }
     if a.items[at].body is .Variable(_, _) { found = true }
     if a.items[at].body is .Wipeout(_) { found = true }
+    if a.items[at].body is .Group(_) || a.items[at].body is .Order(_) { found = true }
     if a.items[at].body is .Dictionary(d) {
         found = d.entries.is_empty()
         for e in d.entries { if worth(a, e.1, mut keep, depth + 1u64, raw) { found = true } }
@@ -229,6 +230,72 @@ priv fn emit_recast(mut out: ObjectStream32, made: (dwg.dynamic.Encoded, Vec<u8>
     append_stream(mut b.main, made.0.main)
     append_stream(mut b.text, made.0.text)
     for i in 0u64..made.0.references.len() { b.handle.write_handle(made.1[i], made.0.references[i]) }
+    out.emit(h, move b)
+}
+
+pub fn seal(move def: dwg.dynamic.DefinitionRecord, entry: model.classes.Entry, handle: u64, owner: u64, extension: u64, reactors: [u64], from: model.types.DxfVersion) -> Option<model.attached.Stored> {
+    let version = dwg.convert.to_bits_ver(from)
+    if version < .AC1015 { return .None }
+    let ready: dwg.dynamic.DefinitionRecord = match move def {
+        .Group(g) => {
+            dwg.objects_reader.regroup(mut g, version < .AC1027)
+            .Group(move g)
+        }
+        other => move other,
+    }
+    let made = dwg.dynamic.encode_definition(ready, version) ?? return .None
+    sealed(move made, 4u8, entry, handle, owner, extension, reactors, version)
+}
+
+pub fn seal_context(leaf: model.context.Leaf, entry: model.classes.Entry, handle: u64, owner: u64, extension: u64, reactors: [u64], from: model.types.DxfVersion) -> Option<model.attached.Stored> {
+    let version = dwg.convert.to_bits_ver(from)
+    if version < .AC1015 { return .None }
+    let (main, references) = dwg.delta.encode_leaf(leaf, version) ?? return .None
+    let made = dwg.dynamic.Encoded { main: move main, text: bits.stream.BitWriter.new(version), references: move references }
+    sealed(move made, 5u8, entry, handle, owner, extension, reactors, version)
+}
+
+priv fn sealed(move made: dwg.dynamic.Encoded, kind: u8, entry: model.classes.Entry, handle: u64, owner: u64, extension: u64, reactors: [u64], version: bits.version.Version) -> Option<model.attached.Stored> {
+    let kinds = Vec.with_capacity<u8>(made.references.len())
+    let refs = Vec.new<u64>()
+    if owner != 0u64 { refs.push(owner) }
+    for r in reactors { if r != 0u64 { refs.push(r) } }
+    if extension != 0u64 { refs.push(extension) }
+    for r in made.references {
+        kinds.push(kind)
+        if r != 0u64 { refs.push(r) }
+    }
+    let side = ObjectStream32 { data: Vec.new<u8>(), handle_map: Vec.new<dwg.sections.HandleEntry>() }
+    side.version = version
+    emit_recast(mut side, (move made, move kinds, 0u64), 500i16, handle, owner, extension, reactors)
+    let bounds = record_bounds(side.data.view_of(), 0u64, version >= .AC1024)
+    if bounds.1 == 0u64 || bounds.0 + bounds.1 > side.data.len() { return .None }
+    .Some(model.attached.Stored {
+        class: 500i16, bytes: side.data[bounds.0..bounds.0 + bounds.1].to_vec(), handle_bits: bounds.2, refs: move refs,
+        proxy_flags: entry.registration.flags, app_name: entry.registration.app.clone(), cpp_name: entry.registration.cpp.clone(),
+        dxf_name: entry.registration.dxf.clone(), item_class: entry.kind,
+    })
+}
+
+priv fn emit_group(mut out: ObjectStream32, g: model.objects.Group, h: u64, owner: u64, extension: u64, reactors: [u64], members: [u64]) {
+    let b = out.builder()
+    ob_common_reactors(mut b, 72i16, h, owner, extension, reactors)
+    if b.version < .AC1021 { b.main.write_variable_text(g.description) }
+    else { b.text.write_variable_text(g.description) }
+    b.main.write_bit_short(if g.unnamed { 1i16 } else { 0i16 })
+    b.main.write_bit_short(if g.selectable { 1i16 } else { 0i16 })
+    b.main.write_bit_long(members.len().to_i32())
+    for member in members { b.handle.write_handle(REF_HARD_PTR, member) }
+    out.emit(h, move b)
+}
+
+priv fn emit_order(mut out: ObjectStream32, code: i16, h: u64, owner: u64, extension: u64, reactors: [u64], block: u64, rows: [(u64, u64)]) {
+    let b = out.builder()
+    ob_common_reactors(mut b, code, h, owner, extension, reactors)
+    b.main.write_bit_long(rows.len().to_i32())
+    for row in rows { b.main.write_handle(0u8, row.0) }
+    b.handle.write_handle(REF_SOFT_PTR, block)
+    for row in rows { b.handle.write_handle(REF_SOFT_PTR, row.1) }
     out.emit(h, move b)
 }
 
@@ -798,6 +865,34 @@ priv fn carry_attached(
             continue
         }
         let extension = if item.extension == 0u64 { 0u64 } else { c.moved.lookup(item.extension) ?? 0u64 }
+        if item.body is .Group(g) {
+            let members = Vec.with_capacity<u64>(g.entity_handles.len())
+            for old in g.entity_handles {
+                let target = c.moved.lookup(old) ?? continue
+                if !c.slots.contains(target) { continue }
+                members.push(target)
+                let at = c.patch(target)
+                c.patches[at].reactors.push(made.1)
+            }
+            let reactors = Vec.with_capacity<u64>(item.reactors.len())
+            for r in item.reactors { if c.moved.lookup(r) is .Some(target) { reactors.push(target) } }
+            emit_group(mut side, g, made.1, made.2, extension, reactors.view_of(), members.view_of())
+        }
+        if item.body is .Order(table) {
+            let code = class_number(mut numbers, mut last, mut extra, "SORTENTSTABLE", "AcDbSortentsTable", 0i16)
+            let block = c.moved.lookup(table.block_owner_handle) ?? 0u64
+            if block != 0u64 {
+                let rows = Vec.with_capacity<(u64, u64)>(table.entries.len())
+                for row in table.entries {
+                    let target = c.moved.lookup(row.1) ?? continue
+                    if !c.slots.contains(target) { continue }
+                    rows.push((c.moved.lookup(row.0) ?? row.0, target))
+                }
+                let reactors = Vec.with_capacity<u64>(item.reactors.len())
+                for r in item.reactors { if c.moved.lookup(r) is .Some(target) { reactors.push(target) } }
+                emit_order(mut side, code, made.1, made.2, extension, reactors.view_of(), block, rows.view_of())
+            }
+        }
         if item.body is .Record(r) { emit_attached_record(mut side, r, made.1, made.2, extension, c.moved) }
         if item.body is .Dictionary(found) {
             let members = Vec.new<(str, u64)>()

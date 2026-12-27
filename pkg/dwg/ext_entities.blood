@@ -2643,11 +2643,7 @@ fn read_sections(sec: dwg.headers.DwgSections, budget: MeshFaceBudget, elsewhere
     let ncat: u64 = cat_offset.len()
     let paper_space = 0u64
     let model_space = 0u64
-    let lists = Vec.new<model.doc.Members>()
-    let scratch = model.doc.CadDocument.with_capacity(16u64)
-    scratch.version = sec.version
-    let owners = Map.new<u64, u64>()
-    let hiding = Set.new<u64>()
+    let headers = Vec.new<u64>()
     let gone = Map.new<u64, bool>()
     let layout_offsets = Vec.new<u64>()
     let app_names = dwg.eed.Names {}
@@ -2754,15 +2750,7 @@ fn read_sections(sec: dwg.headers.DwgSections, budget: MeshFaceBudget, elsewhere
                 model_space = spaces.model_space
             }
         } else if tc == OBJ_DIMSTYLE || tc == OBJ_BLOCK_HEADER {
-            if tc == OBJ_BLOCK_HEADER {
-                let header = read_record_page(objects, cat_offset[i], sec.version, sec.code_page)
-                if header.ok {
-                    let owned = Vec.new<u64>()
-                    let before = scratch.tables.block_records.len()
-                    let whole = dwg.reader.decode_block_header_entry(mut header.mr, objects, sec.version, mut scratch, mut owned)
-                    dwg.reader.list_block(scratch, before, sec.version, whole, move owned, mut lists)
-                }
-            }
+            if tc == OBJ_BLOCK_HEADER { headers.push(cat_offset[i]) }
             let rec: ObjectRecord = read_record_page(objects, cat_offset[i], sec.version, sec.code_page)
             if rec.ok {
                 let common: NonEntityCommon = read_common_non_entity_data(mut rec.mr, objects, sec.version)
@@ -2785,8 +2773,7 @@ fn read_sections(sec: dwg.headers.DwgSections, budget: MeshFaceBudget, elsewhere
         }
     }
 
-    dwg.reader.follow_chains(mut lists, objects, sec.version, sec.code_page, handles.view_of().handle, handles.view_of().offset)
-    dwg.reader.member_owners(lists.view_of(), mut owners, mut hiding)
+    let owners = dwg.reader.Owners.new(move headers)
 
     let text_buf: Vec<u8> = Vec.with_capacity<u8>(128u64)
     let pending_polys: Vec<PendingPoly> = Vec.new<PendingPoly>()
@@ -2836,10 +2823,10 @@ fn read_sections(sec: dwg.headers.DwgSections, budget: MeshFaceBudget, elsewhere
                 let prefix = rec.mr.main
                 let ec: EntityCommon = read_common_entity_data(mut rec.mr, objects, sec.version)
                 if ec.entity_mode == 1u8 && paper_space != 0u64 { ec.owner_handle = paper_space }
-                if owners.lookup(ec.handle) is .Some(block) {
-                    let implied = if ec.entity_mode == 2u8 { model_space } else { ec.owner_handle }
+                let implied = if ec.entity_mode == 2u8 { model_space } else { ec.owner_handle }
+                if owners.find(ec.handle, implied, sec, handles.view_of().handle, handles.view_of().offset) is .Some(block) {
                     if block != implied { ec.owner_handle = block }
-                } else if ec.handle != 0u64 && hiding.contains(ec.owner_handle) { gone.insert(ec.handle, true) }
+                } else if ec.handle != 0u64 && owners.hides(ec.owner_handle) { gone.insert(ec.handle, true) }
                 if ec.binding.mode != 0u8 || ec.binding.shadow != 0u8 { ext.appearance.values.insert(ec.handle, ec.binding) }
                 ext.appearance.set_stored(ec.handle, ec.lt_kind, ec.lt_record, ec.lt_scale, ec.transparency, ec.book_record, ec.plot_kind, ec.plot_record)
                 if ec.preview_len >= 8u64 && tc != OBJ_CACHED && ec.handle != 0u64 {
@@ -2904,15 +2891,14 @@ fn read_sections(sec: dwg.headers.DwgSections, budget: MeshFaceBudget, elsewhere
                 } else if tc == OBJ_PROXY_ENTITY || tc == OBJ_LAYOUT_PRINT_CONFIG || tc == OBJ_FORMAT || tc == OBJ_REGISTERED_ENTITY || marker_code(tc) {
                     decode_proxy(mut rec.mr, objects, ec, tc, rec.type_code, layer_id, rec.span_start, rec.span_end, mut ext)
                 } else if tc == OBJ_CACHED {
-                    if ec.preview_len >= 8u64 {
-                        let preview = rec.mr.main
-                        preview.set_bit_position(objects, ec.preview_start)
-                        ext.cached_graphics.push(model.entities_ext.CachedGraphic {
-                            handle: ec.handle, owner: ec.owner_handle, layer: layer_id, invisible: (ec.flags & 2u16) != 0u16,
-                            paper: (ec.flags & 1u16) != 0u16, color_aci: ec.color_aci, color_rgb: ec.color_rgb, line_weight: ec.line_weight,
-                            graphics: dwg.objects_reader.read_bytes_vec(mut preview, objects, ec.preview_len),
-                        })
-                    }
+                    let preview = rec.mr.main
+                    preview.set_bit_position(objects, ec.preview_start)
+                    ext.cached_graphics.push(model.entities_ext.CachedGraphic {
+                        handle: ec.handle, owner: ec.owner_handle, layer: layer_id, invisible: (ec.flags & 2u16) != 0u16,
+                        paper: (ec.flags & 1u16) != 0u16, color_aci: ec.color_aci, color_rgb: ec.color_rgb, line_weight: ec.line_weight,
+                        graphics: if ec.preview_len >= 8u64 { dwg.objects_reader.read_bytes_vec(mut preview, objects, ec.preview_len) } else { Vec.new<u8>() },
+                    })
+                    decode_unread(mut rec.mr, objects, ec, rec.type_code, layer_id, rec.span_start, rec.span_end, mut ext)
                 } else if tc == OBJ_SECTIONLINE {
                     decode_section_symbol(mut rec.mr, objects, ec, layer_id, rec.span_start, rec.span_end, mut ext)
                 } else if tc == OBJ_DRAWINGVIEW {
@@ -2963,7 +2949,7 @@ fn read_sections(sec: dwg.headers.DwgSections, budget: MeshFaceBudget, elsewhere
         i = i + 1u64
     }
 
-    if !ext.proxy_entities.is_empty() || !ext.proxy_objects.is_empty() {
+    if !ext.proxy_entities.is_empty() || !ext.proxy_objects.is_empty() || !ext.unread.is_empty() {
         let names = Map.new<i32, model.entities_ext.ProxyClass>()
         for cls in classes {
             names.insert(cls.class_number.to_i32(), model.entities_ext.ProxyClass {
@@ -2973,6 +2959,7 @@ fn read_sections(sec: dwg.headers.DwgSections, budget: MeshFaceBudget, elsewhere
         if !ext.proxy_objects.is_empty() {
             dwg.objects_reader.bind_proxy_objects(objects, sec.version, sec.code_page, handles, names, mut ext)
         }
+        bind_unread(mut ext, names)
         ext.bind_proxy_classes(names)
         ext.wrap_registered()
     }
