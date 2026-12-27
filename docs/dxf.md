@@ -40,6 +40,10 @@ Use `dxf.ext.read_dxf_extended` for typed ATTRIB and ATTDEF values from ASCII or
 
 The extended writer saves the extended entities and their attribute sequences. Use the document writer to preserve the other geometry in a drawing.
 
+For conversion from AC1032, `write_dwg_geometry` groups attached attributes by their parent handle, writes the real INSERT or MINSERT followed by its attributes and one SEQEND, and writes ATTDEF inside its owning block. When constructing a drawing, give each parent and block record a distinct nonzero handle. Set the attribute owner to its INSERT handle and the definition owner to its BLOCK_RECORD handle. The R2018 writer remaps both when it assigns new handles.
+
+Group and XRECORD names are resolved from dictionary entries after all objects have been read.
+
 ## Embedded text and position markers
 
 The R2018 DWG writer stores a multiline attribute's display text, single-line fallback and embedded MTEXT layout separately. Read the payload through `ext_entities.attribute_text` using the attribute's one-based `embedded_index`.
