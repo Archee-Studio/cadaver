@@ -228,6 +228,8 @@ The DXF readers and the serial and parallel DWG readers store DIMSTYLE entries i
 
 R2018 output links DIMENSION and LEADER to their named styles and resolves arrow blocks against the new block table. Unknown styles use Standard. R2018 writes preserve text style links and omit custom dimension linetype references. Native true colors and measurement suffixes survive a DWG round trip. DXF output uses indexed colors.
 
+When a picture is absent, the plotter uses the named style for label height, color and numeric formatting. Use `model.dimensions.label` with a length in drawing units or an angle in degrees. It handles rounding, scale factors, precision, zero suppression, decimal commas, prefixes, suffixes and text overrides. A single space hides the label. The first `\X` starts a second line.
+
 The DWG reader uses block control order to resolve anonymous picture names. A dimension keeps its picture block across conversions. DXF group 70 bit 128 marks user placement of the text. DWG bit zero marks default placement.
 
 ## Feature control frames
@@ -269,6 +271,10 @@ Plots use the stored offsets, element colors and line breaks. The style controls
 Each layout viewport can select its own TEXT and MTEXT positions, rotations and sizes. The extended DWG and DXF readers follow the context dictionary and match scale names and drawing units per paper unit. A sheet hides labels without that scale unless the layout requests all annotations. Labels marked to stay horizontal compensate for the viewport twist and enclosing insert rotations. A clipped insert can retain its stored label geometry.
 
 A scaled LEADER uses its selected vertices and the style’s paper arrow size, including a DIMASZ override. The annotation scale replaces DIMSCALE. Short first segments omit the arrow if less than two arrow lengths fit. A scaled HATCH uses the selected pattern lines directly, even at the default scale. A geometric tolerance uses the selected position and direction.
+
+A dimension selects the anonymous block saved for the current scale. If that block is missing or empty, the sheet keeps the stored picture or measured lines. A MULTILEADER can switch text, branches, landing points and block placement together. Source edits to the context update the scale, base, height, arrow size and gap. The remaining leader geometry stays in the source record.
+
+For a precompiled layout, enable both `scene.collect_sources` and `scene.collect_representations` before compiling. A normal model plot draws only the stored picture.
 
 Use `ext.annotations.resolve(viewport, entity)` to inspect the selection. After editing scale records or contexts in an extended DXF document, call `doc.refresh_annotations()` once before plotting. This rebuilds the index without reopening the drawing.
 

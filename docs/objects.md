@@ -296,6 +296,12 @@ Use `.Underlay` for PDF, DWF and DGN paths and pages. `.Variable` changes a dict
 
 `NamedObjects.raster_variables` writes drawing-wide frame mode, quality and image units. `ObjectEdit.RasterVariables` and `.Wipeout` update these display settings in existing drawings.
 
+## Embedded raster images
+
+Pass an image's `def_handle` to `catalog.embedded_image_definition` for the IMAGEDEF values and embedded name. `catalog.embedded_image_picture(def_handle)` follows that name through `AECI_EMBED_IMAGE_DATA_DICT`. It returns the width, height and original CCITT Group 4 bytes. Dimensions must agree with the definition. Use `catalog.embedded_image_source(pixel_handle)` to read the original path and file format without accessing the file.
+
+The extended DWG reader keeps placements in `raster_images`. Its `embedded` field holds the class registrations, placement tails, definition names and pixel records for an R2018 save. The writer returns an empty buffer for unsupported embedded data, missing links or inconsistent dimensions. The pixel stream stays compressed.
+
 ## Multileader styles
 
 `MLeaderStyle` keeps line, text and block colors, including color book names. Set source handles on a fresh style for the line type, text style, arrowhead block and content block. The writer resolves them through the drawing's tables and rejects missing targets. A zero line type selects ByBlock and a zero text style selects Standard.
@@ -369,6 +375,12 @@ A spatial filter stores the polygon that remains visible in `boundary`. For an i
 The reader accepts an inversion only while its stored comparison list matches the filter boundary within one billionth of the largest absolute coordinate, with a minimum tolerance of one billionth. A stale record leaves the ordinary clip in effect.
 
 New R2018 drawings place both lists under the filter's own `ACAD_XREC_ROUNDTRIP` entry. A source edit through `ObjectEdit.SpatialFilter` updates that entry and the filter together. Clearing `inverted` removes both lists, keeps any other data and retains the record handle even when the record becomes empty. Adding an inversion to an existing drawing requires that entry to exist.
+
+## Embedded raster images
+
+Pass an image's `def_handle` to `catalog.embedded_image_definition` for the IMAGEDEF values and embedded name. `catalog.embedded_image_picture(def_handle)` follows that name through `AECI_EMBED_IMAGE_DATA_DICT`. It returns the width, height and original CCITT Group 4 bytes. Dimensions must agree with the definition. Use `catalog.embedded_image_source(pixel_handle)` to read the original path and file format without accessing the file.
+
+The extended DWG reader keeps placements in `raster_images`. Its `embedded` field holds the class registrations, placement tails, definition names and pixel records for an R2018 save. The writer returns an empty buffer for unsupported embedded data, missing links or inconsistent dimensions. The pixel stream stays compressed.
 
 ## Multileader styles
 
