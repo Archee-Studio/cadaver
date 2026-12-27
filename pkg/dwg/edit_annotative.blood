@@ -1,0 +1,191 @@
+namespace dwg.delta
+
+@derive(Copy)
+pub struct Motion {
+    pub a: f64 = 1.0
+    pub b: f64 = 0.0
+    pub c: f64 = 0.0
+    pub d: f64 = 1.0
+    pub tx: f64 = 0.0
+    pub ty: f64 = 0.0
+    pub tz: f64 = 0.0
+    pub size: f64 = 1.0
+    pub turn: f64 = 0.0
+    pub plain: bool = false
+}
+
+priv fn moved(m: Motion, p: bits.version.Pt3) -> bits.version.Pt3 {
+    bits.version.Pt3 { x: m.a * p.x + m.b * p.y + m.tx, y: m.c * p.x + m.d * p.y + m.ty, z: m.size * p.z + m.tz }
+}
+
+priv fn moved_flat(m: Motion, p: bits.version.Pt2) -> bits.version.Pt2 {
+    bits.version.Pt2 { x: m.a * p.x + m.b * p.y + m.tx, y: m.c * p.x + m.d * p.y + m.ty }
+}
+
+priv fn aimed(m: Motion, p: bits.version.Pt3) -> bits.version.Pt3 {
+    bits.version.Pt3 { x: (m.a * p.x + m.b * p.y) / m.size, y: (m.c * p.x + m.d * p.y) / m.size, z: p.z }
+}
+
+priv fn carried(m: Motion, p: bits.version.Pt3) -> bits.version.Pt3 {
+    bits.version.Pt3 { x: m.a * p.x + m.b * p.y, y: m.c * p.x + m.d * p.y, z: m.size * p.z }
+}
+
+priv fn label(m: Motion, held: model.context.Label) -> model.context.Label {
+    let t = held
+    let unused = t.horizontal_mode == 0i16 && t.alignment.x == 0.0 && t.alignment.y == 0.0
+    t.rotation = t.rotation + m.turn
+    t.insertion = moved_flat(m, t.insertion)
+    if !unused { t.alignment = moved_flat(m, t.alignment) }
+    t
+}
+
+priv fn paragraph(m: Motion, move p: model.context.Paragraph) -> model.context.Paragraph {
+    let columns: Option<model.context.Columns> = match move p.columns {
+        .Some(held) => {
+            let next = held
+            next.width = next.width * m.size
+            next.gutter = next.gutter * m.size
+            let heights = Vec.new<f64>()
+            for h in next.heights { heights.push(h * m.size) }
+            next.heights = move heights
+            .Some(move next)
+        },
+        .None => .None,
+    }
+    model.context.Paragraph {
+        attachment: p.attachment, x_axis: aimed(m, p.x_axis), insertion: moved(m, p.insertion),
+        rect_width: p.rect_width * m.size, rect_height: p.rect_height * m.size,
+        extents_width: p.extents_width * m.size, extents_height: p.extents_height * m.size,
+        column_type: p.column_type, columns: move columns,
+    }
+}
+
+priv fn follow(m: Motion, move leaf: model.context.Leaf) -> Option<model.context.Leaf> {
+    let next: model.context.Placement = match move leaf.placement {
+        .AnnotScale => .AnnotScale,
+        .Block(rotation, insertion, factor) => .Block(rotation + m.turn, moved(m, insertion),
+            bits.version.Pt3 { x: factor.x * m.size, y: factor.y * m.size, z: factor.z * m.size }),
+        .Text(t) => .Text(label(m, t)),
+        .MText(p) => .MText(paragraph(m, move p)),
+        .Attribute(t, held) => {
+            let inner: Option<model.context.Embedded> = match move held {
+                .Some(v) => {
+                    v.paragraph = paragraph(m, move v.paragraph)
+                    .Some(move v)
+                },
+                .None => .None,
+            }
+            .Attribute(label(m, t), move inner)
+        },
+        .Leader(l) => {
+            for i in 0u64..l.points.len() { l.points[i] = moved(m, l.points[i]) }
+            l.x_direction = aimed(m, l.x_direction)
+            l.insertion_offset = carried(m, l.insertion_offset)
+            l.endpoint_projection = carried(m, l.endpoint_projection)
+            .Leader(move l)
+        },
+        .FeatureControlFrame(at, direction) => .FeatureControlFrame(moved(m, at), aimed(m, direction)),
+        _ => return .None,
+    }
+    .Some(model.context.Leaf {
+        class_name: move leaf.class_name, class_version: leaf.class_version, is_default: leaf.is_default, scale: leaf.scale,
+        placement: move next,
+    })
+}
+
+priv fn entry_of(obj: dwg.objects_reader.DwgObjectsResult, dictionary: u64, key: str) -> u64 {
+    let held = obj.store.get_dictionary(dictionary) ?? return 0u64
+    for i in 0u64..held.entries.len() {
+        if model.blocks.block_key(held.entries[i].0) == key { return held.entries[i].1 }
+    }
+    0u64
+}
+
+priv fn scale_contexts(obj: dwg.objects_reader.DwgObjectsResult, extension: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let manager = entry_of(obj, extension, "ACDBCONTEXTDATAMANAGER")
+    if manager == 0u64 { return move out }
+    let scales = entry_of(obj, manager, "ACDB_ANNOTATIONSCALES")
+    if obj.store.get_dictionary(scales) is .Some(held) {
+        for i in 0u64..held.entries.len() { out.push(held.entries[i].1) }
+    }
+    move out
+}
+
+@derive(Copy)
+priv struct Extension {
+    handle: u64
+    marked: bool
+    entity: u64
+}
+
+priv struct Followed {
+    handle: u64
+    record: Vec<u8>
+}
+
+priv fn stale(entity: u64) -> Error {
+    let name = hex(entity)
+    Error { msg: "handle $name: an annotative object keeps a position for each scale that cannot follow this edit" }
+}
+
+priv fn annotations(data: [u8], extensions: [Extension], motion: Motion) -> Vec<Followed> fails { Error } {
+    let out = Vec.new<Followed>()
+    if extensions.len() == 0u64 { return move out }
+    let obj = try { dwg.objects_reader.read_dwg_objects(data)? }
+    catch { dwg.objects_reader.Error { msg } => fail Error { msg } }
+    let taken = Map.new<u64, u8>()
+    let membership = GroupChanges {}
+    for extension in extensions {
+        if !motion.plain && !extension.marked { continue }
+        for h in scale_contexts(obj, extension.handle) {
+            if taken.contains(h) { continue }
+            taken.insert(h, 1u8)
+            if !motion.plain { fail stale(extension.entity) }
+            let kind = if obj.store.get_unknown(h) is .Some(entry) { entry.type_name.clone() } else { fail stale(extension.entity) }
+            let source = match dwg.objects_reader.catalog_cursor(obj, h) { .Some(v) => move v, .None => fail stale(extension.entity) }
+            let r = move source.0
+            let old = match dwg.objects_reader.decode_body(obj, source.2, kind, mut r) { .Some(v) => move v, .None => fail stale(extension.entity) }
+            let next: model.context.Leaf = match move old {
+                .Context(leaf) => follow(motion, move leaf) ?? fail stale(extension.entity),
+                _ => fail stale(extension.entity),
+            }
+            let record = replace_object(obj, h, ObjectEdit.Context(h, move next), mut membership)?
+            out.push(Followed { handle: h, record: move record })
+        }
+    }
+    move out
+}
+
+priv fn owned_objects(data: [u8], roots: [Extension]) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if roots.len() == 0u64 { return move out }
+    let obj = dwg.objects_reader.read_dwg_objects(data) ?? return move out
+    let seen = Map.new<u64, u8>()
+    for root in roots {
+        if seen.contains(root.handle) || !owns(obj, root.entity, root.handle) { continue }
+        seen.insert(root.handle, 1u8)
+        out.push(root.handle)
+    }
+    let next = 0u64
+    while next < out.len() {
+        let handle = out[next]
+        next = next + 1u64
+        let children = Vec.new<u64>()
+        if obj.store.get_dictionary(handle) is .Some(held) {
+            for i in 0u64..held.entries.len() { children.push(held.entries[i].1) }
+            if held.extension != 0u64 { children.push(held.extension) }
+        }
+        for child in children {
+            if seen.contains(child) || !owns(obj, handle, child) { continue }
+            seen.insert(child, 1u8)
+            out.push(child)
+        }
+    }
+    move out
+}
+
+priv fn owns(obj: dwg.objects_reader.DwgObjectsResult, parent: u64, child: u64) -> bool {
+    let source = dwg.objects_reader.catalog_cursor(obj, child) ?? return false
+    source.2.owner_handle == parent
+}
