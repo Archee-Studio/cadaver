@@ -214,7 +214,11 @@ A DGN line style imported into a DWG can store its pattern in a graph of objects
 
 `ObjectEdit.Dgn` writes the edited record and retains its existing references and version. For opaque definitions it can change the description and style number while copying the unknown bits from the source.
 
+For DXF, use `ExtendedDxfDoc.dgn_style(handle)` to read the same `model.dgn.Style` and `replace_dgn_style` to update it. DXF supports fractional automatic phases. DWG stores the nearest integer, with ties rounded away from zero. DXF definitions that omit the optional fields return `OpaqueDefinition` with a bit count of zero.
+
 Add a dictionary key and a `bits.stream.CmColor` to `NamedObjects.book_colors` to create a `DBCOLOR` entry under `ACAD_COLOR`. The key is independent of the color and book names. Use `ObjectEdit.BookColor` to change the color or either name while keeping the key.
+
+In DXF use `ExtendedDxfDoc.book_color(handle)` and `replace_book_color`. A true color takes precedence over its indexed approximation. Edits write the book and color names together in group 430. The first dollar sign separates the book from the name.
 
 ## Proxy objects
 
