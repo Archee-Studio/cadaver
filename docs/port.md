@@ -50,6 +50,8 @@ With a font folder, TrueType text is sized by cap height, as a CAD program sizes
 
 A referenced image's clip vertices count rows from the top of the image, as wipeouts and captured maps do, and its pixel centres sit on whole numbers. acadrust counts image rows from the bottom.
 
+A plot wraps a periodic spline stored by its control points into its closed curve and draws a spline stored by fit points as the cubic through them, where acadrust reads the periodic knots as clamped and fits its own curve.
+
 Plots leave out what a CAD plot leaves out: invisible entities, layers that are off, frozen or marked not to plot, and the constraint dimensions of dynamic blocks on `*ADSK_CONSTRAINTS`. acadrust keeps non-plotting layers and draws the constraint dimensions.
 
 An R2000 drawing written by Vellum gives every viewport its record in the viewport entity table. acadrust does so only for R14 and older and writes a null reference for a viewport of a newer drawing.
