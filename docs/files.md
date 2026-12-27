@@ -88,6 +88,18 @@ A plot shows model space. When model space is empty, it shows the first paper la
 
 Plots dash each curve with the entity's linetype and scale. ByBlock content takes the linetype of its insert and keeps its own scale. With `PSLTSCALE` on, each viewport dashes model space so the pattern keeps its length on paper. One sheet compiles up to 16 different viewport scales, and further viewports use the model pattern.
 
+## Attached data in text DXF
+
+A text DXF written from a text DXF keeps the extended data and the extension dictionary of each entity, with the dictionaries and records it owns. The full writer builds its records from the model, so these are copied from the source. A reference that cannot be kept is removed, so no entity names a missing dictionary. Entries of the named object dictionary whose names do not start with `ACAD`, `ACDB` or `AEC` are kept when they hold only dictionaries and records.
+
+## Data store
+
+An R2018 DWG written from an R2018 DWG with no solids keeps the source data store section, `AcDb:AcDsPrototype_1b`, byte for byte. With solids, the section is built from them.
+
+## Imported R12 layouts
+
+A drawing read from R12 or older DWG gets the page defaults for its Model and Layout1 layouts. DXF output and DWG output from R2000 on carry them.
+
 ## Text styles
 
 A STYLE record carries the primary and big font filenames, text generation flags, fixed and last-used heights, width factor and oblique angle. The in-memory angle uses degrees. The R2018 writer remaps references from TEXT, MTEXT, ATTRIB, ATTDEF, MULTILEADER and DIMSTYLE to the new style handles. It keeps unnamed shape files as distinct records.
@@ -383,7 +395,7 @@ Vellum refuses a file that acadrust reads in part: a face that names a missing v
 
 ### Mesh output
 
-`vellum convert input part.glb glb` writes mesh output from a drawing or a mesh file. The targets are `glb`, `gltf` with a `.bin` beside it, `fbx` (ASCII 7.4), `obj` with a `.mtl` beside it, `dae` and `stl` (binary).
+`vellum convert input part.glb glb` writes mesh output from a drawing or a mesh file. The targets are `glb`, `gltf` with a `.bin` beside it, `fbx` (binary 7.4, which Blender opens), `fbx-ascii`, `obj` with a `.mtl` beside it, `dae` and `stl` (binary).
 
 | Target | Unit | Up axis |
 | --- | --- | --- |
@@ -395,7 +407,7 @@ A mesh file keeps its node names, hierarchy, materials, normals and texture coor
 
 A drawing gives the faces of the GLB model export as one object per block name used by a model-space insert, and one per layer for the rest, with layer colors and normals. acadrust makes one object per insert. A drawing with more than 128 such block names gets objects per layer only, with a warning. Each block name costs one more pass over the drawing. A drawing with no faces is refused.
 
-In Blood, build a `solid.drawing.Scene` with a mesh reader or with `scene_drawing`, then call `write_scene_glb`, `write_scene_gltf`, `write_scene_fbx`, `write_scene_obj`, `write_scene_collada` or `write_scene_stl`.
+In Blood, build a `solid.drawing.Scene` with a mesh reader or with `scene_drawing`, then call `write_scene_glb`, `write_scene_gltf`, `write_scene_fbx_binary`, `write_scene_fbx` (ASCII), `write_scene_obj`, `write_scene_collada` or `write_scene_stl`.
 
 ### Mesh seams
 
