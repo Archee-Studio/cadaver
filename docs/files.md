@@ -20,6 +20,8 @@
 
 ## Summary information
 
+`CadDocument.code_page` selects the text encoding for native R2000 and R2004 DWG. Set it before writing, for example to `ANSI_932` for Japanese or `DOS850` for Western European text. The serial and parallel readers apply the stored page to drawing text, symbol names, registered applications and line type labels. R2004 summary and dependency records use the same page. Unrepresentable characters use Unicode escapes. Legacy DWG uses Windows-1252 for the ASCII and UTF-8 indices, matching acadrust. R2007 and newer DWG store Unicode directly.
+
 `CadDocument.summary_info` stores the eight built-in DWG text properties and an ordered list of custom name and value pairs. Repeated names keep their order. R2004 uses the drawing code page and Unicode escapes. R2007 and R2018 use UTF-16. A save writes at most 65,535 nonempty pairs. Each string has a 16-bit length including its terminator. Summary timestamps are not restored.
 
 ## File dependencies
@@ -27,6 +29,16 @@
 The DWG reader exposes `AcDb:FileDepList` as `CadDocument.file_dependencies`. R2004, R2007 and R2018 saves keep the feature name, filename, stored path, identifiers, timestamp in seconds since 1980, byte count, graphics flag and reference count. An empty identifier means the file did not supply one. Paths are metadata. Opening the drawing does not open the files they name.
 
 A malformed dependency section leaves the list empty. Expanded feature names have a 64 MiB budget per drawing. Use `dwg.dependencies.read` on the section bytes to distinguish an invalid list from an empty one.
+
+## Highlight by handle
+
+```sh
+vellum convert network.dwg valves.svg svg --highlight C38A --highlight 0x91
+```
+
+Repeat `--highlight` with nonzero hexadecimal handles for SVG, PDF or PNG. A selection colors visible strokes and fills cyan. It respects viewport clipping, frozen layers and plot pen widths. Selecting an outer INSERT includes its nested geometry and every cell of that insert array. Other instances of the block keep their own colors. Missing handles have no effect. The drawing and embedded pictures stay unchanged.
+
+Use `drawing.selection.set(handles)` before rendering. `drawing.selection.contains(handle)` tests membership. `drawing.selection.clear()` restores the original colors on the next render. For an existing scene compiled with `collect_sources`, `selection.highlight(mut scene, 0u64)` recolors the scene in place.
 
 ## Editing and inspection
 
@@ -179,6 +191,8 @@ vellum convert drawing.dwg drawing.dxf dxf --shx panel.shx
 vellum convert drawing.dxf drawing.dwg dwg-ac32 --shx panel.shx
 vellum convert drawing.dxf view.svg svg --shx panel.shx
 ```
+
+The same option accepts UTF-8 shape source. For a style naming `panel.shx`, pass `--shx panel.shp` to compile the source in memory. The library provides `plot.shx.load_font(bytes)` for either input and `plot.shx.compile_shp(bytes)` for a shapes 1.0 byte stream. The compiler recomputes record lengths, reads a leading zero as hexadecimal and preserves signed arc direction. File size is limited to 8 MiB. Shape numbers and compiled record lengths must fit in 16 bits.
 
 Repeat `--shx` for each shape file. The command matches the filename to the shape STYLE and only opens files you specify. When a DXF omits the STYLE, the first supplied font containing the name wins. Conversion to R2018 DWG or modern DXF fails if the destination needs a missing shape number or name. A plot skips unresolved shapes.
 
