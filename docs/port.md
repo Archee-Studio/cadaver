@@ -18,7 +18,7 @@ Vellum starts as a port of [acadrust](https://github.com/hakanaktt/acadrust), a 
 | State | Meaning |
 | --- | --- |
 | `done` | compared with acadrust, nothing known to be open |
-| `partial` | compared in part, and the row names what is open |
+| `partial` | written or compared in part, and the row names what is open |
 | `built` | written in Blood, no comparison on record |
 | `missing` | not written |
 | `skipped` | nothing to port, and the row says why |
