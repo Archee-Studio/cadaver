@@ -266,3 +266,9 @@ For older files, call `solid.acis_brep.for_version(mut body, target)` before wri
 `Drawing.open_plot` loads inline SAT and binary solid bodies. The default top view follows face boundaries. It removes repeated projected segments within each body and skips unreadable bodies. Spheres and tori without trim loops get analytic rings. Curved outlines use the drawing chord tolerance with a maximum of 128 segments per ring.
 
 Set `scene.visual_style` before `Drawing.compile_into` to request fills. The shaded view uses front-facing mesh triangles and falls back to outlines when no triangle projects. Block instances use the same placement and color rules as linework. These are planar projections. They do not resolve occlusion between bodies, and views of tilted tori use approximate rings.
+
+### Viewport rendering
+
+A layout uses each viewport’s saved render mode. Wireframe modes draw the solid edges. Flat and Gouraud modes select projected front faces, with edges for modes 5 and 6. Hidden mode uses background fills and edges. Mixed sheets compile one shared model and select the geometry per window. The planar renderer does not compute per-pixel lighting or a depth buffer.
+
+`plot.sheet.VisualStylePreset.from_name` recognizes the 14 standard styles and their alternate spellings. `VisualStyleConfig.from_preset` resolves the face, edge, lighting, opacity and visibility settings. `from_fields` accepts the corresponding custom style fields. The resolved flags describe the requested appearance. Individual export formats support different subsets.
