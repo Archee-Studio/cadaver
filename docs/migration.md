@@ -121,7 +121,7 @@ Use `model.context` for `Leaf`, `Placement`, `Label`, `Paragraph`, `Columns`, `E
 
 ## Lightweight polyline bounds
 
-`LwPolylineRow.min_x`, `max_x`, `min_y` and `max_y` now hold world coordinates. Use the vertex columns for coordinates in the object plane. After direct column edits, refresh the bounds as described in [Lightweight polylines](files.md#lightweight-polylines).
+`LwPolylineRow.min_x`, `max_x`, `min_y` and `max_y` now hold world coordinates. Use the vertex columns for coordinates in the object plane. After direct column edits, refresh the bounds as described in [Lightweight polylines](entities.md#lines-polylines-and-filled-shapes).
 
 ## Face rendering
 

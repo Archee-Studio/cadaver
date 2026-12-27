@@ -18,7 +18,7 @@ Change the documentation in the same pull request when a decision changes.
 | `pkg/edit` | every change a person can make to a drawing |
 | `pkg/plot` | the drawing as it prints |
 | `records` | one table for each kind of record, which the readers and writers follow |
-| `drawings` | real drawings to test against, each with its origin and licence |
+| `drawings` | the place for real drawings to test against, each with its origin and licence; none yet |
 | `bench` | Linux reader measurements, raw samples and reproduction steps |
 | `examples/headless-pipeline` | 100k-entity headless open, query, binary delta patch, diff, and plot showcase |
 | `examples/entity-atlas` | full CAD entity gallery matching acadrust's entity atlas |
@@ -29,7 +29,10 @@ Change the documentation in the same pull request when a decision changes.
 | Changing | Read |
 | --- | --- |
 | how a file is read or written | [docs/files.md](docs/files.md) |
+| how a drawing plots | [docs/plot.md](docs/plot.md) |
+| what a record keeps | [docs/entities.md](docs/entities.md), [docs/solids.md](docs/solids.md) |
 | a record | [docs/records.md](docs/records.md) |
+| Civil 3D, Architecture or subassemblies | [docs/civil.md](docs/civil.md), [docs/architecture.md](docs/architecture.md), [docs/subassembly.md](docs/subassembly.md) |
 | anything ported from acadrust | [docs/port.md](docs/port.md), and run `just progress` |
 | a version or a release | [docs/release.md](docs/release.md) |
 
