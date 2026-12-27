@@ -1,0 +1,424 @@
+namespace dwg.reader
+
+const LARGEST_SCANNED: u64 = 4194304u64
+
+pub struct Repaired {
+    pub bytes: Vec<u8> = Vec.new<u8>()
+    pub damage: model.damage.Damage = model.damage.Damage {}
+    pub intact: bool = false
+}
+
+@derive(Copy)
+priv struct Kept {
+    handle: u64
+    offset: u64
+    length: u64
+    code: i16
+    entity: bool
+}
+
+priv struct Budget {
+    steps: u64
+}
+
+priv struct Survey {
+    version: model.types.DxfVersion
+    page: u16
+    class_types: Map<i16, i16> = Map.new<i16, i16>()
+    class_entities: Map<i16, bool> = Map.new<i16, bool>()
+    class_names: Map<i16, str> = Map.new<i16, str>()
+    highest_class: i16 = 499i16
+    records: Vec<Kept> = Vec.new<Kept>()
+    held: Map<u64, u64> = Map.new<u64, u64>()
+}
+
+priv fn record_length(objects: [u8], offset: u64, ver: model.types.DxfVersion) -> u64 {
+    if offset >= objects.len() { return 0u64 }
+    let ms = read_modular_unsigned(objects, offset, 2u64, 15u64)
+    if !ms.2 { return 0u64 }
+    let pos = offset + ms.1
+    if is_r2010_plus(ver) {
+        let mc = read_modular_unsigned(objects, pos, 1u64, 7u64)
+        if !mc.2 { return 0u64 }
+        pos = pos + mc.1
+    }
+    let size = ms.0
+    if size == 0u64 || pos >= objects.len() || size > objects.len() - pos || objects.len() - pos - size < 2u64 { return 0u64 }
+    let end = pos + size
+    let stored = objects[end].to_u16() | (objects[end + 1u64].to_u16() << 8u16)
+    if bits.crc.crc16(bits.crc.CRC16_SEED, objects[offset..end]) != stored { return 0u64 }
+    end + 2u64 - offset
+}
+
+priv fn Survey.plausible(s: Survey, code: i16) -> bool {
+    (code >= 1i16 && code <= 82i16) || (code >= 498i16 && code <= s.highest_class)
+}
+
+priv fn Survey.kind(s: Survey, raw: i16) -> i16 {
+    if raw >= 500i16 { return s.class_types.lookup(raw) ?? raw }
+    raw
+}
+
+priv fn Survey.is_entity(s: Survey, raw: i16) -> bool {
+    let code = s.kind(raw)
+    is_standalone_entity_type(code) || (code >= 1i16 && code <= 8i16) || (code >= 10i16 && code <= 14i16)
+        || s.class_entities.contains(raw)
+}
+
+priv fn Survey.name(s: Survey, raw: i16) -> str {
+    let code = s.kind(raw)
+    if code >= 10i16 && code <= 14i16 { return "VERTEX" }
+    if code == OBJ_SEQEND { return "SEQEND" }
+    if code == OBJ_BLOCK { return "BLOCK" }
+    if code == OBJ_ENDBLK { return "ENDBLK" }
+    if code == OBJ_BLOCK_HEADER { return "BLOCK_RECORD" }
+    if code == OBJ_LAYER { return "LAYER" }
+    if code == OBJ_STYLE { return "STYLE" }
+    if code == OBJ_LTYPE { return "LTYPE" }
+    if code == OBJ_DIMSTYLE { return "DIMSTYLE" }
+    if code == OBJ_APPID { return "APPID" }
+    if code == OBJ_VIEW { return "VIEW" }
+    if code == OBJ_UCS { return "UCS" }
+    if code == OBJ_VPORT { return "VPORT" }
+    if code == OBJ_DICTIONARY { return "DICTIONARY" }
+    if is_table_type(code) { return "TABLE_CONTROL" }
+    let known = type_code_name(code)
+    if known != "UNKNOWN" { return known }
+    if s.class_names.lookup(raw) is .Some(name) { return name.clone() }
+    "UNKNOWN"
+}
+
+priv fn Survey.own_handle(s: Survey, objects: [u8], offset: u64) -> (u64, i16) {
+    let rec = read_record_page(objects, offset, s.version, s.page)
+    if !rec.ok { return (0u64, 0i16) }
+    let mr: bits.stream.MergedBitCursor = rec.mr
+    let handle = read_common_data(mut mr, objects, s.version)
+    if mr.main.has_error { return (0u64, 0i16) }
+    (handle, rec.type_code)
+}
+
+priv fn Survey.keep(mut s: Survey, handle: u64, offset: u64, length: u64, code: i16) {
+    let item = Kept { handle, offset, length, code, entity: s.is_entity(code) }
+    match s.held.lookup(handle) {
+        .Some(i) => { s.records[i] = item }
+        .None => {
+            s.held.insert(handle, s.records.len())
+            s.records.push(item)
+        }
+    }
+}
+
+priv fn Survey.walk(mut s: Survey, objects: [u8], from: u64) {
+    let mapped = Map.new<u64, bool>()
+    for item in s.records { mapped.insert(item.handle, true) }
+    let at = from
+    let budget = objects.len() * 16u64 + 67108864u64
+    while at + 4u64 < objects.len() && budget > 0u64 {
+        let kind = read_object_type_at(objects, at, s.version)
+        if kind.1 && s.plausible(kind.0) {
+            let ms = read_modular_unsigned(objects, at, 2u64, 15u64)
+            if ms.0 <= LARGEST_SCANNED {
+                budget = if budget > ms.0 { budget - ms.0 } else { 0u64 }
+                let length = record_length(objects, at, s.version)
+                if length != 0u64 {
+                    let own = s.own_handle(objects, at)
+                    if own.0 != 0u64 && own.0 < 0x1000000000000u64 {
+                        if !mapped.contains(own.0) { s.keep(own.0, at, length, own.1) }
+                        at = at + length
+                        continue
+                    }
+                }
+            }
+        }
+        at = at + 1u64
+    }
+}
+
+priv fn Survey.children(s: Survey, objects: [u8], item: Kept, mut refs: Vec<u64>, mut budget: Budget) -> bool {
+    let rec = read_record_page(objects, item.offset, s.version, s.page)
+    if !rec.ok { return false }
+    let mr: bits.stream.MergedBitCursor = rec.mr
+    let _ = read_common_entity_data(mut mr, objects, s.version)
+    let code = s.kind(item.code)
+    if code == OBJ_POLYLINE_PFACE {
+        let _ = mr.read_bit_short(objects)
+        let _ = mr.read_bit_short(objects)
+    } else if code == OBJ_POLYLINE_MESH {
+        for _part in [0u64, 1u64, 2u64, 3u64, 4u64, 5u64] { let _ = mr.read_bit_short(objects) }
+    } else if code == OBJ_POLYLINE_3D {
+        let _ = mr.read_byte(objects)
+        let _ = mr.read_byte(objects)
+    } else {
+        let _ = mr.read_bit_short(objects)
+        let _ = mr.read_bit_short(objects)
+        let _ = mr.read_bit_double(objects)
+        let _ = mr.read_bit_double(objects)
+        let _ = mr.read_bit_thickness(objects)
+        let _ = mr.read_bit_double(objects)
+        let _ = mr.read_bit_extrusion(objects)
+    }
+    if is_r2004_plus(s.version) {
+        let count = safe_count(mr.read_bit_long(objects), mr)
+        let i = 0u64
+        while i < count && !mr.handle.has_error && !mr.main.has_error {
+            refs.push(mr.read_handle_resolved(objects))
+            i = i + 1u64
+        }
+        refs.push(mr.read_handle_resolved(objects))
+    } else {
+        let first = mr.read_handle_resolved(objects)
+        let last = mr.read_handle_resolved(objects)
+        refs.push(mr.read_handle_resolved(objects))
+        let next = first
+        let steps = 0u64
+        while next != 0u64 && steps <= s.records.len() && budget.steps > 0u64 {
+            budget.steps = budget.steps - 1u64
+            refs.push(next)
+            if next == last { break }
+            let slot = s.held.lookup(next) ?? return false
+            let child = s.records[slot]
+            let ms = read_modular_unsigned(objects, child.offset, 2u64, 15u64)
+            if !ms.2 { return false }
+            let start = child.offset + ms.1
+            let links = dwg.chain.read_links(objects[start..start + ms.0], s.version) ?? return false
+            next = links.next
+            steps = steps + 1u64
+        }
+        if budget.steps == 0u64 { return false }
+    }
+    !mr.main.has_error && !mr.handle.has_error
+}
+
+priv fn Survey.block_of(s: Survey, objects: [u8], item: Kept) -> u64 {
+    let rec = read_record_page(objects, item.offset, s.version, s.page)
+    if !rec.ok { return 0u64 }
+    let mr: bits.stream.MergedBitCursor = rec.mr
+    let _ = read_common_entity_data(mut mr, objects, s.version)
+    let _ = mr.read_3bit_double(objects)
+    if is_r13_14(s.version) {
+        let _ = mr.read_bit_double(objects)
+        let _ = mr.read_bit_double(objects)
+        let _ = mr.read_bit_double(objects)
+    } else {
+        let form = bits.stream.BitCursor.read_2bits(mut mr.main, objects)
+        if form == 2u8 {
+            let _ = mr.read_raw_double(objects)
+        } else if form == 1u8 {
+            let _ = mr.read_default_double(objects, 1.0)
+            let _ = mr.read_default_double(objects, 1.0)
+        } else if form == 0u8 {
+            let x = mr.read_raw_double(objects)
+            let _ = mr.read_default_double(objects, x)
+            let _ = mr.read_default_double(objects, x)
+        }
+    }
+    let _ = mr.read_bit_double(objects)
+    let normal = dwg.convert.to_vec3(mr.read_3bit_double(objects))
+    let attributed = mr.read_bit(objects)
+    if is_r2004_plus(s.version) && attributed { let _ = mr.read_bit_long(objects) }
+    let _ = dwg.insert.read_pattern(mut mr, objects, normal, s.kind(item.code) == OBJ_MINSERT)
+    mr.read_handle_resolved(objects)
+}
+
+priv fn Survey.owner_of(s: Survey, objects: [u8], item: Kept) -> (u8, u64, u64) {
+    let rec = read_record_page(objects, item.offset, s.version, s.page)
+    if !rec.ok { return (3u8, 0u64, 0u64) }
+    let mr: bits.stream.MergedBitCursor = rec.mr
+    let common = read_common_entity_data(mut mr, objects, s.version)
+    (common.entity_mode, common.owner_handle, common.layer_handle)
+}
+
+priv fn Survey.settle(mut s: Survey, objects: [u8], mut damage: model.damage.Damage, check_blocks: bool) {
+    let dead = Vec.filled<bool>(s.records.len(), false)
+    let refs = Vec.new<u64>()
+    let budget = Budget { steps: s.records.len() * 4u64 + 1024u64 }
+    let block_table = false
+    for item in s.records { if item.code == OBJ_BLOCK_CONTROL { block_table = true } }
+    let i = 0u64
+    while i < s.records.len() {
+        let item = s.records[i]
+        let code = s.kind(item.code)
+        let why = ""
+        if code == 15i16 || code == 16i16 || code == 29i16 || code == 30i16 {
+            refs.clear()
+            let whole = s.children(objects, item, mut refs, mut budget)
+            let missing = !whole
+            for h in refs { if h != 0u64 && !s.held.contains(h) { missing = true } }
+            if missing { why = "polylines with lost vertices were left out whole" }
+        } else if check_blocks && (code == OBJ_INSERT || code == OBJ_MINSERT) {
+            let block = s.block_of(objects, item)
+            if block == 0u64 || !s.held.contains(block) { why = "block references whose block was lost were left out" }
+        }
+        if why != "" {
+            dead[i] = true
+            s.held.remove(item.handle)
+            damage.problem(why)
+            damage.lose(s.name(item.code), 1u64)
+        }
+        i = i + 1u64
+    }
+    let orphans = true
+    let rounds = 0u64
+    while orphans && rounds < 4u64 {
+        orphans = false
+        rounds = rounds + 1u64
+        i = 0u64
+        while i < s.records.len() {
+            let item = s.records[i]
+            if !dead[i] && item.entity {
+                let placed = s.owner_of(objects, item)
+                if (placed.0 == 0u8 && placed.1 != 0u64 && !s.held.contains(placed.1)) || (placed.0 == 1u8 && !block_table) {
+                    dead[i] = true
+                    orphans = true
+                    s.held.remove(item.handle)
+                    damage.problem("entities whose block, parent or sheet was lost were left out")
+                    damage.lose(s.name(item.code), 1u64)
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    let unlayered = 0u64
+    let survivors = Vec.with_capacity<Kept>(s.records.len())
+    let lost_something = !damage.lost_counts.is_empty()
+    i = 0u64
+    while i < s.records.len() {
+        if !dead[i] {
+            let item = s.records[i]
+            if lost_something && item.entity {
+                let placed = s.owner_of(objects, item)
+                if placed.2 != 0u64 && !s.held.contains(placed.2) { unlayered = unlayered + 1u64 }
+            }
+            survivors.push(item)
+        }
+        i = i + 1u64
+    }
+    if lost_something { damage.rebuild("text and dimension styles, linetypes and blocks that were lost read as their defaults") }
+    if unlayered > 0u64 { damage.rebuild("layer 0 holds $unlayered entities whose layer was lost") }
+    s.records = move survivors
+}
+
+priv fn append_record(mut out: Vec<u8>, objects: [u8], item: Kept) {
+    for b in objects[item.offset..item.offset + item.length] { out.push(b) }
+}
+
+pub fn repair_dwg(data: [u8]) -> Repaired fails { DwgReadError } {
+    let version = dwg.headers.detect_version(data)
+    if version == .Unknown { fail DwgReadError { msg: "The file header is gone, so nothing in this file can be read" } }
+    let found = try { dwg.headers.salvage_sections(data)? }
+        catch { dwg.headers.DwgHeaderError { msg } => fail DwgReadError { msg } }
+    let damage = model.damage.Damage {}
+    for p in found.problems { damage.problem(p) }
+    let sec: dwg.headers.DwgSections = move found.sections
+    let legacy = version <= .AC1015
+    let header_ok = dwg.headers.sentinel_section_ok(sec.header.view_of())
+    let classes_ok = dwg.headers.sentinel_section_ok(sec.classes.view_of())
+    if !header_ok {
+        damage.problem("header variables")
+        damage.rebuild("header variables are at their defaults")
+    }
+    if !classes_ok {
+        damage.problem("class table")
+        let held = false
+        for b in sec.classes { if b != 0u8 { held = true } }
+        if !held { sec.classes.clear() }
+    }
+
+    let s = Survey { version, page: sec.code_page }
+    let classes = dwg.sections.read_classes_page(sec.classes.view_of(), version, sec.maintenance_version, sec.code_page)
+    for cls in classes {
+        if cls.class_number < 500i16 { continue }
+        if cls.class_number > s.highest_class { s.highest_class = cls.class_number }
+        let mapped = dxf_name_to_type_code(ascii_upper(cls.dxf_name))
+        if mapped == OBJ_TABLE && !is_r2004_plus(version) { mapped = OBJ_INSERT }
+        if mapped != 0i16 { s.class_types.insert(cls.class_number, mapped) }
+        if cls.item_class_id == 498i16 { s.class_entities.insert(cls.class_number, true) }
+        s.class_names.insert(cls.class_number, cls.dxf_name.clone())
+    }
+    if classes.is_empty() { s.highest_class = 1000i16 }
+
+    let objects: [u8] = sec.objects.view_of()
+    let map = dwg.sections.read_checked_handles(sec.handles.view_of())
+    let map_ok = map.complete && map.crc_valid && map.entries.len() > 0u64
+    let handles = map.entries.view_of().handle
+    let offsets = map.entries.view_of().offset
+    let refused = Vec.new<(u64, u64)>()
+    let i = 0u64
+    while i < handles.len() {
+        let off = offsets[i]
+        let length = record_length(objects, off, version)
+        let own = if length != 0u64 { s.own_handle(objects, off) } else { (0u64, 0i16) }
+        if own.0 != 0u64 && own.0 == handles[i] { s.keep(own.0, off, length, own.1) }
+        else { refused.push((handles[i], off)) }
+        i = i + 1u64
+    }
+    if !map_ok {
+        damage.problem("handle map")
+        damage.rebuild("handle map, by scanning for objects")
+        damage.loss_is_exact = false
+        s.walk(objects, if legacy { 0x61u64 } else { 4u64 })
+    }
+    for item in refused {
+        if s.held.contains(item.0) { continue }
+        damage.problem("objects with a wrong checksum or missing bytes")
+        let kind = read_object_type_at(objects, item.1, version)
+        damage.lose(if kind.1 && s.plausible(kind.0) { s.name(kind.0) } else { "UNKNOWN" }, 1u64)
+    }
+    if found.solids_damaged {
+        damage.problem("solid geometry data")
+        let solid = Vec.new<u64>()
+        for item in s.records {
+            let code = s.kind(item.code)
+            if (code >= OBJ_REGION && code <= OBJ_BODY) || (code <= OBJ_SURFACE && code >= OBJ_NURBSURFACE) { solid.push(item.handle) }
+        }
+        for handle in solid {
+            if s.held.lookup(handle) is .Some(slot) {
+                damage.lose(s.name(s.records[slot].code), 1u64)
+                s.held.remove(handle)
+            }
+        }
+        let whole = Vec.with_capacity<Kept>(s.records.len())
+        for item in s.records { if s.held.contains(item.handle) { whole.push(item) } }
+        s.records = move whole
+        s.held.clear()
+        let i = 0u64
+        while i < s.records.len() {
+            s.held.insert(s.records[i].handle, i)
+            i = i + 1u64
+        }
+    }
+    if damage.is_clean() {
+        damage.objects_read = s.records.len()
+        return Repaired { damage: move damage, intact: true }
+    }
+
+    let check_blocks = !damage.loss_is_exact || !damage.lost_counts.is_empty()
+    s.settle(objects, mut damage, check_blocks)
+    let entities = 0u64
+    for item in s.records {
+        if item.entity && item.code != OBJ_BLOCK && item.code != OBJ_ENDBLK { entities = entities + 1u64 }
+    }
+    if entities == 0u64 {
+        fail DwgReadError { msg: "Nothing in this drawing can be recovered: no entity is left whole" }
+    }
+    damage.objects_read = s.records.len()
+
+    let body = Vec.with_capacity<u8>(objects.len() + 4u64)
+    let entries = Vec.with_capacity<dwg.sections.HandleEntry>(s.records.len())
+    if !legacy {
+        for b in [0xCAu8, 0x0Du8, 0x00u8, 0x00u8] { body.push(b) }
+    }
+    for item in s.records {
+        entries.push(move dwg.sections.HandleEntry { handle: item.handle, offset: body.len() })
+        append_record(mut body, objects, item)
+    }
+    if !header_ok { sec.header.clear() }
+    let bytes = if legacy {
+        dwg.writer_ac15_21.pack_locators(data, sec.header.view_of(), sec.classes.view_of(), sec.template.view_of(), body.view_of(), entries.view_of())
+    } else if version == .AC1021 {
+        dwg.writer_ac15_21.pack_ac21(data, sec, body.view_of(), entries.view_of())
+    } else {
+        dwg.writer_ac32.pack_pages(data, sec, body.view_of(), entries.view_of())
+    }
+    Repaired { bytes, damage: move damage }
+}

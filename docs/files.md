@@ -9,8 +9,18 @@
 - A change touches only what was asked.
 - A record Vellum does not know is kept as bytes and written back in place.
 - Every length and count in a file is checked against the file before it is used.
-- A broken drawing opens as far as it can, with a list of what was lost.
+- A broken drawing is refused by the ordinary commands. `recover` reads as far as it can, with a list of what was lost.
 - When a file and its written specification disagree, the file made by the original program wins, and the reason goes in this folder.
+
+## Damaged drawings
+
+`vellum recover IN OUT [FORMAT]` reads what is left of a damaged DWG or DXF and writes a new drawing. The format follows the name of `OUT`: `.dwg` gives R2018 DWG, anything else text DXF, and `FORMAT` takes any name `convert` does. It prints a JSON report with what was damaged, how many objects were read, what was lost by kind and what was rebuilt. A partial result always comes with a warning line. An undamaged drawing goes through the same path as `convert` and the report says it is complete.
+
+Only whole records are kept. In DWG every object carries a checksum, so an object with a wrong one is dropped and never guessed. When the handle map is damaged, objects are found by scanning, and how many were lost cannot be known. For R2004, R2010, R2013 and R2018 the data pages are found by their headers when the page map is gone. A polyline with a lost vertex, a block reference whose block is lost and an entity whose block is lost are left out whole. An entity whose layer is lost moves to layer 0, and lost styles read as their defaults.
+
+Text DXF has no checksums. Records with a broken group code, a number that does not parse or unreadable bytes are dropped, and so is the last record of a cut file. A byte changed into another valid byte cannot be noticed there, nor in R10, so the report says `"checksums":false` for both.
+
+An R2007 drawing whose section map is damaged cannot be recovered, because nothing else says where its data is. R10 has no checksums, so only a cut file is handled there.
 
 ## Password protected drawings
 
