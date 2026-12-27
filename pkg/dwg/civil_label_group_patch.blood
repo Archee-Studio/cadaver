@@ -1,0 +1,97 @@
+namespace dwg.aec
+
+priv fn same_label_keys(a: [StyleField], b: [StyleField]) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i].key != b[i].key { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn same_overrides(a: [Vec<LabelBlock>], b: [Vec<LabelBlock>]) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i].len() != b[i].len() { return false }
+        let j = 0u64
+        while j < a[i].len() {
+            let old = a[i][j]
+            let new = b[i][j]
+            if old.words != new.words || old.bits != new.bits || old.code != new.code || old.properties.len() != new.properties.len() { return false }
+            let k = 0u64
+            while k < old.properties.len() {
+                let x = old.properties[k]
+                let y = new.properties[k]
+                if x.set != y.set || x.id != y.id || x.kind != y.kind { return false }
+                k = k + 1u64
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn same_group_layout(a: LabelGroup, b: LabelGroup) -> bool {
+    if a.class_word != b.class_word || a.extra != b.extra || a.guid != b.guid || a.word != b.word || a.bits != b.bits ||
+        a.form != b.form || a.residual_bits != b.residual_bits || a.residual != b.residual || a.close != b.close ||
+        a.labels.len() != b.labels.len() || !same_label_keys(a.settings.keys.view_of(), b.settings.keys.view_of()) { return false }
+    let i = 0u64
+    while i < a.labels.len() {
+        let x = a.labels[i]
+        let y = b.labels[i]
+        if x.nodes.len() != y.nodes.len() || !same_overrides(x.overrides.view_of(), y.overrides.view_of()) { return false }
+        let j = 0u64
+        while j < x.nodes.len() {
+            let u = x.nodes[j]
+            let v = y.nodes[j]
+            if u.ids != v.ids || u.children != v.children || u.bits != v.bits || u.flags != v.flags || u.code != v.code ||
+                !same_label_keys(u.keys.view_of(), v.keys.view_of()) { return false }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn revised_labels(scan: DwgScan, index: u64, labels: LabelGroup) -> Option<Vec<u8>> {
+    let before = scan.label_group(index) ?? return .None
+    if !same_group_layout(before, labels) { return .None }
+    let row = scan.records[index]
+    let data = scan.object_bytes.view_of()
+    let rec = read_object_record_at(data, row.span_start.to_u64(), scan.version)
+    let refs = rec.mr.handle.bit_position()
+    if !rec.ok || !native_start(mut rec.mr, data, row, scan.version) { return .None }
+    let raw = data[rec.mr.main.base..row.span_end.to_u64()]
+    let start = rec.mr.main.bit_position()
+    let end = rec.mr.main.end_bit
+    if end > refs || start > end { return .None }
+    let source = bits.stream.BitWriter.new(.AC1032)
+    dwg.delta.copy_bit_range(mut source, raw, start, end)
+    let canonical = before.encode() ?? return .None
+    if canonical.bit_position() != end - start || canonical.into_bytes() != source.into_bytes() { return .None }
+    let replacement = labels.encode() ?? return .None
+    let w = bits.stream.BitWriter.new(.AC1032)
+    dwg.delta.copy_bit_range(mut w, raw, 0u64, start)
+    dwg.writer_ac32.append_stream(mut w, replacement)
+    dwg.delta.copy_bit_range(mut w, raw, end, refs)
+    let at = w.bit_position()
+    dwg.delta.copy_bit_range(mut w, raw, refs, raw.len() * 8u64 - (raw.len() * 8u64 - refs) % 8u64)
+    let out = dwg.delta.wrap_body(move w.into_bytes(), at)
+    let check = read_object_record_at(out.view_of(), 0u64, scan.version)
+    if !check.ok || !native_start(mut check.mr, out.view_of(), row, scan.version) { return .None }
+    let contour = row.dxf_name == "AECC_SURFACE_CONTOUR_LABEL_GROUP"
+    let updated = read_label_group(mut check.mr.main, out.view_of(), contour) ?? return .None
+    if updated != labels { return .None }
+    .Some(move out)
+}
+
+pub fn patch_label_group(data: [u8], handle: u64, group: LabelGroup) -> Vec<u8> fails { Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail Error { msg: "Label group edits require R2018" } }
+    let scan = scan_dwg_aec(data)?
+    let index = record_index(scan, handle) ?? fail Error { msg: "Missing label group" }
+    let record = revised_labels(scan, index, group) ?? fail Error { msg: "Unsupported label record or layout change" }
+    write_grade(data, handle, move record)?
+}
