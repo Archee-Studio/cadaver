@@ -1,0 +1,109 @@
+namespace dxf.ext
+
+priv fn xrecord_text(src: [u8], p: ExtPair) -> str {
+    let text = pair_raw_str(src,p)
+    dxf.text.decode(mut text,false)
+    move text
+}
+
+priv fn xrecord_component(src: [u8], mut r: ExtCursor, code: i64) -> Option<f64> {
+    let check = r
+    let p = next_pair(src,mut check)
+    if !p.valid || p.code != code { return .None }
+    r = check
+    .Some(pair_f64(src,p))
+}
+
+priv fn xrecord_value(src: [u8], mut r: ExtCursor, p: ExtPair) -> Option<model.objects.XRecordVal> {
+    let kind = model.objects.xrecord_value_type(p.code.to_i32())
+    let raw = pair_bytes(src,p)
+    if kind == .Text { return .Some(.Str(xrecord_text(src,p))) }
+    if kind == .Point3D {
+        let y = xrecord_component(src,mut r,p.code + 10i64)
+        let z = if y is .Some(_) { xrecord_component(src,mut r,p.code + 20i64) ?? 0.0 } else { 0.0 }
+        return .Some(.Point3D(pair_f64(src,p),y ?? 0.0,z))
+    }
+    if kind == .Double {
+        let text = std.text.from_utf8_slice(raw) ?? return .None
+        let n = std.num.parse_f64(text) ?? return .None
+        if !std.f64.is_finite(n) { return .None }
+        return .Some(.Double(n))
+    }
+    if kind == .Handle || kind == .ObjectId {
+        if raw.len() == 0u64 || raw.len() > 16u64 { return .None }
+        for c in raw {
+            if !(c >= 48u8 && c <= 57u8 || c >= 65u8 && c <= 70u8 || c >= 97u8 && c <= 102u8) { return .None }
+        }
+        return .Some(.Handle(pair_handle(src,p)))
+    }
+    if kind == .Chunk {
+        let bytes = try { dxf.binary.decode_hex_strict(raw)? } catch { dxf.binary.BinaryDxfError { .. } => return .None }
+        return .Some(.Chunk(move bytes))
+    }
+    let n = dxf.binary.parse_strict_i64(raw) ?? return .None
+    if kind == .I16 && n.to_i16().to_i64() == n { return .Some(.I16(n.to_i16())) }
+    if kind == .I32 && n.to_i32().to_i64() == n { return .Some(.I32(n.to_i32())) }
+    if kind == .Byte && n.to_u8().to_i64() == n { return .Some(.Byte(n.to_u8())) }
+    if kind == .I64 { return .Some(.I64(n)) }
+    if kind == .Bool { return .Some(.Bool(n != 0i64)) }
+    .None
+}
+
+fn parse_xrecord(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, start: u64) {
+    let obj = model.objects.XRecord.new(0u64,0u64)
+    let xd = model.xdata.ExtendedData.new()
+    let has_xd = false
+    let data = false
+    let cloning = false
+    let link = ExtensionLink {}
+    while true {
+        let p = next_pair(src,mut cur)
+        if !p.valid { break }
+        if p.code == 0i64 { unread_pair(mut cur,p); break }
+        if record_xdata_pair(mut xd,mut has_xd,p.code,src[p.val_start..p.val_end]) { continue }
+        if !data {
+            if extension_pair(mut link,src,p) { continue }
+            if p.code == 5i64 { obj.handle = pair_handle(src,p) }
+            else if p.code == 330i64 { obj.owner = pair_handle(src,p) }
+            else if p.code == 100i64 && eq_kw(pair_bytes(src,p),"AcDbXrecord") { data = true }
+        } else if p.code == 280i64 && !cloning {
+            obj.cloning_flags = pair_i64(src,p).to_i16()
+            cloning = true
+        } else {
+            let v = xrecord_value(src,mut cur,p) ?? { obj.entries_complete = false; model.objects.XRecordVal.Str(pair_raw_str(src,p)) }
+            obj.entries.push((p.code.to_i32(),move v))
+        }
+    }
+    let h = obj.handle
+    if link.handle != 0u64 { doc.extensions.insert(h,link.handle) }
+    let end = if cur.peek.valid { cur.peek.pair_start } else { cur.len }
+    if h != 0u64 && end > start {
+        let raw = std.bytes.Bytes.with_capacity(end-start)
+        raw.push_bytes(src[start..end])
+        doc.record_sources.insert(h,raw.into_vec())
+    }
+    if !data { obj.entries_complete = false }
+    obj.synchronize_references()
+    let _ = doc.objects.insert_xrecord(move obj)
+    flush_xdata(mut doc,h,has_xd,move xd)
+}
+
+priv fn write_record_groups(mut out: std.bytes.Bytes, raw: [u8]) {
+    let link = ExtensionLink {}
+    let r = ExtCursor { len:raw.len() }
+    while true {
+        let p = next_pair(raw,mut r)
+        if !p.valid { break }
+        if extension_pair(mut link,raw,p) { out.push_bytes(raw[p.pair_start..r.at]) }
+        else if p.code == 100i64 && eq_kw(pair_bytes(raw,p),"AcDbXrecord") { break }
+    }
+}
+
+fn write_xrecord_value(mut out: std.bytes.Bytes, code: i64, value: model.objects.XRecordVal) {
+    if value is .Str(s) {
+        out.push_i64(code)
+        out.push_byte(10u8)
+        dxf.text.push_ascii(mut out,std.bytes.of_str(s).view_of())
+        out.push_byte(10u8)
+    } else { write_record_value(mut out,code,value) }
+}
