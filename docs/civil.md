@@ -468,3 +468,9 @@ Use `connect_pressure_parts(mut objects, first, first_port, second, second_port)
 Before writing a pressure system, call `split_pressure_pipe(mut objects, mut system, pipe, at, first, second)` with two unused handles. The split projects the XY location onto the line or arc, interpolates elevation along it and updates each outside connection to its new pipe. The two new ports at the split stay open. The operation rejects an endpoint or a projection outside the span. Use `model.civil_network.split_point` to inspect the midpoint and the two new bulges first.
 
 `remove_pressure_part(mut objects, mut system, handle)` removes a pipe, fitting or valve from the system and clears its peers' references. Both operations check reciprocal connections before changing any records. Catalog definitions and named blocks remain available for reuse.
+
+### Classified point properties
+
+Create a `model.cogo.Schema` with separate handles for the property root, classification root and unclassified group. Call `classify` for each named group, then `define` with a stable 16-byte identifier and a property. Its initial value selects integer, double, boolean, text or a zero-based choice. Numeric ranges admit inclusive and exclusive endpoints. Assign the classification root to `db.class_node` and call `db.set_property` with a point number, a schema property and an optional value. Passing `.None` clears that point's value.
+
+Call `dwg.cogo.add_points` before `dwg.aec.install_point_schema` on the same named objects. Reopen a definition with `scan.point_property(index)` and the points with `scan.civil.database`. On an existing R2018 drawing, `dwg.cogo.patch_database` updates both the value columns and the definitions' database links when the first value is added or the last is cleared.
