@@ -1047,9 +1047,28 @@ priv fn project_triangles(
     }
 }
 
+priv fn annotation_rows(d: model.doc.CadDocument, index: model.context.Index) -> Map<u64,(bool,u64)> {
+    let rows = Map.new<u64,(bool,u64)>()
+    if index.hosts.is_empty() { return rows }
+    let t = d.texts.view_of()
+    let m = d.mtexts.view_of()
+    let i = 0u64
+    while i < d.texts.len() {
+        if index.hosts.contains(t.handle[i]) { rows.insert(t.handle[i], (false,i)) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < d.mtexts.len() {
+        if index.hosts.contains(m.handle[i]) { rows.insert(m.handle[i], (true,i)) }
+        i = i + 1u64
+    }
+    rows
+}
+
 struct LayoutSources {
     owner: u64
     paper: Map<u64, bool>
+    labels: Map<u64,(bool,u64)>
     clips: Map<u64, bool>
 }
 
@@ -1073,10 +1092,12 @@ priv fn project_image(p: plot.render.Stamp, vp: Spec, frame: model.types.BBox3, 
 
 priv fn project_ranges(
     d: model.doc.CadDocument, model_scene: plot.render.Scene, vp: Spec, frame: model.types.BBox3,
-    frozen: Map<u64, bool>, sources: LayoutSources, paper: bool, style: plot.sheet.VisualStyleConfig, pens: PlotStyleTable, mut out: ComposedSheet,
+    index: model.context.Index, window: u64, frozen: Map<u64, bool>, sources: LayoutSources, paper: bool, style: plot.sheet.VisualStyleConfig, pens: PlotStyleTable, mut out: ComposedSheet,
 ) {
     let scale = viewport_scale(vp)
     let (sn, cs) = std.f64.sin_cos(vp.twist_deg * DEG_TO_RAD)
+    let active = !paper && index.windows.contains(window) && !index.hosts.is_empty()
+    let label = plot.render.Scene.new()
     if model_scene.sources.len() > 0u64 {
         let ranges = model_scene.sources.view_of()
         let i = 0u64
@@ -1089,6 +1110,38 @@ priv fn project_ranges(
                 if src.owner != sources.owner || (src.owner == 0u64 && !implicit_paper) { continue }
             } else if implicit_paper || sources.paper.lookup(src.owner) is .Some(_) { continue }
             let pen = source_pen(d, src, pens, frozen) ?? continue
+            if active {
+                let host = if src.member != 0u64 { src.member } else { src.handle }
+                let shown = index.resolve(window, host)
+                if shown is .Hidden { continue }
+                if shown is .Selected(choice) && sources.labels.lookup(host) is .Some(row) {
+                    let transform = model_scene.annotation_frames.lookup(i - 1u64)
+                    if src.member == 0u64 || transform is .Some(_) {
+                        let placed = vp.twist_deg * DEG_TO_RAD
+                        if transform is .Some(m) { placed = placed + std.f64.atan2(m.m10, m.m00) }
+                        let color = (pen.color_rgb << 8u32) | 255u32
+                        label.clear()
+                        if plot.render.draw_annotation(d, index, choice, row, placed, color, mut label) {
+                            let j = 0u64
+                            while j < label.segment_count() {
+                                let x0 = label.seg_x0[j].to_f64()
+                                let y0 = label.seg_y0[j].to_f64()
+                                let x1 = label.seg_x1[j].to_f64()
+                                let y1 = label.seg_y1[j].to_f64()
+                                if transform is .Some(m) {
+                                    let a = m.transform_point(model.types.Vec3 { x: x0, y: y0 })
+                                    let b = m.transform_point(model.types.Vec3 { x: x1, y: y1 })
+                                    x0 = a.x; y0 = a.y; x1 = b.x; y1 = b.y
+                                }
+                                emit_vp_seg(vp, scale, sn, cs, frame.min_x, frame.min_y, frame.max_x, frame.max_y,
+                                    vp.clip_x.len() >= 3u64, x0, y0, x1, y1, 0.0, color, pen.lineweight_mm, mut out)
+                                j = j + 1u64
+                            }
+                            continue
+                        }
+                    }
+                }
+            }
             if src.stamp != 0u64 && src.stamp <= model_scene.stamps.len() {
                 project_image(model_scene.stamps[src.stamp - 1u64], vp, frame, mut out.scene)
             }
@@ -1216,12 +1269,12 @@ priv fn project_window(
                     vp.clip_y.push(ears.tri_y[id].to_f64())
                     i = i + 1u64
                 }
-                project_ranges(d, model_scene, vp, frame, frozen, sources, false, window_style(e, index), pens, mut out)
+                project_ranges(d, model_scene, vp, frame, e.annotations, v.handle[index], frozen, sources, false, window_style(e, index), pens, mut out)
             }
             return
         }
     }
-    project_ranges(d, model_scene, vp, frame, frozen, sources, false, window_style(e, index), pens, mut out)
+    project_ranges(d, model_scene, vp, frame, e.annotations, v.handle[index], frozen, sources, false, window_style(e, index), pens, mut out)
 }
 
 priv fn project_sheet(
@@ -1231,7 +1284,7 @@ priv fn project_sheet(
     if index >= e.viewports.len() { return .None }
     let v = e.viewports.view_of()
     let owner = v.owner[index]
-    let sources = LayoutSources { owner, paper: Map.new<u64, bool>(), clips: Map.new<u64, bool>() }
+    let sources = LayoutSources { owner, labels: annotation_rows(d, e.annotations), paper: Map.new<u64, bool>(), clips: Map.new<u64, bool>() }
     let windows = Vec.new<u64>()
     let page = model.types.BBox3.empty()
     let extent = model.types.BBox3.empty()
@@ -1284,7 +1337,7 @@ priv fn project_sheet(
             frozen_layers: Vec.new<u32>(), clip_x: Vec.new<f64>(), clip_y: Vec.new<f64>(),
         }
         let frozen = Map.new<u64, bool>()
-        project_ranges(d, model_scene, vp, page, frozen, sources, true, plot.sheet.VisualStyleConfig.from_preset(.Wireframe2D), pens, mut out)
+        project_ranges(d, model_scene, vp, page, e.annotations, 0u64, frozen, sources, true, plot.sheet.VisualStyleConfig.from_preset(.Wireframe2D), pens, mut out)
     }
     out.scene.images = move model_scene.images
     .Some(move out)
