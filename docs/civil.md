@@ -506,3 +506,9 @@ Use `provide { model.tin.SurfaceOverlay.Aligned }` when the visible faces share 
 `dwg.aec.add_composite` records each source handle and its own nonzero 16-byte operation ID in paste order. It accepts distinct staged TINs and embedded grids. Supply a `model.tin.SurfaceOverlay` layer for overlapping members. The last visible source wins.
 
 On a scan, `paste_members` expands nested composites in source order. `paste_order` lists surfaces that rebuild automatically after a change, sorted by handle within each dependency level. Both reject cycles. Use `set_stored_triangles` to replace one R2018 TIN's stored geometry while retaining its original history, text and pointers. This operation rejects snapshots. Pass the resulting file and changed handle to `rebuild_pastes`. It updates the affected pure paste composites in one batch and fails if a dependent surface also needs a different build operation.
+
+### Grid volumes
+
+Supply `model.tin.GridSampler.Columns` to `dwg.civil_surface.add_grid_volume`. Set `Overlay.keep` to `.Difference` and pass the base and comparison handles in that order. Supply positive X and Y spacings in drawing units, a rotation in radians about the drawing origin and a node budget. The budget bounds the rectangular overlap in grid coordinates before sampling.
+
+The sampler accepts independent triangulations. It visits the vertical spans of visible triangles in grid coordinates and stores comparison elevation minus base elevation at nodes covered by both sources. Missing elevations stay empty, including gaps inside a column. Cut and fill factors belong to the saved definition and leave the measured elevations unchanged.
