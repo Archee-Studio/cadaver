@@ -1,0 +1,194 @@
+namespace dxf.ext
+
+priv struct Part {
+    handle: u64
+    dictionary: u64 = 0u64
+    locked: bool = false
+    dx: f64 = 0.0
+    dy: f64 = 0.0
+    tag: str = ""
+    value: str = ""
+}
+
+priv struct Split {
+    handle: u64
+    extra: Vec<(u64, u64)>
+    primary: u64
+    dx: f64
+    dy: f64
+    tag: str
+    lines: Vec<str>
+}
+
+priv fn split_part(s: Split, i: u64) -> Part {
+    let n = i + 1u64
+    let suffix = if n < 10u64 { "00$n" } else if n < 100u64 { "0$n" } else { "$n" }
+    Part {
+        handle: if i == 0u64 { s.handle } else { s.extra[i - 1u64].0 },
+        dictionary: if i == 0u64 { s.primary } else { s.extra[i - 1u64].1 },
+        locked: i > 0u64, dx: s.dx * i.to_f64(), dy: s.dy * i.to_f64(),
+        tag: "${s.tag}_$suffix", value: s.lines[i].clone(),
+    }
+}
+
+priv fn paragraphs(text: str) -> Vec<str> {
+    let lines = Vec.new<str>()
+    let raw = std.bytes.of_str(text)
+    let i = 0u64
+    let start = 0u64
+    while i + 1u64 < raw.len() {
+        if raw[i] == 92u8 && raw[i + 1u64] == 80u8 && lines.len() < 32767u64 {
+            lines.push(std.text.from_utf8_slice(raw[start..i]) ?? "")
+            i = i + 2u64
+            start = i
+        } else { i = i + 1u64 }
+    }
+    lines.push(std.text.from_utf8_slice(raw[start..raw.len()]) ?? "")
+    lines
+}
+
+priv fn split_dictionary(mut out: std.bytes.Bytes, h: u64, parent: u64) {
+    w_str(mut out, 0i64, "DICTIONARY")
+    w_hex(mut out, 5i64, h)
+    w_hex(mut out, 330i64, parent)
+    w_str(mut out, 100i64, "AcDbDictionary")
+    w_i64(mut out, 280i64, 1i64)
+    w_i64(mut out, 281i64, 1i64)
+}
+
+priv fn split_record(mut out: std.bytes.Bytes, h: u64, dictionary: u64) {
+    w_str(mut out, 0i64, "XRECORD")
+    w_hex(mut out, 5i64, h)
+    w_str(mut out, 102i64, "{ACAD_REACTORS")
+    w_hex(mut out, 330i64, dictionary)
+    w_str(mut out, 102i64, "}")
+    w_hex(mut out, 330i64, dictionary)
+    w_str(mut out, 100i64, "AcDbXrecord")
+    w_i64(mut out, 280i64, 1i64)
+}
+
+priv fn split_objects(
+    ext: ExtendedDxfDoc, mut sets: AttributeSets, split: Split, first: u64,
+    kind: i64, m: model.entities.MTextRow, value: str,
+) {
+    let primary = split.primary
+    let count = split.lines.len() - 1u64
+    let record = first
+    let height = first + 1u64
+    let saved_height = false
+    split_dictionary(mut sets.objects, primary, split.handle)
+    if ext.objects.get_dictionary(primary) is .Some(dict) {
+        sets.replaced.insert(primary, true)
+        for entry in dict.entries {
+            let key = model.blocks.block_key(entry.0)
+            if key == "ACAD_MLATT" && ext.objects.get_xrecord(entry.1) is .Some(_) {
+                record = entry.1
+                sets.replaced.insert(record, true)
+                continue
+            }
+            if key == "ACAD_XREC_ROUNDTRIP" { saved_height = true }
+            w_str(mut sets.objects, 3i64, entry.0)
+            w_hex(mut sets.objects, if dict.hard_owner { 360i64 } else { 350i64 }, entry.1)
+        }
+    }
+    w_str(mut sets.objects, 3i64, "ACAD_MLATT")
+    w_hex(mut sets.objects, 360i64, record)
+    if !saved_height {
+        w_str(mut sets.objects, 3i64, "ACAD_XREC_ROUNDTRIP")
+        w_hex(mut sets.objects, 360i64, height)
+    }
+    w_xdata(ext, primary, mut sets.objects)
+    split_record(mut sets.objects, record, primary)
+    w_i64(mut sets.objects, 70i64, kind)
+    w_i64(mut sets.objects, 70i64, 0i64)
+    w_i64(mut sets.objects, 70i64, count.to_i64())
+    let i = 0u64
+    while i < count {
+        w_hex(mut sets.objects, 340i64, split.extra[i].0)
+        i = i + 1u64
+    }
+    w_f64(mut sets.objects, 40i64, 1.0)
+    w_str(mut sets.objects, 2i64, split.tag)
+    w_str(mut sets.objects, 1i64, "Embedded Object")
+    embedded_tags(mut sets.objects, m, value)
+    w_xdata(ext, record, mut sets.objects)
+    if !saved_height {
+        split_record(mut sets.objects, height, primary)
+        w_str(mut sets.objects, 102i64, "ACAD_MATT_HEIGHT")
+        w_f64(mut sets.objects, 140i64, m.height)
+    }
+    i = 0u64
+    while i < count {
+        let (h, owner) = split.extra[i]
+        if ext.objects.get_dictionary(owner) is .None { split_dictionary(mut sets.objects, owner, h) }
+        i = i + 1u64
+    }
+}
+
+priv fn split_one(
+    ext: ExtendedDxfDoc, mut sets: AttributeSets, mut seed: u64, existing: Map<u64, u64>, source: u64,
+    index: u32, kind: i64, tag: str, value: str, fallback: model.entities.MTextRow,
+) -> Split {
+    let m = if index > 0u32 && index.to_u64() <= ext.ext_entities.attribute_text.len() {
+        ext.ext_entities.attribute_text[index.to_u64() - 1u64].mtext
+    } else { fallback }
+    let pitch = m.height * m.layout.spacing_factor * 5.0 / 3.0
+    let (sn, cs) = std.f64.sin_cos(fallback.rotation * 0.017453292519943295)
+    let lines = paragraphs(value)
+    let h = source
+    if h == 0u64 { h = seed; seed = seed + 1u64 }
+    let primary = existing.lookup(h) ?? seed
+    if primary == seed { seed = seed + 1u64 }
+    let count = lines.len() - 1u64
+    let extra = Vec.with_capacity<(u64, u64)>(count)
+    let i = 0u64
+    while i < count {
+        let earlier = 0u64
+        if index > 0u32 && index.to_u64() <= ext.ext_entities.attribute_text.len() {
+            let ids = ext.ext_entities.attribute_text[index.to_u64() - 1u64].line_handles
+            if i < ids.len() { earlier = ids[i] }
+        }
+        if earlier != 0u64 && existing.lookup(earlier) is .Some(owner) { extra.push((earlier, owner)) }
+        else { extra.push((seed, seed + 1u64)); seed = seed + 2u64 }
+        i = i + 1u64
+    }
+    let split = Split {
+        handle: h, primary, extra: move extra,
+        dx: sn * pitch, dy: -cs * pitch, tag: tag.clone(), lines: move lines,
+    }
+    split_objects(ext, mut sets, split, seed, kind, m, value)
+    seed = seed + 2u64
+    split
+}
+
+priv fn split_attributes(ext: ExtendedDxfDoc, mut sets: AttributeSets, mut seed: u64) {
+    if ext.header.version == .Unknown || ext.header.version >= .AC1032 || ext.header.version < .AC1012 { return }
+    let existing = Map.new<u64, u64>()
+    for item in ext.objects.dictionaries.values_view() {
+        if ext.attribute_extensions.lookup(item.handle) is .Some(owner) { existing.insert(owner, item.handle) }
+    }
+    let a = ext.ext_entities.attribs.view_of()
+    let i = 0u64
+    while i < ext.ext_entities.attribs.len() {
+        if a.embedded_index[i] != 0u32 || a.mtext_flag[i] == 2u8 || a.mtext_flag[i] == 4u8 {
+            let fallback = model.entities.MTextRow {
+                x: a.x[i], y: a.y[i], z: a.z[i], height: a.height[i], rotation: a.rotation[i], style: a.style[i].clone(),
+            }
+            let split = split_one(ext, mut sets, mut seed, existing, a.handle[i], a.embedded_index[i], 2i64, a.tag[i], a.value[i], fallback)
+            sets.attribs.insert(i, move split)
+        }
+        i = i + 1u64
+    }
+    let d = ext.ext_entities.attdefs.view_of()
+    i = 0u64
+    while i < ext.ext_entities.attdefs.len() {
+        if d.embedded_index[i] != 0u32 || d.mtext_flag[i] == 2u8 || d.mtext_flag[i] == 4u8 {
+            let fallback = model.entities.MTextRow {
+                x: d.x[i], y: d.y[i], z: d.z[i], height: d.height[i], rotation: d.rotation[i], style: d.style[i].clone(),
+            }
+            let split = split_one(ext, mut sets, mut seed, existing, d.handle[i], d.embedded_index[i], 4i64, d.tag[i], d.default_value[i], fallback)
+            sets.attdefs.insert(i, move split)
+        }
+        i = i + 1u64
+    }
+}
