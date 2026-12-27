@@ -56,6 +56,12 @@ PDF, DWF and DGN references use separate dictionaries. Each entry identifies the
 
 A placement keeps its insertion point, extrusion direction, three scale factors, rotation, clipping polygon, contrast and fade. Use `clip_inverted` to edit the clipping direction. Angles in the model use degrees. The engine never opens a file named in an underlay and does not plot its contents.
 
+## Drawing views and section lines
+
+`DRAWINGVIEW` stores a paper rectangle, scale, rotation in radians and an explicit center. The extended readers resolve its active viewport and named scale links. The writer rebuilds the links from the destination handles. The plotter draws the rectangle from the stored corners.
+
+A `SECTIONLINE` stores its cutting path in `section_symbols`. Each vertex carries its own bulge, label, offset and trailing byte. The third group 90 always comes from the current number of vertices. The first two group 90 values stay independent. Save a complete source drawing to keep references to model documentation objects that are absent from a fresh drawing.
+
 ## Point cloud references
 
 `ExtendedEntities.clouds` contains both `POINTCLOUD` and `POINTCLOUDEX` placements. An older placement holds either a list of source files or a single scan with its bounds, count and intensity settings. The extended form keeps its crop planes, points, hidden scans and region IDs, plus the active display schemes. `cloud_defs` and `cloud_reactors` retain the linked definitions and reactors. Each definition stores a 64-bit point count.
