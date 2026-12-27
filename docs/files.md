@@ -140,6 +140,12 @@ TIFF previews use the first image. The reader accepts both byte orders, strips w
 
 R2018 and DXF writers update the upper left and lower right corners in a recognized 128-byte header. They preserve the two other corners, extension bytes, stored size and compound sector layout. An unknown envelope passes through unchanged. DWG mode 2 becomes model space when crossing DXF because group 72 is a boolean.
 
+## External drawings
+
+`vellum convert host.dwg plan.svg svg --xref site.dwg --xref details.dxf` draws the supplied references in SVG, PDF or PNG. Use one `--xref` per file. The library accepts the same filename and byte pairs in `Drawing.xref_files`. The reader never opens a path found inside the drawing.
+
+Names compare without ASCII case or slash direction. An exact path wins, followed by the first matching filename. One plot reads each matching file once. Inserts use the referenced drawing’s insertion base. Host overrides for dependent layers apply when `VISRETAIN` is set. Nested overlays, cycles and unreadable attachments are skipped. The limits are 16 levels and 256 attachments. Referenced files remain separate from the host.
+
 ## Shape files
 
 DWG identifies a SHAPE by its number and STYLE handle. DXF uses the shape name. Supply the SHX file that pairs these values when converting between formats or plotting the strokes.
