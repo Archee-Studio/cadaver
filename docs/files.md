@@ -276,6 +276,8 @@ Look up a DWG modeler record by its zero-based `solid3ds` row with `ext.modeler.
 
 R2018 saves keep the cache header and isoline settings. They leave the display points and view-specific silhouettes for the receiving application to rebuild from the body. To create materials with the drawing, call `dwg.writer_ac32.write_solid_materials`. Set each input material's `handle` to the value used in the corresponding modeler bindings. The writer remaps those handles and clears unresolved pointers while keeping array indices and absolute references.
 
+The extended DWG reader loads referenced material definitions once into `ext.modeler_materials`. Each entry pairs the original handle with a `model.objects.Material`. Edit the shared entry to update every binding. The regular R2018 geometry save writes those definitions and reconnects their handles, including procedural textures and the supported material asset records. Supplying a list to `write_solid_materials` replaces the collected definitions for that save.
+
 ### Editing surfaces
 
 Use `solid3ds.acis_kind` to distinguish 3DSOLID, REGION, BODY and SURFACE. For a surface, `surface_kind` selects the generic, plane, extruded, lofted, revolved, swept or NURBS class. The base record carries U and V isoline counts. Use `surfaces[surface_index]` for the class data.
