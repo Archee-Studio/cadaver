@@ -251,37 +251,6 @@ fn decode_utf16le_trimmed(bytes: [u8]) -> str {
     std.text.from_utf8_slice(out) ?? ""
 }
 
-@overflow(wrap)
-fn apply_magic_sequence(mut buf: Vec<u8>) {
-    let seed: u32 = 1u32
-    let i: u64 = 0u64
-    let n: u64 = buf.len()
-    while i < n {
-        seed = seed.wrapping_mul(0x343FDu32).wrapping_add(0x269EC3u32)
-        let k: u8 = ((seed >> 16u32) & 0xFFu32).to_u8()
-        buf[i] = buf[i] ^ k
-        i = i + 1u64
-    }
-}
-
-@overflow(wrap)
-fn apply_page_mask(mut header: Vec<u8>, stream_position: u64) {
-    let mask_val: u32 = 0x4164536Bu32 ^ stream_position.to_u32()
-    let m0: u8 = (mask_val & 0xFFu32).to_u8()
-    let m1: u8 = ((mask_val >> 8u32) & 0xFFu32).to_u8()
-    let m2: u8 = ((mask_val >> 16u32) & 0xFFu32).to_u8()
-    let m3: u8 = ((mask_val >> 24u32) & 0xFFu32).to_u8()
-    let i: u64 = 0u64
-    let n: u64 = header.len()
-    while i + 4u64 <= n {
-        header[i] = header[i] ^ m0
-        header[i + 1u64] = header[i + 1u64] ^ m1
-        header[i + 2u64] = header[i + 2u64] ^ m2
-        header[i + 3u64] = header[i + 3u64] ^ m3
-        i = i + 4u64
-    }
-}
-
 fn check_ac18_inner_magic(inner: [u8]) -> bool {
     if inner.len() < 12u64 { return false }
     inner[0u64] == 65u8
@@ -425,7 +394,7 @@ fn prepare_ac18_page_jobs(
             fail DwgHeaderError { msg: "AC18 data page header out of bounds" }
         }
         let header: Vec<u8> = clone_range(data, page_file_offset, AC18_DATA_HEADER_LEN)
-        apply_page_mask(mut header, page_file_offset)
+        dwg.pages.apply_page_mask(mut header, page_file_offset)
         let data_comp_i32: i32 = read_i32_le(header, 0x08u64)
         let data_off_i64: i64 = read_i64_le(header, 0x10u64)
         if data_comp_i32 <= 0i32 || data_comp_i32.to_u64() > AC18_MAX_DATA_PAGE_COMP {
@@ -517,7 +486,7 @@ fn plan_ac18(data: [u8], version: model.types.DxfVersion, extended: bool, budget
     let code_page: u16 = read_u16_le(data, 0x13u64)
 
     let inner: Vec<u8> = clone_range(data, AC18_INNER_HEADER_OFFSET, AC18_INNER_HEADER_LEN)
-    apply_magic_sequence(mut inner)
+    dwg.pages.apply_magic_sequence(mut inner,dwg.pages.magic_sequence())
     if !check_ac18_inner_magic(inner) {
         fail DwgHeaderError { msg: "Invalid AC18 inner file header magic identifier" }
     }
@@ -766,52 +735,17 @@ fn extract_ac21_section(
 }
 
 fn extract_ac21(data: [u8], version: model.types.DxfVersion, budget: Limits) -> DwgSections fails { DwgHeaderError } {
-    if data.len() < AC21_FILE_HEADER_SIZE {
-        fail DwgHeaderError { msg: "AC21 DWG file truncated before end of file header" }
-    }
+    let meta = read_metadata21(data)?
     let maint: u8 = data[0x0Bu64]
     let code_page: u16 = read_u16_le(data, 0x13u64)
-
-    let decoded_hdr: Vec<u8> = bits.crc.rs_decode_239(
-        data[AC21_FILE_HEADER_OFFSET..AC21_FILE_HEADER_OFFSET + AC21_FILE_HEADER_ENCODED_LEN],
-        3u64 * AC21_SYSTEM_BLOCK_SIZE,
-        3u64,
-    )
-    let compr_len: i32 = read_i32_le(decoded_hdr, 24u64)
-
-    let meta: Vec<u8> = if compr_len < 0i32 {
-        let raw_len: u64 = (0i64 - compr_len.to_i64()).to_u64()
-        let avail: u64 = if decoded_hdr.len() > 32u64 { decoded_hdr.len() - 32u64 } else { 0u64 }
-        let copy_len: u64 = if raw_len < AC21_METADATA_SIZE { raw_len } else { AC21_METADATA_SIZE }
-        if avail < copy_len { copy_len = avail }
-        let buf: Vec<u8> = zero_vec(AC21_METADATA_SIZE)
-        let i: u64 = 0u64
-        while i < copy_len {
-            buf[i] = decoded_hdr[32u64 + i]
-            i = i + 1u64
-        }
-        buf
-    } else {
-        let cl: u64 = compr_len.to_u64()
-        let end: u64 = 32u64 + cl
-        if end > decoded_hdr.len() { end = decoded_hdr.len() }
-        if end <= 32u64 {
-            fail DwgHeaderError { msg: "AC21 metadata compressed length is invalid" }
-        }
-        bits.lz.decompress_ac21(decoded_hdr[32u64..end], AC21_METADATA_SIZE)
-    }
-    if meta.len() < AC21_METADATA_SIZE {
-        fail DwgHeaderError { msg: "AC21 metadata block truncated" }
-    }
-
-    let pages_map_correction: u64 = read_u64_le(meta, 0x18u64)
-    let pages_map_offset: u64 = read_u64_le(meta, 0x38u64)
-    let pages_map_size_comp: u64 = read_u64_le(meta, 0x50u64)
-    let pages_map_size_uncomp: u64 = read_u64_le(meta, 0x58u64)
-    let sections_map_size_comp: u64 = read_u64_le(meta, 0xB0u64)
-    let sections_map_id: u64 = read_u64_le(meta, 0xC0u64)
-    let sections_map_size_uncomp: u64 = read_u64_le(meta, 0xC8u64)
-    let sections_map_correction: u64 = read_u64_le(meta, 0xD8u64)
+    let pages_map_correction = meta.pages_map_correction_factor
+    let pages_map_offset = meta.pages_map_offset
+    let pages_map_size_comp = meta.pages_map_size_compressed
+    let pages_map_size_uncomp = meta.pages_map_size_uncompressed
+    let sections_map_size_comp = meta.sections_map_size_compressed
+    let sections_map_id = meta.sections_map_id
+    let sections_map_size_uncomp = meta.sections_map_size_uncompressed
+    let sections_map_correction = meta.sections_map_correction_factor
 
     if pages_map_size_comp == 0u64 || pages_map_size_comp > SYSTEM_PAGE
         || pages_map_size_uncomp == 0u64 || pages_map_size_uncomp > SYSTEM_PAGE
