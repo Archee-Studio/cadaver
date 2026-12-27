@@ -296,6 +296,12 @@ Use `.Underlay` for PDF, DWF and DGN paths and pages. `.Variable` changes a dict
 
 `NamedObjects.raster_variables` writes drawing-wide frame mode, quality and image units. `ObjectEdit.RasterVariables` and `.Wipeout` update these display settings in existing drawings.
 
+## Embedded raster images
+
+Pass an image's `def_handle` to `catalog.embedded_image_definition` for the IMAGEDEF values and embedded name. `catalog.embedded_image_picture(def_handle)` follows that name through `AECI_EMBED_IMAGE_DATA_DICT`. It returns the width, height and original CCITT Group 4 bytes. Dimensions must agree with the definition. Use `catalog.embedded_image_source(pixel_handle)` to read the original path and file format without accessing the file.
+
+The extended DWG reader keeps placements in `raster_images`. Its `embedded` field holds the class registrations, placement tails, definition names and pixel records for an R2018 save. The writer returns an empty buffer for unsupported embedded data, missing links or inconsistent dimensions. The pixel stream stays compressed.
+
 ## Multileader styles
 
 `MLeaderStyle` keeps line, text and block colors, including color book names. Set source handles on a fresh style for the line type, text style, arrowhead block and content block. The writer resolves them through the drawing's tables and rejects missing targets. A zero line type selects ByBlock and a zero text style selects Standard.
@@ -370,6 +376,12 @@ The reader accepts an inversion only while its stored comparison list matches th
 
 New R2018 drawings place both lists under the filter's own `ACAD_XREC_ROUNDTRIP` entry. A source edit through `ObjectEdit.SpatialFilter` updates that entry and the filter together. Clearing `inverted` removes both lists, keeps any other data and retains the record handle even when the record becomes empty. Adding an inversion to an existing drawing requires that entry to exist.
 
+## Embedded raster images
+
+Pass an image's `def_handle` to `catalog.embedded_image_definition` for the IMAGEDEF values and embedded name. `catalog.embedded_image_picture(def_handle)` follows that name through `AECI_EMBED_IMAGE_DATA_DICT`. It returns the width, height and original CCITT Group 4 bytes. Dimensions must agree with the definition. Use `catalog.embedded_image_source(pixel_handle)` to read the original path and file format without accessing the file.
+
+The extended DWG reader keeps placements in `raster_images`. Its `embedded` field holds the class registrations, placement tails, definition names and pixel records for an R2018 save. The writer returns an empty buffer for unsupported embedded data, missing links or inconsistent dimensions. The pixel stream stays compressed.
+
 ## Multileader styles
 
 `MLeaderStyle.set_block_scale` changes all three axes. `uniform_block_scale` returns a value when adjacent axes differ by less than 1e-10. Use `set_block_rotation_degrees` and `block_rotation_degrees` for angle conversion. The stored angle uses radians. Scale and rotation enable flags are independent.
@@ -429,6 +441,14 @@ Call `doc.replace_scale(move scale)` or `doc.replace_image_definition(move image
 Call `doc.set_xrecord_value(handle, index, value)` to replace an entry by its zero-based position. Keep its type and use one `.Point3D(x,y,z)` entry for a coordinate group. Strings may contain tabs, line breaks and carets. A binary chunk can hold up to 127 bytes. Handles and incomplete records are read-only.
 
 `model.objects.xrecord_value_type(code)` gives the shared DWG and DXF value type. The first 280 group holds the cloning flags. Later 280 groups are byte values. Groups 330 through 369 populate the ordered reference list. During a patch, unedited entries retain their original spelling in a text DXF, including omitted point coordinates.
+
+### Class registrations
+
+Read `doc.classes` from an extended DXF document or call `catalog.class_registry()` on a DWG object catalog. The registry preserves declaration order and class numbers. Use `by_number` for a proxy reference, `by_name` for a DXF name, or `get_exact(dxf, cpp)` when two registrations share a name. DXF names ignore ASCII case. C++ class names are case sensitive.
+
+`model.classes.Registry.add_or_update` changes the count of a matching name. `add_exact` keeps a second C++ class under that name. Both return the assigned number or `.None` if the available class numbers run out. `push_preserving` imports an existing number. `update_defaults` adds missing built-in classes. `retain_legacy` keeps the older DWG class set and renumbers it from 500.
+
+The DXF writer emits proxy classes in reference order, updates proxy ordinals and includes unreferenced source declarations. DWG class entries expose the schema version, maintenance version and two reserved fields. Use `dwg.sections.write_classes_section(registry, version, maintenance, page)` for a complete DWG class section, including its sentinels and CRC. `read_classes_page` accepts the same version and code page. Versions before R2004 omit the instance count and schema fields.
 
 ### DXF proxy objects and registered classes
 
