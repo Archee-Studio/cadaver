@@ -26,6 +26,7 @@ struct Stored {
     extended: Vec<u64> = Vec.new<u64>()
     extensions: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
     owned: Map<u64, u64> = Map.new<u64, u64>()
+    reacting: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
     named: u64
     next: u64
 }
@@ -174,7 +175,8 @@ fn Stored.register(mut s: Stored, name: str) -> Option<i16> {
     let number = 499i16
     for c in s.classes { if c.class_number > number { number = c.class_number } }
     if number == 32767i16 { return .None }
-    let class = dwg.writer_ac32.aec_class(dwg.writer_ac32.aec_index(name) ?? return .None, number + 1i16, 0i32)
+    let class = if dwg.writer_ac32.assoc_class(name, number + 1i16) is .Some(found) { found }
+        else { dwg.writer_ac32.aec_class(dwg.writer_ac32.aec_index(name) ?? return .None, number + 1i16, 0i32) }
     s.classes.push(class.clone())
     s.fresh.push(move class)
     .Some(number + 1i16)
@@ -322,6 +324,24 @@ fn Stored.rewritten(s: Stored, body: Body) -> Option<Vec<u8>> {
     if rec.mr.text.text_stream_pos >= 0i64 { dwg.delta.copy_bit_range(mut b.text, raw, text, rec.mr.text.text_stream_pos.to_u64()) }
     dwg.delta.copy_bit_range(mut b.handle, raw, refs, rec.mr.handle.bit_position())
     .Some(stored_record(move b, body))
+}
+
+fn Stored.react(mut s: Stored, host: u64, dependency: u64) -> bool {
+    if !s.rows.contains(host) { return false }
+    s.reacting.push((host, dependency))
+    true
+}
+
+priv fn Stored.reacted(s: Stored, host: u64, record: [u8]) -> Vec<u8> fails { Error } {
+    let row = s.scan.records[s.rows.lookup(host) ?? fail Error { msg: "A record to link is missing" }]
+    let out = Vec.with_capacity<u8>(record.len())
+    for byte in record { out.push(byte) }
+    for pair in s.reacting {
+        if pair.0 != host { continue }
+        out = try { dwg.delta.record_with_reactor(out.view_of(), .AC1032, host, !row.is_object, pair.1)? }
+        catch { dwg.delta.Error { msg } => fail Error { msg } }
+    }
+    out
 }
 
 fn Stored.stored_entries(s: Stored, dictionary: u64) -> Option<(Vec<str>, Vec<u64>)> {
@@ -558,14 +578,14 @@ priv fn grown_classes(section: [u8], fresh: [dwg.sections.DwgClass]) -> Option<V
 }
 
 fn Stored.finish(mut s: Stored) -> Vec<u8> fails { Error } {
-    if s.pending.is_empty() && s.dictionaries.is_empty() && s.gone.is_empty() && s.extended.is_empty() { return s.data.clone() }
+    if s.pending.is_empty() && s.dictionaries.is_empty() && s.gone.is_empty() && s.extended.is_empty() && s.reacting.is_empty() { return s.data.clone() }
     let plan = dwg.delta.RecordPlan.new()
     let i = 0u64
     while i < s.pending.len() {
         let h = s.pending[i].handle
         if s.rows.contains(h) {
             let record = s.rewritten(s.pending[i]) ?? fail Error { msg: "A Civil record cannot be written again" }
-            let _ = plan.change(h, move record)
+            let _ = plan.change(h, s.reacted(h, record.view_of())?)
         } else {
             let number = s.register(s.pending[i].dxf_name) ?? fail Error { msg: "Unsupported AEC class" }
             let b = dwg.writer_ac32.ObjBuilder32.new()
@@ -575,6 +595,14 @@ fn Stored.finish(mut s: Stored) -> Vec<u8> fails { Error } {
             let _ = plan.add(h, stored_record(move b, s.pending[i]))
         }
         i = i + 1u64
+    }
+    let linked = Map.new<u64, bool>()
+    for pair in s.reacting {
+        if linked.contains(pair.0) || s.slots.contains(pair.0) { continue }
+        linked.insert(pair.0, true)
+        let row = s.scan.records[s.rows.lookup(pair.0) ?? fail Error { msg: "A record to link is missing" }]
+        let held = s.scan.object_bytes[row.span_start.to_u64()..row.span_end.to_u64() + 2u64]
+        let _ = plan.change(pair.0, s.reacted(pair.0, held)?)
     }
     for k in 0u64..s.extended.len() { let _ = plan.change(s.extended[k], s.extensions[k].clone()) }
     for k in 0u64..s.dictionaries.len() {
