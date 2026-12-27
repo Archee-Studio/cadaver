@@ -228,6 +228,8 @@ The DXF readers and the serial and parallel DWG readers store DIMSTYLE entries i
 
 R2018 output links DIMENSION and LEADER to their named styles and resolves arrow blocks against the new block table. Unknown styles use Standard. R2018 writes preserve text style links and omit custom dimension linetype references. Native true colors and measurement suffixes survive a DWG round trip. DXF output uses indexed colors.
 
+When a picture is absent, the plotter uses the named style for label height, color and numeric formatting. Use `model.dimensions.label` with a length in drawing units or an angle in degrees. It handles rounding, scale factors, precision, zero suppression, decimal commas, prefixes, suffixes and text overrides. A single space hides the label. The first `\X` starts a second line.
+
 The DWG reader uses block control order to resolve anonymous picture names. A dimension keeps its picture block across conversions. DXF group 70 bit 128 marks user placement of the text. DWG bit zero marks default placement.
 
 ## Feature control frames
@@ -469,4 +471,4 @@ The renderer stores 277 distinct paths. The glyph table gives each character its
 
 ## Dimension associations
 
-R2018 output uses the dimension and entity handles in `ExtendedEntities.dimension_links` to rebuild extension dictionaries, DIMASSOC objects and reactors. Use `model.assoc.Dimension.empty`, `model.assoc.snap` and `retarget` to prepare links before writing. A dimension owns one association with up to four active slots. The writer remaps source handles and coalesces repeated references to the same geometry. Missing targets and invalid chains fail the write. The geometry reader also imports DIMASSOC records from DWG and DXF.
+R2018 output uses the dimension and entity handles in `ExtendedEntities.dimension_links` to rebuild extension dictionaries, DIMASSOC objects and reactors. Use `model.assoc.Dimension.empty`, `model.assoc.snap` and `retarget` to prepare links before writing. A dimension owns one association with up to four active slots. The writer remaps source handles and coalesces repeated references to the same geometry. Missing targets and invalid chains fail the write. The geometry reader also imports DIMASSOC records from DWG and DXF. Text and binary DXF export rebuild these links for targets in the core drawing. A missing dimension or target fails conversion. Retargeting leaves the dimension picture unchanged.
