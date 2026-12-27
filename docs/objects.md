@@ -473,3 +473,9 @@ For a text or binary DXF use `dxf.reader.inventory(bytes)`. The source index is 
 Fresh R2000, R2004, R2007 and R2018 DWG saves carry the registered application names in the document, even when no extended data uses them. R2018 also registers names introduced through `NamedObjects.xdata`. Entries that match by simple uppercase share one record. ACAD is built in. For other names the first table spelling wins. A new DWG assigns new handles. Use the returned drawing to resolve them.
 
 Call `dxf.reader.unused_app_ids(bytes)` or `objects.unused_app_ids()` on a DWG object reader result. Both return stored APPID handles. An incomplete scan returns `None`. This query leaves the file untouched. It protects ACAD, writer-generated applications, dictionary owners and applications referenced by extended data, including subordinate and unrecognized records. It also keeps applications on anonymous geometry used to render annotative text. Legacy DXF entries with no stored handle are omitted. DXF compares names with Unicode simple uppercase.
+
+### Edit DXF line styles
+
+Use `ExtendedDxfDoc.replace_mlinestyle` to change offsets, line types, cap angles in degrees and colors on an existing style. The drawing keeps the original number of elements because MLINE vertices reference their positions. True color edits need AC1018 or later. Fresh saves to older formats choose the nearest indexed color.
+
+`replace_mleaderstyle` edits leader settings, block transforms, arrow sizes, text and colors. Both methods keep dictionary names, owners and linked handles. The source version and existing style groups determine which attachment and flag fields can be changed. A rejected replacement leaves the drawing unchanged. Pass the edited handles to `patch_objects` for a text or binary source edit. Extended saves also retain reactors, application groups and extra fields.
