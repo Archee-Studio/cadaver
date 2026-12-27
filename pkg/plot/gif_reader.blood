@@ -1,0 +1,148 @@
+namespace plot.raster
+
+priv fn gif_word(data: [u8], pos: u64) -> u64 {
+    data[pos].to_u64() | (data[pos + 1u64].to_u64() << 8u64)
+}
+
+priv fn gif_palette(flags: u8) -> u64 {
+    if (flags & 128u8) == 0u8 { 0u64 } else { 6u64 << (flags & 7u8).to_u64() }
+}
+
+priv fn gif_indices(data: [u8], count: u64) -> Option<Vec<u8>> {
+    if data.len() < 4u64 || data[0u64] < 2u8 || data[0u64] > 8u8 { return .None }
+    let bits = data[0u64].to_u64()
+    let clear = 1u64 << bits
+    let next = clear + 2u64
+    let width = bits + 1u64
+    let indices = Vec.zeroed_u8(count)
+    let dictionary = Vec.filled<u32>(4097u64, 0u32)
+    let pos = 1u64
+    let end = 1u64
+    let value = 0u64
+    let available = 0u64
+    let prev = 0u64
+    let written = 0u64
+    while pos <= data.len() {
+        while available < width {
+            if pos == end {
+                if pos >= data.len() { return .None }
+                end = pos + 1u64 + data[pos].to_u64()
+                pos = pos + 1u64
+                if pos == end || end > data.len() { return .None }
+            }
+            value = value | (data[pos].to_u64() << available)
+            available = available + 8u64
+            pos = pos + 1u64
+        }
+        let code = value & ((1u64 << width) - 1u64)
+        available = available - width
+        value = value >> width
+        if code == clear {
+            next = clear + 2u64
+            width = bits + 1u64
+            prev = written
+            continue
+        }
+        if code == clear + 1u64 {
+            if written != count { return .None }
+            while end < data.len() {
+                let n = data[end].to_u64()
+                if n == 0u64 { return .Some(move indices) }
+                end = end + n + 1u64
+            }
+            return .None
+        }
+        if written >= count || code > next { return .None }
+        let begin = written
+        if code < clear {
+            indices[written] = code.to_u8()
+            written = written + 1u64
+        } else {
+            if prev == written { return .None }
+            let first = if code == next { prev } else { dictionary[code].to_u64() }
+            let last = if code == next { written } else { dictionary[code + 1u64].to_u64() }
+            if last <= first || last > written || last - first >= count - written { return .None }
+            indices.copy_within(written, first, last - first)
+            written = written + last - first
+            indices[written] = indices[if code == next { first } else { last }]
+            written = written + 1u64
+        }
+        if prev != begin && next < 4096u64 {
+            dictionary[next] = prev.to_u32()
+            next = next + 1u64
+            dictionary[next] = begin.to_u32()
+            if next == (1u64 << width) && width < 12u64 { width = width + 1u64 }
+        }
+        prev = begin
+    }
+    .None
+}
+
+priv fn gif_frame(data: [u8], at: u64, screen: (u64, u64), global: u64, transparent: u64) -> Option<Framebuffer> {
+    if at + 9u64 > data.len() { return .None }
+    let left = gif_word(data, at)
+    let top = gif_word(data, at + 2u64)
+    let width = gif_word(data, at + 4u64)
+    let height = gif_word(data, at + 6u64)
+    if width == 0u64 || height == 0u64 || left + width > screen.0 || top + height > screen.1 { return .None }
+    let flags = data[at + 8u64]
+    let local = gif_palette(flags)
+    let base = if local > 0u64 { at + 9u64 } else { 13u64 }
+    let length = if local > 0u64 { local } else { global }
+    let pos = at + 9u64 + local
+    if pos > data.len() || length == 0u64 { return .None }
+    let indices = gif_indices(data[pos..data.len()], width * height) ?? return .None
+    let pixels = Vec.zeroed_u8(screen.0 * screen.1 * 4u64)
+    let interlace = (flags & 64u8) != 0u8
+    let pass = if interlace { 0u64 } else { 4u64 }
+    let limit = if interlace { 4u64 } else { 5u64 }
+    let i = 0u64
+    while pass < limit {
+        let y = [0u64, 4u64, 2u64, 1u64, 0u64][pass]
+        let step = [8u64, 8u64, 4u64, 2u64, 1u64][pass]
+        while y < height {
+            let dst = ((y + top) * screen.0 + left) * 4u64
+            let stop = i + width
+            while i < stop {
+                let index = indices[i].to_u64()
+                if index * 3u64 >= length { return .None }
+                let source = base + index * 3u64
+                pixels[dst] = data[source]
+                pixels[dst + 1u64] = data[source + 1u64]
+                pixels[dst + 2u64] = data[source + 2u64]
+                pixels[dst + 3u64] = if index == transparent { 0u8 } else { 255u8 }
+                i = i + 1u64
+                dst = dst + 4u64
+            }
+            y = y + step
+        }
+        pass = pass + 1u64
+    }
+    .Some(Framebuffer { width: screen.0.to_u32(), height: screen.1.to_u32(), pixels: move pixels })
+}
+
+fn decode_gif(data: [u8]) -> Option<Framebuffer> {
+    if data.len() < 13u64 || (!model.types.bytes_eq(data[0u64..6u64], "GIF87a") && !model.types.bytes_eq(data[0u64..6u64], "GIF89a")) { return .None }
+    let w = gif_word(data, 6u64)
+    let h = gif_word(data, 8u64)
+    if w == 0u64 || h == 0u64 || w * h > 8000000u64 { return .None }
+    let global = gif_palette(data[10u64])
+    let pos = 13u64 + global
+    let transparent = 256u64
+    while pos + 2u64 <= data.len() {
+        if data[pos] == 44u8 { return gif_frame(data, pos + 1u64, (w, h), global, transparent) }
+        if data[pos] != 33u8 { return .None }
+        let label = data[pos + 1u64]
+        pos = pos + 2u64
+        if label == 249u8 {
+            if pos + 6u64 > data.len() || data[pos] != 4u8 || data[pos + 5u64] != 0u8 { return .None }
+            transparent = if (data[pos + 1u64] & 1u8) != 0u8 { data[pos + 4u64].to_u64() } else { 256u64 }
+        } else if label == 1u8 { transparent = 256u64 }
+        while pos < data.len() {
+            let n = data[pos].to_u64()
+            pos = pos + n + 1u64
+            if n == 0u64 { break }
+        }
+    }
+    .None
+}
