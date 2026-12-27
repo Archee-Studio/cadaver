@@ -6,6 +6,12 @@ For a catalog handle, `records.lookup(handle)` gives its owner, extension dictio
 
 `decode(handle)` reads additional classes on demand. The result distinguishes wipeout and raster settings, image reactors, underlay definitions, block representations, ID buffers, index timestamps, layer indexes, sun settings, geodata, spatial filters and typed data tables. Unsupported schemas and damaged payloads return `.None`. The source bytes stay available. A record without a supported typed body can still have valid ownership and reactor information.
 
+## Handle sections
+
+Pass the decompressed `AcDb:Handles` bytes to `dwg.sections.read_checked_handles` for a structural check and a separate `crc_valid` flag. On damage, inspect the recovered `entries` even if `complete` is false. The ordinary reader skips checksums. Both stop an incomplete pair before the next checksum. Binary delta edits require a complete map with valid checksums.
+
+`dwg.sections.write_handles_section(entries, section_offset)` sorts pairs by handle without changing the input. Pass the object section file offset for R2000 absolute addresses or zero for relative addresses in later files.
+
 ## Dictionary members
 
 Both catalogs expose dictionary variables and plot style placeholders through `store.get_member(handle)`. These records used to appear in `unknowns`. A variable carries its schema byte and original text. Use `as_bool`, `as_i64` or `as_f64` on the value, or read the drawing variables together with `store.drawing_variables(root)`. For DXF use `store.set_variable` before `write_dxf_extended`. For DWG submit `ObjectEdit.Variable` with the handle and replacement text.
@@ -283,6 +289,12 @@ Use `dxf.ext.patch_objects` for the selected handles. The extended writer also p
 `NamedObjects.model_layout` and `paper_layout` configure the two tabs in a fresh R2018 drawing. Set the paper tab name, coordinate system, limits and extents on the layout. Its `settings` hold the embedded page setup, including paper size, margins, plot window, scale factor and paper image origin. The layout's existing `plot_flags` field holds the layout flags. `settings.plot_flags` holds the separate plot settings flags. Use `NamedObjects.plots` for named page setups.
 
 `DwgObjectsResult.decode(handle)` returns an owned `.Layout` or `.Plot` for editing with `ObjectEdit.Layout` or `ObjectEdit.Plot`. The editor keeps tab order, names, model-space identity, viewport lists, UCS and plot references fixed. Set the paper size through `settings.paper_size` or the equivalent `Layout.paper_size`. Conflicting changes fail. A fresh drawing rejects external viewport, UCS, view and visual style references it cannot bind.
+
+## Handle sections
+
+Pass the decompressed `AcDb:Handles` bytes to `dwg.sections.read_checked_handles` for a structural check and a separate `crc_valid` flag. On damage, inspect the recovered `entries` even if `complete` is false. The ordinary reader skips checksums. Both stop an incomplete pair before the next checksum. Binary delta edits require a complete map with valid checksums.
+
+`dwg.sections.write_handles_section(entries, section_offset)` sorts pairs by handle without changing the input. Pass the object section file offset for R2000 absolute addresses or zero for relative addresses in later files.
 
 ## Dictionary members and display order
 
