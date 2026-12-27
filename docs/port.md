@@ -113,3 +113,5 @@ The identifier of a new pipe or structure comes from its handle, so the same edi
 The default Civil style trees an edit writes into a drawing without them carry zero time stamps, where acadrust writes the clock.
 
 A pipe whose two ends are equal is refused, also when it is added by size, where acadrust writes it. A section view whose origin has a zero or one coordinate is moved, where acadrust refuses it.
+
+Reading a point group query keeps its case sensitivity. acadrust drops it, and then does not read a case-sensitive custom query as the query it wrote.
