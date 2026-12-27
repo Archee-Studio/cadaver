@@ -375,3 +375,9 @@ Pass the edited material to `doc.replace_material(handle, material)`. It can als
 `doc.visual_style(handle)` reads the display settings and ordered properties. Older records use 24 fixed slots. R2010 uses 28 named groups with an operation flag per value. Later records declare the number of properties. Vellum reads the layout from the record, including files where it differs from the header version.
 
 Use `doc.replace_visual_style(handle, style)` to update a style. Change either a named display setting or its corresponding property. Conflicting values, property type changes and layout changes reject the edit. A successful edit updates `doc.ext_entities.visual_styles` immediately. Legacy styles restored from `ACAD_XREC_ROUNDTRIP` are read-only.
+
+### DXF lighting, backgrounds and display
+
+Use `doc.scene_object(handle)` to inspect a sun or sun study, a light list, the six background types, render history and environment or global settings, motion and camera paths, and raster or wipeout display variables. The result is a `dxf.ext.SceneObject`. The record holds settings only. Opening the document never loads an environment image or runs a renderer.
+
+`doc.replace_scene_object(handle, value)` accepts the original class and linked object handles. A sun study can change its date list, time range, selected hours and viewport grid. Output type zero requires a sheet set. The DXF sun uses an indexed color. Failed replacements keep the original record.
