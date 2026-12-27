@@ -6,6 +6,7 @@ const HATCH_PATH_TEXTBOX: u64 = 8u64
 const GRADIENT_PIECES: f64 = 48.0
 const GRADIENT_LIMIT: u64 = 200000u64
 const ISLAND_LIMIT: u64 = 4096u64
+const CROSSING_LIMIT: u64 = 4096u64
 
 priv fn ring_area(ring: [plot.patterns.Pt2D]) -> f64 {
     let area = 0.0
@@ -156,7 +157,7 @@ fn hatch_islands(e: model.entities_ext.ExtendedEntities, i: u64, move rings: Vec
     let any_box = false
     let k = 0u64
     while k < rings.len() {
-        let boxed = first + k < e.hatch_paths.len() && (e.hatch_paths.view_of().path_flags[first + k].to_u64() & HATCH_PATH_TEXTBOX) != 0u64
+        let boxed = k < h.path_len[i].to_u64() && first + k < e.hatch_paths.len() && (e.hatch_paths.view_of().path_flags[first + k].to_u64() & HATCH_PATH_TEXTBOX) != 0u64
         text_boxes.push(boxed)
         any_box = any_box || boxed
         k = k + 1u64
@@ -360,4 +361,159 @@ fn fill_hatch(
         return
     }
     emit_triangles(plane, triangles, rgba, mut out)
+}
+
+fn open_path(e: model.entities_ext.ExtendedEntities, j: u64) -> bool {
+    let paths = e.hatch_paths.view_of()
+    if (paths.path_flags[j].to_u64() & 32u64) == 0u64 { return false }
+    let first = paths.edge_start[j].to_u64()
+    let end = first + paths.edge_len[j].to_u64()
+    if end > e.hatch_edges.len() || end - first < 2u64 || end - first > CROSSING_LIMIT { return false }
+    let kinds = e.hatch_edges.view_of()
+    for k in first..end {
+        if kinds.edge_type[k] == model.entities_ext.HATCH_EDGE_POLYLINE { return false }
+    }
+    true
+}
+
+fn open_chains(e: model.entities_ext.ExtendedEntities, j: u64, tol: f64, mut path: Scene, mut rings: Vec<plot.patterns.Loop2D>) {
+    let paths = e.hatch_paths.view_of()
+    let first = paths.edge_start[j].to_u64()
+    let count = paths.edge_len[j].to_u64()
+    let pieces = Vec.new<plot.patterns.Loop2D>()
+    let min_x = std.f64.MAX
+    let min_y = std.f64.MAX
+    let max_x = std.f64.MIN
+    let max_y = std.f64.MIN
+    for k in 0u64..count {
+        path.clear()
+        let points = Vec.new<plot.patterns.Pt2D>()
+        if hatch_edge(e, first + k, tol, mut path) {
+            for n in 0u64..path.segment_count() {
+                let (x0, y0, x1, y1) = path.segment(n)
+                points.push(plot.patterns.Pt2D { x: x0, y: y0 })
+                if n + 1u64 == path.segment_count() { points.push(plot.patterns.Pt2D { x: x1, y: y1 }) }
+            }
+        }
+        if points.len() > 0u64 {
+            for p in [points[0u64], points[points.len() - 1u64]] {
+                min_x = std.f64.min(min_x, p.x)
+                min_y = std.f64.min(min_y, p.y)
+                max_x = std.f64.max(max_x, p.x)
+                max_y = std.f64.max(max_y, p.y)
+            }
+        }
+        pieces.push(move plot.patterns.Loop2D { points })
+    }
+    let slack = std.f64.hypot(max_x - min_x, max_y - min_y) * 1e-3
+    let chain = Vec.with_capacity<u64>(count)
+    for k in 0u64..count { chain.push(k) }
+    for a in 0u64..count {
+        for b in 0u64..a {
+            let from = chain[a]
+            let to = chain[b]
+            if from != to && pieces_touch(pieces[a], pieces[b], slack) {
+                for k in 0u64..count { if chain[k] == from { chain[k] = to } }
+            }
+        }
+    }
+    for k in 1u64..count { if pieces[k].points.len() == 0u64 { chain[k] = chain[k - 1u64] } }
+    let seen = Set.new<u64>()
+    for k in 0u64..count {
+        let id = chain[k]
+        if !seen.insert(id) { continue }
+        let points = Vec.new<plot.patterns.Pt2D>()
+        for n in k..count {
+            if chain[n] != id { continue }
+            for p in pieces[n].points {
+                if points.len() == 0u64 || points[points.len() - 1u64].x != p.x || points[points.len() - 1u64].y != p.y {
+                    points.push(plot.patterns.Pt2D { x: p.x, y: p.y })
+                }
+            }
+        }
+        if points.len() >= 3u64 { rings.push(move plot.patterns.Loop2D { points }) }
+    }
+}
+
+priv fn pieces_touch(a: plot.patterns.Loop2D, b: plot.patterns.Loop2D, slack: f64) -> bool {
+    if a.points.len() == 0u64 || b.points.len() == 0u64 { return false }
+    for p in [a.points[0u64], a.points[a.points.len() - 1u64]] {
+        for q in [b.points[0u64], b.points[b.points.len() - 1u64]] {
+            if std.f64.hypot(p.x - q.x, p.y - q.y) <= slack { return true }
+        }
+    }
+    false
+}
+
+priv fn lobe_crossing(a: plot.patterns.Pt2D, b: plot.patterns.Pt2D, c: plot.patterns.Pt2D, d: plot.patterns.Pt2D) -> Option<plot.patterns.Pt2D> {
+    let rx = b.x - a.x
+    let ry = b.y - a.y
+    let sx = d.x - c.x
+    let sy = d.y - c.y
+    let denominator = rx * sy - ry * sx
+    if std.f64.abs(denominator) < 1e-12 { return .None }
+    let qx = c.x - a.x
+    let qy = c.y - a.y
+    let t = (qx * sy - qy * sx) / denominator
+    let u = (qx * ry - qy * rx) / denominator
+    if t <= 1e-9 || t >= 1.0 - 1e-9 || u <= 1e-9 || u >= 1.0 - 1e-9 { return .None }
+    .Some(plot.patterns.Pt2D { x: a.x + rx * t, y: a.y + ry * t })
+}
+
+priv fn split_crossings(ring: plot.patterns.Loop2D, depth: u64, mut out: Vec<plot.patterns.Loop2D>) {
+    let n = ring.points.len()
+    if n >= 4u64 && n <= CROSSING_LIMIT && depth <= 32u64 {
+        for i in 0u64..n {
+            let a = ring.points[i]
+            let b = ring.points[(i + 1u64) % n]
+            for j in (i + 2u64)..n {
+                if i == 0u64 && j == n - 1u64 { continue }
+                if lobe_crossing(a, b, ring.points[j], ring.points[(j + 1u64) % n]) is .Some(at) {
+                    let first = Vec.new<plot.patterns.Pt2D>()
+                    for k in (i + 1u64)..(j + 1u64) { first.push(ring.points[k]) }
+                    first.push(at)
+                    let second = Vec.new<plot.patterns.Pt2D>()
+                    for k in (j + 1u64)..n { second.push(ring.points[k]) }
+                    for k in 0u64..(i + 1u64) { second.push(ring.points[k]) }
+                    second.push(at)
+                    split_crossings(plot.patterns.Loop2D { points: first }, depth + 1u64, mut out)
+                    split_crossings(plot.patterns.Loop2D { points: second }, depth + 1u64, mut out)
+                    return
+                }
+            }
+        }
+    }
+    if n >= 3u64 { out.push(ring_copy(ring)) }
+}
+
+fn stroke_mpolygon(d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities, i: u64, tol: f64, mut out: Scene) {
+    let h = e.hatches.view_of()
+    let plane = hatch_plane(e, i)
+    let shift = model.types.Vec3 {
+        x: h.shift_x[i] * plane.x.x + h.shift_y[i] * plane.y.x,
+        y: h.shift_x[i] * plane.x.y + h.shift_y[i] * plane.y.y,
+        z: h.shift_x[i] * plane.x.z + h.shift_y[i] * plane.y.z,
+    }
+    plane.origin = model.types.Vec3 { x: plane.origin.x + shift.x, y: plane.origin.y + shift.y, z: plane.origin.z + shift.z }
+    let aci = h.fill_aci[i]
+    let rgb = h.fill_rgb[i]
+    if gradient_index(e, i) is .Some(g) && e.hatch_gradients[g].colors.len() > 0u64 {
+        let first = e.hatch_gradients[g].colors[0u64].color
+        aci = first.index
+        rgb = if first.has_rgb { (first.rgb & 0xFFFFFFu32).to_i32() } else { -1i32 }
+    }
+    let path = Scene.new()
+    let rings = hatch_rings(e, i, out.fine(tol, h.owner[i]), mut path)
+    let lobes = Vec.new<plot.patterns.Loop2D>()
+    for ring in rings { split_crossings(ring, 0u64, mut lobes) }
+    let rgba = source_color(d, h.handle[i], h.owner[i], h.flags[i], h.layer[i], aci, rgb, h.line_weight[i], mut out)
+    if h.is_solid[i] || h.pattern_name[i] == "SOLID" {
+        if d.drafting.fillmode != 0i16 { fill_rings(plane, lobes, rgba, mut out) }
+    } else if h.pattern_len[i] > 0u32 {
+        if edit.hatch.explode(e, i, 1000000u64) is .Some(parts) { hatch_parts(parts, shift, rgba, mut out) }
+    } else if plot.patterns.builtin_pattern(h.pattern_name[i]) is .Some(pattern) {
+        stroke_pattern(plane, pattern, h.pattern_scale[i], h.pattern_angle[i], lobes, rgba, mut out)
+    }
+    let line = source_color(d, h.handle[i], h.owner[i], h.flags[i], h.layer[i], h.color_aci[i], h.color_rgb[i], h.line_weight[i], mut out)
+    outline_rings(plane, rings, line, mut out)
 }
