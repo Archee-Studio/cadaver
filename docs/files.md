@@ -242,3 +242,9 @@ let bytes = solid.acis_brep.write_sab(body, false)?
 | `build_torus` | Center | Major radius, minor radius |
 
 For a closed polyhedron, pass a slice of `Vec3` points and a slice of `Vec<u32>` rings to `build_planar_body`. Each ring contains zero-based indices in counterclockwise order viewed from outside. Omit the repeated closing vertex. The builder rejects invalid indices, degenerate edges, collinear faces and edges used fewer or more than twice. Callers supply planar faces with consistent winding. The builder does not check self-intersections.
+
+### Exporting SAT
+
+`solid.acis_brep.write_sat` takes an `AcisModel` and returns SAT text. It writes counted strings, restores missing analytic limits and places uncounted body roots first with remapped references. The input stays unchanged.
+
+For older files, call `solid.acis_brep.for_version(mut body, target)` before writing SAT or SAB. The conversion changes the model in place. R2004, R2007 and R2010 target modeler releases 208, 212 and 215 respectively. An already compatible model stays unchanged. Computed surfaces, parameter curves and tolerant topology can require R2010. If the target cannot hold them the operation fails before changing the model.
