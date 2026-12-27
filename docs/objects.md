@@ -6,6 +6,12 @@ For a catalog handle, `records.lookup(handle)` gives its owner, extension dictio
 
 `decode(handle)` reads additional classes on demand. The result distinguishes wipeout and raster settings, image reactors, underlay definitions, block representations, ID buffers, index timestamps, layer indexes, sun settings, geodata, spatial filters and typed data tables. Unsupported schemas and damaged payloads return `.None`. The source bytes stay available. A record without a supported typed body can still have valid ownership and reactor information.
 
+## Dictionary members
+
+Both catalogs expose dictionary variables and plot style placeholders through `store.get_member(handle)`. These records used to appear in `unknowns`. A variable carries its schema byte and original text. Use `as_bool`, `as_i64` or `as_f64` on the value, or read the drawing variables together with `store.drawing_variables(root)`. For DXF use `store.set_variable` before `write_dxf_extended`. For DWG submit `ObjectEdit.Variable` with the handle and replacement text.
+
+`get_or_default` follows the fallback handle of a dictionary with a default. `insert` replaces a handle without changing the spelling or position of the key. `remove_entry` also clears its ownership flag. The DXF writer respects dictionary-wide and per-key ownership, including the hard reference to `ACAD_FIELD`. Default dictionaries use soft references. Both formats expose dictionary reactors and the extension dictionary handle.
+
 ## Creating records
 
 Use `dwg.writer_ac32.write_dwg_ac32_objects` with a new `NamedObjects` collection. Entity references are input handles. The writer resolves them to the new drawing's assigned handles.
