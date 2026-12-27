@@ -1,0 +1,150 @@
+namespace dwg.aec
+
+@derive(Copy, Eq)
+pub struct SegmentLabel {
+    pub handle: u64
+    pub target: u64
+    pub style: u64
+    pub alternate: u64
+    pub layer: u32 = 0u32
+    pub state: u8 = 0x64u8
+}
+
+@derive(Copy, Eq)
+pub struct SegmentPlace {
+    pub segment: i32
+    pub fraction: f64
+    pub anchor: model.types.Vec2
+}
+
+priv fn segment_header(mut r: bits.stream.BitCursor, data: [u8]) -> Option<u8> {
+    for value in [80i32, 0i32, 80i32, 80i32, 0i32, 0x10025F04i32] {
+        if r.read_bit_long(data) != value { return .None }
+    }
+    if r.read_2bits(data) != 1u8 { return .None }
+    let state = r.read_byte(data)
+    if r.has_error { return .None }
+    .Some(state)
+}
+
+pub fn DwgScan.segment_label(scan: DwgScan, index: u64) -> Option<SegmentLabel> {
+    if index >= scan.records.len() { return .None }
+    let row = scan.records[index]
+    if row.dxf_name != "AECC_PARCEL_SEGMENT_LABEL" && row.dxf_name != "AECC_GENERAL_SEGMENT_LABEL" { return .None }
+    let r = grading_record(scan, index, row.dxf_name) ?? return .None
+    let data = scan.object_bytes.view_of()
+    let state = segment_header(mut r.main, data) ?? return .None
+    let refs = [0u64; 9]
+    let i = 0u64
+    while i < 9u64 { refs[i] = r.read_handle_resolved(data); i = i + 1u64 }
+    if r.handle.has_error || r.handle.remaining_bits() >= 8u64 || refs[2u64] == 0u64 || refs[4u64] != row.handle ||
+        refs[7u64] == 0u64 || refs[8u64] == 0u64 { return .None }
+    .Some(SegmentLabel { handle: row.handle, target: refs[2u64], style: refs[7u64], alternate: refs[8u64], state })
+}
+
+pub fn DwgScan.parcel_label_place(scan: DwgScan, index: u64) -> Option<SegmentPlace> {
+    let r = grading_record(scan, index, "AECC_PARCEL_SEGMENT_LABEL") ?? return .None
+    let data = scan.object_bytes.view_of()
+    let state = segment_header(mut r.main, data) ?? return .None
+    let tag = state & 0xF0u8
+    if tag != 0x60u8 && tag != 0x20u8 { return .None }
+    let prefix = if tag == 0x60u8 { 272u64 } else { 269u64 }
+    if r.main.remaining_bits() < prefix + 504u64 { return .None }
+    r.main.set_bit_position(data, r.main.bit_position() + prefix)
+    let ratio = civil_number(mut r.main, data)
+    if r.main.has_error || r.main.remaining_bits() < 502u64 || !std.f64.is_finite(ratio) || ratio < 0.0 || ratio >= 2147483648.0 { return .None }
+    r.main.set_bit_position(data, r.main.bit_position() + 320u64)
+    let x = civil_number(mut r.main, data)
+    let y = civil_number(mut r.main, data)
+    if r.main.has_error || r.main.remaining_bits() != 178u64 || !std.f64.is_finite(x) || !std.f64.is_finite(y) { return .None }
+    let segment = ratio.to_i32()
+    .Some(SegmentPlace { segment, fraction: ratio - segment.to_f64(), anchor: model.types.Vec2 { x, y } })
+}
+
+priv fn segment_entity(mut e: LabelEntity, d: SegmentLabel) {
+    e.references.push((5u8, d.handle))
+    e.references.push((4u8, 0u64))
+    e.references.push((5u8, 0u64))
+    e.references.push((5u8, d.style))
+    e.references.push((5u8, d.alternate))
+    e.group.settings.keys = Vec.new<StyleField>()
+}
+
+pub fn add_parcel_label(mut objects: dwg.writer_ac32.NamedObjects, d: SegmentLabel, place: SegmentPlace) -> bool {
+    if d.state != 0x20u8 && d.state != 0x64u8 { return false }
+    if !label_targets(objects, d.handle, d.target, "AECC_PARCEL_SEGMENT", d.style, 0u64) ||
+        !label_targets(objects, d.handle, d.target, "AECC_PARCEL_SEGMENT", d.alternate, 0u64) { return false }
+    if place.segment < 0i32 || !std.f64.is_finite(place.fraction) || place.fraction < 0.0 || place.fraction >= 1.0 ||
+        !std.f64.is_finite(place.anchor.x) || !std.f64.is_finite(place.anchor.y) { return false }
+    let ratio = place.segment.to_f64() + place.fraction
+    if ratio >= place.segment.to_f64() + 1.0 { return false }
+    let e = label_entity("AECC_PARCEL_SEGMENT_LABEL", "AeccImpParcelSegmentLabel", d.target, 0u64, 0u32, 71i32, [], 0u64)
+    segment_entity(mut e, d)
+    if d.state == 0x64u8 { e.group.extra = .Some(2u8) }
+    let label = new_label(0i32)
+    label.nodes[0u64].code = 0u8
+    label.nodes[0u64].keys.push(StyleField { key: 0x02001026u32, value: .Number(ratio) })
+    label.nodes[0u64].ids.push(0x02001026i32)
+    let properties = Vec.new<LabelProperty>()
+    for id in [24u8, 22u8] {
+        properties.push(LabelProperty { id, set: 0x0CC0u16, kind: 16u8, value: .Reference(0u64) })
+    }
+    let blocks = Vec.new<LabelBlock>()
+    blocks.push(LabelBlock { words: (0i32, 0i32), bits: 0u8, code: 16u8, properties: move properties })
+    label.overrides.push(move blocks)
+    e.group.labels.push(move label)
+    let w = bits.stream.BitWriter.new(.AC1032)
+    for x in [place.anchor.x, place.anchor.y] { w.write_2bits(0u8); w.write_raw_double(x) }
+    w.write_3bits(4u8)
+    for key in [2i32, 0x0F00B433i32, 0x0F00B437i32, 2i32, 0x0F00B434i32, 0x0F00B438i32] { w.write_bit_long(key) }
+    e.group.residual_bits = w.bit_position()
+    e.group.residual = w.into_bytes()
+    let body = e.body(d.handle, d.layer) ?? return false
+    objects.aec.push(move body)
+    true
+}
+
+@derive(Eq)
+pub struct SegmentTable {
+    pub state: u8
+    pub style: u64
+    pub sibling: u64
+    pub members: Vec<u64>
+}
+
+pub fn DwgScan.segment_table(scan: DwgScan, index: u64) -> Option<SegmentTable> {
+    if index >= scan.records.len() { return .None }
+    let name = scan.records[index].dxf_name
+    if name != "AECC_PARCEL_SEGMENT_TABLE" && name != "AECC_LEGEND_TABLE" && name != "AECC_ALIGNMENT_TABLE" &&
+        name != "AECC_PIPE_STRUCTURE_TABLE" && name != "AECC_PRESSURE_PART_TABLE" { return .None }
+    let r = grading_record(scan, index, name) ?? return .None
+    let data = scan.object_bytes.view_of()
+    let state = segment_header(mut r.main, data) ?? return .None
+    let _ = r.read_handle_resolved(data)
+    let _ = r.read_handle_resolved(data)
+    let style = r.read_handle_resolved(data)
+    let first = r.read_handle_resolved(data)
+    let second = r.read_handle_resolved(data)
+    let members = Vec.new<u64>()
+    while !r.handle.has_error && r.handle.remaining_bits() >= 8u64 { members.push(r.read_handle_resolved(data)) }
+    if r.handle.has_error { return .None }
+    .Some(move SegmentTable { state, style, sibling: if first != 0u64 { first } else { second }, members: move members })
+}
+
+priv fn table_anchor(mut r: bits.stream.BitCursor, data: [u8], pos: u64) -> Option<model.types.Vec2> {
+    if r.bit_position() > pos || r.end_bit < pos + 130u64 { return .None }
+    r.set_bit_position(data, pos)
+    if r.read_2bits(data) != 0u8 { return .None }
+    let x = r.read_raw_double(data)
+    let y = r.read_raw_double(data)
+    if r.has_error || !std.f64.is_finite(x) || !std.f64.is_finite(y) { return .None }
+    .Some(model.types.Vec2 { x, y })
+}
+
+pub fn DwgScan.segment_table_anchors(scan: DwgScan, index: u64) -> Option<(model.types.Vec2, model.types.Vec2)> {
+    let r = grading_record(scan, index, "AECC_PARCEL_SEGMENT_TABLE") ?? return .None
+    let data = scan.object_bytes.view_of()
+    let a = table_anchor(mut r.main, data, 190u64) ?? return .None
+    let b = table_anchor(mut r.main, data, 1694u64) ?? return .None
+    .Some((a, b))
+}
