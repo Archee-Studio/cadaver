@@ -56,6 +56,10 @@ A STYLE record carries the primary and big font filenames, text generation flags
 
 The filenames describe resources referenced by the drawing. Reading a drawing does not load fonts from the filesystem.
 
+`plot.mtext.decode_single_line` returns the displayed TEXT or attribute string and its underline and overline ranges. A range starts at a Unicode character index and ends just before the next index outside the stroke. The decoder accepts `%%d`, `%%c`, `%%p`, literal percent signs, one to three decimal digits and toggles `%%u` and `%%o`. Unknown codes stay visible.
+
+MTEXT uses the built-in font advances for both wrapping and drawing. Width, tracking, oblique angle, inline color, stacked fractions and the entity line spacing factor affect the plot. An italic run without an explicit angle uses a 12 degree slant. Font family and bold weight remain stored in the style.
+
 ## Express Tools text
 
 `ARCALIGNEDTEXT` keeps the arc link separately from the owner. The DXF reader switches the meaning of group 330 at the `AcDbArcAlignedText` subclass. The DWG writer remaps that link to the new arc handle and stores size, scale, spacing and the three offsets as decimal strings. Use degrees for the arc angles in `ArcTextRow`.
