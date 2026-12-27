@@ -19,8 +19,12 @@ priv fn limit_stream(mut bytes: Vec<u8>, mut n: u64) {
     }
 }
 
-fn parse_proxy(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, start: u64) {
+fn parse_proxy(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, start: u64, kw: [u8]) {
     let s = model.entities_ext.ProxyEntity { span_start: start.to_u32() }
+    let layout = eq_kw(kw, "LAYOUTPRINTCONFIG")
+    let format = eq_kw(kw, "FORMAT")
+    if layout { s.native = .Some(.LayoutPrintConfig { class_version: 0i16, flag: 0i16 }) }
+    if format { s.native = .Some(.Format { source: .None }) }
     let xd = model.xdata.ExtendedData.new()
     let has_xd = false
     let depth = 0u64
@@ -37,6 +41,15 @@ fn parse_proxy(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, start: u6
         if !p.valid { s.span_end = cur.len.to_u32(); break }
         let c = p.code
         if c == 0i64 { s.span_end = p.pair_start.to_u32(); unread_pair(mut cur, p); break }
+        if layout && c == 93i64 {
+            s.native = .Some(.LayoutPrintConfig { class_version: 0i16, flag: pair_i64(src, p).to_i16() })
+            continue
+        }
+        if format && (body || (c == 100i64 && !eq_kw(pair_bytes(src, p), "AcDbEntity"))) {
+            body = true
+            s.dxf_data.push((c, pair_raw_str(src, p)))
+            continue
+        }
         if pending { custom = !dxf.cjk.proxy_binary_follows(c); pending = false }
         if custom { s.dxf_data.push((c, pair_raw_str(src, p))); continue }
         let raw = pair_bytes(src, p)
@@ -113,8 +126,23 @@ fn write_proxies(ext: ExtendedDxfDoc, reactors: Reactors, mut out: std.bytes.Byt
     let version = ext.header.version
     let wide = version >= .AC1024
     for s in ext.ext_entities.proxy_entities {
-        w_entity_common(ext, reactors, mut out, "ACAD_PROXY_ENTITY", s.handle, s.owner, s.layer, s.color_aci, s.color_rgb, s.line_weight, if s.invisible { 1u16 } else { 0u16 })
+        let name = if s.native is .Some(.Format { source: _ }) { "Format" }
+            else if s.native is .Some(_) { "LAYOUTPRINTCONFIG" } else { "ACAD_PROXY_ENTITY" }
+        w_entity_common(ext, reactors, mut out, name, s.handle, s.owner, s.layer, s.color_aci, s.color_rgb, s.line_weight, if s.invisible { 1u16 } else { 0u16 })
         if s.paper { w_i64(mut out, 67i64, 1i64) }
+        if s.native is .Some(kind) {
+            if !s.graphics.is_empty() { proxy_graphics(mut out, wide, s.graphics.view_of()) }
+            if kind is .LayoutPrintConfig { class_version: _, flag } {
+                w_str(mut out, 100i64, "CAcLayoutPrintConfig")
+                w_i64(mut out, 93i64, flag.to_i64())
+            } else if s.dxf_data.is_empty() {
+                w_str(mut out, 100i64, "mcsDbObjectFormat")
+            } else {
+                for p in s.dxf_data { w_str(mut out, p.0, p.1) }
+            }
+            w_xdata(ext, s.handle, mut out)
+            continue
+        }
         w_str(mut out, 100i64, "AcDbProxyEntity")
         w_i64(mut out, 90i64, 498i64)
         w_i64(mut out, 91i64, s.class_id.to_i64())
@@ -169,4 +197,33 @@ fn parse_classes(src: [u8], mut cur: ExtCursor, mut classes: Map<i32, model.enti
         }
         if i < 32768i32 { classes.insert(i, move c); i = i + 1i32 }
     }
+}
+
+fn bind_classes(mut e: model.entities_ext.ExtendedEntities, mut classes: Map<i32, model.entities_ext.ProxyClass>) {
+    let layout = 0i32
+    let format = 0i32
+    for id in classes.keys_view() {
+        if classes.get_view(id) is .Some(c) {
+            if c.cpp == "CAcLayoutPrintConfig" { layout = id }
+            if c.cpp == "mcsDbObjectFormat" { format = id }
+        }
+    }
+    let i = 0u64
+    while i < e.proxy_entities.len() {
+        if e.proxy_entities[i].native is .Some(.Format { source: _ }) {
+            if format == 0i32 {
+                format = 500i32 + classes.len().to_i32()
+                classes.insert(format, model.entities_ext.ProxyClass { dxf: "Format", cpp: "mcsDbObjectFormat", app: "NanoSPDS" })
+            }
+            e.proxy_entities[i].class_id = format
+        } else if e.proxy_entities[i].native is .Some(_) {
+            if layout == 0i32 {
+                layout = 500i32 + classes.len().to_i32()
+                classes.insert(layout, model.entities_ext.ProxyClass { dxf: "LAYOUTPRINTCONFIG", cpp: "CAcLayoutPrintConfig" })
+            }
+            e.proxy_entities[i].class_id = layout
+        }
+        i = i + 1u64
+    }
+    e.bind_proxy_classes(classes)
 }
