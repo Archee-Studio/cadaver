@@ -386,3 +386,7 @@ For a profile view with a pipe network band, write the gravity network and its m
 For a TIN snapshot use `dwg.aec.add_surface_label` with `Slope` or `Spot(marker)`. Both compute elevation on a visible triangle. Read the stored location with `LabelEntity.surface_point()`. In R2018, `dwg.aec.move_surface_label` checks the two stored positions agree before replacing both and interpolating the new elevation. It rejects hidden triangles and points outside the mesh. It preserves the drawing's existing preview.
 
 `dwg.aec.add_contour_labels` takes one to 255 path points, the native settings and labels, three style handles, and one self-reference flag per label. `LabelEntity.contour_path()` reads the path and minor label visibility. `dwg.aec.set_contour_label_style` fills an empty collector slot once.
+
+`dwg.aec.add_offset_elevation_label` and `add_section_depth_label` place section view measurements at a drawing anchor. Supply section depth values as two offset and elevation pairs. Use `LabelEntity.section_levels()` to read the values and `set_section_levels` followed by `patch_label_group` to update them in R2018. The drawing anchor stays in place.
+
+`dwg.aec.add_section_labels` supports offset, minor offset, grade break, segment and corridor point groups. Supply marks in stored order and optional per-mark flags. Minor groups need the existing major group handle for the same section and view. A populated corridor point group takes one subassembly handle per point. Read a mark with `LabelEntity.section_mark(index)`.
