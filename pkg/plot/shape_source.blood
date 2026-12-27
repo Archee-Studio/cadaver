@@ -1,0 +1,153 @@
+namespace plot.shx
+
+priv struct Source {
+    index: std.bytes.Bytes = std.bytes.Bytes.new()
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    codes: Vec<i32> = Vec.new<i32>()
+    first: u16 = 65535u16
+    last: u16 = 0u16
+    code: u16 = 0u16
+    start: u64 = 0u64
+    count: u64 = 0u64
+}
+
+priv fn number(input: [u8]) -> Option<i32> {
+    let raw = model.types.trim_ascii(input)
+    if raw.len() == 0u64 { return .None }
+    let negative = raw[0u64] == 45u8
+    let sign = if negative || raw[0u64] == 43u8 { 1u64 } else { 0u64 }
+    let digits = model.types.trim_ascii(raw[sign..raw.len()])
+    if digits.len() == 0u64 { return .None }
+    let hex = digits.len() > 1u64 && digits[0u64] == 48u8
+    let base = if hex { 16i64 } else { 10i64 }
+    let value = 0i64
+    for c in digits {
+        let n = if c >= 48u8 && c <= 57u8 { c.to_i64() - 48i64 }
+            else if c >= 65u8 && c <= 70u8 { c.to_i64() - 55i64 }
+            else if c >= 97u8 && c <= 102u8 { c.to_i64() - 87i64 }
+            else { return .None }
+        if n >= base { return .None }
+        value = value * base + n
+        if value > 2147483647i64 { return .None }
+    }
+    .Some(if negative { -value.to_i32() } else { value.to_i32() })
+}
+
+priv fn operand(codes: [i32], mut i: u64) -> i32 {
+    let pos = i
+    i = i + 1u64
+    if pos < codes.len() { codes[pos] } else { 0i32 }
+}
+
+priv fn encode_program(mut out: std.bytes.Bytes, codes: [i32]) {
+    let i = 0u64
+    while i < codes.len() {
+        let op = operand(codes, mut i)
+        out.push_byte(op.to_u8())
+        if op == 9i32 || op == 13i32 {
+            while true {
+                let x = operand(codes, mut i)
+                let y = operand(codes, mut i)
+                out.push_byte(x.to_u8())
+                out.push_byte(y.to_u8())
+                if (x == 0i32 && y == 0i32) || i >= codes.len() { break }
+                if op == 13i32 { out.push_byte(operand(codes, mut i).to_u8()) }
+            }
+        } else {
+            let n = match op {
+                3i32 | 4i32 | 7i32 | 10i32 => 1u64,
+                8i32 => 2u64,
+                12i32 => 3u64,
+                11i32 => 4u64,
+                _ => 0u64,
+            }
+            while n > 0u64 {
+                out.push_byte(operand(codes, mut i).to_u8())
+                n = n - 1u64
+            }
+            if op == 10i32 || op == 11i32 {
+                let spec = operand(codes, mut i)
+                out.push_byte(if spec < 0i32 { 128u8 | (-spec).to_u8() } else { spec.to_u8() })
+            }
+        }
+    }
+}
+
+priv fn finish_shape(mut s: Source) fails { Error } {
+    if s.count == 0u64 { return }
+    if s.code == 0u16 {
+        for v in s.codes { s.body.push_byte(v.to_u8()) }
+    } else { encode_program(mut s.body, s.codes.view_of()) }
+    let length = s.body.len() - s.start
+    if length > 65535u64 { fail Error { msg: "SHP record exceeds 65535 bytes" } }
+    s.index.push_u16_le(s.code)
+    s.index.push_u16_le(length.to_u16())
+    s.codes.clear()
+}
+
+priv fn begin_shape(mut s: Source, row: [u8]) fails { Error } {
+    finish_shape(mut s)?
+    if s.count == 65535u64 { fail Error { msg: "Too many SHP records" } }
+    let i = 1u64
+    while i < row.len() && row[i] != 44u8 { i = i + 1u64 }
+    let id = number(row[1u64..i]) ?? fail Error { msg: "Invalid SHP shape number" }
+    if id < 0i32 || id > 65535i32 { fail Error { msg: "SHP shape number out of range" } }
+    s.code = id.to_u16()
+    if s.code < s.first { s.first = s.code }
+    if s.code > s.last { s.last = s.code }
+    s.count = s.count + 1u64
+    s.start = s.body.len()
+    if i < row.len() { i = i + 1u64 }
+    while i < row.len() && row[i] != 44u8 { i = i + 1u64 }
+    if i < row.len() {
+        let name = model.types.trim_ascii(row[i + 1u64..row.len()])
+        if name.len() >= 65535u64 { fail Error { msg: "SHP shape name too long" } }
+        s.body.push_bytes(name)
+    }
+    s.body.push_byte(0u8)
+}
+
+pub fn compile_shp(data: [u8]) -> Vec<u8> fails { Error } {
+    if data.len() > MAX_FILE_BYTES { fail Error { msg: "SHP file exceeds 8 MiB limit" } }
+    if !std.bytes.is_valid_utf8(data) { fail Error { msg: "SHP requires UTF-8" } }
+    let s = Source {}
+    let pos = 0u64
+    while pos < data.len() {
+        let start = pos
+        let end = std.bytes.next_line(data, mut pos)
+        let stop = start
+        while stop < end && data[stop] != 59u8 { stop = stop + 1u64 }
+        let row = model.types.trim_ascii(data[start..stop])
+        if row.len() == 0u64 { continue }
+        if row[0u64] == 42u8 { begin_shape(mut s, row)?; continue }
+        if s.count == 0u64 { continue }
+        let i = 0u64
+        while i < row.len() {
+            let a = i
+            while i < row.len() && row[i] != 44u8 && row[i] != 40u8 && row[i] != 41u8 { i = i + 1u64 }
+            if number(row[a..i]) is .Some(v) {
+                if s.codes.len() >= 65535u64 { fail Error { msg: "Too many SHP operands" } }
+                s.codes.push(v)
+            }
+            i = i + 1u64
+        }
+    }
+    if s.count == 0u64 { fail Error { msg: "Missing SHP records" } }
+    finish_shape(mut s)?
+    let length = 30u64 + s.index.len() + s.body.len()
+    if length > MAX_FILE_BYTES { fail Error { msg: "Compiled shape file exceeds 8 MiB limit" } }
+    let out = std.bytes.Bytes.with_capacity(length)
+    out.push_bytes(HDR_SHAPES_10)
+    out.push_u16_le(s.first)
+    out.push_u16_le(s.last)
+    out.push_u16_le(s.count.to_u16())
+    out.push_bytes(s.index.view_of())
+    out.push_bytes(s.body.view_of())
+    out.into_vec()
+}
+
+pub fn load_font(data: [u8]) -> Font fails { Error } {
+    if data.len() >= 7u64 && model.types.bytes_eq(data[0u64..7u64], "AutoCAD") { return parse_shx(data)? }
+    let compiled = compile_shp(data)?
+    parse_shx(compiled.view_of())?
+}

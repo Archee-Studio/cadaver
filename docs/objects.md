@@ -16,6 +16,10 @@ For an existing DXF call `ExtendedDxfDoc.rename_dictionary_keys(handle, changes)
 
 Use source patches to keep ordinary entities and the original annotation data attached to them. `write_dxf_extended` writes the geometry held by the extended reader. That collection excludes ordinary geometry that can be needed to reconstruct annotative representations.
 
+## Legacy DXF object text
+
+Read the extended drawing before editing. It uses the source code page for dictionary keys, variable values, XRecords, group descriptions, sheet settings, image definitions and scale names. Supply Unicode text for replacements. Source patches keep the original character encoding in both text and binary DXF. A code page mismatch rejects the patch. Unchanged groups retain their source spelling when the record structure stays in place.
+
 ## Creating records
 
 Use `dwg.writer_ac32.write_dwg_ac32_objects` with a new `NamedObjects` collection. Entity references are input handles. The writer resolves them to the new drawing's assigned handles.

@@ -26,7 +26,7 @@ For a drawing with decomposed annotations, even a full save uses the original st
 
 DXF from R2007 onward uses UTF-8. Earlier drawings declare their encoding in `$DWGCODEPAGE`, with ANSI_1252 as the default. The ASCII and binary readers check both header variables in either order. Legacy pages use the scalar reader so that entity offsets still refer to the original bytes. MTEXT continuation groups are joined before decoding, even when a character crosses a group boundary.
 
-`dxf.codepage` maps the 44 DWG indices and DXF aliases. Single-byte pages use an upper-half table with a separate Arabic percent sign for DOS864. `bits.cjk` handles Shift JIS, GBK, Big5, Korean and Johab. Johab reuses the Korean table for KS rows. An invalid unit becomes U+FFFD.
+`dxf.codepage` shares the encoding tables in `bits.legacy` with the DWG readers and writers. Single-byte pages use an upper-half table with a separate Arabic percent sign for DOS864. `bits.cjk` handles Shift JIS, GBK, Big5, Korean and Johab. Johab reuses the Korean table for KS rows. An invalid unit becomes U+FFFD.
 
 For R13 through R2004, set `CadDocument.code_page` or `ExtendedDxfDoc.header.code_page` before writing. A legacy DXF read sets this field automatically. Full saves and edits use native bytes when they decode back to the original character. For an unavailable character the writer emits `\U+XXXX`, with two escapes for a surrogate pair. A literal backslash starting an escape is protected. MTEXT is split again at 250 bytes after encoding. The R12 ASCII exporter continues to use Unicode escapes for non-ASCII text.
 
