@@ -282,6 +282,10 @@ DXF and R2010 through R2018 DWG carry the control points, ordered face loops, in
 
 A POLYLINE can also hold a polyface mesh or a rectangular polygon mesh. The polyface indices start at one. A negative index hides the edge from that vertex to the next, and a zero fourth index ends a triangle. A polygon mesh uses row-major order and closes its rows and columns independently. The R2018 writer keeps the grid dimensions and smoothing settings alongside the owned vertices, face records and SEQEND. Plots show the control grid.
 
+Use `edit.mesh.explode(geometry, source, mode, limit)` to get a document of parts. Choose `.Mesh(row)` for MESH and `.Polyline(row)` for a polyface or polygon mesh. In `.Native` mode, MESH emits triangles and quads, skipping larger faces. A polyface emits points, lines or faces and honors explicit face colors. A polygon mesh wraps closed rows and columns. In `.Facets` mode, MESH emits a fan of triangles, a polyface emits faces in the parent color, and polygon grids stay open. Both modes skip invalid vertex references. A malformed span, truncated mesh, unsupported source or result over the entity limit returns `.None`.
+
+`SolidRow.invisible_edges` keeps the four edge bits of 3DFACE in DWG and DXF group 70. The low bit hides the edge from the first to the second corner. The high bit of the four hides the edge back to the first corner. Wireframe plots skip masked and zero-length edges. Shaded plots fill the face even if every edge is hidden.
+
 ## Multilines
 
 A multiline stores each element’s miter offset and the lengths that start and interrupt the line. The DXF and DWG readers keep these parameters, fill cuts and the direction and miter vectors beside the vertex positions. The R2018 writer links each entity to its MLINESTYLE dictionary entry. The in-memory style uses the DXF flag positions and angles in degrees.
