@@ -269,6 +269,14 @@ let bytes = solid.acis_brep.write_sab(body, false)?
 
 For a closed polyhedron, pass a slice of `Vec3` points and a slice of `Vec<u32>` rings to `build_planar_body`. Each ring contains zero-based indices in counterclockwise order viewed from outside. Omit the repeated closing vertex. The builder rejects invalid indices, degenerate edges, collinear faces and edges used fewer or more than twice. Callers supply planar faces with consistent winding. The builder does not check self-intersections.
 
+### Inspecting and restoring ACIS records
+
+Use `solid.acis_brep.split_bodies` to obtain one model per body. It follows attributes and pointer tokens without crossing body roots. Shared records are copied, ASM headers remain present and local references follow source order. Models with at most one body come back unchanged. See the [interleaved box benchmark](../bench/bodies/README.md).
+
+Use `solid.acis_brep.validate` on a parsed model to list out-of-range references. A missing token index identifies the record attribute. The check uses the record count as the upper bound, so validate dense models. `subtype_index` returns token spans in opening order, skipping references and leaving an empty entry for an unclosed definition. Rebuild the index after editing the model.
+
+`complete_brep_links` fills null vertex-to-edge and edge-to-coedge links from the first matching incidence. It leaves short records and explicit links alone. `completed_for_restore` returns a new model when R7 or later records need analytic limits, edge metadata or body-root ordering. `strip_for_sab` removes non-geometry records except color attributes and remaps the retained records in place. Use it only when discarding the other attributes is intended.
+
 ### Exporting SAT
 
 `solid.acis_brep.write_sat` takes an `AcisModel` and returns SAT text. It writes counted strings, restores missing analytic limits and places uncounted body roots first with remapped references. The input stays unchanged.
