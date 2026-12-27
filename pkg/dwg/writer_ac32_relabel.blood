@@ -1,0 +1,455 @@
+namespace dwg.writer_ac32
+
+const HANDLE_LIMIT: u64 = 0x1000000000000u64
+
+fn ObjectStream32.born(mut os: ObjectStream32, h: u64, source: u64) {
+    if h != 0u64 && source != 0u64 && source < HANDLE_LIMIT { os.origins.push((h, source)) }
+}
+
+fn named(names: [u64], h: u64) -> u64 {
+    if h < names.len() { names[h] } else { h }
+}
+
+priv fn keeps_numbers(d: model.doc.CadDocument, entities: [u64], origins: [(u64, u64)]) -> bool {
+    for pair in origins {
+        if pair.0 != pair.1 { return false }
+    }
+    let i = 0u64
+    while i < entities.len() {
+        let h = entities[i]
+        if h != 0u64 {
+            let source = d.entity_handle_at(i)
+            if source != h && source != 0u64 { return false }
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn claim(mut names: Vec<u64>, mut taken: Map<u64, bool>, h: u64, source: u64) {
+    if h == 0u64 || h >= names.len() || source == 0u64 || source >= HANDLE_LIMIT { return }
+    if names[h] != 0u64 || taken.contains(source) { return }
+    names[h] = source
+    taken.insert(source, true)
+}
+
+priv struct Relabeling {
+    names: Vec<u64> = Vec.new<u64>()
+    seed: u64
+}
+
+priv fn relabeling(
+    d: model.doc.CadDocument, entities: [u64], origins: [(u64, u64)], entries: [dwg.sections.HandleEntry], handseed: u64,
+) -> Relabeling {
+    if keeps_numbers(d, entities, origins) { return Relabeling { seed: handseed } }
+    let names = Vec.filled<u64>(handseed, 0u64)
+    let taken = Map.new<u64, bool>()
+    let i = 0u64
+    while i < entities.len() {
+        if entities[i] != 0u64 { claim(mut names, mut taken, entities[i], d.entity_handle_at(i)) }
+        i = i + 1u64
+    }
+    for pair in origins { claim(mut names, mut taken, pair.0, pair.1) }
+    let next = if d.handseed < HANDLE_LIMIT && d.handseed > H_FIRST_LAYER { d.handseed } else { H_FIRST_LAYER }
+    for source in taken.keys_view() {
+        if source >= next { next = source + 1u64 }
+    }
+    let written = Vec.filled<bool>(handseed, false)
+    for item in entries {
+        if item.handle < handseed { written[item.handle] = true }
+    }
+    let h = 1u64
+    while h < handseed {
+        if written[h] && names[h] == 0u64 {
+            if h < H_FIRST_LAYER && !taken.contains(h) { names[h] = h }
+            else {
+                names[h] = next
+                next = next + 1u64
+            }
+        }
+        h = h + 1u64
+    }
+    for item in names {
+        if item >= next { next = item + 1u64 }
+    }
+    Relabeling { names, seed: next }
+}
+
+priv fn relabel_payload(mut bytes: Vec<u8>, wide: bool, names: [u64]) {
+    let at = 0u64
+    let size = bytes.len()
+    while at < size {
+        let code = bytes[at]
+        if code == 3u8 || code == 5u8 {
+            if at + 9u64 > size { return }
+            let h = 0u64
+            let i = 1u64
+            while i < 9u64 {
+                h = (h << 8u64) | bytes[at + i].to_u64()
+                i = i + 1u64
+            }
+            let new = named(names, h)
+            i = 1u64
+            while i < 9u64 {
+                bytes[at + i] = ((new >> (64u64 - 8u64 * i)) & 255u64).to_u8()
+                i = i + 1u64
+            }
+            at = at + 9u64
+        } else if code == 0u8 {
+            if at + 3u64 > size { return }
+            at = at + (if wide { 3u64 + 2u64 * (bytes[at + 1u64].to_u64() | (bytes[at + 2u64].to_u64() << 8u64)) } else { 4u64 + bytes[at + 1u64].to_u64() })
+        } else if code == 4u8 {
+            if at + 2u64 > size { return }
+            at = at + 2u64 + bytes[at + 1u64].to_u64()
+        } else if code == 2u8 { at = at + 2u64 }
+        else if code >= 10u8 && code <= 13u8 { at = at + 25u64 }
+        else if code >= 40u8 && code <= 42u8 { at = at + 9u64 }
+        else if code == 70u8 { at = at + 3u64 }
+        else if code == 71u8 { at = at + 5u64 }
+        else { return }
+    }
+}
+
+priv fn relabel_record(
+    body: [u8], handle_bits: u64, version: bits.version.Version, names: [u64], raws: [u64],
+) -> Option<(Vec<u8>, u64)> {
+    let r = bits.stream.BitCursor.slice(0u64, body.len(), version)
+    let _ = r.read_object_type(body)
+    let sized = version < .AC1024
+    let size_at = r.bit_position()
+    let total = body.len() * 8u64
+    let split = if sized { r.read_raw_long(body).to_u64() }
+        else if handle_bits <= total { total - handle_bits } else { return .None }
+    let own_at = r.bit_position()
+    let own = r.read_handle(body)
+    let done = r.bit_position()
+    if r.has_error || own.1 == 0u64 || split > total || split < done { return .None }
+    let new_own = named(names, own.1)
+    let w = bits.stream.BitWriter.new(version)
+    dwg.delta.copy_bit_range(mut w, body, 0u64, own_at)
+    w.write_handle(own.0, new_own)
+    while !r.has_error {
+        let before = r.bit_position()
+        let n = r.read_bit_short(body)
+        if n <= 0i16 { break }
+        dwg.delta.copy_bit_range(mut w, body, before, r.bit_position())
+        let app = r.read_handle(body)
+        w.write_handle(app.0, named(names, app.1))
+        if n.to_u64() > r.remaining_bits() / 8u64 { return .None }
+        let bytes = Vec.with_capacity<u8>(n.to_u64())
+        let i = 0i16
+        while i < n {
+            bytes.push(r.read_byte(body))
+            i = i + 1i16
+        }
+        relabel_payload(mut bytes, version >= .AC1021, names)
+        w.write_bytes(bytes.view_of())
+        done = r.bit_position()
+    }
+    if r.has_error || done > split { return .None }
+    for at in raws {
+        if at < done || at + 64u64 > split { continue }
+        dwg.delta.copy_bit_range(mut w, body, done, at)
+        r.set_bit_position(body, at)
+        w.write_raw_ulong_long(named(names, r.read_raw_ulong_long(body)))
+        done = at + 64u64
+    }
+    dwg.delta.copy_bit_range(mut w, body, done, split)
+    let new_split = w.bit_position()
+    r.set_bit_position(body, split)
+    while r.remaining_bits() >= 8u64 {
+        let (code, value) = r.read_handle(body)
+        if r.has_error { return .None }
+        if code >= 6u8 {
+            w.write_handle_relative(new_own, named(names, bits.stream.resolve_handle(code, value, own.1)))
+        } else { w.write_handle(code, named(names, value)) }
+    }
+    w.write_spear_shift_ones()
+    let out = w.into_bytes()
+    if sized { patch_raw_i32_at_bit(mut out, size_at, new_split.to_i32()) }
+    let bits = out.len() * 8u64 - new_split
+    .Some((move out, bits))
+}
+
+priv fn relabel_objects(
+    mut data: Vec<u8>, mut entries: Vec<dwg.sections.HandleEntry>, version: bits.version.Version,
+    names: [u64], raws: Map<u64, Vec<u64>>,
+) {
+    let measured = version >= .AC1024
+    let out = Vec.with_capacity<u8>(data.len() + data.len() / 16u64 + 64u64)
+    dwg.delta.append_range(mut out, data.view_of(), 0u64, 4u64)
+    let none = Vec.new<u64>()
+    let i = 0u64
+    while i < entries.len() {
+        let at = entries[i].offset
+        let low = data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64)
+        let size = low & 0x7FFFu64
+        let start = at + 2u64
+        if (low & 0x8000u64) != 0u64 {
+            size = size | ((data[start].to_u64() | (data[start + 1u64].to_u64() << 8u64)) << 15u64)
+            start = start + 2u64
+        }
+        let handle_bits = 0u64
+        if measured {
+            let shift = 0u64
+            while true {
+                let byte = data[start]
+                start = start + 1u64
+                handle_bits = handle_bits | ((byte & 127u8).to_u64() << shift)
+                if byte < 128u8 { break }
+                shift = shift + 7u64
+            }
+        }
+        let body = data[start..start + size]
+        let h = entries[i].handle
+        let list = raws.get_view(h) ?? none
+        let pos = out.len()
+        match relabel_record(body, handle_bits, version, names, list.view_of()) {
+            .Some(pair) => {
+                dwg.delta.push_modular_short(mut out, pair.0.len())
+                if measured { dwg.delta.push_modular_char_unsigned(mut out, pair.1) }
+                dwg.delta.append_range(mut out, pair.0.view_of(), 0u64, pair.0.len())
+            }
+            .None => {
+                dwg.delta.push_modular_short(mut out, size)
+                if measured { dwg.delta.push_modular_char_unsigned(mut out, handle_bits) }
+                dwg.delta.append_range(mut out, body, 0u64, size)
+            }
+        }
+        let crc = bits.crc.crc16(bits.crc.CRC16_SEED, out[pos..out.len()])
+        dwg.delta.push_u16_le(mut out, crc)
+        entries[i] = dwg.sections.HandleEntry { handle: named(names, h), offset: pos }
+        i = i + 1u64
+    }
+    data = move out
+}
+
+priv fn bind_controls(mut os: ObjectStream32, c: model.header.Controls) {
+    os.born(H_BLOCK_CONTROL, c.blocks)
+    os.born(H_LAYER_CONTROL, c.layers)
+    os.born(H_STYLE_CONTROL, c.styles)
+    os.born(H_LTYPE_CONTROL, c.line_types)
+    os.born(H_VIEW_CONTROL, c.views)
+    os.born(H_UCS_CONTROL, c.ucs)
+    os.born(H_VPORT_CONTROL, c.vports)
+    os.born(H_APPID_CONTROL, c.apps)
+    os.born(H_DIMSTYLE_CONTROL, c.dim_styles)
+    os.born(H_NOD, c.named_objects)
+}
+
+priv fn bind_dictionaries(mut os: ObjectStream32, entries: [(str, u64)], unlisted: bool) {
+    for entry in entries {
+        let fixed = match std.text.ascii_upper_str(entry.0) {
+            "ACAD_GROUP" => H_ACAD_GROUP,
+            "ACAD_MLINESTYLE" => H_ACAD_MLINESTYLE,
+            "ACAD_LAYOUT" => H_ACAD_LAYOUT,
+            "ACAD_PLOTSETTINGS" => H_ACAD_PLOTSETTINGS,
+            "ACAD_PLOTSTYLENAME" => H_ACAD_PLOTSTYLENAME,
+            "ACAD_MATERIAL" => H_ACAD_MATERIAL,
+            "ACAD_COLOR" => H_ACAD_COLOR,
+            "ACAD_SCALELIST" => H_SCALES,
+            "ACAD_IMAGE_DICT" => H_IMAGES,
+            "ACAD_VISUALSTYLE" => H_VISUAL_STYLES,
+            "ACAD_MLEADERSTYLE" => H_MLEADERS,
+            "ACAD_TABLESTYLE" => H_TABLE_STYLES,
+            "ACDBVARIABLEDICTIONARY" => H_VARIABLES,
+            "ACAD_PLOTSTYLENAME:NORMAL" => H_PLACEHOLDER_NORMAL,
+            "ACAD_LAYOUT:MODEL" => H_LAYOUT_MODEL,
+            "ACAD_LAYOUT:LAYOUT1" => if unlisted { H_LAYOUT_PAPER } else { 0u64 },
+            _ => 0u64,
+        }
+        os.born(fixed, entry.1)
+    }
+}
+
+priv fn bind_space(mut os: ObjectStream32, t: model.tables.Tables, key: str, record: u64, begin: u64, end: u64) {
+    let i = 0u64
+    while i < t.block_records.len() {
+        if t.block_records.get_view(model.tables.BlockId { id: i.to_u32() }) is .Some(r) {
+            if model.blocks.block_key(r.name) == key {
+                os.born(record, r.handle)
+                os.born(begin, r.block_entity_handle)
+                os.born(end, r.block_end_handle)
+                return
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn bind_tables(
+    mut os: ObjectStream32, t: model.tables.Tables, text: TextStyles, dims: DimensionStyles,
+    view_first: u64, ucs_first: u64, ports: Ports,
+) {
+    bind_space(mut os, t, "*MODEL_SPACE", H_MODEL_SPACE_BR, H_MODEL_SPACE_BLK, H_MODEL_SPACE_END)
+    bind_space(mut os, t, "*PAPER_SPACE", H_PAPER_SPACE_BR, H_PAPER_SPACE_BLK, H_PAPER_SPACE_END)
+    if t.text_styles.get_view(text.standard) is .Some(row) { os.born(H_STYLE_STANDARD, row.handle) }
+    let i = 0u64
+    while i < text.entries.len() {
+        if t.text_styles.get_view(text.entries[i]) is .Some(row) { os.born(text.first + i, row.handle) }
+        i = i + 1u64
+    }
+    if t.dim_styles.get_view(dims.standard) is .Some(row) { os.born(H_DIMSTYLE_STANDARD, row.handle) }
+    i = 0u64
+    while i < dims.entries.len() {
+        if t.dim_styles.get_view(dims.entries[i]) is .Some(row) { os.born(dims.first + i, row.handle) }
+        i = i + 1u64
+    }
+    let next = view_first
+    for view in t.views.values_view() {
+        os.born(next, view.handle)
+        next = next + 1u64
+    }
+    next = ucs_first
+    for ucs in t.ucs.values_view() {
+        os.born(next, ucs.handle)
+        next = next + 1u64
+    }
+    if t.vports.get_view(ports.active) is .Some(row) { os.born(H_VPORT_ACTIVE, row.handle) }
+    i = 0u64
+    while i < ports.entries.len() {
+        if t.vports.get_view(ports.entries[i]) is .Some(row) { os.born(ports.first + i, row.handle) }
+        i = i + 1u64
+    }
+}
+
+priv fn bind_line_types(mut os: ObjectStream32, t: model.tables.Tables, plan: LineTypes) {
+    let i = 0u64
+    while i < t.line_types.len() {
+        if t.line_types.get_view(model.tables.LineTypeId { id: i.to_u32() }) is .Some(row) {
+            let key = model.blocks.block_key(row.name)
+            if key == "BYLAYER" { os.born(H_LTYPE_BYLAYER, row.handle) }
+            else if key == "BYBLOCK" { os.born(H_LTYPE_BYBLOCK, row.handle) }
+            else if key == "CONTINUOUS" { os.born(H_LTYPE_CONTINUOUS, row.handle) }
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < plan.ids.len() {
+        if t.line_types.get_view(plan.ids[i]) is .Some(row) { os.born(plan.first + i, row.handle) }
+        i = i + 1u64
+    }
+}
+
+priv fn bind_app_names(mut os: ObjectStream32, t: model.tables.Tables, names: [str], first: u64) {
+    let handles = Map.new<str, u64>()
+    let i = 0u64
+    while i < t.app_ids.len() {
+        if t.app_ids.get_view(model.tables.AppIdId { id: i.to_u32() }) is .Some(app) {
+            handles.insert(std.text.upper(app.name), app.handle)
+        }
+        i = i + 1u64
+    }
+    os.born(H_APPID_ACAD, handles.lookup("ACAD") ?? 0u64)
+    i = 0u64
+    while i < names.len() {
+        os.born(first + i, handles.lookup(std.text.upper(names[i])) ?? 0u64)
+        i = i + 1u64
+    }
+}
+
+priv fn bind_named(
+    mut os: ObjectStream32, a: NamedObjects, ext: model.entities_ext.ExtendedEntities, scales: u64, images: u64,
+    records: u64, materials: u64, groups: u64, plots: u64, styles: u64, fields: u64,
+) {
+    let i = 0u64
+    while i < a.scales.len() {
+        os.born(scales + i, a.scales[i].handle)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < a.images.len() {
+        os.born(images + i, a.images[i].1.handle)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < a.records.len() {
+        os.born(records + i, a.records[i].1.handle)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < a.materials.len() {
+        os.born(materials + i, a.materials[i].handle)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < a.groups.len() {
+        os.born(groups + i, a.groups[i].handle)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < a.plots.len() {
+        os.born(plots + i, a.plots[i].handle)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < a.table_styles.len() {
+        os.born(styles + i, a.table_styles[i].handle)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < a.fields.len() {
+        os.born(fields + 1u64 + i, a.fields[i].handle)
+        i = i + 1u64
+    }
+}
+
+priv fn bind_layouts(
+    mut os: ObjectStream32, d: model.doc.CadDocument, primary: u64, rows: [u64], first: u64,
+) {
+    let i = 0u64
+    while i < d.layouts.len() {
+        os.born(H_ACAD_LAYOUT, d.layouts[i].owner)
+        if model.blocks.block_key(d.layouts[i].name) == "MODEL" { os.born(H_LAYOUT_MODEL, d.layouts[i].handle) }
+        i = i + 1u64
+    }
+    if primary < d.layouts.len() { os.born(H_LAYOUT_PAPER, d.layouts[primary].handle) }
+    i = 0u64
+    while i < rows.len() {
+        os.born(first + i, d.layouts[rows[i]].handle)
+        i = i + 1u64
+    }
+}
+
+priv fn bind_blocks(mut os: ObjectStream32, blocks: model.blocks.Plan, first: u64) {
+    let i = 0u64
+    while i < blocks.records.len() {
+        os.born(first + 3u64 * i, blocks.records[i].handle)
+        os.born(first + 3u64 * i + 1u64, blocks.records[i].block_entity_handle)
+        os.born(first + 3u64 * i + 2u64, blocks.records[i].block_end_handle)
+        i = i + 1u64
+    }
+}
+
+priv fn bind_mline_styles(mut os: ObjectStream32, ext: model.entities_ext.ExtendedEntities, plan: MLinePlan) {
+    let i = 0u64
+    while i < plan.handles.len() {
+        os.born(plan.handles[i], ext.mline_styles[i].handle)
+        i = i + 1u64
+    }
+}
+
+priv fn bind_polyline_children(
+    mut os: ObjectStream32, ext: model.entities_ext.ExtendedEntities, first: [u64],
+) {
+    let p = ext.polylines.view_of()
+    let i = 0u64
+    while i < ext.polylines.len() {
+        let vs = p.vert_start[i].to_u64()
+        let vl = p.vert_len[i].to_u64()
+        let fs = p.face_start[i].to_u64()
+        let fl = p.face_len[i].to_u64()
+        let k = 0u64
+        while k < vl && vs + k < ext.poly_verts.len() {
+            os.born(first[i] + k, ext.poly_verts.view_of().handle[vs + k])
+            k = k + 1u64
+        }
+        k = 0u64
+        while k < fl && fs + k < ext.poly_faces.len() {
+            os.born(first[i] + vl + k, ext.poly_faces.view_of().handle[fs + k])
+            k = k + 1u64
+        }
+        os.born(first[i] + vl + fl, p.seqend_handle[i])
+        i = i + 1u64
+    }
+}
