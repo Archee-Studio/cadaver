@@ -70,7 +70,13 @@ When a light uses photometry, the R2018 writer sets `LIGHTINGUNITS` to 2 and wri
 
 DXF writes rotation in groups 43, 44 and 45, matching the [LIGHT layout](https://github.com/LibreDWG/libredwg/blob/master/src/dwg2.spec#L2600) and [coordinate group offsets](https://github.com/LibreDWG/libredwg/blob/master/src/out_dxf.c#L871-L876). This keeps the fourth angle in group 53 and allows a fractional Z rotation in binary DXF. The reader also accepts older files that used 43, 53 and 63 for rotation.
 
+## Section objects
+
+`SECTIONOBJECT` keeps the front and back vertex lists, vertical direction, heights, indicator and settings handle in `ext_entities.sections`. The plotter draws the two plan traces independently. The settings handle remains a reference. A fresh geometry write does not copy the separate section settings object or compute a solid cut.
+
 ## Embedded OLE objects
+
+`OLEFRAME` shares the payload store with `OLE2FRAME`. The `legacy` flag selects the older wire format. Group 70 carries its flag and 71 its mode. Its raw compound file omits the placement header and trailing quality byte. `solid.acis.extract_presentation` accepts both storage layouts.
 
 OLE2FRAME keeps its compound file in `ExtendedEntities.ole_bytes`. Use the row’s `data_start` and `data_len` to pass one frame to `solid.acis.extract_presentation`. It returns the bytes of a native raster image, a DIB bitmap or a Windows or enhanced metafile when present. The reader never runs the object or follows links. Plotting these pictures requires a separate image or metafile decoder.
 
