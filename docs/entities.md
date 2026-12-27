@@ -60,7 +60,7 @@ Mirrors keep TEXT and MTEXT readable unless you pass `model.entities.MirrorOptio
 
 `edit.region.combine` takes two simple rings, rejects self-crossing input and returns oriented boundaries with ring offsets. `edit.nurbs` takes clamped knots and positive weights, with a tolerance for XY intersections.
 
-`edit.leaders.explode(geometry, .Leader(row), .Native, limit)`, or `.MultiLeader(row)`, returns `Parts.doc` entities and `Parts.geometry` splines with `spline_positions`; assign handles before inserting. `.Native` gives a hook-aware polyline or spline with a solid arrow for LEADER, and closed arrow outlines without landings for MULTILEADER; `.Flatten` gives segments, or solid arrows with one landing per root. Both keep branch breaks and MTEXT, omit custom arrowhead and annotation blocks, and return `.None` for a bad row, broken reference or over the limit.
+`edit.leaders.explode(geometry, .Leader(row), .Native, limit)`, or `.MultiLeader(row)`, returns `Parts.doc` entities and `Parts.geometry` splines with `spline_positions`; assign handles before inserting. `.Native` gives a hook-aware polyline or spline with a solid arrow for LEADER, and closed arrow outlines without landings for MULTILEADER; `.Flatten` gives segments, or solid arrows with one landing per root. Both keep branch breaks and MTEXT, omit custom arrowhead and annotation blocks, and return `.None` for a bad row, broken reference or over the limit. `reverse_vertices`, `insert_vertex` and `remove_vertex` edit a 3D polyline row.
 
 ## Images, clouds, references and lights
 
