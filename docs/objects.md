@@ -120,6 +120,8 @@ Use `replace_section_object` to edit the existing record. Keep section handles, 
 
 `dwg.delta.patch_objects(data, edits)` updates existing R2010, R2013 and R2018 records. Group changes by object handle. Each `dwg.delta.ObjectEdit.Keys` takes a dictionary handle and a vector of old and new key pairs. Keys match without ASCII case distinctions. A rename preserves the target and position of the key. The dictionary's `default_handle` distinguishes a plain dictionary from one with a default. `get_or_default(key)` checks the key first.
 
+Use `ObjectEdit.Dictionary` with an owned copy of an existing dictionary to edit its keys, hard-owner flag, duplicate cloning mode or default in one patch. A new default must point to an existing member. The patch keeps the dictionary class, owner, extension, reactors and ordered member handles. Changing the hard-owner flag leaves the reference encoding of the members intact.
+
 `ObjectEdit.Values` takes an XRecord handle and pairs of zero-based entry positions with `model.objects.XRecordVal` values. Position distinguishes repeated group codes. Use the existing value type. Reference changes, duplicate edits, missing keys and name collisions reject the whole batch.
 
 `objects.xrecord_bytes(handle)` returns the original inline payload. When `entries_complete` is false, the entry list is only the decoded prefix. A source patch copies untouched bytes, including a private suffix, and preserves the complete handle stream. Creating a fresh drawing from an incomplete record is refused. `references` keeps the original reference codes and resolved targets. A decoded record's `preserve_references` flag retains even an empty reference list when creating a new drawing. New records normally derive reference kinds from group codes 330 through 369.
@@ -485,3 +487,9 @@ Use `ExtendedDxfDoc.replace_mlinestyle` to change offsets, line types, cap angle
 Call `ExtendedDxfDoc.relink_definition` with a definition handle and a nonempty path, then include that handle in `patch_objects`. It supports raster images, PDF, DWF and DGN underlays, both point cloud definitions and coordination models. It changes the stored path without opening the external file.
 
 The typed records in `ext_entities.underlay_defs`, `cloud_defs` and `coordination_defs` also let you change pages, load state, bounds, point counts and host visibility. Keep record order, class, owner and handle intact. The patch retains reactor and extension links, other application data and unrecognized groups.
+
+### Edit an existing geographic reference
+
+In a DXF read with `read_dxf_extended`, edit `geodata[i].data` or update the existing model-space reference with `set_model_space_geodata`. Pass the original geographic record handle to `patch_objects`. The patch keeps its owner, host block, version, reactors, extension dictionary and application data. The model accepts coordinate-system definitions, control point pairs and triangular faces indexed from zero. DXF and DWG reject nonfinite measurements and invalid mesh references. A partial mesh point or face prevents a source patch.
+
+The DXF writer emits version 1 datum and WKT tags and keeps legacy Civil fields separate from the control mesh. In newer versions it splits long coordinate-system definitions across continuation groups and retains an existing standalone WKT group. A new model-space reference needs a full save to include its block and dictionary links.
