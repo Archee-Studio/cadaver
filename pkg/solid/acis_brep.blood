@@ -61,6 +61,7 @@ pub struct AcisRecord {
     pub strings: Vec<str>
     pub sense: bool
     pub sidedness_single: bool
+    pub asm_tags: Vec<u8> = Vec.new<u8>()
     pub tokens: Vec<AcisToken>
 }
 
@@ -1142,23 +1143,49 @@ fn join_entity_parts(parts: Vec<str>, base: str) -> str {
     out.to_str() ?? base.clone()
 }
 
-fn sab_read_record(
+@derive(Copy)
+priv enum SabMode {
+    Document,
+    Prefix,
+    Checked,
+}
+
+priv fn sab_header_text(data:[u8], mut pos:u64, mode:SabMode) -> str fails { Error } {
+    let start = pos
+    let text = sab_read_tagged_string(data,mut pos)?
+    if mode is .Checked {
+        let tag = data[start]
+        let length = if tag == SAB_TAG_STRING { 1u64 } else if tag == SAB_TAG_SHORT_STRING { 2u64 } else { 4u64 }
+        if text.len() + 1u64 + length != pos - start { fail Error { msg:"Invalid ASM header text" } }
+    }
+    text
+}
+
+priv fn sab_field_string(data:[u8], mut pos:u64, mode:SabMode) -> str fails { Error } {
+    let start = pos
+    let text = sab_read_len_str(data,mut pos,1u64)?
+    if mode is .Checked && text.len() != pos - start - 1u64 { fail Error { msg:"Invalid ASM text" } }
+    text
+}
+
+priv fn sab_read_record(
     data: [u8],
     mut pos: u64,
     rec_id: i64,
     is_asm4: bool,
+    mode: SabMode,
 ) -> AcisRecord fails { Error } {
     let sub_parts: Vec<str> = Vec.new<str>()
     while pos < data.len() && data[pos] == SAB_TAG_SUBTYPE {
         pos = pos + 1u64
-        let sub: str = sab_read_len_str(data, mut pos, 1u64)?
+        let sub: str = sab_field_string(data,mut pos,mode)?
         sub_parts.push(sub)
     }
     if pos >= data.len() || data[pos] != SAB_TAG_ENTITY_TYPE {
         fail Error { msg: "SAB expected entity type tag" }
     }
     pos = pos + 1u64
-    let base: str = sab_read_len_str(data, mut pos, 1u64)?
+    let base: str = sab_field_string(data,mut pos,mode)?
     let entity_type: str = join_entity_parts(sub_parts, base)
 
     if entity_type == "End-of-ACIS-data" || entity_type == "End-of-ASM-data" {
@@ -1176,6 +1203,10 @@ fn sab_read_record(
         }
     }
 
+    if mode is .Checked && (data.len()-pos < 10u64 || data[pos] != SAB_TAG_POINTER || data[pos+5u64] != SAB_TAG_INT) {
+        fail Error { msg:"Missing ASM attribute or reserved word" }
+    }
+    let tags = Vec.new<u8>()
     let attribute: i64 = -1i64
     if pos < data.len() && data[pos] == SAB_TAG_POINTER {
         pos = pos + 1u64
@@ -1199,6 +1230,7 @@ fn sab_read_record(
     while pos < data.len() {
         let tag: u8 = data[pos]
         pos = pos + 1u64
+        if mode is .Checked && tag != SAB_TAG_END_OF_RECORD { tags.push(tag) }
         if tag == SAB_TAG_END_OF_RECORD {
             saw_terminator = true
             break
@@ -1239,7 +1271,7 @@ fn sab_read_record(
             nums.push(fv)
             tokens.push(AcisToken.Float(fv))
         } else if tag == SAB_TAG_STRING {
-            let s: str = sab_read_len_str(data, mut pos, 1u64)?
+            let s: str = sab_field_string(data,mut pos,mode)?
             push_sense_or_side(s, mut sense, mut sidedness_single)
             strings.push(s.clone())
             tokens.push(AcisToken.Str(s))
@@ -1264,7 +1296,7 @@ fn sab_read_record(
             refs.push(ptr)
             tokens.push(AcisToken.Pointer(ptr))
         } else if tag == SAB_TAG_ENTITY_TYPE || tag == SAB_TAG_SUBTYPE {
-            let s: str = sab_read_len_str(data, mut pos, 1u64)?
+            let s: str = sab_field_string(data,mut pos,mode)?
             strings.push(s.clone())
             tokens.push(AcisToken.Ident(s))
         } else if tag == SAB_TAG_SUBTYPE_START {
@@ -1328,20 +1360,20 @@ fn sab_read_record(
         strings: move strings,
         sense,
         sidedness_single,
-        tokens: move tokens,
+        tokens: move tokens, asm_tags:move tags,
     }
 }
 
 pub fn parse_sab_records(data: [u8]) -> AcisModel fails { Error } {
-    let parsed = parse_sab(data, false)?
+    let parsed = parse_sab(data, .Document)?
     parsed.0
 }
 
 pub fn parse_sab_prefix(data: [u8]) -> (AcisModel, u64) fails { Error } {
-    parse_sab(data, true)?
+    parse_sab(data, .Prefix)?
 }
 
-priv fn parse_sab(data: [u8], require_end: bool) -> (AcisModel, u64) fails { Error } {
+priv fn parse_sab(data: [u8], mode: SabMode) -> (AcisModel, u64) fails { Error } {
     if data.len() < 15u64 {
         fail Error { msg: "SAB header too short" }
     }
@@ -1356,11 +1388,12 @@ priv fn parse_sab(data: [u8], require_end: bool) -> (AcisModel, u64) fails { Err
     let num_records_hdr: i32 = sab_read_u32(data, mut pos)?.to_i32()
     let num_bodies: i32 = sab_read_u32(data, mut pos)?.to_i32()
     let hist_word: u32 = sab_read_u32(data, mut pos)?
+    if mode is .Checked && (!is_asm4 || hist_word != 4u32) { fail Error { msg:"Expected ASM BinaryFile4" } }
     let has_history: bool = (hist_word & 1u32) != 0u32
 
-    let product_id: str = sab_read_tagged_string(data, mut pos)?
-    let product_version: str = sab_read_tagged_string(data, mut pos)?
-    let date: str = sab_read_tagged_string(data, mut pos)?
+    let product_id: str = sab_header_text(data, mut pos, mode)?
+    let product_version: str = sab_header_text(data, mut pos, mode)?
+    let date: str = sab_header_text(data, mut pos, mode)?
 
     let spatial_resolution: f64 = sab_read_tagged_double(data, mut pos)?
     let normal_tolerance: f64 = sab_read_tagged_double(data, mut pos)?
@@ -1376,8 +1409,11 @@ priv fn parse_sab(data: [u8], require_end: bool) -> (AcisModel, u64) fails { Err
     while pos < data.len() {
         let tag: u8 = data[pos]
         if tag == SAB_TAG_ENTITY_TYPE || tag == SAB_TAG_SUBTYPE {
-            let rec: AcisRecord = sab_read_record(data, mut pos, rec_id, is_asm4)?
+            let rec: AcisRecord = sab_read_record(data, mut pos, rec_id, is_asm4, mode)?
             if rec.entity_type == "End-of-ACIS-data" || rec.entity_type == "End-of-ASM-data" {
+                if mode is .Checked && (pos >= data.len() || data[pos] != ASM4_END_TAG) {
+                    fail Error { msg:"Missing ASM end word" }
+                }
                 if is_asm4 && pos < data.len() && data[pos] == ASM4_END_TAG {
                     pos = pos + 1u64
                     let w: u32 = sab_read_u32(data, mut pos)?
@@ -1395,8 +1431,8 @@ priv fn parse_sab(data: [u8], require_end: bool) -> (AcisModel, u64) fails { Err
         }
     }
 
-    if require_end && !terminated { fail Error { msg: "Missing inline SAB terminator" } }
-    let final_count: i32 = if records.len() > 0u64 {
+    if !(mode is .Document) && !terminated { fail Error { msg: "Missing inline SAB terminator" } }
+    let final_count: i32 = if records.len() > 0u64 && !(mode is .Checked) {
         records.len().to_i32()
     } else {
         num_records_hdr
@@ -1848,13 +1884,13 @@ pub fn extract_brep(src: AcisModel) -> BrepSolid {
                 curve.spline = curve_binding(mut cache,src,i)
             }
             curves.push(move curve)
-        } else if et == "vertex" {
+        } else if et == "vertex" || et == "tvertex-vertex" {
             vtx_map.insert(rid, vtx_recs.len().to_i64())
             vtx_recs.push(i)
-        } else if et == "edge" {
+        } else if et == "edge" || et == "tedge-edge" {
             edge_map.insert(rid, edge_recs.len().to_i64())
             edge_recs.push(i)
-        } else if et == "coedge" {
+        } else if et == "coedge" || et == "tcoedge-coedge" {
             coedge_map.insert(rid, coedge_recs.len().to_i64())
             coedge_recs.push(i)
         } else if et == "loop" {
