@@ -1,0 +1,212 @@
+namespace solid.acis_brep
+
+pub struct IntCurve {
+    pub degree: u32
+    pub controls: model.entities_ext.SplineCtrlRow.SoA = model.entities_ext.SplineCtrlRow.SoA.new()
+    pub knots: Vec<f64> = Vec.new<f64>()
+}
+
+priv struct CurveCache {
+    values: Vec<IntCurve> = Vec.new<IntCurve>()
+    blocks: Vec<Option<Subtype>> = Vec.new<Option<Subtype>>()
+    ids: Map<u64,u64> = Map.new<u64,u64>()
+    indexed: bool = false
+}
+
+priv fn natural(t:AcisToken) -> Option<u64> {
+    if t is .Int(n) && n >= 0i64 { return .Some(n.to_u64()) }
+    .None
+}
+
+priv fn value(t:AcisToken) -> Option<f64> {
+    let f = token_as_float(t) ?? return .None
+    if !std.f64.is_finite(f) { return .None }
+    .Some(f)
+}
+
+priv fn curve_start(tokens:[AcisToken]) -> Option<(u64,bool)> {
+    let i = 0u64
+    while i < tokens.len() {
+        if tokens[i] is .Ident(s) {
+            if s == "nubs" || s == "nurbs" { return .Some((i,s == "nurbs")) }
+            if s == "null_surface" || s == "spline" || s == "plane" || s == "cone" || s == "sphere" || s == "torus" { return .None }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn read_curve(tokens:[AcisToken]) -> Option<IntCurve> {
+    let (start,rational) = curve_start(tokens) ?? return .None
+    if start + 4u64 > tokens.len() { return .None }
+    let p = natural(tokens[start + 1u64]) ?? return .None
+    let count = natural(tokens[start + 3u64]) ?? return .None
+    let i = start + 4u64
+    if p > 64u64 || count > (tokens.len() - i) / 2u64 { return .None }
+    let end = i + count * 2u64
+    let stride = if rational { 4u64 } else { 3u64 }
+    let n = 0u64
+    let prev = 0.0f64
+    while i < end {
+        let knot = value(tokens[i]) ?? return .None
+        let mult = natural(tokens[i+1u64]) ?? return .None
+        if mult > p + 1u64 || (n > 0u64 && knot < prev) { return .None }
+        prev = knot
+        n = n + mult
+        i = i + 2u64
+    }
+    if n < p + 1u64 || n < 2u64 { return .None }
+    let controls = n - p - 1u64
+    let available = 0u64
+    while i < tokens.len() && available < (controls + 2u64) * stride && token_as_float(tokens[i]) is .Some(_) {
+        available = available + 1u64
+        i = i + 1u64
+    }
+    let pad = available == (controls + 2u64) * stride
+    if pad { controls = controls + 2u64 }
+    if controls <= p || available < controls * stride { return .None }
+    let c = IntCurve { degree:p.to_u32() }
+    i = start + 4u64
+    while i < end {
+        let knot = value(tokens[i]) ?? return .None
+        let mult = natural(tokens[i+1u64]) ?? return .None
+        if pad && mult > 0u64 && c.knots.is_empty() { c.knots.push(knot) }
+        while mult > 0u64 { c.knots.push(knot); mult = mult - 1u64 }
+        i = i + 2u64
+    }
+    if pad {
+        let tail = c.knots[c.knots.len() - 1u64]
+        c.knots.push(tail)
+    }
+    if c.knots[p] >= c.knots[controls] { return .None }
+    while c.controls.len() < controls {
+        let x = value(tokens[i]) ?? return .None
+        let y = value(tokens[i+1u64]) ?? return .None
+        let z = value(tokens[i+2u64]) ?? return .None
+        let w = if rational { value(tokens[i+3u64]) ?? return .None } else { 1.0 }
+        c.controls.push(move model.entities_ext.SplineCtrlRow {x,y,z,w})
+        i = i + stride
+    }
+    .Some(move c)
+}
+
+priv fn reference(tokens:[AcisToken]) -> Option<u64> {
+    let i = 0u64
+    while i + 3u64 < tokens.len() {
+        if tokens[i] is .SubtypeStart {
+            if tokens[i+1u64] is .Ident(s) && s == "ref" && tokens[i+3u64] is .SubtypeEnd { return natural(tokens[i+2u64]) }
+            return .None
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn curve_binding(mut cache:CurveCache, m:AcisModel, i:u64) -> u64 {
+    let tokens = m.records[i].tokens.view_of()
+    if read_curve(tokens) is .Some(c) {
+        cache.values.push(move c)
+        return cache.values.len()
+    }
+    let id = reference(tokens) ?? return 0u64
+    if cache.ids.lookup(id) is .Some(index) { return index }
+    if !cache.indexed {
+        cache.blocks = subtype_index(m)
+        cache.indexed = true
+    }
+    if id >= cache.blocks.len() { return 0u64 }
+    let block = cache.blocks[id] ?? return 0u64
+    let source = m.records[block.record].tokens.view_of()
+    let index = 0u64
+    if read_curve(source[block.start..block.end]) is .Some(c) {
+        cache.values.push(move c)
+        index = cache.values.len()
+    }
+    cache.ids.insert(id,index)
+    index
+}
+
+priv fn IntCurve.domain(c:IntCurve, edge:BrepEdge, reversed:bool) -> Option<(f64,f64)> {
+    let n = c.controls.len()
+    let p = c.degree.to_u64()
+    if n <= p || c.knots.len() != n + p + 1u64 { return .None }
+    let start = if reversed { -edge.end_param } else { edge.start_param }
+    let end = if reversed { -edge.start_param } else { edge.end_param }
+    let a = std.f64.max(c.knots[p],std.f64.min(start,end))
+    let b = std.f64.min(c.knots[n],std.f64.max(start,end))
+    if b <= a { return .None }
+    .Some((a,b))
+}
+
+priv fn IntCurve.point(c:IntCurve, t:f64, tf:BrepTransform) -> model.types.Vec3 {
+    let v = c.controls.view_of()
+    apply_tf_point(tf,model.spline.evaluate(c.knots.view_of(),v.x,v.y,v.z,v.w,c.degree,t))
+}
+
+priv fn sample_intcurve(
+    c:IntCurve, edge:BrepEdge, forward:bool, reversed:bool, tf:BrepTransform, steps:u32, mut pts:Vec<model.types.Vec3>,
+) -> bool {
+    let (a,b) = c.domain(edge,reversed) ?? return false
+    let n = std.num.max(steps,1u32)
+    let i = 0u32
+    while i < n {
+        let j = if forward == reversed { n - i } else { i }
+        pts.push(c.point(a + (b-a)*(j.to_f64()/n.to_f64()),tf))
+        i = i + 1u32
+    }
+    true
+}
+
+priv fn part_spline(b:BrepSolid, edge:BrepEdge, forward:bool, tf:BrepTransform, pen:Pen, mut out:Parts) -> bool {
+    let curve = b.curves[edge.curve_idx.to_u64()]
+    if curve.spline == 0u64 || curve.spline > b.intcurves.len() { return false }
+    let c = b.intcurves[curve.spline - 1u64]
+    let n = c.controls.len()
+    if n < 2u64 { return false }
+    let (a,z) = c.domain(edge,curve.reversed) ?? return false
+    let row = model.entities_ext.SplineRow {
+        handle:out.curves.handseed, owner:pen.owner, layer:pen.layer, flags:pen.flags,
+        color_aci:pen.aci, color_rgb:pen.rgb, line_weight:pen.weight,
+    }
+    let reverse = forward == curve.reversed
+    if std.f64.abs(a - c.knots[c.degree.to_u64()]) <= 1e-9 && std.f64.abs(z - c.knots[n]) <= 1e-9 {
+        let m = c.knots.len()
+        if out.extended.spline_ctrls.len()+n > 0xFFFFFFFFu64 || out.extended.spline_knots.len()+m > 0xFFFFFFFFu64 { return false }
+        row.degree = c.degree.to_i32()
+        row.dwg_scenario = 1i32
+        row.ctrl_start = out.extended.spline_ctrls.len().to_u32()
+        row.ctrl_len = n.to_u32()
+        row.knot_start = out.extended.spline_knots.len().to_u32()
+        row.knot_len = m.to_u32()
+        let v = c.controls.view_of()
+        let i = 0u64
+        while i < n {
+            let j = if reverse { n - 1u64 - i } else { i }
+            let p = apply_tf_point(tf,xyz(v.x[j],v.y[j],v.z[j]))
+            if std.f64.abs(v.w[j]-1.0) > 1e-12 { row.spline_flags = 4u16 }
+            out.extended.spline_ctrls.push(move model.entities_ext.SplineCtrlRow {x:p.x,y:p.y,z:p.z,w:v.w[j]})
+            i = i + 1u64
+        }
+        i = 0u64
+        while i < m {
+            let k = if reverse { c.knots[0u64]+c.knots[m - 1u64]-c.knots[m - 1u64 - i] } else { c.knots[i] }
+            out.extended.spline_knots.push(k)
+            i = i + 1u64
+        }
+    } else {
+        if out.extended.spline_fits.len() + 33u64 > 0xFFFFFFFFu64 { return false }
+        row.dwg_scenario = 2i32
+        row.fit_start = out.extended.spline_fits.len().to_u32()
+        row.fit_len = 33u32
+        let i = 0u64
+        while i <= 32u64 {
+            let j = if reverse { 32u64 - i } else { i }
+            let p = c.point(a + (z-a)*(j.to_f64()/32.0),tf)
+            out.extended.spline_fits.push(move model.entities_ext.Point3Row { x:p.x,y:p.y,z:p.z })
+            i = i + 1u64
+        }
+    }
+    out.extended.splines.push(move row)
+    out.curves.handseed = out.curves.handseed + 1u64
+    true
+}
