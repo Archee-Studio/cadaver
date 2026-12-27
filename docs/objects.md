@@ -435,3 +435,11 @@ Use `doc.scene_object(handle)` to inspect a sun or sun study, a light list, the 
 ### DXF rendering presets
 
 `doc.scene_object(handle)` also reads standard render settings, Mental Ray and RapidRT presets, and graphics device properties. The standard preset stores its predefined flag from R2013 onward. RapidRT stores it after the filter size. Mental Ray has no such flag. `doc.replace_scene_object` rejects a flag the record cannot store. Graphics device highlights and shader settings retain all 64 bits.
+
+## Semantic inventory
+
+Use `model.inventory.Index.from_document(doc)` for the current in-memory tables and entities. For the native DWG records, call `objects.inventory(doc)` with the results of `dwg.objects_reader.read_dwg_objects` and `dwg.reader.read_dwg_bytes` on the same input. The DWG pass also sees block delimiters, native object records, class names and non-entity extended data. The document provides the header, summary and preview payloads.
+
+Resolve a handle with `index.resolve(h)`. Zero identifies the document. A missing target returns `None`. A node has a kind and an index in its source. Use `index.type_name(node)` to read the shared type name. In a document the source index is the table row or entity order. In a DWG it is the handle entry. Rebuild after editing.
+
+`index.outgoing(h)` borrows a contiguous slice of ownership, extension dictionary and reactor links without copying it. To include links from unresolved table controls, scan `index.links`. Both endpoints are handles. An undecodable application payload has absent values. The skipped count reports damaged records detected during indexing. A zero count alone does not prove file fidelity.
