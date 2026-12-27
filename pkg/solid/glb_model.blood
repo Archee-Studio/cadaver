@@ -1,0 +1,200 @@
+namespace solid.gltf
+
+@derive(Copy)
+pub struct Settings {
+    pub insunits: i16 = 4i16
+    pub base: model.types.Vec3 = model.types.Vec3 {}
+    pub chord_tolerance: Option<f64> = .None
+    pub close_gaps: Option<f64> = .None
+}
+
+pub fn Settings.metres(s: Settings) -> f64 {
+    if s.insunits < 1i16 || s.insunits > 24i16 { return 0.001 }
+    model.geo.metres(s.insunits.to_i32())
+}
+
+pub fn Settings.unit(s: Settings) -> str {
+    match s.insunits {
+        1i16 => "inches", 2i16 => "feet", 3i16 => "miles", 5i16 => "centimeters",
+        6i16 => "meters", 7i16 => "kilometers", 8i16 => "microinches", 9i16 => "mils",
+        10i16 => "yards", 11i16 => "angstroms", 12i16 => "nanometers", 13i16 => "microns",
+        14i16 => "decimeters", 15i16 => "decameters", 16i16 => "hectometers",
+        17i16 => "gigameters", 18i16 => "astronomical units", 19i16 => "light years",
+        20i16 => "parsecs", 21i16 => "US survey feet", 22i16 => "US survey inches",
+        23i16 => "US survey yards", 24i16 => "US survey miles", _ => "millimeters",
+    }
+}
+
+pub struct Paint {
+    pub layer: str
+    pub rgb: u32
+    pub opacity: f32 = 1.0
+    pub double_sided: bool = false
+    pub tag: str = ""
+    pub app: str = ""
+}
+
+pub struct Summary {
+    pub triangles: u64 = 0u64
+    pub vertices: u64 = 0u64
+    pub degenerate: u64 = 0u64
+    pub dropped: u64 = 0u64
+    pub materials: u64 = 0u64
+    pub bounds_mm: model.types.BBox3 = model.types.BBox3.empty()
+    pub open_before: u64 = 0u64
+    pub open_after: u64 = 0u64
+    pub bridged: u64 = 0u64
+    pub holes: u64 = 0u64
+    pub repaired: u64 = 0u64
+}
+
+pub struct Export {
+    pub glb: Vec<u8>
+    pub report: Summary
+}
+
+@derive(Copy, Eq, Hash)
+struct Textured {
+    corner: Corner
+    u: u32
+    v: u32
+}
+
+struct Batch {
+    paint: Paint
+    mesh: solid.mesh.Buffer = solid.mesh.Buffer.new()
+    uv: Vec<(f32, f32)> = Vec.new<(f32, f32)>()
+    ids: Map<Textured, u32> = Map.new<Textured, u32>()
+}
+
+pub struct Builder {
+    pub settings: Settings
+    slots: Map<str, u64> = Map.new<str, u64>()
+    batches: Vec<Batch> = Vec.new<Batch>()
+    pub report: Summary = Summary {}
+}
+
+priv fn alpha(p: Paint) -> u64 { std.f64.round(p.opacity.to_f64()*255.0).to_u64() }
+
+priv fn group_key(p: Paint) -> str {
+    if p.tag != "" { return "t${p.app.len()}:${p.app}${p.tag}" }
+    "p${p.rgb}:${alpha(p)}:${p.layer}"
+}
+
+priv fn y_up(p: model.types.Vec3) -> model.types.Vec3 {
+    model.types.Vec3 { x: p.x, y: p.z, z: -p.y }
+}
+
+pub fn translation(p: model.types.Vec3, scale: f64) -> model.types.Vec3 {
+    y_up(solid.split.scaled(p, scale))
+}
+
+priv fn sign(x: f64) -> f64 { if x < 0.0 { -1.0 } else { 1.0 } }
+
+priv fn project_uv(p: model.types.Vec3, n: model.types.Vec3) -> (f32, f32) {
+    let x = std.f64.abs(n.x)
+    let y = std.f64.abs(n.y)
+    let z = std.f64.abs(n.z)
+    if x >= y && x >= z { return ((-p.z*sign(n.x)).to_f32(), (-p.y).to_f32()) }
+    if y >= z { return (p.x.to_f32(), (p.z*sign(n.y)).to_f32()) }
+    ((p.x*sign(n.z)).to_f32(), (-p.y).to_f32())
+}
+
+priv fn Batch.write(mut b: Batch, p: model.types.Vec3, n: model.types.Vec3, face: model.types.Vec3) {
+    let uv = project_uv(p, face)
+    let v = solid.mesh.Vert {
+        x: p.x.to_f32(), y: p.y.to_f32(), z: p.z.to_f32(),
+        nx: n.x.to_f32(), ny: n.y.to_f32(), nz: n.z.to_f32(),
+    }
+    let key = Textured { corner: corner(v), u: canonical(uv.0), v: canonical(uv.1) }
+    if b.ids.lookup(key) is .Some(id) { b.mesh.indices.push(id); return }
+    let index = b.mesh.verts.len().to_u32()
+    b.ids.insert(key, index)
+    b.mesh.indices.push(index)
+    b.mesh.bounds.expand_pt(v.x.to_f64(), v.y.to_f64(), v.z.to_f64())
+    b.mesh.verts.push(move v)
+    b.uv.push(uv)
+}
+
+priv fn normal(normals: [model.types.Vec3], i: u64, face: model.types.Vec3) -> model.types.Vec3 {
+    if normals.len() == 0u64 { return face }
+    let n = y_up(normals[i])
+    let len = std.f64.sqrt(solid.split.dot(n, n))
+    if len > 1.0e-12 && std.f64.is_finite(len) { return solid.split.unit(n) }
+    face
+}
+
+priv fn square(a: model.types.Vec3, b: model.types.Vec3) -> f64 {
+    let d = solid.split.sub(a, b)
+    solid.split.dot(d, d)
+}
+
+priv fn fits(p: model.types.Vec3) -> bool {
+    std.f64.abs(p.x) <= 3.4028234663852886e38 && std.f64.abs(p.y) <= 3.4028234663852886e38 && std.f64.abs(p.z) <= 3.4028234663852886e38
+}
+
+priv fn Batch.append(mut b: Batch, points: [model.types.Vec3], normals: [model.types.Vec3], s: Settings, mut report: Summary) {
+    let scale = s.metres()
+    let i = 0u64
+    while i+2u64 < points.len() {
+        let k = i
+        i = i+3u64
+        let a = translation(solid.split.sub(points[k], s.base), scale)
+        let c = translation(solid.split.sub(points[k+1u64], s.base), scale)
+        let d = translation(solid.split.sub(points[k+2u64], s.base), scale)
+        let cross = solid.split.cross(solid.split.sub(c, a), solid.split.sub(d, a))
+        let longest = std.num.max(square(a,c), std.num.max(square(c,d), square(d,a)))
+        let area = std.f64.sqrt(solid.split.dot(cross, cross))
+        if !fits(a) || !fits(c) || !fits(d) || !(area > longest*1.0e-12) {
+            report.degenerate = report.degenerate+1u64
+            continue
+        }
+        let face = solid.split.unit(cross)
+        let na = normal(normals, k, face)
+        let nc = normal(normals, k+1u64, face)
+        let nd = normal(normals, k+2u64, face)
+        for p in [a, c, d] { report.bounds_mm.expand_pt(p.x*1000.0, -p.z*1000.0, p.y*1000.0) }
+        if solid.split.dot(face, solid.split.add(solid.split.add(na, nc), nd)) < 0.0 {
+            face = solid.split.scaled(face, -1.0)
+            b.write(a, na, face)
+            b.write(d, nd, face)
+            b.write(c, nc, face)
+        } else {
+            b.write(a, na, face)
+            b.write(c, nc, face)
+            b.write(d, nd, face)
+        }
+        report.triangles = report.triangles+1u64
+    }
+}
+
+pub fn Builder.fill(mut b: Builder, points: [model.types.Vec3], normals: [model.types.Vec3], move paint: Paint) {
+    if !(paint.opacity > 0.0) || (normals.len() != 0u64 && normals.len() != points.len()) {
+        b.report.dropped = b.report.dropped + 1u64
+        return
+    }
+    let p = move paint
+    if p.opacity > 1.0 { p.opacity = 1.0 }
+    p.rgb = p.rgb & 0xFFFFFFu32
+    let key = group_key(p)
+    let slot = b.slots.lookup(key) ?? b.batches.len()
+    if slot == b.batches.len() {
+        b.slots.insert(move key, slot)
+        b.batches.push(move Batch { paint: move p })
+    } else if p.double_sided {
+        b.batches[slot].paint.double_sided = true
+    }
+    if normals.len() != 0u64 {
+        if b.settings.close_gaps is .Some(limit) {
+            let r = solid.split.close_gaps(points, normals, limit)
+            b.report.open_before = b.report.open_before+r.open_edges_before
+            b.report.open_after = b.report.open_after+r.open_edges_after
+            b.report.bridged = b.report.bridged+r.edges_bridged
+            b.report.holes = b.report.holes+r.holes_filled
+            if r.open_edges_before > 0u64 { b.report.repaired = b.report.repaired+1u64 }
+            b.batches[slot].append(r.surface.positions.view_of(), r.surface.normals.view_of(), b.settings, mut b.report)
+            return
+        }
+    }
+    b.batches[slot].append(points, normals, b.settings, mut b.report)
+}

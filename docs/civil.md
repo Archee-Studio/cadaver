@@ -79,6 +79,12 @@ Use `model.arrangement.build(paths)` to number the faces on the left and right o
 
 Call `arrangement.topology(container, site)` with distinct nonzero handles to obtain a fresh site graph. `graph.boundary(face_ids)` follows the perimeter of the selected faces and measures circular segments directly. Pass the graph to `dwg.civil_network.write_topology` with member handles in path order and parcel handles in face order. The in-memory closing point repeats the first point. Closed edges store it once in the drawing. This path builds a new lot and feature line network. It does not recover the editing history of an existing site.
 
+### Locate a parcel and place its label
+
+Use `arrangement.face_at(point, preferred_id)` to select a bounded face. A preferred face wins when the point lies in that face or on its boundary. Pass zero to choose the smallest containing face. `arrangement.label_point(face_id)` returns a candidate XY location for a parcel label. It tests clearance along both axes through the center of the extents and uses angle bisectors for triangles. Arc samples start at the stored node so rounding at a shared endpoint cannot open a gap during the containment test.
+
+Use `model.arrangement.drawn_rings(paths)` to keep independently drawn closed parcels intact where they overlap. To add a final path while keeping existing face IDs, pass `build_keeping(paths, keep, read)` the full ordered set of paths, a list of face IDs paired with a vertex on the side to retain and the earlier face records. Either list can be empty. Set `path.alignment` instead of `path.feature` for a solved alignment path that should have priority when assigning a divided face.
+
 ## Grading
 
 Use `scan.grading(index)` to read the parcel and label style of an `AECC_GRADING` entity. `scan.grading_group(index)` returns either the tree of name tags and group handles or a named group with its parcel, members, creator and optional tessellation settings. The longer settings layout leaves the automatic surface and volume flags unknown.
@@ -94,6 +100,12 @@ Build an unlinked grading entity with `GradePlan.pool(anchor)` or `GradePlan.fac
 Call `scan.site_gradings(index)` on an `AECC_FEATURE_STYLE` container to pair each grading with its cut and fill styles, group and projection faces. A zero grading handle marks an erased link. Call `projection()` for the combined start and end edges, or pass each face to `graph.grading_rings(face)` for its boundary paths. The graph stores nested element headers and any embedded binary solids in `elements`. Building a new topology from a graph with these elements is unsupported.
 
 Use `dwg.aec.patch_grading_styles` with the drawing bytes, container, grading, cut and fill handles to replace existing style links. The number of styles stays fixed. Pass zero for fill if the grading has only a cut style.
+
+### Read a grading design
+
+Call `scan.grade_to_distance_of(grading_handle)` for the source feature line, group, parent criteria, cut and fill styles, layer handle, one or two anchors and the daylight points in drawing order. A partial grading includes a distance range along its footprint. For multiple faces, Vellum joins the daylight pieces, clipping shared edges to the nodes reached by this grading. Arcs contribute their endpoints.
+
+`GradeTarget` uses rise over run for slopes. `Distance(distance, slope)` allows a negative slope. `Relative(height, slope)` uses a signed height and a positive slope. `Elevation(height, cut, fill)` and `Surface(handle, cut, fill)` use positive cut and fill slopes. Use `target.valid()` to check the values before use.
 
 ## Survey figures
 
