@@ -234,7 +234,7 @@ The DWG reader uses block control order to resolve anonymous picture names. A di
 
 TOLERANCE records keep their insertion point, direction, plane normal, dimension style and text. DXF uses `^J` for line breaks. The in-memory value contains a newline. R2018 output remaps a leader’s link to the frame when the entity handle changes.
 
-The plotter draws each nonempty `%%v` cell and strokes the geometric tolerance symbols in the frame plane. R13 and R14 DWG files can store the height and gap directly. Later files use the named style’s text height, gap and scale. Per-entity style overrides and viewport-specific placement remain outside this drawing path.
+The plotter draws each nonempty `%%v` cell and strokes the geometric tolerance symbols in the frame plane. R13 and R14 DWG files can store the height and gap directly. Later files use the named style’s text height, gap and scale. A viewport can replace the frame position and horizontal direction. Per-entity style overrides remain outside this drawing path.
 
 ## Helices
 
@@ -267,6 +267,8 @@ Plots use the stored offsets, element colors and line breaks. The style controls
 ## Annotation scales
 
 Each layout viewport can select its own TEXT and MTEXT positions, rotations and sizes. The extended DWG and DXF readers follow the context dictionary and match scale names and drawing units per paper unit. A sheet hides labels without that scale unless the layout requests all annotations. Labels marked to stay horizontal compensate for the viewport twist and enclosing insert rotations. A clipped insert can retain its stored label geometry.
+
+A scaled LEADER uses its selected vertices and the style’s paper arrow size, including a DIMASZ override. The annotation scale replaces DIMSCALE. Short first segments omit the arrow if less than two arrow lengths fit. A scaled HATCH uses the selected pattern lines directly, even at the default scale. A geometric tolerance uses the selected position and direction.
 
 Use `ext.annotations.resolve(viewport, entity)` to inspect the selection. After editing scale records or contexts in an extended DXF document, call `doc.refresh_annotations()` once before plotting. This rebuilds the index without reopening the drawing.
 
