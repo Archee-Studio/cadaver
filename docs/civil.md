@@ -146,6 +146,14 @@ This operation creates the parent and its children together. Reserve three conse
 
 After reading, inspect `design.offset` for the parent, side, locks, regions, transitions, element map and anchor identifiers. The geometry builder creates constant offsets. Other offset records can expose existing widening parameters when the underlying alignment elements are readable. Rewriting a nonlinear transition is unsupported.
 
+### Curb returns
+
+Use `dwg.civil_surface.add_curb_returns` to connect straight stretches of two existing road alignments in the named objects. Pass the Civil root handle, first free handle, layer ID and a slice of `model.aec.civil.CurbDraft` values. Reserve two consecutive helper handles plus one per turn. This operation and `add_offsets` each create a siteless alignment collection, so use one batch per drawing.
+
+Each draft supplies a handle, name, two road handles, signed offsets, radius and overlap lengths. A negative offset lies to the left of its road's increasing stations. The incoming road runs forward. Set `forward` to false to leave against the outgoing road's station order. Both overlaps must fit on the selected straight stretches. The writer rejects a batch if a turn cannot fit or a stored connection value is exactly zero or one, which would change the block length.
+
+Read `design.curb` for the two road references, station intervals, turn direction, radius and corner pick point. Circular returns carry a tangent, a free arc and a second tangent. Compound returns, intersection actions and attached profiles are outside this operation.
+
 ## Pipe networks
 
 `scan.network.systems` lists gravity and pressure systems, names, part lists and member handles. The scan resolves membership after visiting every record. Members it cannot classify stay in `unresolved`. Use `scan.network.links` with a part handle to find its network, style and definition.

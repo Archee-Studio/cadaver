@@ -1,0 +1,125 @@
+namespace dwg.civil_surface
+
+priv fn advance(p: model.types.Vec2, d: model.types.Vec2, s: f64) -> model.types.Vec2 {
+    model.types.Vec2 { x: p.x + d.x * s, y: p.y + d.y * s }
+}
+
+priv fn project(p: model.types.Vec2, b: Road, v: model.types.Vec2) -> f64 {
+    b.station + ((p.x - b.start.x) * v.x + (p.y - b.start.y) * v.y)
+}
+
+priv fn corner(a: Road, b: Road, draft: model.aec.civil.CurbDraft) -> Option<model.aec.civil.AlignmentDesign> {
+    if !a.reliable || !b.reliable { return .None }
+    let zero = model.types.Vec2 {}
+    let la = distance(zero, a.delta)
+    let lb = distance(zero, b.delta)
+    if la <= 0.0 || lb <= 0.0 { return .None }
+    let u = advance(zero, a.delta, 1.0 / la)
+    let v = advance(zero, b.delta, 1.0 / lb)
+    let den = u.x * v.y - u.y * v.x
+    if std.f64.abs(den) <= 1e-12 { return .None }
+    let dir = if draft.forward { 1.0 } else { -1.0 }
+    let travel = advance(zero, v, dir)
+    let p = advance(a.start, model.types.Vec2 { x: u.y, y: -u.x }, draft.offset_in)
+    let q = advance(b.start, model.types.Vec2 { x: v.y, y: -v.x }, draft.offset_out)
+    let t = ((q.x - p.x) * v.y - (q.y - p.y) * v.x) / den
+    let s = ((q.x - p.x) * u.y - (q.y - p.y) * u.x) / den
+    let meeting = advance(p, u, t)
+    let cosine = u.x * travel.x + u.y * travel.y
+    if cosine <= -1.0 || cosine >= 1.0 { return .None }
+    let sweep = std.f64.acos(cosine)
+    let (sn, cs) = std.f64.sin_cos(sweep)
+    let height = draft.radius * (1.0 - cs)
+    let before = draft.radius * sn - height * cs / sn
+    let after = height / sn
+    let tin = t - before
+    let tout = s + dir * after
+    let stop = tout + dir * draft.overlap_out
+    if tin - draft.overlap_in < -1e-9 || t > la + 1e-9 || tout < -1e-9 || tout > lb + 1e-9 || stop < -1e-9 || stop > lb + 1e-9 { return .None }
+    let left = advance(meeting, u, -before)
+    let right = advance(meeting, travel, after)
+    let start = advance(left, u, -draft.overlap_in)
+    let end = advance(right, travel, draft.overlap_out)
+    let arc_end = draft.overlap_in + draft.radius * sweep
+    let total = arc_end + draft.overlap_out
+    let hi = a.station + t - before
+    let lo = hi - draft.overlap_in
+    let x = project(right, b, v)
+    let y = project(end, b, v)
+    let low = if draft.forward { x } else { y }
+    let high = if draft.forward { y } else { x }
+    let eps = (lo + draft.overlap_in / 1000.0) - lo
+    let gap = (low + draft.overlap_out / 1000.0) - low
+    let at = ((b.start.x - a.start.x) * v.y - (b.start.y - a.start.y) * v.x) / den
+    let pick = advance(advance(advance(a.start, u, at), u, -0.5), travel, 0.5)
+    let d = model.aec.civil.AlignmentDesign.new(draft.handle)
+    d.style = draft.style
+    d.kind = 3i32
+    d.curb = .Some(move model.aec.civil.Curb {
+        radius: draft.radius, arc_end, pick, right: den * dir < 0.0, forward: draft.forward,
+        incoming: model.aec.civil.Connection {
+            road: a.handle, offset: draft.offset_in, overlap: draft.overlap_in, start: lo, end: hi,
+            own_start: eps, own_end: draft.overlap_in - eps, meeting: a.station + t,
+        },
+        outgoing: model.aec.civil.Connection {
+            road: b.handle, offset: draft.offset_out, overlap: draft.overlap_out, start: low, end: high,
+            own_start: if draft.forward { arc_end + gap } else { total - gap },
+            own_end: if draft.forward { total - gap } else { arc_end + gap }, meeting: project(meeting, b, v),
+        },
+    })
+    d.elements.push(model.aec.civil.Element { id: 1i32, next: 2i32, kind: .Line, a: start, b: left })
+    d.elements.push(model.aec.civil.Element { id: 2i32, previous: 1i32, next: 3i32, kind: .FreeArc, radius: draft.radius })
+    d.elements.push(model.aec.civil.Element { id: 3i32, previous: 2i32, kind: .Line, a: right, b: end })
+    .Some(move d)
+}
+
+priv fn curb_design(objects: dwg.writer_ac32.NamedObjects, draft: model.aec.civil.CurbDraft) -> Option<model.aec.civil.AlignmentDesign> {
+    if draft.name == "" || draft.handle == 0u64 || draft.incoming == draft.outgoing { return .None }
+    if !std.f64.is_finite(draft.offset_in) || !std.f64.is_finite(draft.offset_out) { return .None }
+    for n in [draft.overlap_in, draft.overlap_out, draft.radius] { if !std.f64.is_finite(n) || n <= 0.0 { return .None } }
+    let incoming = road_lines(objects, draft.incoming) ?? return .None
+    let outgoing = road_lines(objects, draft.outgoing) ?? return .None
+    for a in incoming {
+        for b in outgoing {
+            let result = corner(a, b, draft)
+            if result is .Some(_) { return move result }
+        }
+    }
+    .None
+}
+
+pub fn add_curb_returns(mut objects: dwg.writer_ac32.NamedObjects, root: u64, first: u64, layer: u32, turns: [model.aec.civil.CurbDraft]) -> bool {
+    if root == 0u64 || first == 0u64 || turns.len() == 0u64 || turns.len() > 65535u64 { return false }
+    if first > 0xFFFFFFFFFFFFFFFFu64 - (1u64 + turns.len()) { return false }
+    let end = first + 1u64 + turns.len()
+    if root >= first && root <= end { return false }
+    let taken = Map.new<u64, bool>()
+    let names = Map.new<str, bool>()
+    taken.insert(root, true)
+    for b in objects.aec {
+        if b.handle >= first && b.handle <= end { return false }
+        taken.insert(b.handle, true)
+    }
+    let head = first + 1u64
+    let children = Vec.new<dwg.aec.Body>()
+    let records = Vec.new<dwg.aec.Body>()
+    for draft in turns {
+        if (draft.handle >= first && draft.handle <= end) || taken.contains(draft.handle) { return false }
+        taken.insert(draft.handle, true)
+        let key = model.blocks.block_key(draft.name)
+        if names.contains(key) { return false }
+        names.insert(move key, true)
+        let d = curb_design(objects, draft) ?? return false
+        d.companion = head + 1u64 + children.len()
+        let plan = solve(d) ?? return false
+        let tag = 0x80030001u32 + children.len().to_u32()
+        children.push(move companion(d, plan, head, tag))
+        let body = alignment_body(d, draft.name) ?? return false
+        body.layer = layer
+        records.push(move body)
+    }
+    if !dwg.aec.offset_root(mut objects, root, first, head, children.view_of()) { return false }
+    for body in move children { objects.aec.push(move body) }
+    for body in move records { objects.aec.push(move body) }
+    true
+}
