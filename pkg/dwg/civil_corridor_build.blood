@@ -1,0 +1,69 @@
+namespace dwg.aec
+
+priv fn build_parts(scan: DwgScan, assemblies: [dwg.profile.Assembly]) -> Option<Vec<dwg.profile.Subassembly>> {
+    let needed = Map.new<u64, bool>()
+    for a in assemblies { for g in a.groups { for node in g.nodes { needed.insert(node.handle, true) } } }
+    let parts = Vec.new<dwg.profile.Subassembly>()
+    let i = 0u64
+    for row in scan.records {
+        if needed.contains(row.handle) {
+            let part = scan.subassembly(i) ?? return .None
+            parts.push(move part)
+        }
+        i = i + 1u64
+    }
+    .Some(move parts)
+}
+
+priv fn applied_record(scan: DwgScan, row: DwgRecord, c: model.aec.profile.CorridorHeader, assemblies: [dwg.profile.Assembly],
+    parts: [dwg.profile.Subassembly], style: u64) -> Option<Vec<u8>> {
+    let styles = RoadwayStyles { assembly: 0u64, subassembly: 0u64, code_set: c.code_set, corridor: c.style, feature: style }
+    let body = dwg.profile.built_corridor_body(c, assemblies, parts, styles, c.bounds) ?? return .None
+    wrap_corridor(scan.object_bytes.view_of(), row, body)
+}
+
+priv fn build_record(scan: DwgScan, row: DwgRecord, draft: model.aec.profile.CorridorHeader, build: model.aec.profile.CorridorBuild) -> Option<Vec<u8>> {
+    if !draft.geometry_complete || draft.baselines.len() != build.lines.len() { return .None }
+    let assemblies = corridor_parts(scan, draft) ?? return .None
+    let parts = build_parts(scan, assemblies.view_of()) ?? return .None
+    let old = if draft.first_record_count > 0i32 {
+        applied_record(scan, row, draft, assemblies.view_of(), parts.view_of(), build.feature_style) ?? return .None
+    } else {
+        unbuilt_record(scan.object_bytes.view_of(), row, draft, assemblies.view_of()) ?? return .None
+    }
+    if !corridor_unchanged(scan, row, old.view_of()) { return .None }
+    let c = draft.clone()
+    c.bounds = build.bounds
+    let index = 0u64
+    let i = 0u64
+    while i < c.baselines.len() {
+        c.baselines[i].features = build.lines[i].clone()
+        let j = 0u64
+        while j < c.baselines[i].regions.len() {
+            if index >= build.sections.len() { return .None }
+            c.baselines[i].regions[j].samples = build.sections[index].clone()
+            index = index + 1u64
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    if index != build.sections.len() { return .None }
+    applied_record(scan, row, c, assemblies.view_of(), parts.view_of(), build.feature_style)
+}
+
+pub fn patch_corridor_build(data: [u8], handle: u64, build: model.aec.profile.CorridorBuild) -> Vec<u8> fails { Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail Error { msg: "Corridor edits require R2018" } }
+    let scan = scan_dwg_aec(data)?
+    let index = record_index(scan, handle) ?? fail Error { msg: "Missing corridor" }
+    if build.feature_style != 0u64 {
+        let style = record_index(scan, build.feature_style) ?? fail Error { msg: "Missing feature style" }
+        if scan.records[style].dxf_name != "AECC_FEATURELINE_STYLE" { fail Error { msg: "Invalid feature style" } }
+    }
+    for c in scan.profiles.corridors {
+        if c.handle == handle {
+            let body = build_record(scan, scan.records[index], c, build) ?? fail Error { msg: "Invalid build or unsupported corridor layout" }
+            return write_grade(data, handle, move body)?
+        }
+    }
+    fail Error { msg: "Missing corridor definition" }
+}
