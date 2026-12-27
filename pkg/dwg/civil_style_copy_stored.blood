@@ -34,11 +34,32 @@ priv fn pointed(mut b: Body, at: u64, target: u64) -> bool {
     true
 }
 
+priv fn restamp(mut b: Body, at: u64, user: str) -> bool {
+    let strings = style_strings(b) ?? return false
+    if strings.len() < at + 2u64 { return false }
+    let w = bits.stream.BitWriter.new(.AC1032)
+    for i in 0u64..strings.len() { w.write_variable_text(if i == at || i == at + 1u64 { user } else { strings[i].clone() }) }
+    b.text = move w
+    true
+}
+
+priv fn stamp_times(data: [u8], handles: [u64], seconds: f64) -> Vec<u8> fails { Error } {
+    let out = data.to_vec()
+    for h in handles {
+        let style = display_of(out.view_of(), h)?
+        let stamp = filetime(seconds)
+        let _ = style.set(0x1600101Fu32, .Stamp(stamp))
+        let _ = style.set(0x1600101Eu32, .Stamp(stamp))
+        out = patch_display_style(out.view_of(), style)?
+    }
+    move out
+}
+
 priv fn Stored.place_copy(mut s: Stored, move plan: StyleCopy, items: [Body], held: [Vec<u64>]) -> u64 fails { Error } {
     let count = plan.records.len()
     for i in 0u64..count {
         if !remap_refs(mut plan.records[i], plan.remap, plan.importing) { fail style_refused("The style uses something the drawing lacks") }
-        if s.allocate() != plan.base + i { fail style_refused("The style copy cannot be numbered") }
+        if s.allocate() != plan.start + i { fail style_refused("The style copy cannot be numbered") }
     }
     if plan.markers is .Some(markers) {
         let node = items[plan.marker_index].clone()
@@ -143,7 +164,7 @@ priv fn Stored.mark_band_copy(mut s: Stored, source: u64, copy: u64) -> bool {
     s.put(move b)
 }
 
-priv fn Stored.copied_band_style(mut s: Stored, style: u64, name: str) -> u64 fails { Error } {
+priv fn Stored.copied_band_style(mut s: Stored, style: u64, name: str, user: str, mut stamped: Vec<u64>) -> u64 fails { Error } {
     let body = s.body(style) ?? fail style_refused("The style cannot be read")
     let owner = body.owner
     let node = s.node(owner) ?? fail style_refused("The style collection cannot be read")
@@ -157,6 +178,11 @@ priv fn Stored.copied_band_style(mut s: Stored, style: u64, name: str) -> u64 fa
         if at >= layout.handles.len() { fail style_refused("The band style cannot be read") }
         let target = layout.handles[at]
         if target != 0u64 && s.class_of(target) == "AECC_LABEL_COLLECTOR_STYLE" { used.push((at, target)) }
+    }
+    if used.len() > 0u64 {
+        let root = s.root_entry(45i32) ?? fail style_refused("The root settings cannot be read")
+        let settings = s.parsed_style(root) ?? fail style_refused("The root settings cannot be read")
+        if settings.keys.len() == 0u64 { fail style_refused("The root settings' list of label styles cannot be read") }
     }
     let old = style_id(body) ?? fail style_refused("The style cannot be read")
     let range = if old >= 0x80000000u32 { old & 0xFFFF0000u32 } else { 0x80000000u32 }
@@ -177,6 +203,11 @@ priv fn Stored.copied_band_style(mut s: Stored, style: u64, name: str) -> u64 fa
         listed.push(copy)
         let held = s.body(copy) ?? fail style_refused("A label style of the band cannot be read")
         for h in held.links() {
+            if s.class_of(h).starts_with("AECC_LABEL_") && s.body(h) is .Some(part) && part.owner == copy {
+                let id = style_id(part) ?? fail style_refused("A label style component cannot be read")
+                if !restamp(mut part, if id >= 0x80000000u32 { 2u64 } else { 1u64 }, user) || !s.put(move part) { fail style_refused("A label style component cannot be stamped") }
+                if !listed_handle(stamped.view_of(), h) { stamped.push(h) }
+            }
             if s.class_of(h) == "AECC_LABEL_TEXT_STYLE" && !listed_handle(listed.view_of(), h) { listed.push(h) }
         }
     }
@@ -198,17 +229,16 @@ priv fn listed_handle(items: [u64], handle: u64) -> bool {
     false
 }
 
-pub fn add_style_copy(data: [u8], style: u64, name: str) -> Added fails { Error } {
+pub fn add_style_copy(data: [u8], style: u64, name: str, user: str, unix_seconds: f64) -> Added fails { Error } {
     if std.text.trim(name) == "" { fail style_refused("A style needs a name") }
+    if !std.f64.is_finite(unix_seconds) { fail style_refused("Invalid time") }
     let s = open_stored(data)?
     let class = s.class_of(style)
-    if class == "AECC_LABEL_COLLECTOR_STYLE" {
-        let handle = s.copied_label_style(style, name)?
-        return Added { drawing: s.finish()?, handle }
-    }
+    if class == "AECC_LABEL_COLLECTOR_STYLE" { fail style_refused("This style cannot be copied") }
     if class.ends_with("_BAND_STYLE") {
-        let handle = s.copied_band_style(style, name)?
-        return Added { drawing: s.finish()?, handle }
+        let stamped = Vec.new<u64>()
+        let handle = s.copied_band_style(style, name, user, mut stamped)?
+        return Added { drawing: stamp_times(s.finish()?.view_of(), stamped.view_of(), unix_seconds)?, handle }
     }
     let source = s.body(style) ?? fail style_refused("The style cannot be read")
     let node = s.node(source.owner) ?? fail style_refused("The style collection cannot be read")
@@ -218,8 +248,14 @@ pub fn add_style_copy(data: [u8], style: u64, name: str) -> Added fails { Error 
     tree.base = s.next
     let plan = stage_style(items.view_of(), tree, items.view_of(), tree, style, name, []) ?? fail style_refused("This style cannot be copied")
     let held = held_reactors(s, plan, items.view_of())
+    let stamped = Vec.new<u64>()
+    for i in 0u64..plan.records.len() {
+        if plan.records[i].dxf_name != "AECC_VALIGNMENT_STYLE_EXTENSION" { continue }
+        if !restamp(mut plan.records[i], 1u64, user) { fail style_refused("The owned record cannot be stamped") }
+        stamped.push(plan.records[i].handle)
+    }
     let handle = s.place_copy(move plan, items.view_of(), held.view_of())?
-    Added { drawing: s.finish()?, handle }
+    Added { drawing: stamp_times(s.finish()?.view_of(), stamped.view_of(), unix_seconds)?, handle }
 }
 
 priv fn shared_rows(from: Stored, into: Stored) -> Vec<(u64, u64)> fails { Error } {
