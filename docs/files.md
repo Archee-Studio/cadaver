@@ -80,6 +80,8 @@ An entity can override its linetype, linetype scale, colour book name and transp
 
 The DWG readers from R2000 on, the R10 to R12 reader for linetypes, and the text and binary DXF readers fill them. DXF output and R2018 DWG output write them back. R2018 DWG output drops colour book names, and reading a book colour from DWG keeps the nearest index colour, not the true colour or the name. R2000 to R2007 DWG, R12 DWG and R12 DXF output still write the layer's linetype at scale 1 with no transparency. Plot style names on single entities are not kept. Edits that copy an entity do not copy these overrides yet.
 
+A plot shows model space. When model space is empty, it shows the first paper layout that holds something, and `vellum render-png` names that layout in a note and as `layout` in its JSON. Content of paper layouts is never drawn over model space.
+
 Plots dash each curve with the entity's linetype and scale. ByBlock content takes the linetype of its insert and keeps its own scale. With `PSLTSCALE` on, each viewport dashes model space so the pattern keeps its length on paper. One sheet compiles up to 16 different viewport scales, and further viewports use the model pattern.
 
 ## Text styles
