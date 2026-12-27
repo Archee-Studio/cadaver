@@ -1,0 +1,112 @@
+namespace dxf.ext
+
+priv struct Dangling {
+    tab_order: i16
+    handle: u64
+    index: u64
+    model: bool
+}
+
+priv struct FreePaper {
+    order: i64
+    handle: u64
+    index: u64
+}
+
+priv fn paper_order(key: str) -> Option<i64> {
+    let raw = std.bytes.of_str(key)
+    let all = raw.view_of()
+    let prefix = 12u64
+    if !key.starts_with("*PAPER_SPACE") { return .None }
+    if all.len() == prefix { return .Some(-1i64) }
+    if all.len() > prefix + 18u64 { return .None }
+    let order = 0i64
+    for i in prefix..all.len() {
+        if all[i] < 48u8 || all[i] > 57u8 { return .None }
+        order = order * 10i64 + (all[i] - 48u8).to_i64()
+    }
+    .Some(order)
+}
+
+priv fn before(a: Dangling, b: Dangling) -> bool {
+    a.tab_order < b.tab_order || (a.tab_order == b.tab_order && a.handle < b.handle)
+}
+
+priv fn rewire_layouts(mut doc: ExtendedDxfDoc) {
+    if doc.objects.layouts.len() == 0u64 { return }
+    let records = Map.new<u64, u64>()
+    for i in 0u64..doc.tables.block_records.len() {
+        if doc.tables.block_records.get_view(model.tables.BlockId { id: i.to_u32() }) is .Some(r) {
+            if r.handle != 0u64 { records.insert(r.handle, i) }
+        }
+    }
+    let owned = Map.new<u64, bool>()
+    let dangling = Vec.new<Dangling>()
+    for i in 0u64..doc.objects.layouts.len() {
+        if doc.objects.layouts.get_view(model.objects.LayoutId { id: i.to_u32() }) is .Some(l) {
+            if records.contains(l.block_record_handle) { owned.insert(l.block_record_handle, true) }
+            else {
+                let name = model.tables.normalize_name(l.name)
+                dangling.push(Dangling { tab_order: l.tab_order, handle: l.handle, index: i, model: name == "MODEL" })
+            }
+        }
+    }
+    if dangling.len() == 0u64 { return }
+    let free = Vec.new<FreePaper>()
+    let model_block = 0u64
+    let model_index = 0u64
+    for i in 0u64..doc.tables.block_records.len() {
+        if doc.tables.block_records.get_view(model.tables.BlockId { id: i.to_u32() }) is .Some(r) {
+            if r.handle == 0u64 { continue }
+            let key = model.blocks.block_key(r.name)
+            if key == "*MODEL_SPACE" {
+                model_block = r.handle
+                model_index = i
+            }
+            if !owned.contains(r.handle) && paper_order(key) is .Some(order) {
+                free.push(FreePaper { order, handle: r.handle, index: i })
+            }
+        }
+    }
+    let used = Map.new<u64, bool>()
+    for _ in 0u64..dangling.len() {
+        let pick = dangling.len()
+        for j in 0u64..dangling.len() {
+            if used.contains(j) { continue }
+            if pick == dangling.len() || before(dangling[j], dangling[pick]) { pick = j }
+        }
+        if pick == dangling.len() { break }
+        used.insert(pick, true)
+        let item = dangling[pick]
+        let target = 0u64
+        let at = 0u64
+        if item.model {
+            if model_block == 0u64 || owned.contains(model_block) { continue }
+            target = model_block
+            at = model_index
+        } else {
+            let best = free.len()
+            for k in 0u64..free.len() {
+                if owned.contains(free[k].handle) { continue }
+                if best == free.len() || free[k].order < free[best].order
+                    || (free[k].order == free[best].order && free[k].handle < free[best].handle) { best = k }
+            }
+            if best == free.len() { continue }
+            target = free[best].handle
+            at = free[best].index
+        }
+        owned.insert(target, true)
+        let layout_id = model.objects.LayoutId { id: item.index.to_u32() }
+        if doc.objects.get_layout(item.handle) is .Some(l) {
+            let changed: model.objects.Layout = l.to_owned()
+            model.objects.Layout.set_block_record(mut changed, target)
+            doc.objects.layouts.set_at(layout_id, move changed)
+        }
+        let block_id = model.tables.BlockId { id: at.to_u32() }
+        if doc.tables.block_records.get_view(block_id) is .Some(r) {
+            let changed = model.tables.BlockRecord.renamed(r, r.name, r.base_point)
+            model.tables.BlockRecord.set_layout(mut changed, item.handle)
+            doc.tables.block_records.set_at(block_id, move changed)
+        }
+    }
+}

@@ -599,8 +599,12 @@ struct EntityCommon {
     has_ds_data: bool
     lt_kind: u8 = 0u8
     lt_record: u64 = 0u64
+    book_record: u64 = 0u64
+    plot_kind: u8 = 0u8
+    plot_record: u64 = 0u64
     lt_scale: f64 = 1.0
     transparency: u32 = 0u32
+    next: u64 = 0u64
 }
 
 fn read_common_entity_data(
@@ -683,11 +687,12 @@ fn read_entity_tail(
         }
     }
 
+    let next = 0u64
     if !is_r2004_plus(ver) {
         let nolinks: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
         if !nolinks {
             let _prev_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
-            let _next_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+            next = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
         }
     }
 
@@ -697,8 +702,9 @@ fn read_entity_tail(
         let cm: bits.stream.CmColor = bits.stream.MergedBitCursor.read_cm_color(mut mr, data)
         bits.stream.EncColor { word: 0u16, color: cm }
     }
+    let book_record = 0u64
     if is_r2004_plus(ver) && enc.has_book {
-        let _cb_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        book_record = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
     }
 
     let lt_scale: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
@@ -724,6 +730,7 @@ fn read_entity_tail(
         let flags: u16 = if entity_mode == 1u8 { 1u16 } else { 0u16 }
         if inv { flags = flags | 2u16 }
         return EntityCommon {
+            next,
             extension, handle: handle,
             owner_handle: owner_handle,
             entity_mode: entity_mode,
@@ -732,7 +739,7 @@ fn read_entity_tail(
             color_rgb: color_rgb,
             line_weight: -1i16,
             flags: flags,
-            lt_kind, lt_record, lt_scale, transparency,
+            lt_kind, lt_record, lt_scale, transparency, book_record,
             has_ds_data: has_ds_data,
         }
     }
@@ -749,10 +756,12 @@ fn read_entity_tail(
 
     let binding = dwg.reader.read_binding(mut mr, data, ver)
 
+    let plot_kind = 0u8
+    let plot_record = 0u64
     if is_r2000_plus(ver) {
-        let ps_flags: u8 = bits.stream.BitCursor.read_2bits(mut mr.main, data)
-        if ps_flags == 3u8 {
-            let _ps_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        plot_kind = bits.stream.BitCursor.read_2bits(mut mr.main, data)
+        if plot_kind == 3u8 {
+            plot_record = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
         }
     }
 
@@ -778,6 +787,7 @@ fn read_entity_tail(
     let flags: u16 = if entity_mode == 1u8 { 1u16 } else { 0u16 }
     if inv { flags = flags | 2u16 }
     EntityCommon {
+        next,
         binding,
         extension, handle: handle,
         owner_handle: owner_handle,
@@ -787,7 +797,7 @@ fn read_entity_tail(
         color_rgb: color_rgb,
         line_weight: line_weight,
         flags: flags,
-        lt_kind, lt_record, lt_scale, transparency,
+        lt_kind, lt_record, lt_scale, transparency, book_record, plot_kind, plot_record,
         has_ds_data: has_ds_data,
     }
 }
@@ -2139,6 +2149,7 @@ struct PendingPoly {
 }
 
 struct PendingVert {
+    layer: u32 = 4294967295u32
     handle: u64
     owner: u64
     x: f64
@@ -2151,6 +2162,7 @@ struct PendingVert {
     vert_flags: u16
     id: i32
     face: Option<model.entities_ext.PolyFaceRow> = .None
+    next: u64 = 0u64
 }
 
 priv fn decode_polyline(
@@ -2234,6 +2246,7 @@ fn decode_vertex_2d(
     let tangent: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
     let idx: u64 = pending_verts.len()
     pending_verts.push(move PendingVert {
+        next: ec.next,
         handle: ec.handle,
         owner: ec.owner_handle,
         x: x, y: y, z: z,
@@ -2271,6 +2284,7 @@ fn decode_vertex_3d(
     }
     let idx: u64 = pending_verts.len()
     pending_verts.push(move PendingVert {
+        next: ec.next,
         handle: ec.handle,
         owner: ec.owner_handle,
         x: pos.x, y: pos.y, z: pos.z,
@@ -2286,10 +2300,61 @@ fn decode_vertex_3d(
     }
 }
 
+priv fn set_vertex_layer(mut pending: Vec<PendingVert>, layer: u32) {
+    if pending.len() == 0u64 { return }
+    let last = pending.len() - 1u64
+    pending[last].layer = layer
+}
+
+priv fn chain_order(found: [u64], verts: [PendingVert]) -> Vec<u64> {
+    let plain = Vec.with_capacity<u64>(found.len())
+    let linked = false
+    for i in found {
+        plain.push(i)
+        if verts[i].next != 0u64 { linked = true }
+    }
+    if !linked { return move plain }
+    let members = Map.new<u64, u64>()
+    for i in found {
+        let h = verts[i].handle
+        if h == 0u64 || members.contains(h) { return move plain }
+        members.insert(h, i)
+    }
+    let incoming = Map.new<u64, bool>()
+    for i in found {
+        if members.contains(verts[i].next) { incoming.insert(verts[i].next, true) }
+    }
+    let head = 0u64
+    let heads = 0u64
+    for i in found {
+        if !incoming.contains(verts[i].handle) {
+            head = verts[i].handle
+            heads = heads + 1u64
+        }
+    }
+    if heads != 1u64 { return move plain }
+    let out = Vec.with_capacity<u64>(found.len())
+    let seen = Map.new<u64, bool>()
+    let current = head
+    while members.lookup(current) is .Some(i) {
+        if seen.contains(current) { break }
+        seen.insert(current, true)
+        out.push(i)
+        current = verts[i].next
+    }
+    if out.len() != found.len() { return move plain }
+    move out
+}
+
 priv fn append_vertex(mut ext: model.entities_ext.ExtendedEntities, v: PendingVert) {
-    if v.face is .Some(face) { ext.poly_faces.push(face); return }
+    if v.face is .Some(face) {
+        let held = face
+        held.layer = v.layer
+        ext.poly_faces.push(held)
+        return
+    }
     ext.poly_verts.push(move model.entities_ext.PolyVertexRow {
-        x: v.x, y: v.y, z: v.z, start_width: v.start_width, end_width: v.end_width, bulge: v.bulge,
+        layer: v.layer, x: v.x, y: v.y, z: v.z, start_width: v.start_width, end_width: v.end_width, bulge: v.bulge,
         curve_tangent: v.curve_tangent, vert_flags: v.vert_flags, handle: v.handle, id: v.id,
     })
 }
@@ -2305,16 +2370,41 @@ fn finalize_polylines(
     let nv: u64 = pending_verts.len()
     let heads = Map.new<u64, u64>()
     let links = Vec.new<u64>()
+    let owners = Map.new<u64, u64>()
+    let groups = Vec.new<Vec<u64>>()
     let pi = 0u64
     while pi < np {
         let p = pending_polys[pi]
         let vstart = ext.poly_verts.len().to_u32()
         let fstart = ext.poly_faces.len().to_u32()
         if p.owned_len > 0u64 {
+            let listed = Map.new<u64, bool>()
             let oi = p.owned_start
             while oi < p.owned_start + p.owned_len {
-                if vert_by_handle.lookup(owned_handles[oi]) is .Some(vi) { append_vertex(mut ext, pending_verts[vi]) }
+                if vert_by_handle.lookup(owned_handles[oi]) is .Some(vi) {
+                    append_vertex(mut ext, pending_verts[vi])
+                    listed.insert(vi, true)
+                }
                 oi = oi + 1u64
+            }
+            if listed.len() < p.owned_len && p.handle != 0u64 {
+                if owners.len() == 0u64 {
+                    for j in 0u64..nv {
+                        let owner = pending_verts[j].owner
+                        let at = owners.lookup(owner) ?? groups.len()
+                        if at == groups.len() {
+                            owners.insert(owner, at)
+                            groups.push(Vec.new<u64>())
+                        }
+                        groups[at].push(j)
+                    }
+                }
+                if owners.lookup(p.handle) is .Some(at) {
+                    for j in 0u64..groups[at].len() {
+                        let vi = groups[at][j]
+                        if !listed.contains(vi) { append_vertex(mut ext, pending_verts[vi]) }
+                    }
+                }
             }
         } else if p.handle != 0u64 {
             if links.len() == 0u64 {
@@ -2326,11 +2416,14 @@ fn finalize_polylines(
                     heads.insert(owner, j)
                 }
             }
+            let found = Vec.new<u64>()
             let vi = heads.lookup(p.handle) ?? nv
             while vi < nv {
-                append_vertex(mut ext, pending_verts[vi])
+                found.push(vi)
                 vi = links[nv - vi - 1u64]
             }
+            let order = chain_order(found.view_of(), pending_verts.view_of())
+            for at in order { append_vertex(mut ext, pending_verts[at]) }
             heads.insert(p.handle, nv)
         }
         let vlen: u32 = (ext.poly_verts.len() - vstart.to_u64()).to_u32()
@@ -2722,7 +2815,12 @@ fn read_sections(sec: dwg.headers.DwgSections, budget: MeshFaceBudget, elsewhere
                 let ec: EntityCommon = read_common_entity_data(mut rec.mr, objects, sec.version)
                 if ec.entity_mode == 1u8 && paper_space != 0u64 { ec.owner_handle = paper_space }
                 if ec.binding.mode != 0u8 || ec.binding.shadow != 0u8 { ext.appearance.values.insert(ec.handle, ec.binding) }
-                ext.appearance.set_stored(ec.handle, ec.lt_kind, ec.lt_record, ec.lt_scale, ec.transparency)
+                ext.appearance.set_stored(ec.handle, ec.lt_kind, ec.lt_record, ec.lt_scale, ec.transparency, ec.book_record, ec.plot_kind, ec.plot_record)
+                if ec.preview_len >= 8u64 && tc != OBJ_CACHED && ec.handle != 0u64 {
+                    let preview = prefix
+                    preview.set_bit_position(objects, ec.preview_start)
+                    ext.appearance.previews.insert(ec.handle, dwg.objects_reader.read_bytes_vec(mut preview, objects, ec.preview_len))
+                }
                 let layer_id: u32 = resolve_layer_id(layer_map, ec.layer_handle)
                 if tc == OBJ_SPLINE || tc == OBJ_HELIX {
                     let spline = decode_spline(mut rec.mr, objects, sec.version, ec, layer_id, rec.span_start, rec.span_end, mut ext)
@@ -2758,7 +2856,7 @@ fn read_sections(sec: dwg.headers.DwgSections, budget: MeshFaceBudget, elsewhere
                 } else if tc == OBJ_MESH {
                     decode_mesh(mut rec.mr, objects, budget, ec, layer_id, rec.span_start, rec.span_end, mut ext)
                 } else if tc == OBJ_TABLE {
-                    decode_table(mut rec.mr, objects, sec.version, ec, layer_id, block_map, rec.span_start, rec.span_end, mut ext)
+                    decode_table(mut rec.mr, objects, sec.version, ec, layer_id, block_map, style_map, rec.span_start, rec.span_end, mut ext)
                 } else if tc >= OBJ_DGNUNDERLAY && tc <= OBJ_PDFUNDERLAY {
                     decode_underlay(mut rec.mr, objects, ec, layer_id, rec.span_start, rec.span_end, (OBJ_PDFUNDERLAY - tc).to_u8(), mut ext)
                 } else if tc == OBJ_GEOMAP {
@@ -2829,8 +2927,10 @@ fn read_sections(sec: dwg.headers.DwgSections, budget: MeshFaceBudget, elsewhere
                     decode_polyline(mut rec.mr, objects, sec.version, tc, ec, layer_id, rec.span_start, rec.span_end, mut owned_handles, mut pending_polys)
                 } else if tc == OBJ_VERTEX_2D {
                     decode_vertex_2d(mut rec.mr, objects, sec.version, ec, mut pending_verts, mut vert_by_handle)
+                    set_vertex_layer(mut pending_verts, layer_id)
                 } else if tc == OBJ_VERTEX_3D || tc == OBJ_VERTEX_PFACE || tc == OBJ_VERTEX_FACE || tc == OBJ_VERTEX_MESH {
                     decode_vertex_3d(mut rec.mr, objects, ec, tc, mut pending_verts, mut vert_by_handle)
+                    set_vertex_layer(mut pending_verts, layer_id)
                 }
             }
         }
@@ -2938,6 +3038,8 @@ fn read_sections(sec: dwg.headers.DwgSections, budget: MeshFaceBudget, elsewhere
         if annotated { scaled = .Some(paper_space) }
     }
     ext.appearance.name_records(line_names)
+    dwg.objects_reader.books(objects, sec.version, handles, mut ext.appearance)
+    dwg.objects_reader.plots(objects, sec.version, handles, mut ext.appearance)
     ext.bind_mline_styles()
     finalize_polylines(pending_polys, owned_handles, pending_verts, vert_by_handle, mut ext)
     (move ext, scaled)
