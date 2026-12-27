@@ -361,6 +361,8 @@ A cylinder or cone can have openings across its angular seam. The tessellator sw
 
 For spherical trims, a stereographic projection moves the longitude seam and poles out of the triangulation. Oriented circular boundaries distinguish a cap from its complement. The tessellator keeps the sampled edge chords fixed and shares new interior midpoints between neighboring triangles. Refinement stops at the chord error for the requested angular resolution, 16 passes or 16,384 vertices.
 
+On a torus, the tessellator unwraps turns around both the axis and the tube. It aligns nested loops across either seam and joins two winding rings along a cut that avoids openings. It uses face direction to distinguish opposite half bands. Ambiguous winding or invalid data falls back to angular bounds.
+
 For a 2D polygon, call `model.tin.triangulate_xy(points, starts)` with unclosed rings of XY points and their first indices beginning at zero. Use simple, nonintersecting rings. The result indexes the original points in counterclockwise order.
 
 Set `scene.visual_style` before `Drawing.compile_into` to request fills. The shaded view uses front-facing mesh triangles and falls back to outlines when no triangle projects. Block instances use the same placement and color rules as linework. These are planar projections. They do not resolve occlusion between bodies, and views of tilted tori use approximate rings.
@@ -382,6 +384,14 @@ Modern DXF stores explicit material references in group 347 and shadow flags in 
 R2018 saves remap material handles for layers, ordinary entities, extended entities and modeler slots through the same definitions. Use the extended reader and writer to keep those definitions together. A missing explicit target falls back to ByLayer and keeps its shadow flags. The extended writer buffers the geometry stream while assigning handles when extended entities have appearance overrides.
 
 Use `ExtendedDxfDoc.into_geometry(move doc)` when preparing an R2018 drawing. It gathers MATERIAL definitions, including supported extension records, before moving the geometry. The CLI does this for DWG conversion. Going the other way, `dxf.writer.write_dwg_geometry` rebuilds the ACAD_MATERIAL dictionary in modern DXF. ByBlock uses the named ByBlock definition if present. Global and ByBlock without a definition have no explicit DXF target. Group 284 still carries the shadow flags.
+
+## DWG mesh limits
+
+`dwg.ext_entities.read_with_mesh_budget` takes a `MeshFaceBudget` per mesh. The two limits count whole faces and their vertex indices. Skipping a face leaves room for smaller faces later. A mesh with omitted faces has `faces_truncated` set. Its edges, creases and override option are still read.
+
+`MeshFaceBudget.from_system()` reads Linux memory counters once per opening. It uses the smaller of one eighth of installed memory and one quarter of available memory, allowing 240 bytes per face and 48 per index. It uses the available counter alone when only one is known. The floor and fallback on systems without `/proc/meminfo` are 250,000 faces and 1,000,000 indices. Set either field directly to override it. Use `from_host_memory(total, available)` to supply byte counts from a sandbox.
+
+The CLI applies the system budget to DWG plotting and extended conversion and stops if it would drop faces. The in-memory `Drawing.open_plot` and `read_dwg_extended_entities` paths use the record length without a separate face budget. Call `Drawing.open_plot_with_budget` to set limits without reading host files.
 
 ## Custom DWG records
 

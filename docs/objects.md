@@ -380,6 +380,12 @@ The extended DXF writer and the DWG geometry converter create linked table data 
 
 Changing a display string replaces that cell’s old contents and cached field in both representations. The writer retains adjacent contents, custom data, formatting and geometry. For an existing table it updates the recognized object bodies in place in the DXF record sequence, keeping the surrounding owner, reactor and private data. An existing extension with malformed or missing linked content stays intact.
 
+### Save selected DXF object edits
+
+Read the original bytes with `dxf.ext.read_dxf_extended`, make edits on that document, then call `dxf.ext.patch_objects(original, doc, handles)`. Pass each changed application object handle once, in any order. The result keeps all unselected bytes, including geometry, class numbers and unknown objects. Binary input keeps its original group code width.
+
+The patch checks each selected source record against the version first read. A missing, stale or repeated record rejects the whole patch. Reopen the result before starting the next transaction. Use `patch_fields` for fields and `patch_map_data` for Map rows. A material edit that also changes an `ADVMATERIAL` XRecord requires a full save.
+
 ### DXF proxy objects and registered classes
 
 Use `doc.proxy_object(handle)` on an extended DXF document to inspect an `ACAD_PROXY_OBJECT`. Its `streams()` method returns the binary payload and string stream in separate buffers. Each keeps its declared bit length. To change the payload, call `set_streams(data_bits, data, text_bits, text)` on the record, then `doc.replace_proxy(record)`. Objects carrying their own DXF groups reject binary replacement. The writer updates class numbers when the class list changes.

@@ -1,0 +1,81 @@
+namespace dxf.ext
+
+priv struct ObjectCursor {
+    bin: dxf.binary.BinCursor = dxf.binary.BinCursor {}
+    text: ExtCursor = ExtCursor {}
+}
+
+priv fn ObjectCursor.next(mut cursor: ObjectCursor, src: [u8]) -> ExtPair fails { dxf.writer.DeltaError } {
+    if cursor.bin.len == 0u64 { return next_pair(src,mut cursor.text) }
+    let p = try { dxf.binary.read_pair(src,mut cursor.bin)? }
+        catch { dxf.binary.BinaryDxfError { msg } => fail dxf.writer.DeltaError { msg } }
+    ExtPair { valid:!p.eof,code:p.code,pair_start:p.pair_start,val_start:p.val_start,val_end:p.val_end }
+}
+
+priv fn patch_record(mut out: std.bytes.Bytes, obj: AppObject, src: [u8], lo: u64, hi: u64, cursor: ObjectCursor) fails { dxf.writer.DeltaError } {
+    let changed = dxf.writer.DeltaError { msg:"DXF object differs from its original record" }
+    if obj.changed_asset { fail dxf.writer.DeltaError { msg:"Material edit also changes its ADVMATERIAL record" } }
+    let binary = cursor.bin.len != 0u64
+    let expected = match obj.original { .Some(bytes) => bytes, .None => obj.body }
+    if binary {
+        let text = std.bytes.Bytes.with_capacity(expected.len())
+        dxf.binary.ascii_span(src,lo,hi,mut text)
+        if !model.types.bytes_eq(text.view_of(),expected.view_of()) { fail changed }
+    } else if !model.types.bytes_eq(src[lo..hi],expected.view_of()) { fail changed }
+    if obj.original is .None || model.types.bytes_eq(obj.body.view_of(),expected.view_of()) {
+        out.push_bytes(src[lo..hi])
+    } else if binary {
+        try { dxf.binary.write_pairs(mut out,obj.body.view_of(),cursor.bin.single_byte_codes)? }
+        catch { dxf.binary.BinaryDxfError { msg } => fail dxf.writer.DeltaError { msg } }
+    } else { out.push_bytes(obj.body.view_of()) }
+}
+
+pub fn patch_objects(src: [u8], doc: ExtendedDxfDoc, handles: [u64]) -> Vec<u8> fails { dxf.writer.DeltaError } {
+    let pending = Map.new<u64,u64>()
+    let records = doc.app_objects.records.view_of()
+    for h in handles {
+        if h == 0u64 || pending.contains(h) { fail dxf.writer.DeltaError { msg:"Invalid DXF object selection" } }
+        let idx = doc.app_objects.handles.lookup(h) ?? fail dxf.writer.DeltaError { msg:"Missing application object" }
+        pending.insert(h,idx)
+    }
+    let cur = ObjectCursor { text:ExtCursor { len:src.len() } }
+    if dxf.binary.is_binary_dxf(src) {
+        cur.bin = try { dxf.binary.open_binary_cursor(src)? }
+            catch { dxf.binary.BinaryDxfError { msg } => fail dxf.writer.DeltaError { msg } }
+    }
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let start = 0u64
+    let inside = false
+    let count = 0u64
+    let lo = 0u64
+    let id: Option<u64> = .None
+    while true {
+        let p = cur.next(src)?
+        if !p.valid { fail dxf.writer.DeltaError { msg:"Truncated DXF object stream" } }
+        if p.code != 0i64 {
+            if inside && p.code == 5i64 && id is .None { id = .Some(pair_handle(src,p)) }
+            continue
+        }
+        if id is .Some(h) {
+            if pending.lookup(h) is .Some(idx) {
+                if idx >= records.len() { fail dxf.writer.DeltaError { msg:"Duplicate source object" } }
+                out.push_bytes(src[start..lo])
+                patch_record(mut out,records[idx],src,lo,p.pair_start,cur)?
+                start = p.pair_start
+                pending.insert(h,records.len())
+                count = count + 1u64
+            }
+            id = .None
+        }
+        let kw = pair_bytes(src,p)
+        if eq_kw(kw,"EOF") { break }
+        if eq_kw(kw,"SECTION") {
+            let q = cur.next(src)?
+            inside = q.valid && q.code == 2i64 && eq_kw(pair_bytes(src,q),"OBJECTS")
+        } else if eq_kw(kw,"ENDSEC") { inside = false }
+        lo = p.pair_start
+    }
+    if inside || count != handles.len() { fail dxf.writer.DeltaError { msg:"Incomplete DXF object selection" } }
+    out.push_bytes(src[start..src.len()])
+    out.into_vec()
+}
