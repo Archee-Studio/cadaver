@@ -1,0 +1,147 @@
+namespace dxf.ext
+
+struct AppObject {
+    body: Vec<u8>
+    proxy: bool
+    class_pos: Option<u64> = .None
+}
+
+struct AppObjects {
+    records: Vec<AppObject> = Vec.new<AppObject>()
+    handles: Map<u64,u64> = Map.new<u64,u64>()
+    classes: Vec<model.entities_ext.ProxyClass> = Vec.new<model.entities_ext.ProxyClass>()
+    names: Map<str,u64> = Map.new<str,u64>()
+}
+
+priv fn app_class(kw: [u8]) -> Option<model.entities_ext.ProxyClass> {
+    let (dxf,cpp,app) = if eq_kw(kw,"ACAD_PROXY_OBJECT_WRAPPER") { ("ACAD_PROXY_OBJECT_WRAPPER","AcDbProxyObjectWrapper","ObjectDBX Classes") }
+        else if eq_kw(kw,"AEC_REFEDIT_STATUS_TRACKER") { ("AEC_REFEDIT_STATUS_TRACKER","AecDbRefEditStatusTracker","AecArchBase") }
+        else if eq_kw(kw,"EXACXREFPANELOBJECT") { ("EXACXREFPANELOBJECT","ExAcXREFPanelObject","EXAC_ESW") }
+        else if eq_kw(kw,"XREFPANELOBJECT") { ("XREFPANELOBJECT","ExAcXREFPanelObject","EXAC_ESW") }
+        else if eq_kw(kw,"NPOCOLLECTION") { ("NPOCOLLECTION","AcDbImpNonPersistentObjectsCollection","ObjectDBX Classes") }
+        else if eq_kw(kw,"MCDBCONTAINER2") { ("McDbContainer2","McDbContainer2","NanoSPDS") }
+        else { return .None }
+    .Some(model.entities_ext.ProxyClass { dxf,cpp,app })
+}
+
+fn AppObjects.register(mut a: AppObjects, c: model.entities_ext.ProxyClass) -> u64 {
+    let k = model.blocks.block_key(c.dxf)
+    if a.names.lookup(k) is .Some(i) {
+        a.classes[i].count = a.classes[i].count + 1u64
+        return i
+    }
+    let i = a.classes.len()
+    a.names.insert(move k,i)
+    a.classes.push(model.entities_ext.ProxyClass { dxf:c.dxf.clone(),cpp:c.cpp.clone(),app:c.app.clone(),flags:c.flags,zombie:c.zombie,count:1u64 })
+    i
+}
+
+fn AppObjects.keep(mut a: AppObjects, h: u64, kw: [u8], raw: [u8]) -> bool {
+    let proxy = eq_kw(kw,"ACAD_PROXY_OBJECT")
+    let pos: Option<u64> = .None
+    if !proxy {
+        let c = app_class(kw) ?? return false
+        pos = .Some(a.register(c))
+    }
+    if h != 0u64 { a.handles.insert(h,a.records.len()) }
+    let bytes = std.bytes.Bytes.with_capacity(raw.len())
+    bytes.push_bytes(raw)
+    a.records.push(AppObject { body:bytes.into_vec(),proxy,class_pos:pos })
+    true
+}
+
+priv fn class_pair(raw: [u8]) -> Option<(i32,u64,u64)> {
+    let r = ExtCursor { len:raw.len() }
+    let body = false
+    while true {
+        let p = next_pair(raw,mut r)
+        if !p.valid { break }
+        if p.code == 100i64 { body = eq_kw(pair_bytes(raw,p),"AcDbProxyObject") }
+        if body && p.code == 91i64 { return .Some((pair_i64(raw,p).to_i32(),p.pair_start,r.at)) }
+        if body && p.code == 70i64 { break }
+    }
+    .None
+}
+
+fn AppObjects.bind(mut a: AppObjects, source: Map<i32,model.entities_ext.ProxyClass>) {
+    if a.records.len() == 0u64 { return }
+    for id in source.keys_view() {
+        let c = source.get_view(id) ?? continue
+        let i = a.names.lookup(model.blocks.block_key(c.dxf)) ?? continue
+        a.classes[i].app = c.app.clone()
+        a.classes[i].cpp = c.cpp.clone()
+        a.classes[i].flags = c.flags
+        a.classes[i].zombie = c.zombie
+    }
+    let i = 0u64
+    while i < a.records.len() {
+        let idx = i
+        i = i + 1u64
+        if !a.records[idx].proxy { continue }
+        let pair = class_pair(a.records[idx].body.view_of()) ?? continue
+        let c = source.get_view(pair.0) ?? continue
+        if c.dxf == "" { continue }
+        let pos = a.register(c)
+        a.records[idx].class_pos = .Some(pos)
+    }
+}
+
+priv fn write_app_objects(ext: ExtendedDxfDoc, mut out: std.bytes.Bytes) {
+    let first = 500u64 + ext.ext_entities.proxy_classes.len()
+    for obj in ext.app_objects.records {
+        let raw = obj.body.view_of()
+        if obj.proxy && obj.class_pos is .Some(i) {
+            if class_pair(raw) is .Some(p) && p.0.to_i64() != (first + i).to_i64() {
+                out.push_bytes(raw[0u64..p.1])
+                w_i64(mut out,91i64,(first + i).to_i64())
+                out.push_bytes(raw[p.2..raw.len()])
+                continue
+            }
+        }
+        out.push_bytes(raw)
+    }
+}
+
+pub fn ExtendedDxfDoc.proxy_object(d: ExtendedDxfDoc, h: u64) -> Option<dxf.cjk.ProxyObjectRecord> {
+    let idx = d.app_objects.handles.lookup(h) ?? return .None
+    let obj = d.app_objects.records[idx]
+    if !obj.proxy { return .None }
+    let raw = obj.body.view_of()
+    let r = ExtCursor { len:raw.len() }
+    let pairs = Vec.new<dxf.cjk.DxfPair>()
+    while true {
+        let p = next_pair(raw,mut r)
+        if !p.valid { break }
+        pairs.push(dxf.cjk.DxfPair { code:p.code,value:pair_raw_str(raw,p) })
+    }
+    .Some(dxf.cjk.parse_proxy_object_pairs(pairs.view_of()))
+}
+
+pub fn ExtendedDxfDoc.replace_proxy(mut d: ExtendedDxfDoc, record: dxf.cjk.ProxyObjectRecord) -> bool {
+    let h = record.handle
+    let idx = d.app_objects.handles.lookup(h) ?? return false
+    let old = d.proxy_object(h) ?? return false
+    if old.class_id != record.class_id || old.proxy_id != record.proxy_id || old.owner_handle != record.owner_handle { return false }
+    let out = std.bytes.Bytes.new()
+    let header = true
+    for pair in dxf.cjk.emit_proxy_object_pairs(record) {
+        if header && pair.code == 100i64 {
+            if record.owner_handle == 0u64 { w_str(mut out,330i64,"0") }
+            header = false
+        }
+        if !proxy_line(pair.value) { return false }
+        w_str(mut out,pair.code,pair.value)
+    }
+    d.app_objects.records[idx].body = out.into_vec()
+    true
+}
+
+priv fn proxy_line(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 0u8 || c == 10u8 || c == 13u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
