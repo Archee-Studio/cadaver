@@ -60,6 +60,10 @@ Extended data distances are scaled by a correctly rounded cube root of the volum
 
 A Civil record that holds a number which is not finite is refused, where acadrust keeps the number.
 
+A move, turn or scale carries the stored pattern origin of a hatch along and gives a hatch without one none, where acadrust records one.
+
+A dictionary cloning flag outside 0 to 5 is kept as read, where acadrust writes 0.
+
 A move keeps the stored angles of an arc, where acadrust brings them into one turn. An image definition with no pixel height has no aspect ratio, where acadrust answers 1.
 
 ## Escapes in text
