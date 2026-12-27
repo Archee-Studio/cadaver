@@ -230,6 +230,10 @@ Use `scan.network.parcel_boundary(index)` to get all closed loops, plan area and
 
 `dwg.civil_network.write_site`, `write_member`, `write_topology` and `write_parcel` return bodies for `NamedObjects.aec`. Supply the graph's member and face handles in edge and face order. Use the site's handle for the outside face. Supply each distinct parcel number once. Edge endpoints must agree at shared nodes. Finish a closed edge by repeating its first point with zero bulge and zero face IDs.
 
+Use `dwg.aec.parcel_body(parcel, properties, name_id)` to write a parcel with a name, description, address, tax ID, style and label style. Supply a unique negative name ID for a stored name or zero for an unnamed parcel. The properties control pinning and tooltips. For compatibility with readers that only accept one label for named parcels, leave the name empty on multipart parcels.
+
+Read `scan.parcel_properties(index)` by record index. Pass the edited properties and the parcel handle to `dwg.aec.patch_parcel_properties(data, handle, properties)` for R2018. An empty name clears the stored name. Set the address or tax ID to `.None` to remove that key. Each part retains its label and face list.
+
 These writers accept a precomputed graph. They do not split intersections, rebuild grading records or generate proxy images. Keep the source drawing for graded sites and unknown container layouts.
 
 ## Road assemblies
@@ -267,6 +271,12 @@ For evaluated sections, use `dwg.profile.built_corridor_body` with the corridor,
 `dwg.aec.patch_corridor_stations` changes an interior station boundary in an R2018 drawing. Number regions from zero across the baselines. The outer endpoints of each baseline stay fixed. Adjacent regions sharing the old boundary follow the move. The edit only changes full-width station words. Values of zero and one use a shorter encoding and cannot be moved by this operation.
 
 `dwg.aec.patch_corridor_targets` replaces all targets of a region. Pass an empty list to clear them. The target subassembly must belong to the region's assembly and target objects must exist in the drawing. Before changing targets the writer checks that it can reproduce the original record byte for byte apart from its checksum. Baseline, region and surface identifiers survive the rewrite. Both operations reject built or geometry-locked corridors.
+
+### Extracted feature lines
+
+Use `scan.site_feature(index)` for regular and automatic feature lines. `scan.edge_vertices(container, edge)` follows the edge to its site topology and returns the vertices with elevations and bulges. For an extracted corridor line, `scan.corridor_feature(index)` includes the originating corridor, link code, style and the opaque bits following the edge number. `line.vertices(scan)` follows the same topology.
+
+`scan.feature_root(index)` gives the ordered child handles, identifiers and reference words of the feature-style root. `scan.corridor_site(index)` collects a corridor line with its container body and root entry. Use `dwg.aec.add_corridor_sites` with destination handles for the Civil root, parcel node and feature-style root. Remap the line, corridor, container and style handles before adding records to a different drawing. A new site may use `CorridorSite.from_graph` with a single edge, an outside face and a line carrying the original tail. The writer preserves that tail and does not generate it from geometry.
 
 ## Architecture
 
