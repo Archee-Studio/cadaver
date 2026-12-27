@@ -20,7 +20,7 @@ A register-resident `u8x32` scanner keeps the current 32-byte newline bitmask in
 
 ## Page-preserving DWG delta patch (`pkg/dwg`)
 
-Edits to existing records patch only the affected object stream bytes and rebuild the touched section pages, CRC/checksums, and handle offsets while leaving untouched pages intact. Outputs pass AutoCAD 2027 `_.AUDIT` with `0 errors / 0 erased`.
+Edits to existing records patch only the affected object stream bytes and rebuild the touched section pages, CRC/checksums, and handle offsets while leaving untouched pages intact.
 
 ## Counting a window
 
