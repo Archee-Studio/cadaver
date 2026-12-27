@@ -34,6 +34,8 @@ Vellum starts as a port of [acadrust](https://github.com/hakanaktt/acadrust), a 
 - Damaged drawings go through both. Vellum may refuse one, but it may not crash.
 - Matching acadrust shows the port is faithful. Drawings opened in other programs show it is right.
 
+A LEADER whose dimension style names an arrowhead block in DIMLDRBLK plots that block, where acadrust draws its default arrowhead.
+
 ## Licence
 
 Ported code stays under the Mozilla Public License 2.0, like the code it came from. acadrust itself carries code from ACadSharp. `THIRD_PARTY_NOTICES.md` keeps both credits.

@@ -30,9 +30,9 @@ Only early output files were ever audited, in AutoCAD 2027 before the 0.0.1 rele
 **Plots**
 
 - There is no hidden-line removal. No visual style hides what lies behind another object.
-- Referenced raster images are drawn only from folders you name with `--image-dir`, beneath lines and fills, and JPEG files are not read.
+- Referenced raster images are drawn only from folders you name with `--image-dir`, beneath lines and fills.
 - Wipeouts do not mask in a plot with `--xref`, and one on a sheet does not mask what a viewport shows.
-- Without `--font-dir`, text is drawn in the built-in stroke font. Custom arrowheads, complex annotation, clipped references and modeler surfaces can differ from the program that made the drawing.
+- Without `--font-dir`, text is drawn in the built-in stroke font. Arrowhead blocks of approximated dimensions and annotation-scale leaders, complex annotation, clipped references and modeler surfaces can differ from the program that made the drawing.
 
 See [drawing formats](files.md), [plotting](plot.md), [dynamic blocks](dynamic-blocks.md), [Civil objects](civil.md), [Architecture](architecture.md) and [port progress](port.md). The port is in progress.
 
