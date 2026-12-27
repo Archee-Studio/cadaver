@@ -1,0 +1,80 @@
+namespace dxf.ext
+
+priv fn table_targets(record: model.objects.XRecord) -> (u64,u64) {
+    let active = false
+    let content = 0u64
+    let geometry = 0u64
+    for entry in record.entries {
+        if entry.0 == 102i32 {
+            if active { break }
+            if entry.1 is .Str(s) { active = s == "ACAD_ROUNDTRIP_2008_TABLE_ENTITY" }
+        } else if active && entry.1 is .Handle(h) {
+            if entry.0 == 360i32 && content == 0u64 { content = h }
+            if entry.0 == 361i32 && geometry == 0u64 { geometry = h }
+        }
+    }
+    (content,geometry)
+}
+
+priv fn merge_cell(mut cell: model.cells.Cell, source: model.cells.TableCell, formats: [model.cells.ContentFormat]) {
+    cell.state = cell.state | source.state
+    if source.contents.len() == 0u64 { return }
+    let first = source.contents[0u64]
+    if first.format_index is .Some(idx) && idx.to_u64() < formats.len() {
+        model.cells.assign_format(formats[idx.to_u64()],mut cell)
+    }
+    match first.item {
+        .Block(h) => { cell.block = h; cell.kind = 2i16 }
+        .Field(h) => { if cell.field == 0u64 { cell.field = h } }
+        .Value(v) => {
+            if source.contents.len() > 1u64 || (!cell.typed && cell.display() == "" && cell.field == 0u64 && cell.block == 0u64) {
+                cell.value = model.cells.Value { binary:Vec.new<u8>() }
+                model.cells.assign_value(v,mut cell)
+            }
+        }
+        .Unknown(_) => {}
+    }
+}
+
+priv fn restore_tables(src: [u8], mut doc: ExtendedDxfDoc) {
+    let e = doc.ext_entities.tables.view_of()
+    let i = 0u64
+    while i < doc.ext_entities.tables.len() {
+        let idx = i
+        i = i + 1u64
+        let owner = e.handle[idx]
+        let dict = doc.extensions.lookup(owner) ?? continue
+        let h = doc.objects.resolve_dict_entry(dict,"ACAD_XREC_ROUNDTRIP") ?? continue
+        let record = doc.objects.get_xrecord(h) ?? continue
+        let targets = table_targets(record)
+        let grid = e.grid_index[idx].to_u64()
+        let rows = e.row_count[idx].to_u64()
+        let cols = e.col_count[idx].to_u64()
+        let start = e.cell_start[idx].to_u64()
+        if grid == 0u64 || grid > doc.ext_entities.table_grids.len() || rows * cols > 1000000u64
+            || rows * cols != doc.ext_entities.table_grids[grid - 1u64].cells.len() || start + rows * cols > doc.ext_entities.table_cells.len() {
+            doc.table_issues.push((owner,"ACAD_TABLE dimensions do not match its cells"))
+            continue
+        }
+        if targets.0 != 0u64 {
+            doc.ext_entities.table_grids[grid - 1u64].content_handle = targets.0
+            try {
+                let t = linked_content(src,doc.objects,targets.0,rows,cols)?
+                let pos = 0u64
+                for row in t.rows {
+                    for cell in row.cells {
+                        merge_cell(mut doc.ext_entities.table_grids[grid - 1u64].cells[pos],cell,t.formats.view_of())
+                        doc.ext_entities.table_cells[start + pos] = doc.ext_entities.table_grids[grid - 1u64].cells[pos].display()
+                        pos = pos + 1u64
+                    }
+                }
+                doc.ext_entities.table_grids[grid - 1u64].content = .Some(move t)
+            } catch { InvalidTable { .. } => doc.table_issues.push((owner,"Invalid or mismatched TABLECONTENT")) }
+        }
+        if targets.1 != 0u64 {
+            doc.ext_entities.table_grids[grid - 1u64].geometry_handle = targets.1
+            try { doc.ext_entities.table_grids[grid - 1u64].geometry = linked_geometry(src,doc.objects,targets.1,rows,cols)? }
+            catch { InvalidTable { .. } => doc.table_issues.push((owner,"Invalid or mismatched TABLEGEOMETRY")) }
+        }
+    }
+}

@@ -1,0 +1,258 @@
+namespace dxf.ext
+
+priv struct InvalidTable {}
+
+priv fn table_pair(src: [u8], mut r: ExtCursor, code: i64) -> ExtPair fails { InvalidTable } {
+    let p = next_pair(src,mut r)
+    if !p.valid || p.code != code { fail InvalidTable {} }
+    p
+}
+
+priv fn table_tag(src: [u8], mut r: ExtCursor, code: i64, tag: str) fails { InvalidTable } {
+    if !eq_kw(pair_bytes(src,table_pair(src,mut r,code)?),tag) { fail InvalidTable {} }
+}
+
+priv fn table_int(src: [u8], mut r: ExtCursor, code: i64) -> i32 fails { InvalidTable } {
+    pair_i64(src,table_pair(src,mut r,code)?).to_i32()
+}
+
+priv fn table_count(src: [u8], mut r: ExtCursor, code: i64) -> u64 fails { InvalidTable } {
+    let n = pair_i64(src,table_pair(src,mut r,code)?)
+    if n < 0i64 || n > 1000000i64 || n.to_u64() > r.len - r.at { fail InvalidTable {} }
+    n.to_u64()
+}
+
+priv fn table_real(src: [u8], mut r: ExtCursor, code: i64) -> f64 fails { InvalidTable } {
+    pair_f64(src,table_pair(src,mut r,code)?)
+}
+
+priv fn table_handle(src: [u8], mut r: ExtCursor, code: i64) -> u64 fails { InvalidTable } {
+    pair_handle(src,table_pair(src,mut r,code)?)
+}
+
+priv fn table_text(src: [u8], mut r: ExtCursor, code: i64) -> str fails { InvalidTable } {
+    pair_raw_str(src,table_pair(src,mut r,code)?)
+}
+
+priv fn table_color(src: [u8], mut r: ExtCursor) -> bits.stream.CmColor fails { InvalidTable } {
+    let color = style_color(table_int(src,mut r,62i64)?.to_i64())
+    let p = next_pair(src,mut r)
+    if p.code == 420i64 { return bits.stream.cm_color_from_packed_long(0xC2000000u32 | pair_i64(src,p).to_u32()) }
+    unread_pair(mut r,p)
+    color
+}
+
+priv fn table_object(src: [u8], objects: model.objects.Store, handle: u64, kind: str, subclass: str) -> ExtCursor fails { InvalidTable } {
+    let obj = objects.get_unknown(handle) ?? fail InvalidTable {}
+    let r = ExtCursor { at:obj.span.start.to_u64(),len:obj.span.end.to_u64() }
+    if obj.type_name != kind || r.len > src.len() || r.at >= r.len { fail InvalidTable {} }
+    while true {
+        let p = next_pair(src,mut r)
+        if !p.valid { fail InvalidTable {} }
+        if p.code == 100i64 && eq_kw(pair_bytes(src,p),subclass) { break }
+    }
+    r
+}
+
+priv fn table_custom(src: [u8], mut r: ExtCursor) -> model.cells.CellCustomData fails { InvalidTable } {
+    let v = model.cells.CellCustomData { code:table_int(src,mut r,91i64)?,entries:Vec.new<(str,model.objects.CellValue)>() }
+    table_tag(src,mut r,301i64,"CUSTOMDATA")?
+    table_tag(src,mut r,1i64,"DATAMAP_BEGIN")?
+    let n = table_count(src,mut r,90i64)?
+    while v.entries.len() < n {
+        let name = table_text(src,mut r,300i64)?
+        table_tag(src,mut r,301i64,"DATAMAP_VALUE")?
+        v.entries.push((move name,read_field_value(src,mut r)))
+    }
+    table_tag(src,mut r,309i64,"DATAMAP_END")?
+    v
+}
+
+priv fn table_format(src: [u8], mut r: ExtCursor) -> model.cells.ContentFormat fails { InvalidTable } {
+    table_tag(src,mut r,300i64,"CONTENTFORMAT")?
+    table_tag(src,mut r,1i64,"CONTENTFORMAT_BEGIN")?
+    let f = model.cells.ContentFormat {
+        overrides:table_int(src,mut r,90i64)?,flags:table_int(src,mut r,91i64)?,
+        data_type:table_int(src,mut r,92i64)?,unit_type:table_int(src,mut r,93i64)?,
+        format:table_text(src,mut r,300i64)?,rotation:table_real(src,mut r,40i64)?,
+        block_scale:table_real(src,mut r,140i64)?,alignment:table_int(src,mut r,94i64)?,
+        color:table_color(src,mut r)?,text_style:table_handle(src,mut r,340i64)?,height:table_real(src,mut r,144i64)?,
+    }
+    table_tag(src,mut r,309i64,"CONTENTFORMAT_END")?
+    f
+}
+
+priv fn table_style(src: [u8], mut r: ExtCursor, mut styles: Vec<model.cells.CellStyle>) -> model.cells.StyleRef fails { InvalidTable } {
+    table_tag(src,mut r,1i64,"TABLEFORMAT_BEGIN")?
+    let kind = table_int(src,mut r,90i64)?
+    let flags = table_int(src,mut r,170i64)?
+    if flags == 0i32 {
+        table_tag(src,mut r,309i64,"TABLEFORMAT_END")?
+        return .Inherited(kind)
+    }
+    let s = model.cells.CellStyle { style_type:kind,data_flags:flags.to_i16(),
+        overrides:table_int(src,mut r,91i64)?,merge_flags:table_int(src,mut r,92i64)?,
+        background:table_color(src,mut r)?,layout:table_int(src,mut r,93i64)?,
+        content:table_format(src,mut r)?,margin_flags:table_int(src,mut r,171i64)?.to_i16(),
+        borders:Vec.new<model.cells.Border>() }
+    s.fill_enabled = !s.background.is_by_block
+    if s.margin_flags != 0i16 {
+        table_tag(src,mut r,301i64,"MARGIN")?
+        table_tag(src,mut r,1i64,"CELLMARGIN_BEGIN")?
+        s.vertical_margin = table_real(src,mut r,40i64)?
+        s.horizontal_margin = table_real(src,mut r,40i64)?
+        s.bottom_margin = table_real(src,mut r,40i64)?
+        s.right_margin = table_real(src,mut r,40i64)?
+        s.horizontal_spacing = table_real(src,mut r,40i64)?
+        s.vertical_spacing = table_real(src,mut r,40i64)?
+        table_tag(src,mut r,309i64,"CELLMARGIN_END")?
+    }
+    let n = table_count(src,mut r,94i64)?
+    while s.borders.len() < n {
+        let mask = table_int(src,mut r,95i64)?
+        table_tag(src,mut r,302i64,"GRIDFORMAT")?
+        table_tag(src,mut r,1i64,"GRIDFORMAT_BEGIN")?
+        s.borders.push(model.cells.Border { mask,flags:table_int(src,mut r,90i64)?,kind:table_int(src,mut r,91i64)?,
+            color:table_color(src,mut r)?,weight:table_int(src,mut r,92i64)?,line_type:table_handle(src,mut r,340i64)?,
+            visible:table_int(src,mut r,93i64)? == 0i32,double_spacing:table_real(src,mut r,40i64)? })
+        table_tag(src,mut r,309i64,"GRIDFORMAT_END")?
+    }
+    table_tag(src,mut r,309i64,"TABLEFORMAT_END")?
+    let idx = styles.len().to_u32()
+    styles.push(move s)
+    .Explicit(idx)
+}
+
+priv fn table_item(src: [u8], mut r: ExtCursor, mut formats: Vec<model.cells.ContentFormat>) -> model.cells.ContentItem fails { InvalidTable } {
+    table_tag(src,mut r,302i64,"CONTENT")?
+    table_tag(src,mut r,1i64,"CELLCONTENT_BEGIN")?
+    let code = table_int(src,mut r,90i64)?
+    let item: model.cells.CellItem = if code == 1i32 {
+        table_tag(src,mut r,300i64,"VALUE")?
+        .Value(read_field_value(src,mut r))
+    } else if code == 2i32 { .Field(table_handle(src,mut r,340i64)?) }
+    else if code == 4i32 { .Block(table_handle(src,mut r,340i64)?) }
+    else { .Unknown(code) }
+    let v = model.cells.ContentItem { item:move item,attributes:Vec.new<model.cells.Attribute>() }
+    let n = table_count(src,mut r,91i64)?
+    while v.attributes.len() < n {
+        v.attributes.push(model.cells.Attribute { definition:table_handle(src,mut r,330i64)?,
+            value:table_text(src,mut r,301i64)?,index:table_int(src,mut r,92i64)? })
+    }
+    table_tag(src,mut r,309i64,"CELLCONTENT_END")?
+    table_tag(src,mut r,1i64,"FORMATTEDCELLCONTENT_BEGIN")?
+    if table_int(src,mut r,170i64)? != 0i32 {
+        v.format_index = .Some(formats.len().to_u32())
+        formats.push(table_format(src,mut r)?)
+    }
+    table_tag(src,mut r,309i64,"FORMATTEDCELLCONTENT_END")?
+    v
+}
+
+priv fn table_cell(src: [u8], mut r: ExtCursor, mut styles: Vec<model.cells.CellStyle>, mut formats: Vec<model.cells.ContentFormat>) -> model.cells.TableCell fails { InvalidTable } {
+    table_tag(src,mut r,300i64,"CELL")?
+    table_tag(src,mut r,1i64,"LINKEDTABLEDATACELL_BEGIN")?
+    let state = table_int(src,mut r,90i64)?
+    let tooltip = table_text(src,mut r,300i64)?
+    let custom = table_custom(src,mut r)?
+    let link_flags = table_int(src,mut r,92i64)?
+    let link: Option<model.cells.CellLink> = if link_flags != 0i32 {
+        .Some(model.cells.CellLink { handle:table_handle(src,mut r,340i64)?,rows:table_int(src,mut r,93i64)?,
+            columns:table_int(src,mut r,94i64)?,marker:table_int(src,mut r,96i64)? })
+    } else { .None }
+    let n = table_count(src,mut r,95i64)?
+    let items = Vec.new<model.cells.ContentItem>()
+    while items.len() < n { items.push(table_item(src,mut r,mut formats)?) }
+    table_tag(src,mut r,309i64,"LINKEDTABLEDATACELL_END")?
+    table_tag(src,mut r,1i64,"FORMATTEDTABLEDATACELL_BEGIN")?
+    table_tag(src,mut r,300i64,"CELLTABLEFORMAT")?
+    let style = table_style(src,mut r,mut styles)?
+    table_tag(src,mut r,309i64,"FORMATTEDTABLEDATACELL_END")?
+    table_tag(src,mut r,1i64,"TABLECELL_BEGIN")?
+    let id = table_int(src,mut r,90i64)?
+    let _ = table_int(src,mut r,91i64)?
+    table_tag(src,mut r,309i64,"TABLECELL_END")?
+    model.cells.TableCell { state,tooltip:move tooltip,custom:move custom,link_flags,link,contents:move items,style,style_id:id,geometry:.None }
+}
+
+priv fn linked_content(src: [u8], objects: model.objects.Store, handle: u64, rows: u64, cols: u64) -> model.cells.TableContent fails { InvalidTable } {
+    let r = table_object(src,objects,handle,"TABLECONTENT","AcDbLinkedData")?
+    let t = model.cells.TableContent {
+        name:table_text(src,mut r,1i64)?,description:table_text(src,mut r,300i64)?,
+        columns:Vec.new<model.cells.TableColumn>(),rows:Vec.new<model.cells.TableRow>(),
+        fields:Vec.new<u64>(),base:.Inherited(4i32),style_handle:0u64,merged_ranges:Vec.new<model.cells.CellRange>(),
+        styles:Vec.new<model.cells.CellStyle>(),formats:Vec.new<model.cells.ContentFormat>(),
+    }
+    table_tag(src,mut r,100i64,"AcDbLinkedTableData")?
+    if table_count(src,mut r,90i64)? != cols { fail InvalidTable {} }
+    while t.columns.len() < cols {
+        table_tag(src,mut r,300i64,"COLUMN")?
+        table_tag(src,mut r,1i64,"LINKEDTABLEDATACOLUMN_BEGIN")?
+        let name = table_text(src,mut r,300i64)?
+        let custom = table_custom(src,mut r)?
+        table_tag(src,mut r,309i64,"LINKEDTABLEDATACOLUMN_END")?
+        table_tag(src,mut r,1i64,"FORMATTEDTABLEDATACOLUMN_BEGIN")?
+        table_tag(src,mut r,300i64,"COLUMNTABLEFORMAT")?
+        let style = table_style(src,mut r,mut t.styles)?
+        table_tag(src,mut r,309i64,"FORMATTEDTABLEDATACOLUMN_END")?
+        table_tag(src,mut r,1i64,"TABLECOLUMN_BEGIN")?
+        t.columns.push(model.cells.TableColumn { name:move name,custom:move custom,style,
+            style_id:table_int(src,mut r,90i64)?,width:table_real(src,mut r,40i64)? })
+        table_tag(src,mut r,309i64,"TABLECOLUMN_END")?
+    }
+    if table_count(src,mut r,91i64)? != rows { fail InvalidTable {} }
+    while t.rows.len() < rows {
+        table_tag(src,mut r,301i64,"ROW")?
+        table_tag(src,mut r,1i64,"LINKEDTABLEDATAROW_BEGIN")?
+        if table_count(src,mut r,90i64)? != cols { fail InvalidTable {} }
+        let cells = Vec.new<model.cells.TableCell>()
+        while cells.len() < cols { cells.push(table_cell(src,mut r,mut t.styles,mut t.formats)?) }
+        let custom = table_custom(src,mut r)?
+        table_tag(src,mut r,309i64,"LINKEDTABLEDATAROW_END")?
+        table_tag(src,mut r,1i64,"FORMATTEDTABLEDATAROW_BEGIN")?
+        table_tag(src,mut r,300i64,"ROWTABLEFORMAT")?
+        let style = table_style(src,mut r,mut t.styles)?
+        table_tag(src,mut r,309i64,"FORMATTEDTABLEDATAROW_END")?
+        table_tag(src,mut r,1i64,"TABLEROW_BEGIN")?
+        t.rows.push(model.cells.TableRow { cells:move cells,custom:move custom,style,
+            style_id:table_int(src,mut r,90i64)?,height:table_real(src,mut r,40i64)? })
+        table_tag(src,mut r,309i64,"TABLEROW_END")?
+    }
+    let fields = table_count(src,mut r,92i64)?
+    while t.fields.len() < fields { t.fields.push(table_handle(src,mut r,360i64)?) }
+    table_tag(src,mut r,100i64,"AcDbFormattedTableData")?
+    table_tag(src,mut r,300i64,"TABLEFORMAT")?
+    t.base = table_style(src,mut r,mut t.styles)?
+    let ranges = table_count(src,mut r,90i64)?
+    while t.merged_ranges.len() < ranges {
+        t.merged_ranges.push(model.cells.CellRange { top:table_int(src,mut r,91i64)?,left:table_int(src,mut r,92i64)?,
+            bottom:table_int(src,mut r,93i64)?,right:table_int(src,mut r,94i64)? })
+    }
+    table_tag(src,mut r,100i64,"AcDbTableContent")?
+    t.style_handle = table_handle(src,mut r,340i64)?
+    t
+}
+
+priv fn table_point(src: [u8], mut r: ExtCursor, code: i64) -> bits.version.Pt3 fails { InvalidTable } {
+    bits.version.Pt3 { x:table_real(src,mut r,code)?,y:table_real(src,mut r,code + 10i64)?,z:table_real(src,mut r,code + 20i64)? }
+}
+
+priv fn linked_geometry(src: [u8], objects: model.objects.Store, handle: u64, rows: u64, cols: u64) -> Vec<model.cells.CellGeometry> fails { InvalidTable } {
+    let r = table_object(src,objects,handle,"TABLEGEOMETRY","AcDbTableGeometry")?
+    let cells = Vec.new<model.cells.CellGeometry>()
+    if table_count(src,mut r,90i64)? != rows || table_count(src,mut r,91i64)? != cols || table_count(src,mut r,92i64)? != rows * cols {
+        fail InvalidTable {}
+    }
+    while cells.len() < rows * cols {
+        let g = model.cells.CellGeometry { flags:table_int(src,mut r,93i64)?,width_with_gap:table_real(src,mut r,40i64)?,
+            height_with_gap:table_real(src,mut r,41i64)?,handle:table_handle(src,mut r,330i64)?,entries:Vec.new<model.cells.ContentGeometry>() }
+        let n = table_count(src,mut r,94i64)?
+        while g.entries.len() < n {
+            g.entries.push(model.cells.ContentGeometry { top_left:table_point(src,mut r,10i64)?,center:table_point(src,mut r,11i64)?,
+                width:table_real(src,mut r,43i64)?,height:table_real(src,mut r,44i64)?,outer_width:table_real(src,mut r,45i64)?,
+                outer_height:table_real(src,mut r,46i64)?,flags:table_int(src,mut r,95i64)? })
+        }
+        cells.push(move g)
+    }
+    cells
+}

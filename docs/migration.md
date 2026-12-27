@@ -42,3 +42,7 @@ For `bits.stream.MergedBitCursor`, replace `from_cursors` and the two flags with
 ## Embedded attribute text
 
 Replace `doc.attribute_text` on an extended DXF document with `doc.ext_entities.attribute_text` and `dxf.ext.AttributeText` with `model.entities_ext.AttributeText`. The same rows now travel with DWG geometry. A nonzero `embedded_index` is still one plus the vector offset.
+
+## Linked table data
+
+Table content types moved from `dwg.objects_reader` to `model.cells` so that DWG and DXF can use the same data. Change the namespace on `TableContent`, `TableRow`, `TableColumn`, `TableCell`, `CellRange`, `CellGeometry`, `ContentGeometry`, `Attribute`, `CellCustomData`, `CellLink`, `ContentItem`, `CellItem`, `ContentFormat`, `CellStyle`, `Border` and `StyleRef`. The DWG object variants and field names are unchanged.
