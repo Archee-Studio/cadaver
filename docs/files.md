@@ -139,7 +139,7 @@ From Blood, fill `Drawing.fonts` with `plot.fonts.File` values before plotting. 
 
 `plot.mtext.decode_single_line` returns the displayed TEXT or attribute string and its underline and overline ranges. A range starts at a Unicode character index and ends just before the next index outside the stroke. The decoder accepts `%%d`, `%%c`, `%%p`, literal percent signs, one to three decimal digits and toggles `%%u` and `%%o`. Unknown codes stay visible.
 
-MTEXT wraps and draws with the advances of the font in use, the built-in font without `--font-dir`. Width, tracking, oblique angle, inline color, stacked fractions and the entity line spacing factor affect the plot. An italic run without an explicit angle uses a 12 degree slant. Font family and bold weight take effect when a font folder holds that face. With fonts, a paragraph without its own codes keeps the indents, margins and tabs of the one before, and tab positions are measured from the edge of the box.
+MTEXT wraps and draws with the advances of the font in use, the built-in font without `--font-dir`. Width, tracking, oblique angle, inline color, stacked fractions and the entity line spacing factor affect the plot. An italic run without an explicit angle uses a 12 degree slant. Lines follow the side of the attachment point unless the paragraph sets its own alignment. Text in columns moves to the next column at `\N`, or where the next line would pass the column height. Font family and bold weight take effect when a font folder holds that face. With fonts, a paragraph without its own codes keeps the indents, margins and tabs of the one before, and tab positions are measured from the edge of the box.
 
 Paragraph codes keep left, centered, right and decimal tab stops. A tab positions the following field using that field’s glyph advances, even when its style changes. With no later stop, the next tab falls on a multiple of four text heights. The `\px` form measures indents, margins and tab positions in text heights for the rest of the label.
 
@@ -500,7 +500,7 @@ Use `dwg.writer_ac32.NamedObjects.geo` for DWG. The geographic payload, mesh and
 
 Line and plane mirrors keep TEXT and MTEXT readable by default. Pass `model.entities.MirrorOptions` to `edit.cad_ops.mirror_with_options` or `edit.spatial.mirror3d_with_options` to mirror glyphs as well. Set `mirror_text` from the drawing’s MIRRTEXT variable. For a measured single-line label, supply its width in drawing units as `text_width`. Otherwise the estimate uses character widths, height and width factor.
 
-`plot.mtext_explode.explode(document, row, limit)` returns a document of TEXT entities for one MTEXT, one per wrapped line. Formatted text gives one entity per run, with its height, width factor, color and font. It returns `.None` for paragraph indents, margins and tabs, a bad row or more entities than the limit. Font names are written as text style names, so add missing styles before saving.
+`plot.mtext_explode.explode(document, row, limit)` returns a document of TEXT and LINE entities for one MTEXT, placed by the same layout the plot uses, with its wrapping, indents, tabs, attachment and columns. Each line becomes a TEXT, and a change of format starts another. Underlines, overlines, strike-throughs and fraction bars become lines. Letter tracking is not kept, and widths are those of the built-in font. It returns `.None` for a bad row or more entities than the limit. Font names are written as text style names, so add missing styles before saving.
 
 ## Custom line types
 
