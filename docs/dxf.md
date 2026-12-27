@@ -56,7 +56,7 @@ A straight LEADER can store a short hook as a vertex just before its endpoint. T
 
 A MULTILEADER has separate settings at the entity, context, root and line levels. A nonzero `MultiLeaderRow.context_index` locates the entry at `context_index - 1` in `ExtendedEntities.leader_contexts`. Each root holds a connection point, dogleg, breaks and independent lines. A line indexes a range of `mleader_verts`. The plotter draws each line to its own connection point, leaving gaps at segment breaks. It draws each dogleg once. Curved leader lines currently use straight segments.
 
-The extended writer carries through stored object records that lack a typed writer, including referenced multileader styles and materials. Edits to their typed projections do not change those stored records.
+Use `objects.get_mleaderstyle(handle)` on an extended DXF document to read a named MULTILEADER style. Its dictionary key supplies the name. Group 3 stores the description. The extended writer saves edits to the style, including its three colors and references to the line type, arrowhead, text style and content block. Packed color values can be signed or unsigned on input. The writer also retains application groups, unknown style tags and objects without a typed writer, including materials.
 
 ## Tables
 
