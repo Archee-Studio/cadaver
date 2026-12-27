@@ -1,0 +1,302 @@
+namespace dwg.delta
+
+@derive(Copy)
+pub struct Rewrite {
+    pub source: u64
+    pub target: u64
+    pub reshape: bool = false
+}
+
+pub struct Listing {
+    pub head: u64
+    pub added: Vec<u64> = Vec.new<u64>()
+}
+
+pub struct Piece {
+    pub source: u64
+    pub target: u64
+    pub arc: bool = false
+    pub a: model.types.Vec3
+    pub b: model.types.Vec3
+    pub normal: model.types.Vec3
+    pub radius: f64 = 0.0
+    pub start: f64 = 0.0
+    pub end: f64 = 0.0
+    pub thickness: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct Closer {
+    pub owner: u64
+    pub target: u64 = 0u64
+}
+
+pub struct EditPlan {
+    pub records: Vec<Rewrite> = Vec.new<Rewrite>()
+    pub erase: Vec<u64> = Vec.new<u64>()
+    pub listings: Vec<Listing> = Vec.new<Listing>()
+    pub pieces: Vec<Piece> = Vec.new<Piece>()
+    pub closers: Vec<Closer> = Vec.new<Closer>()
+    pub renames: Map<u64, u64> = Map.new<u64, u64>()
+    pub seed: u64 = 0u64
+}
+
+pub fn editable(data: [u8]) -> bool {
+    let ver = dwg.headers.detect_version(data)
+    ver == .AC1018 || ver == .AC1024 || ver == .AC1027 || ver == .AC1032
+}
+
+priv struct Store {
+    offsets: Map<u64, u64> = Map.new<u64, u64>()
+    moved: Map<u64, u64> = Map.new<u64, u64>()
+    tail: Vec<u8> = Vec.new<u8>()
+    end: u64 = 0u64
+}
+
+priv fn hex(v: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(v, 1u64, std.enc.Case.Upper)
+    let bytes = out.into_vec()
+    (bytes.view_of().to_str() ?? "").clone()
+}
+
+priv fn zeros(count: u64) -> Vec<u8> { Vec.filled<u8>(count, 0u8) }
+
+priv fn append_record(mut store: Store, handle: u64, record: [u8]) {
+    store.moved.insert(handle, store.end + store.tail.len())
+    append_range(mut store.tail, record, 0u64, record.len())
+}
+
+priv fn replace_record(data: [u8], mut sec: RawSection, mut store: Store, handle: u64, offset: u64, old_len: u64, record: [u8]) fails { Error } {
+    if record.len() <= old_len {
+        let filled = zeros(old_len)
+        std.Vec.copy_from_slice(mut filled, 0u64, record, 0u64, record.len())
+        write_bytes_to_cached_pages(data, mut sec, offset, filled)?
+    } else {
+        write_bytes_to_cached_pages(data, mut sec, offset, zeros(old_len))?
+        append_record(mut store, handle, record)
+    }
+}
+
+priv fn grow_objects(data: [u8], mut sec: RawSection, tail: [u8]) fails { Error } {
+    if tail.len() == 0u64 { return }
+    let size = sec.max_decomp_size
+    let start = sec.data_size
+    let total = start + tail.len()
+    let done = 0u64
+    while done < tail.len() {
+        let at = start + done
+        let index = at / size
+        let inside = at % size
+        if index == sec.pages.len() {
+            sec.pages.push(RawPage {
+                page_number: 0i32, offset: index * size, comp_size: 0u64, page_size: 0u64, file_offset: 0u64,
+                page_type: PAGE_TYPE_DATA_SECTION, section_id: sec.section_id, checksum: 0u32, oda: 0u32,
+                has_override: true, override_payload: zeros(size),
+            })
+        } else if index > sec.pages.len() { fail Error { msg: "DWG object pages are not contiguous" } }
+        cache_page(data, mut sec, index)?
+        if sec.pages[index].override_payload.len() < size {
+            std.Vec.resize_u8(mut sec.pages[index].override_payload, size, 0u8)
+        }
+        let take = std.num.min(size - inside, tail.len() - done)
+        std.Vec.copy_from_slice(mut sec.pages[index].override_payload, inside, tail, done, take)
+        done = done + take
+    }
+    sec.data_size = total
+}
+
+priv fn annotative_app(d: model.doc.CadDocument) -> u64 {
+    let i = 0u64
+    while i < d.tables.app_ids.len() {
+        if d.tables.app_ids.get_view(model.tables.AppIdId { id: i.to_u32() }) is .Some(app) {
+            if model.blocks.block_key(app.name) == "ACADANNOTATIVE" { return app.handle }
+        }
+        i = i + 1u64
+    }
+    0u64
+}
+
+priv fn space_handles(d: model.doc.CadDocument) -> (u64, u64) {
+    let model_space = 0u64
+    let paper_space = 0u64
+    let i = 0u64
+    while i < d.tables.block_records.len() {
+        if d.tables.block_records.get_view(model.tables.BlockId { id: i.to_u32() }) is .Some(row) {
+            let name = model.blocks.block_key(row.name)
+            if name == "*MODEL_SPACE" { model_space = row.handle }
+            else if name == "*PAPER_SPACE" { paper_space = row.handle }
+        }
+        i = i + 1u64
+    }
+    (model_space, paper_space)
+}
+
+pub fn edit_dwg(data: [u8], doc: model.doc.CadDocument, ext: model.entities_ext.ExtendedEntities, plan: EditPlan) -> Vec<u8> fails { Error } {
+    if !editable(data) { fail Error { msg: "only R2004, R2010, R2013 and R2018 DWG can be edited in place" } }
+    let ver = dwg.headers.detect_version(data)
+    let box = open_container(data)?
+    let oi = box.objects
+    let hi = box.handles
+    let sections = move box.sections
+    if sections[oi].encrypted != 0i32 || sections[hi].encrypted != 0i32 { fail Error { msg: "a password protected DWG cannot be edited in place" } }
+    let map = dwg.sections.read_checked_handles(extract_section_bytes(data, sections[hi])?)
+    if !map.complete || !map.crc_valid { fail Error { msg: "the DWG handle map is damaged" } }
+    let store = Store { end: sections[oi].data_size }
+    let i = 0u64
+    while i < map.entries.len() {
+        store.offsets.insert(map.entries.handle[i], map.entries.offset[i])
+        i = i + 1u64
+    }
+    let spaces = space_handles(doc)
+    let annotative = annotative_app(doc)
+    let found = locate(doc, ext, plan.records.view_of())
+    let owners = Map.new<u64, u64>()
+    let owner_order = Vec.new<u64>()
+    for listing in plan.listings {
+        let offset = store.offsets.lookup(listing.head) ?? fail Error { msg: "an entity is missing from the DWG handle map" }
+        let record = read_record_span_from_pages(data, mut sections[oi], offset, ver)?
+        let owner = entity_owner(record.0.view_of(), ver, listing.head, spaces.0, spaces.1)?
+        if !owners.contains(owner) { owners.insert(owner, 0u64); owner_order.push(owner) }
+    }
+    let dropped = Map.new<u64, u8>()
+    for h in plan.erase {
+        if !store.offsets.contains(h) { fail Error { msg: "handle ${hex(h)} is missing from the DWG handle map" } }
+        dropped.insert(h, 1u8)
+    }
+    let records = Vec.with_capacity<Rewrite>(plan.records.len() + plan.closers.len())
+    for op in plan.records { records.push(Rewrite { source: op.source, target: op.target, reshape: op.reshape }) }
+    let renames = Map.new<u64, u64>()
+    for op in plan.records { if op.source != op.target { renames.insert(op.source, op.target) } }
+    let erased = Vec.new<u64>()
+    for h in plan.erase { erased.push(h) }
+    for closer in plan.closers {
+        let offset = store.offsets.lookup(closer.owner) ?? fail Error { msg: "an entity is missing from the DWG handle map" }
+        let record = read_record_span_from_pages(data, mut sections[oi], offset, ver)?
+        let end = last_owned(record.0.view_of(), ver, closer.owner)?
+        if !store.offsets.contains(end) { fail Error { msg: "the end of an owned list is missing from the DWG handle map" } }
+        if closer.target == 0u64 { dropped.insert(end, 1u8); erased.push(end) }
+        else { records.push(Rewrite { source: end, target: closer.target }); renames.insert(end, closer.target) }
+    }
+    let added = Map.new<u64, u64>()
+    let at = 0u64
+    while at < plan.listings.len() {
+        if !plan.listings[at].added.is_empty() { added.insert(plan.listings[at].head, at) }
+        at = at + 1u64
+    }
+    for op in records {
+        let offset = store.offsets.lookup(op.source) ?? fail Error { msg: "an entity is missing from the DWG handle map" }
+        let record = read_record_span_from_pages(data, mut sections[oi], offset, ver)?
+        let made = try { rewrite_entity(record.0.view_of(), ver, op, doc, ext, found, renames, annotative)? }
+        catch { Error { msg } => fail Error { msg: "handle ${hex(op.source)}: $msg" } }
+        if op.source == op.target { replace_record(data, mut sections[oi], mut store, op.source, offset, record.1, made.view_of())? }
+        else {
+            if store.offsets.contains(op.target) { fail Error { msg: "a new handle is already in use" } }
+            append_record(mut store, op.target, made.view_of())
+        }
+    }
+    for piece in plan.pieces {
+        let offset = store.offsets.lookup(piece.source) ?? fail Error { msg: "an entity is missing from the DWG handle map" }
+        if store.offsets.contains(piece.target) { fail Error { msg: "a new handle is already in use" } }
+        let record = read_record_span_from_pages(data, mut sections[oi], offset, ver)?
+        let made = make_piece(record.0.view_of(), ver, piece)?
+        append_record(mut store, piece.target, made.view_of())
+    }
+    for owner in owner_order {
+        let offset = store.offsets.lookup(owner) ?? fail Error { msg: "a block record is missing from the DWG handle map" }
+        let record = read_record_span_from_pages(data, mut sections[oi], offset, ver)?
+        let made = rewrite_block(record.0.view_of(), ver, owner, dropped, added, plan.listings.view_of())?
+        replace_record(data, mut sections[oi], mut store, owner, offset, record.1, made.view_of())?
+    }
+    for h in erased {
+        if store.offsets.lookup(h) is .Some(offset) {
+            let record = read_record_span_from_pages(data, mut sections[oi], offset, ver)?
+            write_bytes_to_cached_pages(data, mut sections[oi], offset, zeros(record.1))?
+        }
+    }
+    grow_objects(data, mut sections[oi], store.tail.view_of())?
+    let entries = Vec.with_capacity<dwg.sections.HandleEntry>(map.entries.len() + plan.records.len())
+    i = 0u64
+    while i < map.entries.len() {
+        let h = map.entries.handle[i]
+        if !dropped.contains(h) {
+            let offset = store.moved.lookup(h) ?? map.entries.offset[i]
+            entries.push(dwg.sections.HandleEntry { handle: h, offset })
+        }
+        i = i + 1u64
+    }
+    for op in records {
+        if op.source != op.target {
+            let offset = store.moved.lookup(op.target) ?? fail Error { msg: "a new record was not placed" }
+            entries.push(dwg.sections.HandleEntry { handle: op.target, offset })
+        }
+    }
+    for piece in plan.pieces {
+        let offset = store.moved.lookup(piece.target) ?? fail Error { msg: "a new record was not placed" }
+        entries.push(dwg.sections.HandleEntry { handle: piece.target, offset })
+    }
+    let table = dwg.sections.write_handles_section(entries.view_of(), 0i64)
+    let pages = rebuild_section_pages(sections[hi].section_id, table.view_of(), sections[hi].max_decomp_size)
+    sections[hi].data_size = table.len()
+    sections[hi].pages = move pages
+    if plan.seed != 0u64 { write_seed(data, mut sections, ver, plan.seed)? }
+    repack_ac18(data, box.orig_inner, mut sections, box.sm_hdr_words.view_of(), box.magic.view_of())?
+}
+
+priv fn section_named(sections: [RawSection], name: str) -> Option<u64> {
+    let i = 0u64
+    while i < sections.len() {
+        if sections[i].name == name { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn replace_section(mut sections: Vec<RawSection>, index: u64, bytes: [u8]) {
+    let pages = rebuild_section_pages(sections[index].section_id, bytes, sections[index].max_decomp_size)
+    sections[index].data_size = bytes.len()
+    sections[index].pages = move pages
+}
+
+priv fn write_seed(data: [u8], mut sections: Vec<RawSection>, ver: model.types.DxfVersion, seed: u64) fails { Error } {
+    let at = section_named(sections.view_of(), "AcDb:Header") ?? fail Error { msg: "the DWG has no header section" }
+    let bytes = extract_section_bytes(data, sections[at])?
+    let maintenance = data[0x0Bu64]
+    let read = dwg.sections.read_header_section(bytes.view_of(), ver, maintenance)
+    let old = read.handseed
+    if old >= seed { return }
+    let start = if (ver >= .AC1024 && maintenance > 3u8) || ver > .AC1027 { 24u64 } else { 20u64 }
+    if read.handseed_bit == 0u64 || bytes.len() < start { fail Error { msg: "the DWG handle seed cannot be found" } }
+    let size = read_u32_le(bytes, 16u64).to_u64()
+    if size > bytes.len() - start || start + size + 2u64 > bytes.len() { fail Error { msg: "the DWG header section is damaged" } }
+    let body = clone_range(bytes, start, size)
+    let cursor = bits.stream.BitCursor.slice(0u64, size, dwg.convert.to_bits_ver(ver))
+    bits.stream.BitCursor.set_bit_position(mut cursor, body, read.handseed_bit)
+    let held = bits.stream.BitCursor.read_handle(mut cursor, body)
+    if cursor.has_error || held.1 != old { fail Error { msg: "the DWG handle seed cannot be found" } }
+    let after = bits.stream.BitCursor.bit_position(cursor)
+    let w = bits.stream.BitWriter.new(dwg.convert.to_bits_ver(ver))
+    copy_bit_range(mut w, body, 0u64, read.handseed_bit)
+    bits.stream.BitWriter.write_handle(mut w, held.0, seed)
+    copy_bit_range(mut w, body, after, size * 8u64)
+    let made = bits.stream.BitWriter.into_bytes(move w)
+    if ver >= .AC1021 {
+        let grown = read_u32_le(made.view_of(), 0u64) + ((made.len() - size) * 8u64).to_u32()
+        write_u32_le_at(mut made, 0u64, grown)
+    }
+    let out = Vec.with_capacity<u8>(bytes.len() + 8u64)
+    append_range(mut out, bytes, 0u64, start)
+    append_range(mut out, made.view_of(), 0u64, made.len())
+    write_u32_le_at(mut out, 16u64, made.len().to_u32())
+    let crc = bits.crc.crc16(bits.crc.CRC16_SEED, out[16u64..out.len()])
+    push_u16_le(mut out, crc)
+    append_range(mut out, bytes, start + size + 2u64, bytes.len())
+    replace_section(mut sections, at, out.view_of())
+    if section_named(sections.view_of(), "AcDb:AuxHeader") is .Some(aux) {
+        let held_aux = extract_section_bytes(data, sections[aux])?
+        if held_aux.len() >= 83u64 && old < 0x7FFFFFFFu64 && seed < 0x7FFFFFFFu64 && read_u32_le(held_aux.view_of(), 79u64) == old.to_u32() {
+            write_u32_le_at(mut held_aux, 79u64, seed.to_u32())
+            replace_section(mut sections, aux, held_aux.view_of())
+        }
+    }
+}

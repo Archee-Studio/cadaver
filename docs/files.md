@@ -620,9 +620,13 @@ Native mode makes a LEADER into a hook-aware polyline or spline with a separate 
 
 A DXF is edited as text. Only the groups an operation changes are rewritten, so linetypes, extended data and records Vellum does not model stay byte for byte, and new handles move `$HANDSEED` forward. Changed numbers are written with every digit they need. A DWG input is first converted to DXF exactly as `convert` does, and is refused when that conversion would lose a record.
 
-DWG output is limited on purpose. The full DWG writers renumber handles and leave out records, so only `move` writes DWG, by patching the original records of simple entities with a `+Z` normal in R2004, R2010, R2013 and R2018 files. The result is read back and has to match the DXF result, or nothing is written.
+An R2004, R2010, R2013 or R2018 DWG input can be written back as DWG with `move`, `copy`, `rotate`, `rotate3d`, `mirror`, `scale`, `delete` and `explode`. The drawing is not written again from the model. Vellum changes the object records of the selection, the block records that list copied or deleted entities, the handle map and, for a copy, `$HANDSEED`. A changed record keeps its handle. A copy takes a new handle after the last one, without the reactors and extension dictionary of its source. Every other record keeps its bytes. A record that grew is appended to the object section and its old bytes are cleared, so only the pages that changed are compressed again.
 
-Anything that cannot be changed faithfully is refused with its handle and kind before a file is touched. That includes dimensions and tables, whose drawn pictures would not follow, a layout viewport for anything but `move` and `delete`, and records holding points the writer does not know, such as the fit points of a spline.
+Lines, circles, arcs, points, ellipses, lightweight polylines, TEXT, MTEXT, inserts with their attributes, solids, traces, 3D faces, rays, construction lines and splines can be rewritten. Any entity can be deleted. `explode` writes DWG for lightweight polylines, solids and 3D faces. Their parts keep the common properties of the source. The result is read back and every entity has to match the DXF result of the same edit, or nothing is written. R2007, drawings older than R2004 and the other explosions need a DXF output.
+
+Anything that cannot be changed faithfully is refused with its handle before a file is touched. That includes dimensions and tables, whose drawn pictures would not follow, a layout viewport for anything but `move` and `delete`, text with its own extrusion or thickness, MTEXT in columns, and annotative objects, which keep a position for each scale. An annotative object can still be deleted.
+
+A spline given only by fit points, as many programs write it, turns with its fit points and tangents and is not given control points.
 
 ## Linetypes in plots
 
