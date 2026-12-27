@@ -1,0 +1,262 @@
+namespace dwg.delta
+
+priv struct Frame {
+    payload: Vec<u8>
+    mr: bits.stream.MergedBitCursor
+    code: i16
+    type_end: u64
+    handle_start: u64
+    main_end: u64
+}
+
+priv fn open_record(raw: [u8], ver: model.types.DxfVersion) -> Frame fails { Error } {
+    let ms = read_modular_unsigned(raw, 0u64, 2u64, 15u64)
+    if !ms.2 { fail Error { msg: "a DWG record has a bad size" } }
+    let size = ms.0
+    let pos = ms.1
+    let handle_bits = 0u64
+    if is_r2010_plus(ver) {
+        let mc = read_modular_unsigned(raw, pos, 1u64, 7u64)
+        if !mc.2 { fail Error { msg: "a DWG record has a bad size" } }
+        handle_bits = mc.0
+        pos = pos + mc.1
+    }
+    if size == 0u64 || pos > raw.len() || size > raw.len() - pos { fail Error { msg: "a DWG record runs past its section" } }
+    let payload = clone_range(raw, pos, size)
+    let bits_ver = dwg.convert.to_bits_ver(ver)
+    let total = size * 8u64
+    let main = bits.stream.BitCursor.slice(0u64, size, bits_ver)
+    let code = bits.stream.BitCursor.read_object_type(mut main, payload)
+    let type_end = bits.stream.BitCursor.bit_position(main)
+    let handle_start = 0u64
+    let main_end = 0u64
+    let mr: bits.stream.MergedBitCursor = if is_r2010_plus(ver) {
+        if handle_bits >= total { fail Error { msg: "a DWG record has a bad handle stream" } }
+        handle_start = total - handle_bits
+        if handle_start <= type_end { fail Error { msg: "a DWG record has a bad handle stream" } }
+        let text = bits.stream.BitCursor.slice(0u64, size, bits_ver)
+        main_end = bits.stream.BitCursor.set_position_by_flag(mut text, payload, handle_start - 1u64)
+        if text.has_error || main_end < type_end { fail Error { msg: "a DWG record has a bad text stream" } }
+        let handle = bits.stream.BitCursor.slice(0u64, size, bits_ver)
+        bits.stream.BitCursor.set_bit_position(mut handle, payload, handle_start)
+        bits.stream.MergedBitCursor.three_stream(move main, move text, move handle, bits_ver)
+    } else {
+        let peek = main
+        let end = bits.stream.BitCursor.read_raw_long(mut peek, payload)
+        if peek.has_error || end < 0i32 || end.to_u64() > total { fail Error { msg: "a DWG record has a bad handle stream" } }
+        handle_start = end.to_u64()
+        main_end = handle_start
+        let handle = bits.stream.BitCursor.slice(0u64, size, bits_ver)
+        bits.stream.BitCursor.set_bit_position(mut handle, payload, handle_start)
+        bits.stream.MergedBitCursor.two_stream(move main, move handle, bits_ver)
+    }
+    bits.stream.BitCursor.set_end_bit(mut mr.main, main_end)
+    Frame { payload: move payload, mr: move mr, code, type_end, handle_start, main_end }
+}
+
+priv struct Spots {
+    handle_from: u64 = 0u64
+    handle_to: u64 = 0u64
+    mode: u8 = 0u8
+    owner: u64 = 0u64
+    owner_to: u64 = 0u64
+    count_from: u64 = 0u64
+    count_to: u64 = 0u64
+    flag_to: u64 = 0u64
+    rest_from: u64 = 0u64
+    stored: bool = false
+    shape_from: u64 = 0u64
+}
+
+priv fn entity_spots(mut f: Frame, ver: model.types.DxfVersion, expected: u64) -> Spots fails { Error } {
+    let data = f.payload.view_of()
+    let s = Spots {}
+    if !is_r2007_plus(ver) { let _ = f.mr.read_raw_long(data) }
+    s.handle_from = f.mr.main.bit_position()
+    let handle = bits.stream.BitCursor.read_handle(mut f.mr.main, data).1
+    s.handle_to = f.mr.main.bit_position()
+    bits.stream.MergedBitCursor.set_ref_handle(mut f.mr, handle)
+    if handle != expected { fail Error { msg: "a DWG record does not carry its handle" } }
+    skip_extended_data(mut f.mr, data)
+    if f.mr.read_bit(data) {
+        let size = if is_r2010_plus(ver) { f.mr.read_bit_long_long(data) } else { f.mr.read_raw_long(data).to_i64() }
+        if size < 0i64 || size.to_u64() > f.mr.main.remaining_bits() / 8u64 { fail Error { msg: "a DWG record has bad preview graphics" } }
+        skip_bytes_cursor(mut f.mr.main, data, size.to_u64())
+    }
+    s.mode = f.mr.main.read_2bits(data)
+    if s.mode == 0u8 { s.owner = f.mr.read_handle_resolved(data) }
+    s.owner_to = f.mr.handle.bit_position()
+    s.count_from = f.mr.main.bit_position()
+    let reactors = safe_count(f.mr.read_bit_long(data), f.mr)
+    s.count_to = f.mr.main.bit_position()
+    let i = 0u64
+    while i < reactors && !f.mr.handle.has_error {
+        let _ = f.mr.read_handle_resolved(data)
+        i = i + 1u64
+    }
+    if !f.mr.read_bit(data) { let _ = f.mr.read_handle_resolved(data) }
+    s.flag_to = f.mr.main.bit_position()
+    s.rest_from = f.mr.handle.bit_position()
+    if is_r2013_plus(ver) { s.stored = f.mr.read_bit(data) }
+    let book = skip_enc_color_compat(mut f.mr, data)
+    if book { let _ = f.mr.read_handle_resolved(data) }
+    let _ = f.mr.read_bit_double(data)
+    let _ = f.mr.read_handle_resolved(data)
+    if f.mr.main.read_2bits(data) == 3u8 { let _ = f.mr.read_handle_resolved(data) }
+    if is_r2007_plus(ver) {
+        if f.mr.main.read_2bits(data) == 3u8 { let _ = f.mr.read_handle_resolved(data) }
+        let _ = f.mr.read_byte(data)
+    }
+    if f.mr.main.read_2bits(data) == 3u8 { let _ = f.mr.read_handle_resolved(data) }
+    if is_r2010_plus(ver) {
+        if f.mr.read_bit(data) { let _ = f.mr.read_handle_resolved(data) }
+        if f.mr.read_bit(data) { let _ = f.mr.read_handle_resolved(data) }
+        if f.mr.read_bit(data) { let _ = f.mr.read_handle_resolved(data) }
+    }
+    let _ = f.mr.read_bit_short(data)
+    let _ = f.mr.read_byte(data)
+    s.shape_from = f.mr.main.bit_position()
+    if f.mr.main.has_error || f.mr.handle.has_error { fail Error { msg: "a DWG record has an unreadable header" } }
+    move s
+}
+
+priv fn handle_end(handle_start: u64, total: u64) -> u64 { total - (total - handle_start) % 8u64 }
+
+priv fn seal(move w: bits.stream.BitWriter, ver: model.types.DxfVersion, handles_at: u64, type_end: u64) -> Vec<u8> {
+    bits.stream.BitWriter.write_spear_shift_ones(mut w)
+    let body = bits.stream.BitWriter.into_bytes(move w)
+    if is_r2010_plus(ver) { return wrap_body(move body, handles_at) }
+    patch_raw_i32_at_bit(mut body, type_end, handles_at.to_i32())
+    let out = Vec.with_capacity<u8>(body.len() + 10u64)
+    push_modular_short(mut out, body.len())
+    std.Vec.append_copy(mut out, body)
+    let crc = bits.crc.crc16(bits.crc.CRC16_SEED, out)
+    push_u16_le(mut out, crc)
+    out
+}
+
+priv fn rename_handles(mut w: bits.stream.BitWriter, data: [u8], ver: model.types.DxfVersion, from: u64, to: u64, old: u64, new: u64, renames: Map<u64, u64>) fails { Error } {
+    let bytes = data.len()
+    let cursor = bits.stream.BitCursor.slice(0u64, bytes, dwg.convert.to_bits_ver(ver))
+    bits.stream.BitCursor.set_bit_position(mut cursor, data, from)
+    while cursor.bit_position() + 8u64 <= to {
+        let held = bits.stream.BitCursor.read_handle(mut cursor, data)
+        if cursor.has_error { fail Error { msg: "a DWG record has a bad handle stream" } }
+        let code = held.0
+        let target = if code <= 5u8 { held.1 } else { bits.stream.resolve_handle(code, held.1, old) }
+        let mapped = renames.lookup(target) ?? target
+        if code <= 5u8 { bits.stream.BitWriter.write_handle(mut w, code, mapped) }
+        else { bits.stream.BitWriter.write_handle_relative(mut w, new, mapped) }
+    }
+}
+
+priv fn last_owned(raw: [u8], ver: model.types.DxfVersion, handle: u64) -> u64 fails { Error } {
+    let f = open_record(raw, ver)?
+    let _ = entity_spots(mut f, ver, handle)?
+    let data = f.payload.view_of()
+    let end = handle_end(f.handle_start, data.len() * 8u64)
+    let last = 0u64
+    while f.mr.handle.bit_position() + 8u64 <= end && !f.mr.handle.has_error { last = f.mr.read_handle_resolved(data) }
+    if last == 0u64 || f.mr.handle.has_error { fail Error { msg: "a DWG owned list cannot be read" } }
+    last
+}
+
+priv fn entity_owner(raw: [u8], ver: model.types.DxfVersion, handle: u64, model_space: u64, paper_space: u64) -> u64 fails { Error } {
+    let f = open_record(raw, ver)?
+    let s = entity_spots(mut f, ver, handle)?
+    let owner = if s.mode == 0u8 { s.owner } else if s.mode == 1u8 { paper_space } else { model_space }
+    if owner == 0u64 { fail Error { msg: "the block of an entity cannot be found" } }
+    owner
+}
+
+priv fn rewrite_entity(
+    raw: [u8], ver: model.types.DxfVersion, op: Rewrite, doc: model.doc.CadDocument,
+    ext: model.entities_ext.ExtendedEntities, found: Map<u64, Found>, renames: Map<u64, u64>,
+) -> Vec<u8> fails { Error } {
+    let f = open_record(raw, ver)?
+    let s = entity_spots(mut f, ver, op.source)?
+    let copying = op.source != op.target
+    if copying && s.stored { fail Error { msg: "an entity with stored solid data cannot be copied inside the DWG" } }
+    let data = f.payload.view_of()
+    let total = data.len() * 8u64
+    let w = bits.stream.BitWriter.new(dwg.convert.to_bits_ver(ver))
+    if copying {
+        copy_bit_range(mut w, data, 0u64, s.handle_from)
+        bits.stream.BitWriter.write_handle(mut w, 0u8, op.target)
+        copy_bit_range(mut w, data, s.handle_to, s.count_from)
+        bits.stream.BitWriter.write_bit_long(mut w, 0i32)
+        bits.stream.BitWriter.write_bit(mut w, true)
+        copy_bit_range(mut w, data, s.flag_to, s.shape_from)
+    } else {
+        copy_bit_range(mut w, data, 0u64, s.shape_from)
+    }
+    let shape_to = s.shape_from
+    if op.reshape {
+        let target = found.lookup(op.source) ?? fail Error { msg: "this kind of entity cannot be rewritten inside the DWG" }
+        shape_to = reshape(mut f.mr, data, mut w, ver, f.code, target, doc, ext)?
+    }
+    if f.mr.main.has_error || shape_to > f.main_end { fail Error { msg: "a DWG record has unreadable geometry" } }
+    copy_bit_range(mut w, data, shape_to, f.handle_start)
+    let handles_at = w.bit_position()
+    let end = handle_end(f.handle_start, total)
+    if copying {
+        rename_handles(mut w, data, ver, f.handle_start, s.owner_to, op.source, op.target, renames)?
+        rename_handles(mut w, data, ver, s.rest_from, end, op.source, op.target, renames)?
+    } else {
+        copy_bit_range(mut w, data, f.handle_start, end)
+    }
+    seal(move w, ver, handles_at, f.type_end)
+}
+
+priv fn rewrite_block(raw: [u8], ver: model.types.DxfVersion, handle: u64, dropped: Map<u64, u8>, added: Map<u64, u64>) -> Vec<u8> fails { Error } {
+    let f = open_record(raw, ver)?
+    if f.code != 49i16 { fail Error { msg: "the owner of an entity is not a block record" } }
+    let data = f.payload.view_of()
+    let common = dwg.reader.read_common_non_entity_data(mut f.mr, data, ver)
+    if common.handle != handle { fail Error { msg: "a block record does not carry its handle" } }
+    let _ = f.mr.read_variable_text(data)
+    let _ = dwg.reader.skip_xref_table_flags(mut f.mr, data, ver)
+    let _ = f.mr.read_bit(data)
+    let _ = f.mr.read_bit(data)
+    let xref = f.mr.read_bit(data)
+    let overlay = f.mr.read_bit(data)
+    let _ = f.mr.read_bit(data)
+    if xref || overlay { fail Error { msg: "entities of an external reference cannot be changed" } }
+    let count_from = f.mr.main.bit_position()
+    let count = safe_count(f.mr.read_bit_long(data), f.mr)
+    let count_to = f.mr.main.bit_position()
+    let _ = f.mr.read_handle_resolved(data)
+    let _ = f.mr.read_handle_resolved(data)
+    let list_from = f.mr.handle.bit_position()
+    let list = bits.stream.BitWriter.new(dwg.convert.to_bits_ver(ver))
+    let kept = 0u64
+    let i = 0u64
+    while i < count && !f.mr.handle.has_error {
+        let from = f.mr.handle.bit_position()
+        let held = bits.stream.BitCursor.read_handle(mut f.mr.handle, data)
+        let to = f.mr.handle.bit_position()
+        let code = held.0
+        let target = if code <= 5u8 { held.1 } else { bits.stream.resolve_handle(code, held.1, handle) }
+        if !dropped.contains(target) {
+            copy_bit_range(mut list, data, from, to)
+            kept = kept + 1u64
+            if added.lookup(target) is .Some(fresh) {
+                bits.stream.BitWriter.write_handle(mut list, if code <= 5u8 { code } else { 3u8 }, fresh)
+                kept = kept + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    if f.mr.main.has_error || f.mr.handle.has_error || kept > 2147483647u64 { fail Error { msg: "a block record cannot be read" } }
+    let list_to = f.mr.handle.bit_position()
+    let w = bits.stream.BitWriter.new(dwg.convert.to_bits_ver(ver))
+    copy_bit_range(mut w, data, 0u64, count_from)
+    bits.stream.BitWriter.write_bit_long(mut w, kept.to_i32())
+    copy_bit_range(mut w, data, count_to, f.handle_start)
+    let handles_at = w.bit_position()
+    copy_bit_range(mut w, data, f.handle_start, list_from)
+    let entries = bits.stream.BitWriter.into_bytes(move list)
+    copy_bit_range(mut w, entries.view_of(), 0u64, entries.len() * 8u64)
+    copy_bit_range(mut w, data, list_to, handle_end(f.handle_start, data.len() * 8u64))
+    seal(move w, ver, handles_at, f.type_end)
+}
