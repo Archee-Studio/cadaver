@@ -96,6 +96,12 @@ External references are data only. The reader never opens a linked file, connect
 
 Use `replace_data_object` to change an `INDEX` timestamp, the names in a `LAYERFILTER`, bounds in a `PARTIAL_VIEWING_INDEX` or points in a `BREAKDATA` record. Keep the original object references and version. Layer and spatial caches are read-only. Saving preserves their source records without rebuilding the caches.
 
+## DXF cloud schemes and context data
+
+Use `data_object` to read both sets of point cloud color ramps, the three default scheme names, geographic map display settings and named context entries. `replace_data_object` accepts new ramp colors and visibility, display settings or context labels. Keep the object version and the ordered context handles.
+
+`VbaProject` returns storage bytes only when the hexadecimal chunks match the declared length. These bytes are read-only and never run. The command history, scope, state manager and document options variants identify records whose original bodies pass through unchanged.
+
 ## DXF section settings and detail views
 
 `ExtendedDxfDoc.section_object(handle)` returns the live section manager, generation settings or detail view style. A generation type selects source objects and a destination block or file. Its geometry settings include layer, linetype, plot style, transparency and hatch options.
