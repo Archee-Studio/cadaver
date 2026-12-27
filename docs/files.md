@@ -186,7 +186,7 @@ Line and plane mirrors keep TEXT and MTEXT readable by default. Pass `model.enti
 
 ## Custom line types
 
-The DWG readers resolve each layer’s line type after loading the tables. R2018 output remaps text style references, stores label offsets in UTF-16 units and links definitions to the LTYPE control. The checked writer rejects more than 255 elements or labels exceeding the shared 256-unit buffer including terminators.
+The DWG readers resolve each layer’s line type after loading the tables. R2000, R2004, R2007 and R2018 output remap text styles and link definitions to the LTYPE control. R2000 and R2004 store offsets in bytes and use Unicode escapes for characters outside Windows-1252. Later versions use UTF-16 units. The limit is 255 elements and a shared text area of 256 units including terminators.
 
 DXF line type elements keep signed lengths, text or shape flags, style handles, offsets, scale and rotation in degrees. R12 output keeps the lengths only. A stored pattern takes precedence over a built-in pattern of the same name. Layer patterns on LINE entities fit a whole number of repeats to the length in three dimensions before projection. Embedded text uses the built-in stroke font. For a numbered shape, supply the matching SHX font with `--shx`. Each mark is centered on its fitted element before applying offsets along and across the line. Relative rotations follow the tangent. Absolute rotations stay in drawing coordinates.
 
