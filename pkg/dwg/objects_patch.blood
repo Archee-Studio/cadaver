@@ -173,7 +173,7 @@ priv fn original(obj: dwg.objects_reader.DwgObjectsResult, common: dwg.objects_r
     }
 }
 
-priv fn replace_object(obj: dwg.objects_reader.DwgObjectsResult, h: u64, edit: ObjectEdit) -> Vec<u8> fails { Error } {
+priv fn replace_object(obj: dwg.objects_reader.DwgObjectsResult, h: u64, edit: ObjectEdit, mut membership: GroupChanges) -> Vec<u8> fails { Error } {
     if edit is .ProxyProperties(_, updates) { return replace_properties(obj,h,updates.view_of())? }
     if edit is .XData(_, updates) { return replace_eed(obj, h, updates.view_of())? }
     let source = match dwg.objects_reader.catalog_cursor(obj, h) {
@@ -254,16 +254,22 @@ priv fn replace_object(obj: dwg.objects_reader.DwgObjectsResult, h: u64, edit: O
             dwg.writer_ac32.write_leader_fields(mut main,mut text,v)
         }
         .Group(g) => {
-            let group = obj.store.get_group(h) ?? fail Error { msg: "Expected a group" }
+            let stored = obj.store.get_group(g.handle) ?? fail Error { msg: "Expected a group" }
+            let start = r.handle
             let old = dwg.objects_reader.read_group_obj(mut r,data,source.2)
-            if g.name != group.name || g.owner != old.owner || g.description.len() > 32766u64
-                || g.entity_handles.len() != old.entity_handles.len() { fail Error { msg: "Invalid group edit" } }
-            let i = 0u64
-            while i < g.entity_handles.len() {
-                if old.entity_handles[i] != g.entity_handles[i] { fail Error { msg: "Changed group member" } }
-                i = i + 1u64
+            if g.name != stored.name || g.owner != old.owner || g.description.len() > 32766u64 || g.entity_handles.len() > 2147483647u64
+                || r.main.has_error || r.text.has_error || r.handle.has_error {
+                fail Error { msg: "Invalid group edit" }
             }
             dwg.writer_ac32.write_group(mut main,mut text,g)
+            if old.entity_handles == g.entity_handles { return replace_streams(data,r,main_start,text_start,source.1,move main,move text)? }
+            group_changes(mut membership,old,g)?
+            let links = bits.stream.BitWriter.new(r.version)
+            for member in g.entity_handles { links.write_handle(5u8,member) }
+            let end = r.handle.bit_position() + (r.handle.remaining_bits()/8u64)*8u64
+            copy_bit_range(mut links,data[r.handle.base..r.handle.end_byte],r.handle.bit_position(),end)
+            r.handle = start
+            return replace_linked(data,r,main_start,text_start,source.1,move main,move text,.Some(move links))?
         }
         .Scale(s) => {
             if obj.store.get_scale(h) is .None { fail Error { msg: "Expected a scale" } }
@@ -478,13 +484,18 @@ pub fn patch_objects(data: [u8], edits: [ObjectEdit]) -> Vec<u8> fails { Error }
     let obj = try { dwg.objects_reader.read_dwg_objects(data)? } catch { dwg.objects_reader.Error { msg } => fail Error { msg } }
     let ops = Vec.with_capacity<PatchOp>(edits.len())
     let records = Vec.with_capacity<Vec<u8>>(edits.len())
+    let changes = GroupChanges {}
     let i = 0u64
     while i < edits.len() {
         let handle = edit_handle(obj,edits[i])?
         ops.push(PatchOp { handle })
-        records.push(replace_object(obj, handle, edits[i])?)
+        records.push(replace_object(obj, handle, edits[i],mut changes)?)
         if edits[i] is .SpatialFilter(_,clip) { update_clip(obj,handle,clip,mut ops,mut records)? }
         i = i + 1u64
+    }
+    for change in changes.rows {
+        ops.push(PatchOp { handle:change.entity })
+        records.push(member_record(obj,change)?)
     }
     patch_records(data, ops.view_of(), records.view_of())?
 }
