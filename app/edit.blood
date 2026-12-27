@@ -30,7 +30,7 @@ pub struct Outcome {
     pub report: Vec<u8>
 }
 
-pub const USAGE: str = "usage: vellum edit <input.dwg|input.dxf> <output.dxf|output.dwg> <operation> <selection>\noperations: move dx dy [dz] | copy dx dy [dz] | rotate cx cy degrees | rotate3d x1 y1 z1 x2 y2 z2 degrees | mirror x1 y1 x2 y2 | scale cx cy [cz] factor | explode | delete\nselection: --handle hex (repeatable), or --layer name and/or --kind DXF_TYPE (repeatable)\nA DWG output needs an R2004, R2010, R2013 or R2018 DWG input; explode needs a .dxf output."
+pub const USAGE: str = "usage: vellum edit <input.dwg|input.dxf> <output.dxf|output.dwg> <operation> <selection>\noperations: move dx dy [dz] | copy dx dy [dz] | rotate cx cy degrees | rotate3d x1 y1 z1 x2 y2 z2 degrees | mirror x1 y1 x2 y2 | scale cx cy [cz] factor | explode | delete\nselection: --handle hex (repeatable), or --layer name and/or --kind DXF_TYPE (repeatable)\nA DWG output needs an R2004, R2010, R2013 or R2018 DWG input, and explodes only lightweight polylines, solids and 3D faces."
 
 priv fn upper(s: str) -> str { std.text.ascii_upper_str(s) }
 
@@ -326,7 +326,11 @@ priv fn in_place(data: [u8], sheet: edit.splice.Sheet, selected: [u64], operatio
                 plan.records.push(dwg.delta.Rewrite { source: held, target: held, reshape: true })
             }
         }
-        if operation == .Copy { plan.listings.push(dwg.delta.Listing { head, added: plan.renames.lookup(head) ?? 0u64 }) }
+        if operation == .Copy { {
+            let listing = dwg.delta.Listing { head }
+            listing.added.push(plan.renames.lookup(head) ?? 0u64)
+            plan.listings.push(move listing)
+        } }
     }
     move plan
 }
@@ -570,9 +574,40 @@ priv fn helix_spline(data: [u8], sheet: edit.splice.Sheet, record: u64) -> Optio
     .Some(out.into_vec())
 }
 
-priv fn explode(mut work: Work, data: [u8], sheet: edit.splice.Sheet, selected: [u64], raw: [u8]) fails { vellum.engine.Error } {
+priv fn piece(d: model.doc.CadDocument, i: u64, source: u64, target: u64) -> Option<dwg.delta.Piece> {
+    let kind = d.order_kind[i]
+    let row = d.order_index[i].to_u64()
+    if kind == model.entities.KIND_LINE {
+        let v = d.lines.view_of()
+        return .Some(dwg.delta.Piece {
+            source, target, thickness: v.thickness[row],
+            a: model.types.Vec3 { x: v.x1[row], y: v.y1[row], z: v.z1[row] },
+            b: model.types.Vec3 { x: v.x2[row], y: v.y2[row], z: v.z2[row] },
+            normal: model.types.Vec3 { x: v.nx[row], y: v.ny[row], z: v.nz[row] },
+        })
+    }
+    if kind == model.entities.KIND_ARC {
+        let v = d.arcs.view_of()
+        let center = model.types.Vec3 { x: v.cx[row], y: v.cy[row], z: v.cz[row] }
+        return .Some(dwg.delta.Piece {
+            source, target, arc: true, a: center, b: center, radius: v.radius[row], thickness: v.thickness[row],
+            start: v.start_angle[row], end: v.end_angle[row],
+            normal: model.types.Vec3 { x: v.nx[row], y: v.ny[row], z: v.nz[row] },
+        })
+    }
+    .None
+}
+
+priv fn explode(mut work: Work, data: [u8], sheet: edit.splice.Sheet, selected: [u64], raw: [u8], dwg_out: bool) -> Vec<u8> fails { vellum.engine.Error } {
     let m = load(raw)?
+    let plan = dwg.delta.EditPlan {}
     for record in selected {
+        if dwg_out {
+            let kind = kind_text(data, sheet, record)
+            if kind != "LWPOLYLINE" && kind != "SOLID" && kind != "3DFACE" {
+                fail refuse(.Explode, data, sheet, record, "only lightweight polylines, solids and 3D faces can be exploded inside the DWG, write a .dxf instead")
+            }
+        }
         if kind_text(data, sheet, record) == "HELIX" {
             let pieces = helix_spline(data, sheet, record) ?? fail refuse(.Explode, data, sheet, record, "it holds no spline")
             let piece_sheet = scan(pieces.view_of())?
@@ -601,6 +636,19 @@ priv fn explode(mut work: Work, data: [u8], sheet: edit.splice.Sheet, selected: 
         let pieces = text.into_vec()
         let piece_sheet = scan(pieces.view_of())?
         if piece_sheet.records.len() != built.doc.order_kind.len() { fail refuse(.Explode, data, sheet, record, "its parts cannot be written") }
+        if dwg_out {
+            let source = sheet.records[record].handle
+            let listing = dwg.delta.Listing { head: source }
+            let n = 0u64
+            while n < built.doc.order_kind.len() {
+                let made = piece(built.doc, n, source, work.next + n) ?? fail refuse(.Explode, data, sheet, record, "its parts cannot be written inside the DWG")
+                plan.pieces.push(move made)
+                listing.added.push(work.next + n)
+                n = n + 1u64
+            }
+            plan.erase.push(source)
+            plan.listings.push(move listing)
+        }
         let done = Change { handle: sheet.records[record].handle, kind: kind_text(data, sheet, record) }
         let added = std.bytes.Bytes.new()
         let k = 0u64
@@ -616,6 +664,9 @@ priv fn explode(mut work: Work, data: [u8], sheet: edit.splice.Sheet, selected: 
         work.plan.add_after(unit[unit.len() - 1u64], added.into_vec())
         work.changes.push(move done)
     }
+    if !dwg_out { return Vec.new<u8>() }
+    plan.seed = work.next
+    write_in_place(raw, m, plan)?
 }
 
 priv fn report(target: Target, format: str, operation: Operation, converted: bool, changes: [Change]) -> Vec<u8> {
@@ -660,9 +711,6 @@ pub fn run(raw: [u8], request: Request, target: Target) -> Outcome fails { vellu
     if target.dwg && !(from_dwg && dwg.delta.editable(raw)) {
         fail vellum.engine.Error { msg: "only an R2004, R2010, R2013 or R2018 DWG input can be written as DWG; give the output a .dxf name; nothing was written" }
     }
-    if target.dwg && request.operation == .Explode {
-        fail vellum.engine.Error { msg: "explode cannot be written as DWG yet; give the output a .dxf name; nothing was written" }
-    }
     let original = load(raw)?
     let page = original.doc.code_page.clone()
     let old = serialize(move original)?
@@ -698,7 +746,7 @@ pub fn run(raw: [u8], request: Request, target: Target) -> Outcome fails { vellu
             work.changes.push(move done)
         }
     } else if operation == .Explode {
-        explode(mut work, data.view_of(), sheet, selected.view_of(), raw)?
+        patched = explode(mut work, data.view_of(), sheet, selected.view_of(), raw, target.dwg)?
     } else {
         patched = geometry(mut work, data.view_of(), sheet, selected.view_of(), raw, old.view_of(), request, target.dwg)?
     }
