@@ -60,7 +60,7 @@ Extended data distances are scaled by a correctly rounded cube root of the volum
 
 `model.geometry` gives an exact box for an ellipse and follows the bulges of a polyline, where acadrust takes a square of the longer axis and the vertices alone. A ray or construction line has no box there, where acadrust returns one 2e10 long. Text and shape boxes stay ordered for a negative height, and a zero normal reads as +Z.
 
-A Civil record that holds a number which is not finite is refused, where acadrust keeps the number.
+A Civil record that holds a number which is not finite is refused, where acadrust keeps the number. A point number setting above 2147483647 is refused, where acadrust stores it as a negative number.
 
 A move, turn or scale carries the stored pattern origin of a hatch along and gives a hatch without one none, where acadrust records one.
 
