@@ -2,6 +2,8 @@
 
 The namespace now supplies the common part of each type name. Update type annotations, constructors and static calls together. The command line and file formats are unchanged.
 
+DWG has one writer call, `dwg.writer_ac32.encode(drawing, extended, version)`, for `.AC1015`, `.AC1018`, `.AC1021` and `.AC1032`. It replaces `write_dwg_ac15`, `write_dwg_ac18`, `write_dwg_ac21`, `write_dwg_ac32` and their `_ext` forms, and fails with the reason where those returned no bytes. A drawing without extended entities passes `model.entities_ext.ExtendedEntities.new()`.
+
 For `bits.stream.MergedBitCursor`, replace `from_cursors` and the two flags with `main_only(main, version)`, `two_stream(main, handles, version)` or `three_stream(main, text, handles, version)`. Each constructor accepts just the streams the record contains.
 
 | Previous type | Current type |
