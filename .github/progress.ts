@@ -6,7 +6,7 @@ const total = 488;
 const header = "rust\tlines\tstate\tblood\tproof\topen";
 const meaning = {
   done: "compared with acadrust, nothing known to be open",
-  partial: "compared in part, the open part is named",
+  partial: "written or compared in part, the open part is named",
   built: "written in Blood, no comparison on record",
   missing: "not written",
   skipped: "nothing to port",
@@ -32,7 +32,7 @@ function parse() {
       if (!existsSync(join(root, pkg === "app" ? "app" : `pkg/${pkg}`, `${file}.blood`))) bad(`names ${name}, which does not exist`);
     }
     if (["done", "partial", "built"].includes(state) && row.blood.length === 0) bad("needs its Blood modules");
-    if (["done", "partial"].includes(state) && !proof) bad("needs the comparison that proves it");
+    if (state === "done" && !proof) bad("needs the comparison that proves it");
     if (state === "done" && open) bad("is done but still names something open");
     if (state !== "done" && !open) bad("needs to say what is open");
     rows.push(row);

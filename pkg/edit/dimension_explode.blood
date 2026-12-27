@@ -1,0 +1,358 @@
+namespace edit.dimensions
+
+priv struct Shape {
+    kind: u8
+    d1: V
+    d2: V
+    d3: V
+    d4: V
+    d5: V
+    d6: V
+    normal: V
+    user: bool
+    text: V
+    override_text: str
+    turn: f64
+}
+
+priv struct Plain {
+    s: model.tables.DimStyle
+    styled: bool
+    scale: f64
+    layer: u32
+    owner: u64
+    flags: u16
+    aci: i16
+    rgb: i32
+    weight: i16
+    normal: V
+}
+
+priv fn Plain.line(p: Plain, mut d: model.doc.CadDocument, a: V, b: V, aci: i16, rgb: i32, weight: i16) {
+    let own = aci == 0i16 && rgb < 0i32
+    let _ = d.push_line(move model.entities.LineRow {
+        owner: p.owner, layer: p.layer, flags: p.flags,
+        color_aci: if !p.styled || own { p.aci } else { aci }, color_rgb: if !p.styled || own { p.rgb } else { rgb },
+        line_weight: if !p.styled || weight == -2i16 { p.weight } else { weight },
+        nx: p.normal.x, ny: p.normal.y, nz: p.normal.z, x1: a.x, y1: a.y, z1: a.z, x2: b.x, y2: b.y, z2: b.z,
+    })
+}
+
+priv fn Plain.own(p: Plain, mut d: model.doc.CadDocument, a: V, b: V) { p.line(mut d, a, b, 0i16, -1i32, -2i16) }
+
+priv fn Plain.dimline(p: Plain, mut d: model.doc.CadDocument, a: V, b: V) {
+    p.line(mut d, a, b, p.s.dimclrd, p.s.dimclrd_true_color, p.s.dimlwd)
+}
+
+priv fn Plain.extension(p: Plain, mut d: model.doc.CadDocument, measured: V, projected: V) {
+    let delta = projected.minus(measured)
+    let dir = if delta.dot(delta) > 1e-20 { delta.unit() } else { V { x: 0.0, y: 0.0 } }
+    let a = measured.plus(dir, positive(p.s.dimexo)*p.scale)
+    let b = if p.s.dimfxlon { a.plus(dir, positive(p.s.dimfxl)*p.scale) } else { projected.plus(dir, positive(p.s.dimexe)*p.scale) }
+    p.line(mut d, a, b, p.s.dimclre, p.s.dimclre_true_color, p.s.dimlwe)
+}
+
+priv fn Plain.segments(p: Plain, mut d: model.doc.CadDocument, first: V, second: V, middle: V, arrow: f64, gap: f64) {
+    let axis = second.minus(first)
+    let length = axis.length()
+    if length <= 1e-20 { return }
+    let dir = axis.times(1.0/length)
+    let projection = middle.minus(first).dot(dir)
+    let cut = if arrow < length*0.5 { arrow } else { length*0.5 }
+    let lo = first.plus(dir, cut)
+    let hi = second.plus(dir, -cut)
+    if projection > 0.0 && projection < length {
+        let center = first.plus(dir, projection)
+        let half = positive(gap)
+        let left = center.plus(dir, -half)
+        let right = center.plus(dir, half)
+        if left.minus(lo).dot(dir) > 1e-12 { p.dimline(mut d, lo, left) }
+        if hi.minus(right).dot(dir) > 1e-12 { p.dimline(mut d, right, hi) }
+    } else {
+        if lo.minus(hi).length() > 1e-12 { p.dimline(mut d, lo, hi) }
+        if projection >= length {
+            let out = second.plus(dir, arrow)
+            if second.minus(out).length() > 1e-12 { p.dimline(mut d, second, out) }
+        } else {
+            let out = first.plus(dir, -arrow)
+            if out.minus(first).length() > 1e-12 { p.dimline(mut d, out, first) }
+        }
+    }
+}
+
+priv fn Plain.arrow(p: Plain, mut d: model.doc.CadDocument, tip: V, toward: V, size: f64) {
+    let dir = toward.minus(tip).unit()
+    let a = tip
+    let b = tip
+    if dir.dot(dir) > 1e-20 {
+        let side = p.normal.unit().cross(dir).unit().times(size/6.0)
+        let base = tip.plus(dir, size)
+        a = base.plus(side, 1.0)
+        b = base.minus(side)
+    }
+    let own = p.s.dimclrd == 0i16 && p.s.dimclrd_true_color < 0i32
+    let _ = d.push_solid(move model.entities.SolidRow {
+        owner: p.owner, layer: p.layer, flags: p.flags,
+        color_aci: if !p.styled || own { p.aci } else { p.s.dimclrd }, color_rgb: if !p.styled || own { p.rgb } else { p.s.dimclrd_true_color },
+        line_weight: if !p.styled || p.s.dimlwd == -2i16 { p.weight } else { p.s.dimlwd },
+        x1: a.x, y1: a.y, z1: a.z, x2: b.x, y2: b.y, z2: b.z, x3: tip.x, y3: tip.y, z3: tip.z, x4: tip.x, y4: tip.y, z4: tip.z,
+    })
+}
+
+priv fn projected(point: V, on: V, dir: V) -> V { on.plus(dir, point.minus(on).dot(dir)) }
+
+priv fn line_direction(q: Shape, rotation: f64) -> V {
+    if q.kind == model.entities_ext.DIM_LINEAR {
+        let (sn, cs) = std.f64.sin_cos(rotation*model.transform.PI/180.0)
+        let w = model.transform.ocs_to_wcs(model.types.Vec3 { x: cs, y: sn }, model.types.Vec3 { x: q.normal.x, y: q.normal.y, z: q.normal.z })
+        return V { x: w.x, y: w.y, z: w.z }
+    }
+    q.d3.minus(q.d2)
+}
+
+priv fn halfway(a: V, b: V) -> V { a.plus(b, 1.0).times(0.5) }
+
+priv fn angle_point(vertex: V, first: V, second: V) -> V {
+    let a = first.minus(vertex)
+    let b = second.minus(vertex)
+    if a.length() <= 1e-12 || b.length() <= 1e-12 { return halfway(first, second) }
+    let bisector = a.unit().plus(b.unit(), 1.0)
+    if bisector.length() <= 1e-12 { return halfway(first, second) }
+    let radius = if a.length() < b.length() { a.length() } else { b.length() }
+    vertex.plus(bisector.unit(), radius)
+}
+
+priv fn default_text_point(q: Shape, rotation: f64) -> V {
+    let kind = q.kind
+    if kind == model.entities_ext.DIM_LINEAR || kind == model.entities_ext.DIM_ALIGNED {
+        let dir = line_direction(q, rotation).unit()
+        if dir.dot(dir) <= 1e-20 { return halfway(q.d2, q.d3) }
+        return halfway(projected(q.d2, q.d1, dir), projected(q.d3, q.d1, dir))
+    }
+    if kind == model.entities_ext.DIM_RADIUS || kind == model.entities_ext.DIM_DIAMETER { return halfway(q.d4, q.d1) }
+    if kind == model.entities_ext.DIM_ANGULAR_2LN { return angle_point(q.d4, q.d3, q.d1) }
+    if kind == model.entities_ext.DIM_ANGULAR_3PT { return angle_point(q.d4, q.d2, q.d3) }
+    if kind == model.entities_ext.DIM_ORDINATE { return q.d3 }
+    if kind == model.entities_ext.DIM_ARC_LENGTH {
+        let a = q.d2.minus(q.d4)
+        let b = q.d3.minus(q.d4)
+        let radius = (a.length() + b.length())*0.5
+        let bisector = a.unit().plus(b.unit(), 1.0)
+        if radius > 1e-12 && bisector.dot(bisector) > 1e-20 { return q.d4.plus(bisector.unit(), radius) }
+        return halfway(q.d2, q.d3)
+    }
+    halfway(q.d3, q.d4)
+}
+
+priv fn reading_line(q: Shape, rotation: f64) -> Option<V> {
+    if q.kind != model.entities_ext.DIM_LINEAR && q.kind != model.entities_ext.DIM_ALIGNED { return .None }
+    let dir = line_direction(q, rotation)
+    if dir.dot(dir) <= 1e-20 { return .None }
+    let u = dir.unit()
+    let backwards = if std.f64.abs(u.x) < 1e-9 { u.y < 0.0 } else { u.x < 0.0 }
+    .Some(if backwards { u.times(-1.0) } else { u })
+}
+
+priv fn widest(text: str) -> (f64, f64) {
+    let width: f64 = 0.0
+    let breaks: f64 = 0.0
+    let parts = text.split("\\P")
+    for i in 0u64..parts.len() {
+        let w = model.doc.estimated_text_width_in_heights(parts[i])
+        if w > width { width = w }
+        if i > 0u64 { breaks = breaks + 1.0 }
+    }
+    (width, breaks)
+}
+
+priv fn measured_value(q: Shape, v: V) -> f64 {
+    let kind = q.kind
+    if kind == model.entities_ext.DIM_ALIGNED { return q.d3.minus(q.d2).length() }
+    if kind == model.entities_ext.DIM_LINEAR {
+        let dir = line_direction(q, v.x).unit()
+        return std.f64.abs(q.d3.minus(q.d2).dot(dir))
+    }
+    if kind == model.entities_ext.DIM_RADIUS || kind == model.entities_ext.DIM_DIAMETER { return q.d1.minus(q.d4).length() }
+    if kind == model.entities_ext.DIM_ANGULAR_2LN || kind == model.entities_ext.DIM_ANGULAR_3PT {
+        let pair = kind == model.entities_ext.DIM_ANGULAR_2LN
+        if frame(q.d2, q.d3, q.d4, q.d1, q.d5, pair) is .Some(f) { return f.measurement*180.0/model.transform.PI }
+        let a = if pair { q.d3.minus(q.d2) } else { q.d2.minus(q.d4) }
+        let b = if pair { q.d1.minus(q.d4) } else { q.d3.minus(q.d4) }
+        let dot = a.unit().dot(b.unit())
+        return std.f64.acos(if dot > 1.0 { 1.0 } else if dot < -1.0 { -1.0 } else { dot })*180.0/model.transform.PI
+    }
+    if kind == model.entities_ext.DIM_ORDINATE {
+        let delta = q.d2.minus(q.d1)
+        let n = model.types.Vec3 { x: q.normal.x, y: q.normal.y, z: q.normal.z }
+        let x = model.transform.ocs_to_wcs(model.types.Vec3 { x: 1.0 }, n)
+        let y = model.transform.ocs_to_wcs(model.types.Vec3 { y: 1.0 }, n)
+        let u = delta.dot(V { x: x.x, y: x.y, z: x.z })
+        let w = delta.dot(V { x: y.x, y: y.y, z: y.z })
+        let (sn, cs) = std.f64.sin_cos(-q.turn*model.transform.PI/180.0)
+        return std.f64.abs(if v.y != 0.0 { u*cs + w*sn } else { -u*sn + w*cs })
+    }
+    if kind == model.entities_ext.DIM_ARC_LENGTH {
+        let radius = q.d4.minus(q.d2).length()
+        let raw = v.z
+        let sweep = std.f64.rem_euclid(raw, model.transform.TWO_PI)
+        if sweep <= 1e-12 && std.f64.abs(raw) > 1e-12 { sweep = model.transform.TWO_PI }
+        if sweep <= 1e-12 {
+            let from = std.f64.atan2(q.d2.y-q.d4.y, q.d2.x-q.d4.x)
+            let to = std.f64.atan2(q.d3.y-q.d4.y, q.d3.x-q.d4.x)
+            sweep = std.f64.rem_euclid(to-from, model.transform.TWO_PI)
+        }
+        return radius*sweep
+    }
+    q.d1.minus(q.d4).length()
+}
+
+pub fn explode_plain(t: model.tables.Tables, e: model.entities_ext.ExtendedEntities, row: u64) -> Option<model.doc.CadDocument> {
+    if row >= e.dimensions.len() { return .None }
+    let v = e.dimensions.view_of()
+    let i = row
+    let q = Shape {
+        kind: v.dim_type[i],
+        d1: V { x: v.d1x[i], y: v.d1y[i], z: v.d1z[i] },
+        d2: V { x: v.d2x[i], y: v.d2y[i], z: v.d2z[i] },
+        d3: V { x: v.d3x[i], y: v.d3y[i], z: v.d3z[i] },
+        d4: V { x: v.d4x[i], y: v.d4y[i], z: v.d4z[i] },
+        d5: V { x: v.d5x[i], y: v.d5y[i], z: v.d5z[i] },
+        d6: V { x: v.d6x[i], y: v.d6y[i], z: v.d6z[i] },
+        normal: V { x: v.nx[i], y: v.ny[i], z: v.nz[i] },
+        user: (v.dim_flags[i] & 128u8) != 0u8,
+        text: V { x: v.text_x[i], y: v.text_y[i], z: v.text_z[i] },
+        override_text: v.text_override[i].clone(),
+        turn: v.horiz_dir[i],
+    }
+    let style_name = v.style_name[i].clone()
+    let xd = e.dimension_xdata.get_view(v.handle[i])
+    let found = model.dimstyle.effective(t, style_name, xd)
+    let styled = found is .Some(_)
+    let s = found ?? model.tables.DimStyle {}
+    if !styled {
+        if e.dimension_xdata.get_view(v.handle[i]) is .Some(data) { styled = model.dimstyle.apply(mut s, data) }
+    }
+    let scale = if styled { model.dimensions.scale(s) } else { 1.0 }
+    let p = Plain {
+        s, styled, scale, layer: v.layer[i], owner: v.owner[i], flags: v.flags[i], aci: v.color_aci[i], rgb: v.color_rgb[i],
+        weight: v.line_weight[i], normal: q.normal,
+    }
+    let extra = V { x: v.rotation[i], y: if (v.dim_flags[i] & 64u8) != 0u8 { 1.0 } else { 0.0 }, z: v.arc_end[i] - v.arc_start[i] }
+    let value: Option<str> = .None
+    if q.override_text != " " {
+        let measurement = measured_value(q, extra)
+        if styled {
+            value = model.dimensions.label(p.s, q.kind, measurement, q.override_text)
+        } else {
+            let plain = model.decimal.fixed(measurement, 4u32)
+            value = .Some(if q.override_text == "" { plain } else { q.override_text.replace("<>", plain) })
+        }
+    }
+    let arrow_size = if styled && std.f64.is_finite(p.s.dimasz*scale) { std.f64.abs(p.s.dimasz*scale) } else { 2.5 }
+    let gap = if styled && std.f64.is_finite(p.s.dimgap*scale) { std.f64.abs(p.s.dimgap*scale) } else { 0.0 }
+    let middle = if q.user { q.text } else { default_text_point(q, v.rotation[i]) }
+    let read = reading_line(q, v.rotation[i])
+    let turned = v.text_rotation[i]*model.transform.PI/180.0
+    let split = !q.user && q.override_text.contains("\\X")
+    let placement: Option<V> = .None
+    let split_beside = split && styled && p.s.dimtad != 0i16
+    if styled && !q.user && !q.override_text.contains("\\X") && value is .Some(text) && read is .Some(d) {
+        let side: f64 = if p.s.dimtad >= 1i16 && p.s.dimtad <= 3i16 { 1.0 } else if p.s.dimtad == 4i16 { -1.0 } else { 0.0 }
+        if side != 0.0 && !(p.s.dimtih && std.f64.abs(d.y) > 1e-9) {
+            let (_, lines) = widest(text)
+            let offset = std.f64.abs(p.s.dimgap)*scale + std.f64.abs(p.s.dimtxt)*scale*(0.5 + lines*5.0/6.0)
+            if std.f64.is_finite(offset) { placement = .Some(V { x: -d.y, y: d.x }.times(offset*side)) }
+        }
+    }
+    let line_gap = 0.0
+    if !(placement is .Some(_)) && !split {
+        line_gap = gap
+        if styled && !q.user && p.s.dimtih && std.f64.abs(turned) <= 1e-12 && value is .Some(text) && read is .Some(d) && std.f64.abs(d.y) > 1e-9 {
+            let height = std.f64.abs(p.s.dimtxt)*scale
+            let (width, lines) = widest(text)
+            let a = height*(0.5 + lines*5.0/6.0)/std.f64.abs(d.y)
+            let b = height*width*0.5/std.f64.abs(d.x)
+            let reach = if a < b { a } else { b }
+            if std.f64.is_finite(reach) { line_gap = gap + reach }
+        }
+    }
+    let rotation = turned
+    if styled && !p.s.dimtih && std.f64.abs(turned) <= 1e-12 && read is .Some(d) { rotation = std.f64.atan2(d.y, d.x) }
+
+    let out = model.doc.CadDocument.new()
+    let tips = Vec.new<(V, V)>()
+    let kind = q.kind
+    if kind == model.entities_ext.DIM_LINEAR || kind == model.entities_ext.DIM_ALIGNED {
+        let dir = line_direction(q, v.rotation[i]).unit()
+        let a = if dir.dot(dir) <= 1e-20 { q.d2 } else { projected(q.d2, q.d1, dir) }
+        let b = if dir.dot(dir) <= 1e-20 { q.d3 } else { projected(q.d3, q.d1, dir) }
+        if styled {
+            if !p.s.dimse1 { p.extension(mut out, q.d2, a) }
+            if !p.s.dimse2 { p.extension(mut out, q.d3, b) }
+            if !p.s.dimsd1 || !p.s.dimsd2 { p.segments(mut out, a, b, middle, arrow_size, line_gap) }
+        } else {
+            p.own(mut out, q.d2, a)
+            p.own(mut out, q.d3, b)
+            if kind == model.entities_ext.DIM_ALIGNED { p.own(mut out, q.d2, q.d3) }
+            let axis = b.minus(a)
+            let along = if axis.dot(axis) > 1e-20 { middle.minus(a).dot(axis)/axis.dot(axis) } else { 0.5 }
+            let cut = a.plus(axis, if along < 0.0 { 0.0 } else if along > 1.0 { 1.0 } else { along })
+            p.own(mut out, a, cut)
+            p.own(mut out, cut, b)
+        }
+        tips.push((a, b))
+        tips.push((b, a))
+    } else if kind == model.entities_ext.DIM_RADIUS || kind == model.entities_ext.DIM_DIAMETER {
+        p.own(mut out, q.d4, q.d1)
+    } else if kind == model.entities_ext.DIM_ANGULAR_2LN || kind == model.entities_ext.DIM_ANGULAR_3PT {
+        p.own(mut out, q.d4, q.d2)
+        p.own(mut out, q.d4, q.d3)
+    } else if kind == model.entities_ext.DIM_ORDINATE {
+        let n = model.types.Vec3 { x: q.normal.x, y: q.normal.y, z: q.normal.z }
+        let (sn, cs) = std.f64.sin_cos(-q.turn*model.transform.PI/180.0)
+        let x = model.transform.ocs_to_wcs(model.types.Vec3 { x: cs, y: sn }, n)
+        let y = model.transform.ocs_to_wcs(model.types.Vec3 { x: -sn, y: cs }, n)
+        let main = if extra.y != 0.0 { V { x: y.x, y: y.y, z: y.z } } else { V { x: x.x, y: x.y, z: x.z } }
+        let delta = q.d3.minus(q.d2)
+        let dir = main.times(if delta.dot(main) < 0.0 { -1.0 } else { 1.0 })
+        let elbow = q.d2.plus(dir, std.f64.abs(delta.dot(dir)))
+        if elbow.minus(q.d2).length() > 1e-12 { p.own(mut out, q.d2, elbow) }
+        if q.d3.minus(elbow).length() > 1e-12 { p.own(mut out, elbow, q.d3) }
+    } else if kind == model.entities_ext.DIM_ARC_LENGTH {
+        p.own(mut out, q.d4, q.d2)
+        p.own(mut out, q.d4, q.d3)
+        if v.arc_leader[i] { p.own(mut out, q.d5, q.d6) }
+    } else {
+        p.own(mut out, q.d1, q.d3)
+        p.own(mut out, q.d3, q.d4)
+    }
+    for index in 0u64..tips.len() {
+        let pair = tips[index]
+        let name = std.text.ascii_upper_str(if index == 0u64 { p.s.dimblk1_name } else { p.s.dimblk2_name })
+        if !(styled && name == "_NONE") && arrow_size > 0.0 { p.arrow(mut out, pair.0, pair.1, arrow_size) }
+    }
+    if value is .Some(text) {
+        let height = if styled { model.dimensions.text_height(p.s) } else { 2.5 }
+        let label = measure(text, height)
+        let at = if placement is .Some(shift) { middle.plus(shift, 1.0) } else { middle }
+        let bg = model.entities.MTextBackground {}
+        if styled && p.s.dimtfill == 1i16 { bg.flags = 3i32; bg.scale = 1.1 }
+        if styled && p.s.dimtfill == 2i16 {
+            bg.flags = 1i32
+            bg.scale = 1.1
+            bg.aci = p.s.dimtfillclr
+            bg.rgb = p.s.dimtfillclr_true_color
+        }
+        let own = p.s.dimclrt == 0i16 && p.s.dimclrt_true_color < 0i32
+        let font = if styled && p.s.dimtxsty != "" { p.s.dimtxsty.clone() } else { style_name.clone() }
+        let _ = out.push_mtext(move model.entities.MTextRow {
+            owner: p.owner, layer: p.layer, flags: p.flags, line_weight: p.weight,
+            color_aci: if !styled || own { p.aci } else { p.s.dimclrt },
+            color_rgb: if !styled || own { p.rgb } else { p.s.dimclrt_true_color },
+            x: at.x, y: at.y, z: at.z, value: label.value.clone(), height, style: move font,
+            rotation: rotation*180.0/model.transform.PI, attachment: v.attachment[i].to_i16(), background: bg,
+            frame: model.entities.MTextFrame { nx: q.normal.x, ny: q.normal.y, nz: q.normal.z },
+        })
+    }
+    .Some(move out)
+}
