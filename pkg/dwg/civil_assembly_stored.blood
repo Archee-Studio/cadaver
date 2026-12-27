@@ -1,0 +1,484 @@
+namespace dwg.profile
+
+const ASSEMBLY_STYLES_KEY: i32 = 0x118i32
+const SUBASSEMBLY_STYLES_KEY: i32 = 0x11Ai32
+const CODE_SET_STYLES_KEY: i32 = 0xEA0i32
+
+priv fn declined(msg: str) -> dwg.aec.Error { dwg.aec.Error { msg: msg.clone() } }
+
+pub struct CellsUpdate {
+    pub name: Option<str> = .None
+    pub codes: Vec<(str, str)> = Vec.new<(str, str)>()
+    pub parameters: Vec<(str, ParameterValue)> = Vec.new<(str, ParameterValue)>()
+}
+
+pub struct PackagePlacement {
+    pub name: str
+    pub library: str
+    pub path: str
+    pub side: model.pkt.Side
+    pub values: Vec<(str, model.pkt.Input)> = Vec.new<(str, model.pkt.Input)>()
+    pub layer: str = ""
+}
+
+priv fn group_name(at: u64) -> str {
+    let n = at + 1u64
+    "Group - ({n})"
+}
+
+priv fn replaced_record(mut s: dwg.aec.Stored, handle: u64, made: dwg.aec.Body) -> bool {
+    let body = s.body(handle) ?? return false
+    body.main = made.main.clone()
+    body.text = made.text.clone()
+    body.references = made.references.clone()
+    s.put(move body)
+}
+
+priv fn same_main(s: dwg.aec.Stored, handle: u64, made: dwg.aec.Body) -> bool {
+    let held = s.body(handle) ?? return false
+    held.main.bit_position() == made.main.bit_position() && held.main.buffer == made.main.buffer
+}
+
+priv fn written_assembly(s: dwg.aec.Stored, handle: u64) -> Assembly fails { dwg.aec.Error } {
+    if s.class_of(handle) != "AECC_ASSEMBLY" { fail declined("Not an assembly") }
+    let row = s.rows.lookup(handle) ?? fail declined("The assembly is not stored")
+    let held = s.scan.assembly(row) ?? fail declined("The assembly is not one this library writes")
+    let made = assembly_body(held) ?? fail declined("The assembly is not one this library writes")
+    if !same_main(s, handle, made) { fail declined("The assembly is not one this library writes") }
+    move held
+}
+
+priv fn written_subassembly(s: dwg.aec.Stored, handle: u64) -> Subassembly fails { dwg.aec.Error } {
+    if s.class_of(handle) != "AECC_SUBASSEMBLY" { fail declined("Not a subassembly") }
+    let row = s.rows.lookup(handle) ?? fail declined("The subassembly is not stored")
+    let held = s.scan.subassembly(row) ?? fail declined("The subassembly is not one this library writes")
+    let made = subassembly_body(held) ?? fail declined("The subassembly is not one this library writes")
+    if !same_main(s, handle, made) { fail declined("The subassembly is not one this library writes") }
+    move held
+}
+
+priv fn assembly_name(s: dwg.aec.Stored, handle: u64) -> str {
+    if s.body(handle) is .Some(b) {
+        if dwg.aec.style_strings(b) is .Some(t) { if t.len() > 2u64 { return t[2u64].clone() } }
+    }
+    ""
+}
+
+priv fn name_free(s: dwg.aec.Stored, name: str) -> bool {
+    for h in s.civil_records() {
+        if s.class_of(h) == "AECC_ASSEMBLY" && model.objects.eq_ignore_ascii_case(assembly_name(s, h), name) { return false }
+    }
+    true
+}
+
+priv fn record_identifier(handle: u64) -> [u8; 16] {
+    let out = [0u8; 16]
+    for i in 0u64..8u64 {
+        let byte = ((handle >> (8u64 * i)) & 255u64).to_u8()
+        out[i] = byte
+        out[15u64 - i] = byte ^ 0xA5u8
+    }
+    out[7u64] = (out[7u64] & 0x0Fu8) | 0x40u8
+    out[8u64] = (out[8u64] & 0x3Fu8) | 0x80u8
+    out
+}
+
+priv fn empty_assembly(data: [u8], name: str, location: model.types.Vec3, style: u64, layer: str) -> dwg.aec.Added fails { dwg.aec.Error } {
+    if name == "" { fail declined("An assembly needs a name") }
+    if !dwg.aec.pt3_finite(location.x, location.y, location.z) { fail declined("An assembly needs a finite location") }
+    let s = dwg.aec.open_stored(data)?
+    let chosen = style
+    if chosen == 0u64 { chosen = s.default_style(ASSEMBLY_STYLES_KEY) ?? fail declined("The drawing has no assembly styles") }
+    else if s.class_of(chosen) != "AECC_ASSEMBLY_STYLE" { fail declined("Not an assembly style") }
+    let code_set = s.default_style(CODE_SET_STYLES_KEY) ?? fail declined("The drawing has no code set styles")
+    let on = s.layer_named(layer)?
+    let handle = s.allocate()
+    let body = assembly_body(Assembly {
+        handle, name: name.clone(), location, identifier: record_identifier(handle), groups: Vec.new<AssemblyGroup>(), style: chosen, code_set,
+    }) ?? fail declined("The assembly cannot be encoded")
+    if !s.add_entity(move body, on) { fail declined("The assembly cannot be written") }
+    dwg.aec.Added { drawing: s.finish()?, handle }
+}
+
+pub fn add_assembly(data: [u8], name: str, location: model.types.Vec3, layer: str) -> dwg.aec.Added fails { dwg.aec.Error } {
+    empty_assembly(data, name, location, 0u64, layer)?
+}
+
+pub fn add_assembly_with_style(data: [u8], name: str, location: model.types.Vec3, style: u64, layer: str) -> dwg.aec.Added fails { dwg.aec.Error } {
+    if style == 0u64 { fail declined("Not an assembly style") }
+    empty_assembly(data, name, location, style, layer)?
+}
+
+priv fn renumbered(map: Map<u64, u64>, handle: u64) -> u64 { map.lookup(handle) ?? handle }
+
+pub fn copy_assembly(data: [u8], assembly: u64, name: str, location: model.types.Vec3) -> dwg.aec.Added fails { dwg.aec.Error } {
+    if name == "" { fail declined("An assembly needs a name") }
+    if !dwg.aec.pt3_finite(location.x, location.y, location.z) { fail declined("An assembly needs a finite location") }
+    let s = dwg.aec.open_stored(data)?
+    if !name_free(s, name) { fail declined("An assembly of that name exists") }
+    let source = written_assembly(s, assembly)?
+    let dx = location.x - source.location.x
+    let dy = location.y - source.location.y
+    let dz = location.z - source.location.z
+    let handle = s.allocate()
+    let map = Map.new<u64, u64>()
+    let copies = Vec.new<Subassembly>()
+    let layers = Vec.new<u64>()
+    for group in source.groups {
+        for node in group.nodes {
+            let sub = written_subassembly(s, node.handle)?
+            let made = s.allocate()
+            map.insert(node.handle, made)
+            layers.push(s.layer_of(node.handle) ?? fail declined("A subassembly has no layer"))
+            sub.handle = made
+            sub.assembly = handle
+            sub.origin = model.types.Vec3 { x: sub.origin.x + dx, y: sub.origin.y + dy, z: sub.origin.z + dz }
+            copies.push(move sub)
+        }
+    }
+    let groups = Vec.new<AssemblyGroup>()
+    for group in source.groups {
+        let nodes = Vec.new<AssemblyNode>()
+        for node in group.nodes {
+            nodes.push(AssemblyNode { handle: renumbered(map, node.handle), parent: renumbered(map, node.parent), point: node.point })
+        }
+        groups.push(move AssemblyGroup { name: group_name(groups.len()), nodes: move nodes })
+    }
+    let on = s.layer_of(assembly) ?? fail declined("The assembly has no layer")
+    for i in 0u64..copies.len() {
+        let body = subassembly_body(copies[i]) ?? fail declined("A subassembly cannot be encoded")
+        if !s.add_entity(move body, layers[i]) { fail declined("A subassembly cannot be written") }
+    }
+    let body = assembly_body(Assembly {
+        handle, name: name.clone(), location, identifier: source.identifier, groups: move groups, style: source.style, code_set: source.code_set, flags: source.flags,
+    }) ?? fail declined("The assembly cannot be encoded")
+    if !s.add_entity(move body, on) { fail declined("The assembly cannot be written") }
+    dwg.aec.Added { drawing: s.finish()?, handle }
+}
+
+priv fn code_lists(sub: Subassembly) -> Vec<str> {
+    let out = Vec.new<str>()
+    for p in sub.points { for c in p.codes { out.push(c.clone()) } }
+    for l in sub.links { for c in l.codes { out.push(c.clone()) } }
+    for sh in sub.shapes { for c in sh.codes { out.push(c.clone()) } }
+    move out
+}
+
+priv fn holds(items: [str], wanted: str) -> bool {
+    for item in items { if item == wanted { return true } }
+    false
+}
+
+priv fn renamed_codes(codes: [str], renames: [(str, str)]) -> Vec<str> {
+    let out = Vec.with_capacity<str>(codes.len())
+    for code in codes {
+        let held = code.clone()
+        for (old, new) in renames { if held == old { held = new.clone() } }
+        out.push(move held)
+    }
+    move out
+}
+
+pub fn set_subassembly_cells(data: [u8], subassembly: u64, update: CellsUpdate) -> Vec<u8> fails { dwg.aec.Error } {
+    let s = dwg.aec.open_stored(data)?
+    let sub = written_subassembly(s, subassembly)?
+    if update.name is .None && update.parameters.is_empty() && update.codes.is_empty() { return s.finish()? }
+    if update.name is .Some(name) {
+        if name == "" { fail declined("A subassembly needs a name") }
+        sub.name = name.clone()
+    }
+    if !update.codes.is_empty() {
+        let held = code_lists(sub)
+        let olds = Vec.new<str>()
+        for (old, new) in update.codes {
+            if old == "" { fail declined("A code rename needs the code's name") }
+            if new == "" { fail declined("A code rename needs the new name") }
+            olds.push(old.clone())
+        }
+        for (old, new) in update.codes {
+            if !holds(held.view_of(), old) { fail declined("The code is not one of the subassembly's") }
+            if holds(held.view_of(), new) && !holds(olds.view_of(), new) { fail declined("A code rename must not take an existing code's name") }
+            held = renamed_codes(held.view_of(), [(old.clone(), new.clone())])
+        }
+        for i in 0u64..sub.points.len() {
+            let next = renamed_codes(sub.points[i].codes.view_of(), update.codes.view_of())
+            sub.points[i].codes = move next
+        }
+        for i in 0u64..sub.links.len() {
+            let next = renamed_codes(sub.links[i].codes.view_of(), update.codes.view_of())
+            sub.links[i].codes = move next
+        }
+        for i in 0u64..sub.shapes.len() {
+            let next = renamed_codes(sub.shapes[i].codes.view_of(), update.codes.view_of())
+            sub.shapes[i].codes = move next
+        }
+    }
+    let seen = Vec.new<str>()
+    for (name, value) in update.parameters {
+        let key = std.text.lower(name)
+        if holds(seen.view_of(), key) { fail declined("One update per parameter") }
+        seen.push(move key)
+        let found = false
+        for i in 0u64..sub.parameters.len() {
+            if found || !model.objects.eq_ignore_ascii_case(sub.parameters[i].name, name) { continue }
+            found = true
+            match value {
+                .Integer(v) => {
+                    if !(sub.parameters[i].value is .Integer(_)) { fail declined("The value's type is not the parameter's") }
+                    let choices = sub.parameters[i].choices.len()
+                    let listed_choice = choices == 0u64
+                    for c in sub.parameters[i].choices { if c.2 == v { listed_choice = true } }
+                    if !listed_choice { fail declined("The key is not one of the parameter's choices") }
+                }
+                .Number(v) => {
+                    if !(sub.parameters[i].value is .Number(_)) { fail declined("The value's type is not the parameter's") }
+                    if !std.f64.is_finite(v) { fail declined("A parameter value needs a finite number") }
+                }
+                .Text(_) => { if !(sub.parameters[i].value is .Text(_)) { fail declined("The value's type is not the parameter's") } }
+            }
+            sub.parameters[i].value = value.clone()
+        }
+        if !found { fail declined("The parameter is not one of the subassembly's") }
+    }
+    let made = subassembly_body(sub) ?? fail declined("The subassembly cannot be encoded")
+    if !replaced_record(mut s, subassembly, made) { fail declined("The subassembly cannot be written") }
+    s.finish()?
+}
+
+priv fn package_parameters(package: model.pkt.Package, side: model.pkt.Side, values: [(str, model.pkt.Input)]) -> Vec<Parameter> fails { dwg.aec.Error } {
+    let out = Vec.new<Parameter>()
+    let index = -1i32
+    for p in package.flow.parameters {
+        if p.output || p.is_target() { continue }
+        index = index + 1i32
+        let given: Option<model.pkt.Input> = .None
+        for pair in values { if given is .None && model.objects.eq_ignore_ascii_case(pair.0, p.name) { given = .Some(pair.1.clone()) } }
+        let held = p.initial.clone() ?? ""
+        if p.type_name == "asw:EnumType" {
+            if !held.starts_with("[new EnumType(") || !held.ends_with(")]") { fail declined("A package enumeration without its default") }
+            let parts = Vec.new<str>()
+            for part in std.text.split(held[14u64..held.len() - 2u64].clone(), ",") { parts.push(move std.text.trim_matches(std.text.trim(part), "\"")) }
+            if parts.len() < 2u64 { fail declined("A package enumeration without its default") }
+            let preset = std.num.parse_i64(parts[0u64]) ?? fail declined("A package enumeration without its default")
+            if p.name == "Side" && preset == -1i64 { continue }
+            if parts.len() < 3u64 { fail declined("A package enumeration without its group") }
+            let choices = Vec.new<(str, str, i32)>()
+            if parts[2u64] == "Side" {
+                choices.push(("Left", "Left", 1i32))
+                choices.push(("Right", "Right", 0i32))
+            } else {
+                let found = false
+                for g in package.meta.groups {
+                    if found || g.name != parts[2u64] { continue }
+                    found = true
+                    for item in g.items { choices.push((item.0.clone(), item.1.clone(), item.2)) }
+                }
+                if !found { fail declined("A package enumeration names no group") }
+            }
+            let key = preset.to_i32()
+            if p.name == "Side" { key = if side == .Left { 1i32 } else { 0i32 } }
+            else if given is .Some(input) {
+                if input is .Choice(k) { key = k }
+                else { fail declined("An enumeration takes an integer key") }
+            }
+            let known = false
+            for c in choices { if c.2 == key { known = true } }
+            if !known { fail declined("The key is not one of the enumeration's") }
+            out.push(move Parameter { name: p.name.clone(), display: p.display_name(), value: .Integer(key), index, choices: move choices })
+        } else if p.type_name == "x:Double" || p.type_name == "asw:Grade" || p.type_name == "asw:Slope" {
+            let field = if p.type_name == "asw:Grade" { 9i32 } else if p.type_name == "asw:Slope" { 10i32 } else { 16i32 }
+            let value = 0.0
+            if given is .Some(input) {
+                if input is .Number(x) { value = x }
+                else { fail declined("A number parameter takes a double") }
+            } else {
+                let text = held.clone()
+                if held.starts_with("[") && held.ends_with(")]") {
+                    let open = std.text.find(held, "(") ?? fail declined("A package number without its default")
+                    text = held[open + 1u64..held.len() - 2u64].clone()
+                }
+                value = std.num.parse_f64(text) ?? fail declined("A package number without its default")
+            }
+            out.push(move Parameter { name: p.name.clone(), display: p.display_name(), value: .Number(value), kind: field, index, choices: Vec.new<(str, str, i32)>() })
+        } else {
+            fail declined("A package parameter type the record writer does not know")
+        }
+    }
+    let ordered = Vec.new<Parameter>()
+    for p in out {
+        let next = Vec.with_capacity<Parameter>(ordered.len() + 1u64)
+        let placed = false
+        for q in ordered {
+            if !placed && p.name < q.name { next.push(copied_parameter(p)); placed = true }
+            next.push(copied_parameter(q))
+        }
+        if !placed { next.push(copied_parameter(p)) }
+        ordered = move next
+    }
+    move ordered
+}
+
+priv fn copied_parameter(p: Parameter) -> Parameter {
+    let choices = Vec.new<(str, str, i32)>()
+    for c in p.choices { choices.push((c.0.clone(), c.1.clone(), c.2)) }
+    Parameter { name: p.name.clone(), display: p.display.clone(), value: p.value.clone(), kind: p.kind, index: p.index, choices: move choices }
+}
+
+priv fn hex_digest(bytes: [u8; 16]) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    for b in bytes {
+        out.push_byte(digits.byte((b >> 4u8).to_u64()))
+        out.push_byte(digits.byte((b & 15u8).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn placed_subassembly(mut s: dwg.aec.Stored, assembly: u64, parent: u64, point: u32, package: model.pkt.Package, placement: PackagePlacement) -> dwg.aec.Added fails { dwg.aec.Error } {
+    if placement.name == "" { fail declined("A subassembly needs a name") }
+    let layout = model.pkt.layout(package.flow, package.meta.groups.view_of(), placement.side, placement.values.view_of())
+        ?? fail declined("The package cannot be laid out with these values")
+    if layout.points.is_empty() { fail declined("The package lays out no points") }
+    let parameters = package_parameters(package, placement.side, placement.values.view_of())?
+    let written = model.pkt.write_pkt(package) ?? fail declined("The package cannot be written")
+    let held = written_assembly(s, assembly)?
+    let group = held.groups.len()
+    if parent != 0u64 {
+        for i in 0u64..held.groups.len() { for node in held.groups[i].nodes { if node.handle == parent { group = i } } }
+        if group == held.groups.len() { fail declined("The parent is not in the assembly") }
+    }
+    if !s.ensure_name_template(0x0E80i32, "Group - (<[67112990(2449)]>)", 2i32) { fail declined("The group name template cannot be written") }
+    let style = s.default_style(SUBASSEMBLY_STYLES_KEY) ?? fail declined("The drawing has no subassembly styles")
+    let on = s.layer_named(placement.layer)?
+    let handle = s.allocate()
+    let points = Vec.new<model.aec.profile.SectionPoint>()
+    for p in layout.points { points.push(move model.aec.profile.SectionPoint { codes: p.codes.clone(), station: 0.0, offset: p.offset, elevation: p.elevation }) }
+    let links = Vec.new<model.aec.profile.Members>()
+    for l in layout.links {
+        let indices = Vec.new<u32>()
+        indices.push(l.start.to_u32())
+        indices.push(l.end.to_u32())
+        links.push(move model.aec.profile.Members { codes: l.codes.clone(), indices: move indices })
+    }
+    let shapes = Vec.new<model.aec.profile.Members>()
+    for sh in layout.shapes {
+        let indices = Vec.new<u32>()
+        for i in sh.links { indices.push(i.to_u32()) }
+        shapes.push(move model.aec.profile.Members { codes: sh.codes.clone(), indices: move indices })
+    }
+    let title = package.meta.name.clone()
+    let sub = Subassembly {
+        handle, assembly, style, code_set: held.code_set, origin: held.location, name: placement.name.clone(), library: placement.library.clone(),
+        version: package.meta.version.clone(), digest: hex_digest(bits.cipher.md5(written.view_of())), path: placement.path.clone(),
+        script: "Subassembly.{title}", points: move points, links: move links, shapes: move shapes, parameters: move parameters,
+    }
+    let body = subassembly_body(sub) ?? fail declined("The subassembly cannot be encoded")
+    if !s.add_entity(move body, on) { fail declined("The subassembly cannot be written") }
+    if parent != 0u64 {
+        held.groups[group].nodes.push(AssemblyNode { handle, parent, point })
+    } else {
+        let nodes = Vec.new<AssemblyNode>()
+        nodes.push(AssemblyNode { handle })
+        held.groups.push(move AssemblyGroup { name: group_name(held.groups.len()), nodes: move nodes })
+    }
+    let made = assembly_body(held) ?? fail declined("The assembly cannot be encoded")
+    if !replaced_record(mut s, assembly, made) { fail declined("The assembly cannot be written") }
+    dwg.aec.Added { drawing: s.finish()?, handle }
+}
+
+pub fn add_pkt_subassembly(data: [u8], assembly: u64, package: model.pkt.Package, placement: PackagePlacement) -> dwg.aec.Added fails { dwg.aec.Error } {
+    let s = dwg.aec.open_stored(data)?
+    placed_subassembly(mut s, assembly, 0u64, 0u32, package, placement)?
+}
+
+pub fn add_pkt_subassembly_on(data: [u8], parent: u64, point: u64, package: model.pkt.Package, placement: PackagePlacement) -> dwg.aec.Added fails { dwg.aec.Error } {
+    let s = dwg.aec.open_stored(data)?
+    let above = written_subassembly(s, parent)?
+    if point >= above.points.len() { fail declined("The parent has no such point") }
+    placed_subassembly(mut s, above.assembly, parent, point.to_u32(), package, placement)?
+}
+
+priv fn unhung_subassembly(mut s: dwg.aec.Stored, assembly: u64, gone: u64) fails { dwg.aec.Error } {
+    let _ = written_assembly(s, assembly)?
+    let body = s.body(assembly) ?? fail declined("The assembly cannot be read")
+    let links = body.links()
+    let coded = body.coded()
+    if links.len() < 6u64 || (links.len() - 4u64) % 2u64 != 0u64 { fail declined("The assembly's references are not a head, node pairs and one tail") }
+    let tail = links.len() - 1u64
+    if links[0u64] == gone || links[1u64] == gone || links[2u64] == gone || links[tail] == gone { fail declined("The assembly names the subassembly outside its nodes") }
+    let hung = false
+    let i = 3u64
+    while i + 1u64 < tail {
+        if links[i] == gone && links[i + 1u64] != 0u64 { fail declined("Only a subassembly at the root of its group can be removed") }
+        if links[i] == gone || links[i + 1u64] == gone { hung = true }
+        i = i + 2u64
+    }
+    if !hung { fail declined("The assembly holds no node for the subassembly") }
+    let out = bits.stream.BitWriter.new(.AC1032)
+    for k in 0u64..3u64 {
+        let (code, value) = coded[k]
+        out.write_handle(code, value)
+    }
+    i = 3u64
+    while i + 1u64 < tail {
+        if links[i] != gone {
+            let (code, value) = coded[i]
+            out.write_handle(code, value)
+            let (above, parent) = coded[i + 1u64]
+            if links[i + 1u64] == gone { out.write_handle(above, 0u64) } else { out.write_handle(above, parent) }
+        }
+        i = i + 2u64
+    }
+    let (code, value) = coded[tail]
+    out.write_handle(code, value)
+    body.references = move out
+    if !s.put(move body) { fail declined("The assembly cannot be written") }
+}
+
+priv fn cleared_reference(mut s: dwg.aec.Stored, record: u64, gone: u64) fails { dwg.aec.Error } {
+    let body = s.body(record) ?? fail declined("The corridor cannot be read")
+    let links = body.links()
+    let coded = body.coded()
+    let out = bits.stream.BitWriter.new(.AC1032)
+    for i in 0u64..coded.len() {
+        let (code, value) = coded[i]
+        if links[i] == gone { out.write_handle(code, 0u64) } else { out.write_handle(code, value) }
+    }
+    body.references = move out
+    if !s.put(move body) { fail declined("The corridor cannot be written again") }
+}
+
+pub fn remove_subassembly(data: [u8], subassembly: u64) -> Vec<u8> fails { dwg.aec.Error } {
+    let s = dwg.aec.open_stored(data)?
+    let _ = written_subassembly(s, subassembly)?
+    for h in s.civil_records() {
+        if h == subassembly || !dwg.civil_surface.listed_handle(s.links(h).view_of(), subassembly) { continue }
+        let class = s.class_of(h)
+        if class == "AECC_ASSEMBLY" { unhung_subassembly(mut s, h, subassembly)? }
+        else if class == "AECC_CORRIDOR" { cleared_reference(mut s, h, subassembly)? }
+        else { fail declined("A record of another class names the subassembly back") }
+    }
+    if !s.remove(subassembly) { fail declined("The subassembly cannot be removed") }
+    s.finish()?
+}
+
+pub fn remove_assembly(data: [u8], assembly: u64) -> Vec<u8> fails { dwg.aec.Error } {
+    let s = dwg.aec.open_stored(data)?
+    let held = written_assembly(s, assembly)?
+    let family = Vec.new<u64>()
+    for group in held.groups {
+        for node in group.nodes {
+            let _ = written_subassembly(s, node.handle)?
+            family.push(node.handle)
+        }
+    }
+    family.push(assembly)
+    for h in s.civil_records() {
+        if dwg.civil_surface.listed_handle(family.view_of(), h) || s.class_of(h) == "AECC_CORRIDOR" { continue }
+        for link in s.links(h) {
+            if dwg.civil_surface.listed_handle(family.view_of(), link) { fail declined("A record of another class names the assembly or a member back") }
+        }
+    }
+    for h in family { if !s.remove(h) { fail declined("A record of the assembly's family cannot be removed") } }
+    s.finish()?
+}
