@@ -230,6 +230,10 @@ Use `scan.network.parcel_boundary(index)` to get all closed loops, plan area and
 
 `dwg.civil_network.write_site`, `write_member`, `write_topology` and `write_parcel` return bodies for `NamedObjects.aec`. Supply the graph's member and face handles in edge and face order. Use the site's handle for the outside face. Supply each distinct parcel number once. Edge endpoints must agree at shared nodes. Finish a closed edge by repeating its first point with zero bulge and zero face IDs.
 
+Use `dwg.aec.parcel_body(parcel, properties, name_id)` to write a parcel with a name, description, address, tax ID, style and label style. Supply a unique negative name ID for a stored name or zero for an unnamed parcel. The properties control pinning and tooltips. For compatibility with readers that only accept one label for named parcels, leave the name empty on multipart parcels.
+
+Read `scan.parcel_properties(index)` by record index. Pass the edited properties and the parcel handle to `dwg.aec.patch_parcel_properties(data, handle, properties)` for R2018. An empty name clears the stored name. Set the address or tax ID to `.None` to remove that key. Each part retains its label and face list.
+
 These writers accept a precomputed graph. They do not split intersections, rebuild grading records or generate proxy images. Keep the source drawing for graded sites and unknown container layouts.
 
 ## Road assemblies

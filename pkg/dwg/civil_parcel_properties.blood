@@ -1,0 +1,181 @@
+namespace dwg.aec
+
+@derive(Eq)
+pub struct ParcelProperties {
+    pub name: str = ""
+    pub description: str = ""
+    pub address: Option<str> = .None
+    pub tax_id: Option<i32> = .None
+    pub pinned: bool = false
+    pub show_tooltips: bool = true
+    pub style: u64 = 0u64
+    pub label_style: u64 = 0u64
+}
+
+priv fn read_properties(mut r: bits.stream.MergedBitCursor, data: [u8]) -> Option<ParcelProperties> {
+    let l = face_layout(mut r.main, data) ?? return .None
+    let _ = r.main.read_bit_long(data)
+    for _ in [0u8; 6] { let _ = civil_number(mut r.main, data) }
+    let flags = r.main.read_bit_long(data)
+    if r.main.has_error || (flags & 0xFFFFFF5Fu32.to_i32()) != 80i32 { return .None }
+    let props = ParcelProperties { pinned: (flags & 128i32) != 0i32, show_tooltips: (l.head & 0x10000000i32) != 0i32 }
+    let names = Vec.new<str>()
+    if !texts(mut r.text, data, mut names) || names.len() < 3u64 || names[0u64] != "AeccImpFace" { return .None }
+    for key in l.keys {
+        if key.id == 0x0100800Fi32 {
+            r.main.set_bit_position(data, key.start)
+            let _ = r.main.read_bit_long(data)
+            props.tax_id = .Some(r.main.read_bit_long(data))
+        } else if key.id == 0x04008004i32 { props.address = .Some(names.pop() ?? return .None) }
+    }
+    if names.len() < 3u64 || names.len() > 4u64 || (names.len() == 4u64 && l.tag == 0i32) { return .None }
+    props.description = names.pop() ?? return .None
+    if names.len() == 3u64 { props.name = names.pop() ?? return .None }
+    if r.read_handle_resolved(data) != 0u64 || r.read_handle_resolved(data) == 0u64 { return .None }
+    let _ = r.read_handle_resolved(data)
+    props.style = r.read_handle_resolved(data)
+    props.label_style = r.read_handle_resolved(data)
+    if r.main.has_error || r.handle.has_error { return .None }
+    .Some(move props)
+}
+
+pub fn DwgScan.parcel_properties(scan: DwgScan, index: u64) -> Option<ParcelProperties> {
+    let r = grading_record(scan, index, "AECC_PARCEL") ?? return .None
+    read_properties(mut r, scan.object_bytes.view_of())
+}
+
+priv fn parcel_keys(mut w: bits.stream.BitWriter, l: FaceLayout, raw: [u8], p: ParcelProperties) -> bool {
+    let n = 0u64
+    for key in l.keys { if key.id != 0x0100800Fi32 && key.id != 0x04008004i32 { n = n + 1u64 } }
+    if p.tax_id is .Some(_) { n = n + 1u64 }
+    if p.address is .Some(_) { n = n + 1u64 }
+    if n > 255u64 { return false }
+    w.write_byte(n.to_u8())
+    let tax = false
+    let address = false
+    let i = 0u64
+    while i <= l.keys.len() {
+        let end = i == l.keys.len()
+        let id = if end { 0i32 } else { l.keys[i].id }
+        if !tax && (end || id == 0x02008022i32 || id == 0x0200800Bi32) {
+            if p.tax_id is .Some(value) { w.write_bit_long(0x0100800Fi32); w.write_bit_long(value) }
+            tax = true
+        }
+        if !address && (end || id == 0x0200800Bi32) {
+            if p.address is .Some(_) { w.write_bit_long(0x04008004i32) }
+            address = true
+        }
+        if !end && id != 0x0100800Fi32 && id != 0x04008004i32 {
+            dwg.delta.copy_bit_range(mut w, raw, l.keys[i].start, l.keys[i].end)
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn apply_properties(mut r: bits.stream.BitCursor, data: [u8], end: u64, id: i32, creator: str, p: ParcelProperties, mut body: Body) -> bool {
+    if p.name.len() > 32767u64 || p.description.len() > 32767u64 { return false }
+    let l = face_layout(mut r, data) ?? return false
+    let raw = data[r.base..r.end_byte]
+    let _ = r.read_bit_long(data)
+    let pinned = r.bit_position()
+    for _ in [0u8; 3] { let _ = civil_number(mut r, data) }
+    let x = civil_number(mut r, data)
+    let y = civil_number(mut r, data)
+    let z = civil_number(mut r, data)
+    let flags = r.read_bit_long(data)
+    if r.has_error || r.bit_position() > end || end > raw.len() * 8u64 || !pt3_finite(x, y, z) { return false }
+    dwg.delta.copy_bit_range(mut body.main, raw, l.start, l.head_at)
+    body.main.write_bit_long(if p.show_tooltips { l.head | 0x10000000i32 } else { l.head & 0xEFFFFFFFu32.to_i32() })
+    body.main.write_bit(false)
+    body.main.write_bit_long(if p.name == "" { 0i32 } else if l.tag != 0i32 { l.tag } else { id })
+    body.main.write_3bits(5u8)
+    if !parcel_keys(mut body.main, l, raw, p) { return false }
+    dwg.delta.copy_bit_range(mut body.main, raw, l.end, pinned)
+    for v in [x, y, z] { body.main.write_bit_double(if p.pinned { v } else { 0.0 }) }
+    for v in [x, y, z] { body.main.write_bit_double(v) }
+    let word = flags & 0xFFFFFF5Fu32.to_i32()
+    if p.pinned { word = word | 128i32 }
+    if p.name != "" { word = word | 32i32 }
+    body.main.write_bit_long(word)
+    dwg.delta.copy_bit_range(mut body.main, raw, r.bit_position(), end)
+    body.text.write_variable_text("AeccImpFace")
+    body.text.write_variable_text(creator)
+    if p.name != "" { body.text.write_variable_text(p.name) }
+    body.text.write_variable_text(p.description)
+    if p.address is .Some(value) {
+        if value.len() > 32767u64 { return false }
+        body.text.write_variable_text(value)
+    }
+    true
+}
+
+pub fn parcel_body(parcel: model.civil_network.Parcel, properties: ParcelProperties, name_id: i32) -> Option<Body> {
+    if properties.name != "" && name_id >= 0i32 { return .None }
+    let source = dwg.civil_network.write_parcel(parcel) ?? return .None
+    let raw = materialize(source.main)
+    let r = bits.stream.BitCursor.slice(0u64, raw.len(), .AC1032)
+    r.set_end_bit(source.main.bit_position())
+    let b = Body.new("AECC_PARCEL", parcel.handle)
+    if !apply_properties(mut r, raw.view_of(), source.main.bit_position(), name_id, "", properties, mut b) { return .None }
+    b.bounds = source.bounds
+    b.references.write_handle(4u8, 0u64)
+    b.references.write_handle(5u8, parcel.site)
+    b.references.write_handle(3u8, 0u64)
+    b.references.write_handle(5u8, properties.style)
+    b.references.write_handle(5u8, properties.label_style)
+    .Some(move b)
+}
+
+priv fn next_parcel_tag(scan: DwgScan) -> Option<i32> {
+    let data = scan.object_bytes.view_of()
+    let n = 0u32
+    let i = 0u64
+    for row in scan.records {
+        if row.dxf_name == "AECC_PARCEL" {
+            let r = grading_record(scan, i, "AECC_PARCEL") ?? return .None
+            for _ in [0u8; 6] { let _ = r.main.read_bit_long(data) }
+            let _ = r.main.read_bit(data)
+            let id = r.main.read_bit_long(data).to_u32()
+            if r.main.has_error { return .None }
+            if id > n && id >= 0x80000000u32 { n = id }
+        }
+        i = i + 1u64
+    }
+    if n == 0u32 { n = 0x80000100u32 }
+    if n == 0xFFFFFFFFu32 { return .None }
+    .Some((n + 1u32).to_i32())
+}
+
+priv fn revised_parcel(scan: DwgScan, index: u64, p: ParcelProperties) -> Option<Vec<u8>> {
+    let before = scan.parcel_properties(index) ?? return .None
+    let tag = if p.name != "" && before.name == "" { next_parcel_tag(scan) ?? return .None } else { 0i32 }
+    let row = scan.records[index]
+    let data = scan.object_bytes.view_of()
+    let r = grading_record(scan, index, "AECC_PARCEL") ?? return .None
+    let raw = data[r.main.base..row.span_end.to_u64()]
+    let b = Body.new(row.dxf_name, row.handle)
+    let strings = r.text
+    let _ = strings.read_variable_text(data)
+    let creator = strings.read_variable_text(data)
+    if strings.has_error || !apply_properties(mut r.main, data, r.text.bit_position(), tag, creator, p, mut b) ||
+        !face_refs(mut r.handle, data, raw, 3u64, [p.style, p.label_style], row.handle, mut b.references) { return .None }
+    let out = native_body_record(data, row, b) ?? return .None
+    let updated = read_object_record_at(out.view_of(), 0u64, .AC1032)
+    if !updated.ok || !native_start(mut updated.mr, out.view_of(), row, .AC1032) ||
+        read_properties(mut updated.mr, out.view_of()) != .Some(p.clone()) { return .None }
+    .Some(move out)
+}
+
+pub fn patch_parcel_properties(data: [u8], handle: u64, properties: ParcelProperties) -> Vec<u8> fails { Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail Error { msg: "Parcel edits require R2018" } }
+    let scan = scan_dwg_aec(data)?
+    let index = record_index(scan, handle) ?? fail Error { msg: "Missing parcel" }
+    if properties.style != 0u64 {
+        let style = record_index(scan, properties.style) ?? fail Error { msg: "Missing parcel style" }
+        if scan.records[style].dxf_name != "AECC_PARCEL_STYLE" { fail Error { msg: "Invalid parcel style" } }
+    }
+    if properties.label_style != 0u64 && record_index(scan, properties.label_style) is .None { fail Error { msg: "Missing parcel label style" } }
+    let record = revised_parcel(scan, index, properties) ?? fail Error { msg: "Invalid properties or unsupported parcel layout" }
+    write_grade(data, handle, move record)?
+}
