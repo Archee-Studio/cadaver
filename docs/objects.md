@@ -209,3 +209,9 @@ Add a dictionary key and a `bits.stream.CmColor` to `NamedObjects.book_colors` t
 `DwgObjectsResult.decode(handle)` returns `.Context` for native annotation scale records. Each leaf identifies its class, default flag, scale handle and placement. `ObjectEdit.Context` edits an existing R2010 or later placement while keeping its class, version, scale and object links. It supports block references, text, multiline text and its columns, embedded multiline attributes, dimension points and overrides, leaders and feature control frames.
 
 For hatches the editable fields are pattern lines, pattern scale and base point. Boundary loops and view projection data stay in the source. For multileaders the editable fields are scale factor, content base, text height, arrow size and landing gap. The reader checks both base layouts against the record boundary. Edits preserve the original root encoding, content and references.
+
+## Layouts and page setups
+
+`NamedObjects.model_layout` and `paper_layout` configure the two tabs in a fresh R2018 drawing. Set the paper tab name, coordinate system, limits and extents on the layout. Its `settings` hold the embedded page setup, including paper size, margins, plot window, scale factor and paper image origin. The layout's existing `plot_flags` field holds the layout flags. `settings.plot_flags` holds the separate plot settings flags. Use `NamedObjects.plots` for named page setups.
+
+`DwgObjectsResult.decode(handle)` returns an owned `.Layout` or `.Plot` for editing with `ObjectEdit.Layout` or `ObjectEdit.Plot`. The editor keeps tab order, names, model-space identity, viewport lists, UCS and plot references fixed. Set the paper size through `settings.paper_size` or the equivalent `Layout.paper_size`. Conflicting changes fail. A fresh drawing rejects external viewport, UCS, view and visual style references it cannot bind.
