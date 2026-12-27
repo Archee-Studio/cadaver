@@ -180,6 +180,16 @@ Call `dwg.aec.add_intersection_location_label` with the named objects, intersect
 
 Use `scan.intersection_label(index)` to resolve the intersection and style handles. The two intersection references must agree. Default label definitions live in `records/aec/labels.blood`. Each style row specifies its class, owner index, four field runs and half-open ranges for children, reference targets and text. A target of -1 denotes a null handle. The values -2, -3 and -4 select layer 0, ByBlock and the Standard text style.
 
+### Label styles
+
+Use `scan.label_style(index)` for collectors, text, property fields, text iterators, radial lines, blocks, ticks and direction arrows. A collector's `components` lists its component handles in display order. Resolve those handles against the same scan. `references` includes the style's own reference at index 0.
+
+Read a stored field with `style.get("height")`. Call `style.overridden("height")` to distinguish an explicit value from one inherited from the defaults. The field names and override bits live in `records/aec/label_fields.blood`. A blank name skips a reserved field.
+
+Use `style.set("height", .Number(4.25))` or `style.set("contents", .Text("Station"))` and check the returned boolean. Setting a field activates its override when one exists. `style.inherit("height")` clears the override and leaves the stored value in place. Flags use `.Byte(0u8)` or `.Byte(1u8)`. The anchor field holds the encoded value including its upper bits.
+
+`dwg.aec.patch_label_style(data, style)` returns a new R2018 drawing. It preserves unchanged fields and the original text and handle streams, then checks the decoded replacement before repacking. References, component membership, names and IDs are read-only in this operation.
+
 ## Pipe networks
 
 `scan.network.systems` lists gravity and pressure systems, names, part lists and member handles. The scan resolves membership after visiting every record. Members it cannot classify stay in `unresolved`. Use `scan.network.links` with a part handle to find its network, style and definition.
