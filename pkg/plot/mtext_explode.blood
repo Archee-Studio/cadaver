@@ -1,0 +1,402 @@
+namespace plot.mtext_explode
+
+priv const RAD: f64 = 57.2957795130823208768
+priv const DEG: f64 = 0.01745329251994329577
+
+priv struct Piece {
+    text: str
+    x: f64
+    span: u64
+}
+
+priv struct Frame {
+    origin: model.types.Vec3
+    across: model.types.Vec3
+    up: model.types.Vec3
+    normal: model.types.Vec3
+    column_width: f64
+    columns: u64
+    reversed: bool
+}
+
+priv fn length2(v: model.types.Vec3) -> f64 { v.x * v.x + v.y * v.y + v.z * v.z }
+
+priv fn unit(v: model.types.Vec3) -> model.types.Vec3 {
+    let l = std.f64.sqrt(length2(v))
+    if l > 0.0 { model.types.Vec3 { x: v.x / l, y: v.y / l, z: v.z / l } } else { v }
+}
+
+priv fn frame(d: model.doc.CadDocument, i: u64) -> Frame {
+    let t = d.mtexts.view_of()
+    let f = t.frame[i]
+    let layout = t.layout[i]
+    let raw_normal = model.types.Vec3 { x: f.nx, y: f.ny, z: f.nz }
+    let normal = if length2(raw_normal) > 1.0e-20 { unit(raw_normal) } else { model.types.Vec3 { z: 1.0 } }
+    let (sin, cos) = std.f64.sin_cos(t.rotation[i] * DEG)
+    let raw = model.types.Vec3 { x: f.dx, y: f.dy, z: f.dz }
+    if length2(raw) == 0.0 { raw = model.types.Vec3 { x: cos, y: sin } }
+    let along = raw.x * normal.x + raw.y * normal.y + raw.z * normal.z
+    let flat = model.types.Vec3 { x: raw.x - normal.x * along, y: raw.y - normal.y * along, z: raw.z - normal.z * along }
+    let across = if length2(flat) > 1.0e-20 { unit(flat) } else {
+        let (x, _, _) = model.transform.ocs_axes(normal)
+        unit(x)
+    }
+    let up = unit(model.types.Vec3 {
+        x: normal.y * across.z - normal.z * across.y,
+        y: normal.z * across.x - normal.x * across.z,
+        z: normal.x * across.y - normal.y * across.x,
+    })
+    let width = t.rect_width[i] + layout.column_gutter
+    let columns = if layout.column_type == 0i16 || layout.column_count < 1i16 { 1u64 } else { layout.column_count.to_u64() }
+    Frame {
+        origin: model.types.Vec3 { x: t.x[i], y: t.y[i], z: t.z[i] },
+        across: across, up: up, normal: normal,
+        column_width: if width > 0.0 { width } else { 0.0 },
+        columns: columns, reversed: layout.flow_reversed,
+    }
+}
+
+priv fn Frame.cell(f: Frame, count: u64, index: u64) -> (u64, u64) {
+    if f.columns == 1u64 || count == 0u64 { return (0u64, index) }
+    let per = std.num.max((count + f.columns - 1u64) / f.columns, 1u64)
+    let column = std.num.min(index / per, f.columns - 1u64)
+    if f.reversed { column = f.columns - 1u64 - column }
+    (column, index % per)
+}
+
+priv fn Frame.at(f: Frame, column: u64, x: f64, y: f64) -> model.types.Vec3 {
+    let shift = f.column_width * column.to_f64()
+    model.types.Vec3 {
+        x: f.origin.x + f.across.x * shift + f.up.x * y + f.across.x * x,
+        y: f.origin.y + f.across.y * shift + f.up.y * y + f.across.y * x,
+        z: f.origin.z + f.across.z * shift + f.up.z * y + f.across.z * x,
+    }
+}
+
+priv fn scalars(s: str) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < s.len() {
+        if (s.byte(i) & 192u8) != 128u8 { n = n + 1u64 }
+        i = i + 1u64
+    }
+    n
+}
+
+priv fn space(c: u32) -> bool {
+    c == 32u32 || (c >= 9u32 && c <= 13u32) || c == 133u32 || c == 160u32 || c == 5760u32
+        || (c >= 8192u32 && c <= 8202u32) || c == 8232u32 || c == 8233u32 || c == 8239u32 || c == 8287u32 || c == 12288u32
+}
+
+priv fn blank(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let c = std.text.scalar_at(s, i)
+        if !space(c) { return false }
+        i = i + (if c < 128u32 { 1u64 } else if c < 2048u32 { 2u64 } else if c < 65536u32 { 3u64 } else { 4u64 })
+    }
+    true
+}
+
+priv fn words(s: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let part = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 32u8 {
+            out.push(part.to_str() ?? "")
+            part.clear()
+        } else {
+            part.push_byte(c)
+        }
+        i = i + 1u64
+    }
+    out.push(part.to_str() ?? "")
+    move out
+}
+
+priv fn wrap_plain(text: str, width: f64, char_width: f64, limit: u64, mut lines: Vec<str>) -> bool {
+    if width <= 0.0 || char_width <= 0.0 {
+        lines.push(text.clone())
+        return lines.len() <= limit
+    }
+    let room = std.f64.floor(width / char_width).to_u64()
+    if room == 0u64 { room = 1u64 }
+    let parts = words(text)
+    let line = std.text.Builder.new()
+    let used = 0u64
+    let held = false
+    let i = 0u64
+    while i < parts.len() {
+        let size = scalars(parts[i])
+        let next = if !held { size } else { used + 1u64 + size }
+        if next > room && held {
+            lines.push(line.finish())
+            if lines.len() > limit { return false }
+            line = std.text.Builder.new()
+            line.push_str(parts[i])
+            used = size
+        } else {
+            if held { line.push_str(" ") }
+            line.push_str(parts[i])
+            used = next
+        }
+        held = used != 0u64
+        i = i + 1u64
+    }
+    lines.push(line.finish())
+    lines.len() <= limit
+}
+
+priv fn styled(s: plot.mtext.StyleState, base: f64) -> bool {
+    s.height != base || s.width_factor != 1.0 || s.oblique_deg != 0.0 || s.tracking != 1.0 || s.vert_align != 0u8
+        || s.underline || s.overline || s.strikethrough || s.has_aci || s.has_second_aci || s.has_rgb || s.has_font
+}
+
+priv fn span_text(doc: plot.mtext.Doc, s: u64) -> str {
+    if !doc.spans[s].is_stack { return doc.spans[s].text.clone() }
+    let at = doc.spans[s].stack_index
+    let between = match doc.stacks[at].kind {
+        .Horizontal => "/"
+        .Diagonal => "/"
+        .Tolerance => " "
+        .Decimal => " "
+    }
+    let top = doc.stacks[at].numerator.clone()
+    let bottom = doc.stacks[at].denominator.clone()
+    "$top$between$bottom"
+}
+
+priv fn height_of(doc: plot.mtext.Doc, s: u64, base: f64) -> f64 {
+    let h = doc.spans[s].style.height
+    if h == base { base } else { std.num.max(h, 1.0e-9) }
+}
+
+priv fn inherit(d: model.doc.CadDocument, i: u64) -> model.entities.TextRow {
+    let t = d.mtexts.view_of()
+    model.entities.TextRow {
+        owner: t.owner[i], layer: t.layer[i], color_aci: t.color_aci[i], color_rgb: t.color_rgb[i],
+        line_weight: t.line_weight[i], flags: t.flags[i],
+    }
+}
+
+priv fn plain(d: model.doc.CadDocument, i: u64, doc: plot.mtext.Doc, base: f64, limit: u64, mut out: model.doc.CadDocument) -> bool {
+    let t = d.mtexts.view_of()
+    let char_width = base * 0.6
+    let lines = Vec.new<str>()
+    let p = 0u64
+    while p < doc.paragraphs.len() {
+        let body = std.text.Builder.new()
+        let s = doc.paragraphs[p].span_start
+        while s < doc.paragraphs[p].span_end {
+            body.push_str(span_text(doc, s))
+            s = s + 1u64
+        }
+        let pieces = std.bytes.Bytes.new()
+        let text = body.finish()
+        let k = 0u64
+        while k <= text.len() {
+            if k == text.len() || text.byte(k) == 10u8 {
+                if !wrap_plain(pieces.to_str() ?? "", t.rect_width[i], char_width, limit, mut lines) { return false }
+                pieces.clear()
+            } else {
+                pieces.push_byte(text.byte(k))
+            }
+            k = k + 1u64
+        }
+        p = p + 1u64
+    }
+    let layout = t.layout[i]
+    let factor = if layout.spacing_factor > 0.0 { layout.spacing_factor } else { 1.0 }
+    let spacing = base * 5.0 / 3.0 * factor
+    let total = base + spacing * (if lines.len() > 0u64 { lines.len() - 1u64 } else { 0u64 }).to_f64()
+    let attachment = t.attachment[i].to_i64() - 1i64
+    let column = ((attachment % 3i64) + 3i64) % 3i64
+    let row = std.num.clamp((attachment - column) / 3i64, 0i64, 2i64)
+    let first = if row == 0i64 { -base } else if row == 1i64 { -base + total / 2.0 } else { -base + total }
+    let f = frame(d, i)
+    let direction = t.frame[i]
+    let rotation = if std.f64.abs(direction.dx) + std.f64.abs(direction.dy) > 1.0e-12 {
+        std.f64.atan2(direction.dy, direction.dx) * RAD
+    } else {
+        t.rotation[i]
+    }
+    let n = 0u64
+    while n < lines.len() {
+        if !blank(lines[n]) {
+            if out.order_kind.len() >= limit { return false }
+            let (side, down) = f.cell(lines.len(), n)
+            let y = first - spacing * down.to_f64()
+            let point = f.at(side, 0.0, y)
+            let row_out = inherit(d, i)
+            row_out.layout = model.entities.TextLayout { nx: direction.nx, ny: direction.ny, nz: direction.nz }
+            row_out.value = lines[n].clone()
+            row_out.style = t.style[i].clone()
+            row_out.x = point.x
+            row_out.y = point.y
+            row_out.z = point.z
+            if column != 0i64 {
+                row_out.ax = point.x
+                row_out.ay = point.y
+                row_out.az = point.z
+            }
+            row_out.height = base
+            row_out.rotation = rotation
+            row_out.halign = column.to_i16()
+            let _ = out.push_text(move row_out)
+        }
+        n = n + 1u64
+    }
+    true
+}
+
+priv fn wrap_spans(doc: plot.mtext.Doc, p: u64, width: f64, base: f64, limit: u64, mut lines: Vec<Vec<Piece>>) -> bool {
+    let line = Vec.new<Piece>()
+    let advance = 0.0
+    let after_space = false
+    let s = doc.paragraphs[p].span_start
+    while s < doc.paragraphs[p].span_end {
+        let value = span_text(doc, s)
+        if value.len() != 0u64 {
+            let factor = std.num.max(doc.spans[s].style.width_factor, 1.0e-9)
+            let char_width = height_of(doc, s, base) * 0.6 * factor
+            if width <= 0.0 || doc.spans[s].is_stack {
+                line.push(Piece { text: value.clone(), x: advance, span: s })
+                advance = advance + scalars(value).to_f64() * char_width
+                after_space = value.byte(value.len() - 1u64) == 32u8
+            } else {
+                let parts = words(value)
+                let run = std.text.Builder.new()
+                let held = false
+                let solid = false
+                let run_x = advance
+                let w = 0u64
+                while w < parts.len() {
+                    let word_size = scalars(parts[w])
+                    let token_width = (if w == 0u64 { word_size } else { word_size + 1u64 }).to_f64() * char_width
+                    let breakable = w > 0u64 || after_space
+                    if breakable && advance > 1.0e-9 && word_size != 0u64 && advance + token_width > width {
+                        if solid { line.push(Piece { text: run.finish(), x: run_x, span: s }) }
+                        lines.push(move line)
+                        if lines.len() > limit { return false }
+                        line = Vec.new<Piece>()
+                        run = std.text.Builder.new()
+                        run.push_str(parts[w])
+                        held = true
+                        solid = !blank(parts[w])
+                        run_x = 0.0
+                        advance = word_size.to_f64() * char_width
+                    } else {
+                        if !held { run_x = advance }
+                        if w != 0u64 {
+                            run.push_str(" ")
+                            held = true
+                        }
+                        run.push_str(parts[w])
+                        if word_size != 0u64 { held = true }
+                        if !blank(parts[w]) { solid = true }
+                        advance = advance + token_width
+                    }
+                    w = w + 1u64
+                }
+                after_space = value.byte(value.len() - 1u64) == 32u8
+                if held { line.push(Piece { text: run.finish(), x: run_x, span: s }) }
+            }
+        }
+        s = s + 1u64
+    }
+    lines.push(move line)
+    lines.len() <= limit
+}
+
+priv fn formatted(d: model.doc.CadDocument, i: u64, doc: plot.mtext.Doc, base: f64, limit: u64, mut out: model.doc.CadDocument) -> bool {
+    let t = d.mtexts.view_of()
+    let layout = t.layout[i]
+    let spacing = base * 5.0 / 3.0 * (if layout.spacing_factor > 0.0 { layout.spacing_factor } else { 1.0 })
+    let lines = Vec.new<Vec<Piece>>()
+    let p = 0u64
+    while p < doc.paragraphs.len() {
+        if !wrap_spans(doc, p, t.rect_width[i], base, limit, mut lines) { return false }
+        p = p + 1u64
+    }
+    let f = frame(d, i)
+    let direction = t.frame[i]
+    let n = 0u64
+    while n < lines.len() {
+        let (side, down) = f.cell(lines.len(), n)
+        let y = -down.to_f64() * spacing - base
+        let k = 0u64
+        while k < lines[n].len() {
+            if out.order_kind.len() >= limit { return false }
+            let s = lines[n][k].span
+            let point = f.at(side, lines[n][k].x, y)
+            let row = inherit(d, i)
+            row.layout = model.entities.TextLayout { nx: direction.nx, ny: direction.ny, nz: direction.nz }
+            row.value = lines[n][k].text.clone()
+            row.style = if doc.spans[s].style.has_font && doc.spans[s].style.font_name.len() != 0u64 {
+                doc.spans[s].style.font_name.clone()
+            } else {
+                t.style[i].clone()
+            }
+            row.x = point.x
+            row.y = point.y
+            row.z = point.z
+            row.height = height_of(doc, s, base)
+            row.width_factor = std.num.max(doc.spans[s].style.width_factor, 1.0e-9)
+            row.rotation = t.rotation[i] + doc.spans[s].style.oblique_deg
+            if doc.spans[s].style.has_aci {
+                row.color_aci = doc.spans[s].style.aci.to_i16()
+                row.color_rgb = -1i32
+            }
+            if doc.spans[s].style.has_rgb {
+                row.color_rgb = (doc.spans[s].style.rgb_r.to_i32() << 16i32) | (doc.spans[s].style.rgb_g.to_i32() << 8i32) | doc.spans[s].style.rgb_b.to_i32()
+            }
+            let _ = out.push_text(move row)
+            k = k + 1u64
+        }
+        n = n + 1u64
+    }
+    true
+}
+
+pub fn explode(d: model.doc.CadDocument, row: u64, limit: u64) -> Option<model.doc.CadDocument> {
+    if row >= d.mtexts.len() { return .None }
+    let t = d.mtexts.view_of()
+    let height = t.height[row]
+    let base = if height > 0.0 { height } else { 1.0 }
+    if !std.f64.is_finite(base) || !std.f64.is_finite(t.rect_width[row]) { return .None }
+    let doc = plot.mtext.parse_runs(t.value[row], base)
+    let rich = false
+    let p = 0u64
+    while p < doc.paragraphs.len() {
+        if doc.paragraphs[p].first_line_indent != 0.0 || doc.paragraphs[p].left_margin != 0.0
+            || doc.paragraphs[p].right_margin != 0.0 { return .None }
+        let k = 0u64
+        while k < doc.paragraphs[p].tab_stops.len() {
+            if doc.paragraphs[p].tab_stops[k] != 0.0 { return .None }
+            k = k + 1u64
+        }
+        if doc.paragraphs[p].span_end - doc.paragraphs[p].span_start > 1u64 { rich = true }
+        p = p + 1u64
+    }
+    let s = 0u64
+    while s < doc.spans.len() {
+        let text = span_text(doc, s)
+        let k = 0u64
+        while k < text.len() {
+            if text.byte(k) == 9u8 { return .None }
+            k = k + 1u64
+        }
+        if doc.spans[s].is_stack || styled(doc.spans[s].style, base) { rich = true }
+        s = s + 1u64
+    }
+    let out = model.doc.CadDocument.new()
+    let done = if rich {
+        formatted(d, row, doc, base, limit, mut out)
+    } else {
+        plain(d, row, doc, base, limit, mut out)
+    }
+    if !done { return .None }
+    .Some(move out)
+}

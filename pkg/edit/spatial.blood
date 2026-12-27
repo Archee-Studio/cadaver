@@ -99,27 +99,81 @@ priv fn apply(
         if handles[i] != 0u64 { selected.insert(handles[i], 1u8) }
         i = i + 1u64
     }
-    let changed = 0u64
+    let ords = Vec.new<u64>()
     let ord = 0u64
     while ord < doc.order_kind.len() {
-        let k = doc.order_kind[ord]
-        if !selected.contains(doc.entity_handle_at(ord)) { ord = ord + 1u64; continue }
-        if reflection is .Some(options) {
-            if model.entities.reflect_annotation(mut doc, ord, m, options) { changed = changed + 1u64 }
-        }
-        if (k == model.entities.KIND_ARC || k == model.entities.KIND_CIRCLE) {
-            model.entities.transform_circular_3d(mut doc, ord, m)
-            changed = changed + 1u64
-        } else if (k == model.entities.KIND_LINE || k == model.entities.KIND_POINT
-            || k == model.entities.KIND_SOLID
-            || k == model.entities.KIND_FACE3D || k == model.entities.KIND_RAY
-            || k == model.entities.KIND_XLINE) {
-            model.entities.transform_entity(mut doc, ord, m)
-            changed = changed + 1u64
+        if selected.contains(doc.entity_handle_at(ord)) {
+            if !model.entities.apply_accepts(doc, ord, m) { return 0u64 }
+            ords.push(ord)
         }
         ord = ord + 1u64
     }
+    let changed = 0u64
+    let j = 0u64
+    while j < ords.len() {
+        if reflection is .Some(options) {
+            if model.entities.apply_mirror(mut doc, ords[j], m, options) { changed = changed + 1u64 }
+        } else if model.entities.apply_affine(mut doc, ords[j], m) { changed = changed + 1u64 }
+        j = j + 1u64
+    }
     changed
+}
+
+pub fn refused(doc: model.doc.CadDocument, handles: [u64]) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let selected = Map.new<u64, u8>()
+    let i = 0u64
+    while i < handles.len() {
+        selected.insert(handles[i], 1u8)
+        i = i + 1u64
+    }
+    let ord = 0u64
+    while ord < doc.order_kind.len() {
+        let handle = doc.entity_handle_at(ord)
+        if selected.contains(handle) && !model.entities.apply_accepts(doc, ord, model.transform.Mat4.identity()) { out.push(handle) }
+        ord = ord + 1u64
+    }
+    out
+}
+
+priv fn turn_axis(origin: model.types.Vec3, axis: RotationAxis) -> model.types.Vec3 {
+    let raw = match axis {
+        .Direction(v) => v
+        .Through(q) => model.types.Vec3 { x: q.x - origin.x, y: q.y - origin.y, z: q.z - origin.z }
+        _ => axis_vector(origin, axis)
+    }
+    if finite(raw) && dot(raw, raw) > 2.220446049250313e-16 && std.f64.is_finite(dot(raw, raw)) { return raw }
+    axis_vector(origin, axis)
+}
+
+priv fn rotation(origin: model.types.Vec3, axis: RotationAxis, radians: f64) -> Option<model.transform.Mat4> {
+    if !finite(origin) || !std.f64.is_finite(radians) || radians == 0.0 { return .None }
+    let v = turn_axis(origin, axis)
+    if magnitude(v) == 0.0 { return .None }
+    let m = model.transform.Mat4.rotation_with_origin(v, radians, origin)
+    m.m00 = m.m00 + 0.0
+    m.m01 = m.m01 + 0.0
+    m.m02 = m.m02 + 0.0
+    m.m03 = m.m03 + 0.0
+    m.m10 = m.m10 + 0.0
+    m.m11 = m.m11 + 0.0
+    m.m12 = m.m12 + 0.0
+    m.m13 = m.m13 + 0.0
+    m.m20 = m.m20 + 0.0
+    m.m21 = m.m21 + 0.0
+    m.m22 = m.m22 + 0.0
+    m.m23 = m.m23 + 0.0
+    .Some(m)
+}
+
+priv fn plane_normal(origin: model.types.Vec3, plane: MirrorPlane) -> model.types.Vec3 {
+    match plane {
+        .XY => model.types.Vec3.z_axis()
+        .YZ => model.types.Vec3 { x: 1.0 }
+        .ZX => model.types.Vec3 { y: 1.0 }
+        .Normal(v) => v
+        .Through(q, r) => cross(direction(origin, q), direction(origin, r))
+    }
 }
 
 pub fn rotate3d(
@@ -129,10 +183,114 @@ pub fn rotate3d(
     axis: RotationAxis,
     radians: f64,
 ) -> u64 {
-    if !finite(origin) || !std.f64.is_finite(radians) || radians == 0.0 { return 0u64 }
-    let v = axis_vector(origin, axis)
-    if magnitude(v) == 0.0 { return 0u64 }
-    apply(mut doc, handles, model.transform.Mat4.rotation_with_origin(v, radians, origin), .None)
+    if rotation(origin, axis, radians) is .Some(m) { return apply(mut doc, handles, m, .None) }
+    0u64
+}
+
+pub struct Outcome {
+    pub changed: u64 = 0u64
+    pub refused: Vec<u64> = Vec.new<u64>()
+}
+
+priv fn apply_drawing(
+    mut doc: model.doc.CadDocument,
+    mut ext: model.entities_ext.ExtendedEntities,
+    handles: [u64],
+    m: model.transform.Mat4,
+    reflection: Option<model.entities.MirrorOptions>,
+) -> Outcome {
+    let out = Outcome {}
+    if handles.len() == 0u64 || m == model.transform.Mat4.identity() { return out }
+    if !std.f64.is_finite(m.m03) || !std.f64.is_finite(m.m13) || !std.f64.is_finite(m.m23) { return out }
+    let wanted = Map.new<u64, u8>()
+    let i = 0u64
+    while i < handles.len() {
+        if handles[i] != 0u64 { wanted.insert(handles[i], 1u8) }
+        i = i + 1u64
+    }
+    let extended = ext.targets(wanted)
+    let found = Map.new<u64, u8>()
+    let inserts = Map.new<u64, u8>()
+    let ords = Vec.new<u64>()
+    let ord = 0u64
+    while ord < doc.order_kind.len() {
+        let handle = doc.entity_handle_at(ord)
+        if wanted.contains(handle) && !extended.contains(handle) && !found.contains(handle) {
+            found.insert(handle, 1u8)
+            if !model.entities.apply_accepts(doc, ord, m) { out.refused.push(handle) }
+            else {
+                ords.push(ord)
+                if doc.order_kind[ord] == model.entities.KIND_INSERT { inserts.insert(handle, 1u8) }
+            }
+        }
+        ord = ord + 1u64
+    }
+    let targets = Vec.new<model.entities_ext.Target>()
+    let seen = Map.new<u64, u8>()
+    i = 0u64
+    while i < handles.len() {
+        let handle = handles[i]
+        i = i + 1u64
+        if handle == 0u64 || seen.contains(handle) { continue }
+        seen.insert(handle, 1u8)
+        if extended.lookup(handle) is .Some(target) {
+            if inserts.contains(owner_of(ext, target)) { continue }
+            if ext.accepts(target) { targets.push(target) } else { out.refused.push(handle) }
+        } else if !found.contains(handle) { out.refused.push(handle) }
+    }
+    let row = 0u64
+    while row < ext.attribs.len() {
+        if inserts.contains(ext.attribs.view_of().owner[row]) {
+            let target = model.entities_ext.Target { kind: model.entities_ext.KIND_ATTRIB, row: row }
+            if ext.accepts(target) { targets.push(target) } else { out.refused.push(ext.attribs.view_of().handle[row]) }
+        }
+        row = row + 1u64
+    }
+    if out.refused.len() != 0u64 { return out }
+    let j = 0u64
+    while j < ords.len() {
+        if reflection is .Some(options) {
+            if model.entities.apply_mirror(mut doc, ords[j], m, options) { out.changed = out.changed + 1u64 }
+        } else if model.entities.apply_affine(mut doc, ords[j], m) { out.changed = out.changed + 1u64 }
+        j = j + 1u64
+    }
+    j = 0u64
+    while j < targets.len() {
+        if reflection is .Some(options) {
+            if ext.apply_mirror(targets[j], m, options) { out.changed = out.changed + 1u64 }
+        } else if ext.apply_affine(targets[j], m) { out.changed = out.changed + 1u64 }
+        j = j + 1u64
+    }
+    out
+}
+
+priv fn owner_of(ext: model.entities_ext.ExtendedEntities, target: model.entities_ext.Target) -> u64 {
+    if target.kind == model.entities_ext.KIND_ATTRIB { return ext.attribs.view_of().owner[target.row] }
+    0u64
+}
+
+pub fn rotate_drawing(
+    mut doc: model.doc.CadDocument,
+    mut ext: model.entities_ext.ExtendedEntities,
+    handles: [u64],
+    origin: model.types.Vec3,
+    axis: RotationAxis,
+    radians: f64,
+) -> Outcome {
+    if rotation(origin, axis, radians) is .Some(m) { return apply_drawing(mut doc, mut ext, handles, m, .None) }
+    Outcome {}
+}
+
+pub fn mirror_drawing(
+    mut doc: model.doc.CadDocument,
+    mut ext: model.entities_ext.ExtendedEntities,
+    handles: [u64],
+    origin: model.types.Vec3,
+    plane: MirrorPlane,
+    options: model.entities.MirrorOptions,
+) -> Outcome {
+    let m = model.transform.Mat4.mirror_plane(origin, plane_normal(origin, plane))
+    apply_drawing(mut doc, mut ext, handles, m, .Some(options))
 }
 
 pub fn mirror3d(
@@ -151,12 +309,6 @@ pub fn mirror3d_with_options(
     plane: MirrorPlane,
     options: model.entities.MirrorOptions,
 ) -> u64 {
-    let normal = match plane {
-        .XY => model.types.Vec3.z_axis()
-        .YZ => model.types.Vec3 { x: 1.0 }
-        .ZX => model.types.Vec3 { y: 1.0 }
-        .Normal(v) => v
-        .Through(q, r) => cross(direction(origin, q), direction(origin, r))
-    }
+    let normal = plane_normal(origin, plane)
     apply(mut doc, handles, model.transform.Mat4.mirror_plane(origin, normal), .Some(options))
 }
