@@ -219,6 +219,12 @@ let bytes = dwg.writer_ac32.write_dwg_ac32_objects(doc, a)?
 
 The writer creates the five base type descriptors once. It checks table names without regard to ASCII case and rejects missing hosts, missing table indexes and values that disagree with the schema. Attachments can share an extension dictionary with text fields or insert clipping. Hosts must belong to the document's entity order. Separately supplied raster and AEC objects cannot host these rows.
 
+## Annotative text and dimension styles
+
+Set `TextStyle.annotative` or `DimStyle.annotative` to enable annotation scaling. Writers register `AcadAnnotative` once and store the flag after the marker version. The same text style can carry both this marker and its ACAD font. After reading, `annotation()` distinguishes an absent marker from an explicit false value. Clearing `annotative` on a marked style preserves a false marker. Clear `has_annotation_marker` as well to omit it.
+
+Named dimension styles are available on R2018 DWG and modern DXF saves. Older DWG writers emit only the Standard dimension style.
+
 ## Text style fonts
 
 Set `TextStyle.true_type_font` to a face name such as `宋体`. The separate `font` and `big_font` fields hold file names. `true_type_font_flags` defaults to 34. DWG and DXF readers take the face and its flags from the ACAD application on the STYLE entry. Writers omit that application when the face is blank and use 2.5 for a nonpositive last height.

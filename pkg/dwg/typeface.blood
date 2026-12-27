@@ -1,12 +1,25 @@
 namespace dwg.reader
 
 @derive(Copy)
+enum StyleTarget {
+    Text(model.tables.TextStyleId),
+    Dimension(model.tables.DimStyleId),
+}
+
+@derive(Copy)
 struct StyleData {
-    id: model.tables.TextStyleId
+    target: StyleTarget
     cursor: bits.stream.BitCursor
 }
 
-priv fn font_from_data(mut r: bits.stream.BitCursor, src: [u8], ver: model.types.DxfVersion, acad: u64) -> Option<(str, i32)> {
+priv struct StyleProperties {
+    face: str = ""
+    flags: i32 = 34i32
+    annotation: Option<bool> = .None
+}
+
+priv fn style_properties(mut r: bits.stream.BitCursor, src: [u8], ver: model.types.DxfVersion, acad: u64, annotation: u64) -> StyleProperties {
+    let props = StyleProperties {}
     if is_r2000_plus(ver) && !is_r2007_plus(ver) { let _ = r.read_raw_long(src) }
     let h = r.read_handle(src).1
     while !r.has_error {
@@ -14,35 +27,54 @@ priv fn font_from_data(mut r: bits.stream.BitCursor, src: [u8], ver: model.types
         if size <= 0i16 { break }
         let ref = r.read_handle(src)
         if r.has_error || size.to_u64() > r.remaining_bits() / 8u64 { break }
-        if bits.stream.resolve_handle(ref.0, ref.1, h) != acad {
+        let app = bits.stream.resolve_handle(ref.0, ref.1, h)
+        if app == 0u64 || (app != acad && app != annotation) {
             r.set_bit_position(src, r.bit_position() + size.to_u64() * 8u64)
             continue
         }
         let bytes = dwg.objects_reader.read_bytes_vec(mut r, src, size.to_u64())
-        let values = dwg.eed.decode(bytes.view_of(), is_r2007_plus(ver), dwg.eed.Names {}) ?? return .None
-        let name = ""
-        let flags = 34i32
+        let values = dwg.eed.decode(bytes.view_of(), is_r2007_plus(ver), dwg.eed.Names {}) ?? continue
         for v in values {
-            if name == "" && v is .Str(face) { name = face.clone() }
-            if v is .Int32(bits) { flags = bits }
+            if app == annotation {
+                if v is .Int16(flag) { props.annotation = .Some(flag != 0i16) }
+            } else {
+                if props.face == "" && v is .Str(face) { props.face = face.clone() }
+                if v is .Int32(bits) { props.flags = bits }
+            }
         }
-        if name != "" { return .Some((move name, flags)) }
-        break
     }
-    .None
+    move props
 }
 
-fn bind_typefaces(mut t: model.tables.Tables, records: [StyleData], src: [u8], ver: model.types.DxfVersion) {
+fn bind_style_data(mut t: model.tables.Tables, records: [StyleData], src: [u8], ver: model.types.DxfVersion) {
+    let acad = 0u64
+    let annotation = 0u64
     for app in t.app_ids.values_view() {
-        if app.handle == 0u64 || !std.text.eq_ignore_ascii_case(app.name, "ACAD") { continue }
-        for record in records {
-            let r = record.cursor
-            let (name, flags) = font_from_data(mut r, src, ver, app.handle) ?? continue
-            t.text_styles.update_at(record.id, |mut style| {
-                style.true_type_font = name.clone()
-                style.true_type_font_flags = flags
+        if std.text.eq_ignore_ascii_case(app.name, "ACAD") { acad = app.handle }
+        if std.text.eq_ignore_ascii_case(app.name, model.tables.ANNOTATIVE_APP) { annotation = app.handle }
+    }
+    if acad == 0u64 && annotation == 0u64 { return }
+    for record in records {
+        let r = record.cursor
+        let props = style_properties(mut r, src, ver, acad, annotation)
+        if props.face == "" && props.annotation is .None { continue }
+        match record.target {
+            .Text(id) => t.text_styles.update_at(id, |mut style| {
+                if props.face != "" {
+                    style.true_type_font = props.face.clone()
+                    style.true_type_font_flags = props.flags
+                }
+                if props.annotation is .Some(enabled) {
+                    style.annotative = enabled
+                    style.has_annotation_marker = true
+                }
+            })
+            .Dimension(id) => t.dim_styles.update_at(id, |mut dim| {
+                if props.annotation is .Some(enabled) {
+                    dim.annotative = enabled
+                    dim.has_annotation_marker = true
+                }
             })
         }
-        break
     }
 }
