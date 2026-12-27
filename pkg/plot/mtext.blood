@@ -85,6 +85,7 @@ pub struct Paragraph {
     tab_stops: Vec<f64>,
     starts_column: bool,
     in_text_heights: bool,
+    coded: bool = false,
     span_start: u64,
     span_end: u64,
 }
@@ -121,6 +122,23 @@ pub struct LayoutStack {
     has_bar: bool,
     line_index: u64,
     style: StyleState,
+}
+
+@derive(Copy)
+pub struct Flow {
+    pub columns: u64 = 1u64
+    pub step: f64 = 0.0
+    pub reversed: bool = false
+    pub height: f64 = 0.0
+    pub width: f64 = 0.0
+}
+
+pub fn Flow.of(layout: model.entities.MTextLayout, width: f64) -> Flow {
+    let columns = if layout.column_type == 0i16 || layout.column_count < 1i16 { 1u64 } else { layout.column_count.to_u64() }
+    let own = if columns > 1u64 && std.f64.is_finite(layout.column_width) && layout.column_width > 0.0 { layout.column_width } else { 0.0 }
+    let step = (if own > 0.0 { own } else { width }) + layout.column_gutter
+    let height = if std.f64.is_finite(layout.rect_height) && layout.rect_height > 0.0 { layout.rect_height } else { 0.0 }
+    Flow { columns, step: if step > 0.0 { step } else { 0.0 }, reversed: layout.flow_reversed, height, width: own }
 }
 
 pub struct Layout {
@@ -572,6 +590,7 @@ priv fn parse_tabs(raw: str, start: u64, end: u64, mut para: Paragraph) -> u64 {
 }
 
 fn parse_para_directives(raw: str, start: u64, end: u64, mut para: Paragraph) {
+    para.coded = true
     let i = start
     while i < end {
         let b = raw.byte(i)
@@ -1015,8 +1034,66 @@ pub fn plain_text(raw: str) -> str {
     out.to_str() ?? ""
 }
 
+fn face_of(book: plot.fonts.Book, base: u64, style: StyleState) -> u64 {
+    if !style.has_font || book.is_empty() { return base }
+    let found = book.find(style.font_name, style.bold, style.italic)
+    if found == 0u64 { base } else { found | (base & 0xFFFFFFFF00000000u64) }
+}
+
+fn run_width(book: plot.fonts.Book, face: u64, s: str, height: f64, width_factor: f64, tracking: f64) -> f64 {
+    if face == 0u64 { return plot.shx.measure_run(s, height, width_factor, tracking) }
+    book.measure(face, s, tracking) * height * (if width_factor > 0.0 { width_factor } else { 1.0 })
+}
+
 fn measure_text(s: str, style: StyleState) -> f64 {
     plot.shx.measure_run(s, style.height, style.width_factor, style.tracking)
+}
+
+priv fn font_width(s: str, style: StyleState, book: plot.fonts.Book, base: u64) -> f64 {
+    run_width(book, face_of(book, base, style), s, style.height, style.width_factor, style.tracking)
+}
+
+fn Doc.carry(mut d: Doc) {
+    let i = 1u64
+    while i < d.paragraphs.len() {
+        if !d.paragraphs[i].coded {
+            let from = i - 1u64
+            d.paragraphs[i].align = d.paragraphs[from].align
+            d.paragraphs[i].first_line_indent = d.paragraphs[from].first_line_indent
+            d.paragraphs[i].left_margin = d.paragraphs[from].left_margin
+            d.paragraphs[i].right_margin = d.paragraphs[from].right_margin
+            d.paragraphs[i].in_text_heights = d.paragraphs[from].in_text_heights
+            d.paragraphs[i].spacing = d.paragraphs[from].spacing
+            d.paragraphs[i].line_spacing_factor = d.paragraphs[from].line_spacing_factor
+            let stops = d.paragraphs[from].tab_stops.clone()
+            let kinds = d.paragraphs[from].tabs.clone()
+            d.paragraphs[i].tab_stops = move stops
+            d.paragraphs[i].tabs = move kinds
+            d.paragraphs[i].coded = true
+        }
+        i = i + 1u64
+    }
+}
+
+fn Doc.fonts(d: Doc) -> Vec<(str, bool, bool)> {
+    let out = Vec.new<(str, bool, bool)>()
+    let i = 0u64
+    while i < d.spans.len() {
+        if d.spans[i].style.has_font {
+            out.push((d.spans[i].style.font_name.clone(), d.spans[i].style.bold, d.spans[i].style.italic))
+        }
+        i = i + 1u64
+    }
+    move out
+}
+
+fn Doc.inherit(mut d: Doc, width: f64, oblique: f64) {
+    let i = 0u64
+    while i < d.spans.len() {
+        if d.spans[i].style.width_factor == 1.0 { d.spans[i].style.width_factor = width }
+        if d.spans[i].style.oblique_deg == 0.0 { d.spans[i].style.oblique_deg = oblique }
+        i = i + 1u64
+    }
 }
 
 struct PendingItem {
@@ -1150,15 +1227,16 @@ pub fn Paragraph.baseline_offset(p: Paragraph, height: f64) -> f64 {
     if p.spacing is .Exact { p.line_spacing_factor * height } else { height }
 }
 
-priv fn stack_width(st: StackEntry, style: StyleState) -> f64 {
+priv fn stack_width(st: StackEntry, style: StyleState, book: plot.fonts.Book, base: u64) -> f64 {
     let h = style.height * 0.42
-    let a = plot.shx.measure_run(st.numerator, h, style.width_factor, style.tracking)
-    let b = plot.shx.measure_run(st.denominator, h, style.width_factor, style.tracking)
+    let face = face_of(book, base, style)
+    let a = run_width(book, face, st.numerator, h, style.width_factor, style.tracking)
+    let b = run_width(book, face, st.denominator, h, style.width_factor, style.tracking)
     if st.kind is .Diagonal { return a + b + style.height * 0.35 }
     (if a > b { a } else { b }) + style.height * 0.1
 }
 
-priv fn tab_offset(doc: Doc, span: u64, start: u64, end: u64, kind: Tab) -> f64 {
+priv fn tab_offset(doc: Doc, span: u64, start: u64, end: u64, kind: Tab, book: plot.fonts.Book, base: u64) -> f64 {
     if kind is .Left { return 0.0 }
     let width = 0.0
     let si = span
@@ -1168,7 +1246,7 @@ priv fn tab_offset(doc: Doc, span: u64, start: u64, end: u64, kind: Tab) -> f64 
     while si < end {
         let item = doc.spans[si]
         if item.is_stack {
-            width = width + stack_width(doc.stacks[item.stack_index], item.style)
+            width = width + stack_width(doc.stacks[item.stack_index], item.style, book, base)
         } else {
             let s = item.text
             while i < s.len() {
@@ -1181,7 +1259,7 @@ priv fn tab_offset(doc: Doc, span: u64, start: u64, end: u64, kind: Tab) -> f64 
                     if decimal && s.byte(i) == separator { break }
                     i = i + 1u64
                 }
-                width = width + measure_text(slice_str(s, first, i), item.style)
+                width = width + font_width(slice_str(s, first, i), item.style, book, base)
             }
         }
         si = si + 1u64
@@ -1196,6 +1274,20 @@ pub fn layout_mtext(
     line_spacing: f64,
     attachment: u8,
 ) -> Layout {
+    let book = plot.fonts.Book {}
+    layout_typeset(doc, box_width, line_spacing, attachment, book, 0u64, Flow {})
+}
+
+fn layout_typeset(
+    doc: Doc,
+    box_width: f64,
+    line_spacing: f64,
+    attachment: u8,
+    book: plot.fonts.Book,
+    base: u64,
+    flow: Flow,
+) -> Layout {
+    let box_width = if flow.width > 0.0 { flow.width } else { box_width }
     let spacing: f64 = if std.f64.is_finite(line_spacing) && line_spacing > 0.0 {
         line_spacing
     } else {
@@ -1234,6 +1326,7 @@ pub fn layout_mtext(
         } else {
             0.0
         }
+        let slack = if book.is_empty() { 0.0 } else { avail_base * 0.000000001 }
         let cur_x: f64 = para.first_line_indent * unit
         let cur_h = if para.span_start == para.span_end { para.end_style.height } else { doc.base_height }
         let cur_start: u64 = pending.len()
@@ -1244,8 +1337,8 @@ pub fn layout_mtext(
             let sp: Span = doc.spans[si]
             if sp.is_stack {
                 let st: StackEntry = doc.stacks[sp.stack_index]
-                let sw = stack_width(st, sp.style)
-                if has_wrap && avail_base > 0.0 && line_has_content && cur_x + sw > avail_base {
+                let sw = stack_width(st, sp.style, book, base)
+                if has_wrap && avail_base > 0.0 && line_has_content && cur_x + sw > avail_base + slack {
                     lines.push(Slot { first: cur_start, end: pending.len(), width: cur_x, height: cur_h, paragraph: pi, unit })
                     cur_start = pending.len()
                     cur_x = 0.0
@@ -1273,15 +1366,18 @@ pub fn layout_mtext(
                 while ti < tlen {
                     if txt.byte(ti) == 9u8 {
                         ti = ti + 1u64
-                        while tab < para.tab_stops.len() && para.tab_stops[tab] * unit <= cur_x {
+                        let edge = if book.is_empty() { 0.0 } else { para.left_margin * unit }
+                        while tab < para.tab_stops.len() && para.tab_stops[tab] * unit <= cur_x + edge {
                             tab = tab + 1u64
                         }
                         if tab < para.tab_stops.len() {
                             let kind: Tab = if tab < para.tabs.len() { para.tabs[tab] } else { .Left }
-                            let offset = tab_offset(doc, si, ti, para.span_end, kind)
-                            let next = para.tab_stops[tab] * unit - offset
+                            let offset = tab_offset(doc, si, ti, para.span_end, kind, book, base)
+                            let next = para.tab_stops[tab] * unit - offset - edge
                             if next > cur_x { cur_x = next }
                             tab = tab + 1u64
+                        } else if edge > 0.0 && cur_x < 0.0 {
+                            cur_x = 0.0
                         } else {
                             let stride = doc.base_height * 4.0
                             cur_x = (std.f64.floor(cur_x / stride) + 1.0) * stride
@@ -1294,7 +1390,7 @@ pub fn layout_mtext(
                     }
                     if ti > ws_start {
                         let ws_str: str = slice_str(txt, ws_start, ti)
-                        let wsw: f64 = measure_text(ws_str, sp.style)
+                        let wsw: f64 = font_width(ws_str, sp.style, book, base)
                         if line_has_content {
                             pending.push(PendingItem {
                                 is_stack: false,
@@ -1316,8 +1412,8 @@ pub fn layout_mtext(
                     }
                     if ti > word_start {
                         let word: str = slice_str(txt, word_start, ti)
-                        let ww: f64 = measure_text(word, sp.style)
-                        if has_wrap && avail_base > 0.0 && line_has_content && cur_x + ww > avail_base {
+                        let ww: f64 = font_width(word, sp.style, book, base)
+                        if has_wrap && avail_base > 0.0 && line_has_content && cur_x + ww > avail_base + slack {
                             let trim_end: u64 = pending.len()
                             let trim_w: f64 = cur_x
                             while trim_end > cur_start {
@@ -1372,11 +1468,25 @@ pub fn layout_mtext(
     let ref_width: f64 = if has_wrap { box_width } else { max_line_w }
 
     let total_height: f64 = 0.0
+    let tallest = 0.0
+    let column = 0u64
+    let bottom = 0.0
+    let broken = false
+    for paragraph in doc.paragraphs {
+        if paragraph.starts_column { broken = true }
+    }
     li = 0u64
     while li < line_count {
         let line = lines[li]
         let p = doc.paragraphs[line.paragraph]
         let first = li == 0u64 || lines[li - 1u64].paragraph != line.paragraph
+        let next_column = column + 1u64 < flow.columns && li > 0u64
+            && (if broken { first && p.starts_column } else { flow.height > 0.0 && total_height + line.height > flow.height * 1.000000001 })
+        if next_column {
+            column = column + 1u64
+            total_height = 0.0
+        }
+        let shift = flow.step * (if flow.reversed { flow.columns - 1u64 - column } else { column }).to_f64()
         let last = li + 1u64 == line_count || lines[li + 1u64].paragraph != line.paragraph
         if first { total_height = total_height + p.spacing_before * doc.base_height }
         let fixed = p.spacing is .Exact || p.spacing is .Multiple
@@ -1384,20 +1494,24 @@ pub fn layout_mtext(
         let offset = p.baseline_offset(h)
         let baseline_y = 0.0 - total_height - offset
         let available = ref_width - (p.left_margin + p.right_margin) * line.unit
+        let side = if attachment >= 1u8 && attachment <= 9u8 { (attachment - 1u8) % 3u8 } else { 0u8 }
+        let align = if p.align != 0u8 { p.align } else if side == 1u8 { 2u8 } else if side == 2u8 { 3u8 } else { 0u8 }
         emit_pending_line(
             pending, line.first, line.end, line.width, line.height, baseline_y, li,
-            if last && p.align == 4u8 { 1u8 } else { p.align }, available, p.left_margin * line.unit, doc, mut runs, mut out_stacks,
+            if last && align == 4u8 { 1u8 } else { align }, available, p.left_margin * line.unit + shift, doc, mut runs, mut out_stacks,
         )
+        bottom = total_height + offset
+        if last { bottom = bottom + p.spacing_after * doc.base_height }
+        if bottom > tallest { tallest = bottom }
         if li + 1u64 < line_count {
             total_height = total_height + p.line_pitch(h, spacing)
-        } else {
-            total_height = total_height + offset
+            if last { total_height = total_height + p.spacing_after * doc.base_height }
         }
-        if last { total_height = total_height + p.spacing_after * doc.base_height }
         li = li + 1u64
     }
+    total_height = if column == 0u64 { bottom } else { tallest }
 
-    let total_width: f64 = ref_width
+    let total_width: f64 = ref_width + flow.step * (flow.columns - 1u64).to_f64()
     let dx: f64 = 0.0
     let dy: f64 = 0.0
     if attachment == 2u8 {
