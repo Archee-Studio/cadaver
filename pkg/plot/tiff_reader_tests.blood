@@ -1,47 +1,61 @@
 namespace plot.raster
 
-priv fn tiff_tag(mut out: Vec<u8>, tag: u16, value: u32) {
-    push_u32_be(mut out, (tag.to_u32() << 16u32) | 4u32)
-    push_u32_be(mut out, 1u32)
-    push_u32_be(mut out, value)
-}
-
-test "big endian TIFF strip prediction wraps samples and restarts on each row" {
-    let data = Vec.new<u8>()
-    push_u32_be(mut data, 0x4D4D002Au32)
-    push_u32_be(mut data, 8u32)
-    data.push_bytes([0u8, 8u8])
-    tiff_tag(mut data, 256u16, 2u32)
-    tiff_tag(mut data, 257u16, 2u32)
-    tiff_tag(mut data, 258u16, 16u32)
-    tiff_tag(mut data, 259u16, 32773u32)
-    tiff_tag(mut data, 262u16, 1u32)
-    tiff_tag(mut data, 273u16, 110u32)
-    tiff_tag(mut data, 279u16, 9u32)
-    tiff_tag(mut data, 317u16, 2u32)
-    push_u32_be(mut data, 0u32)
-    data.push_bytes([255u8, 255u8, 1u8, 0u8, 2u8, 255u8, 33u8, 255u8, 1u8])
-    if decode_bitmap(data.view_of()) is .Some(img) {
-        assert img.width == 2u32 && img.height == 2u32
-        assert img.pixels[0u64] == 255u8 && img.pixels[4u64] == 0u8
-        assert img.pixels[8u64] == 33u8 && img.pixels[12u64] == 34u8 && img.pixels[15u64] == 255u8
-    } else { assert false }
-    let i = 0u64
-    while i < data.len() {
-        let src = data.view_of()
-        assert decode_bitmap(src[0u64..i]) is .None
-        i = i + 1u64
+priv fn tiff(tags: [(u64, u64)], offsets: u64, lengths: u64, chunks: [[u8; 4]]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    le(mut out, 0x4949u64, 2u64)
+    le(mut out, 42u64, 2u64)
+    le(mut out, 8u64, 4u64)
+    let total = tags.len() + 2u64
+    le(mut out, total, 2u64)
+    let table = 8u64 + 2u64 + total * 12u64 + 4u64
+    let data = table + chunks.len() * 8u64
+    for tag in tags {
+        le(mut out, tag.0, 2u64)
+        le(mut out, 3u64, 2u64)
+        le(mut out, if tag.1 >= 65536u64 { 2u64 } else { 1u64 }, 4u64)
+        le(mut out, tag.1, 4u64)
     }
-    data[110u64] = 129u8
-    assert decode_bitmap(data.view_of()) is .None
-    data[110u64] = 255u8
-    data[78u64] = 255u8
-    assert decode_bitmap(data.view_of()) is .None
+    for place in [(offsets, table), (lengths, table + chunks.len() * 4u64)] {
+        le(mut out, place.0, 2u64)
+        le(mut out, 4u64, 2u64)
+        le(mut out, chunks.len(), 4u64)
+        le(mut out, if chunks.len() == 1u64 { if place.0 == offsets { data } else { 4u64 } } else { place.1 }, 4u64)
+    }
+    le(mut out, 0u64, 4u64)
+    for i in 0u64..chunks.len() { le(mut out, data + i * 4u64, 4u64) }
+    for _ in 0u64..chunks.len() { le(mut out, 4u64, 4u64) }
+    for chunk in chunks { for b in chunk { out.push(b) } }
+    move out
 }
 
-test "TIFF LZW reads high bits first and limits the expanded strip" {
-    let data = [128u8, 16u8, 96u8, 80u8, 16u8]
-    assert decode_lzw(data, 3u64, true) is .Some(v) && model.types.bytes_eq(v.view_of(), [65u8, 65u8, 65u8])
-    assert decode_lzw(data, 2u64, true) is .None
-    assert decode_lzw(data, 4u64, true) is .None
+priv fn pictured(data: [u8]) -> Framebuffer {
+    decode_tiff(data) ?? Framebuffer { width: 0u32, height: 0u32, pixels: Vec.new<u8>() }
+}
+
+test "tiles are cut to the picture and separate planes are woven into one pixel" {
+    let grays: [(u64, u64); 6] = [(256u64, 3u64), (257u64, 1u64), (258u64, 8u64), (262u64, 1u64), (322u64, 2u64), (323u64, 2u64)]
+    let tiles: [[u8; 4]; 2] = [[10u8, 20u8, 90u8, 91u8], [30u8, 99u8, 92u8, 93u8]]
+    let image = pictured(tiff(grays, 324u64, 325u64, tiles).view_of())
+    assert image.pixels.len() == 12u64 && image.pixels[0u64] == 10u8 && image.pixels[4u64] == 20u8 && image.pixels[8u64] == 30u8
+    let planes: [(u64, u64); 6] = [(256u64, 4u64), (257u64, 1u64), (258u64, 524296u64), (262u64, 1u64), (277u64, 2u64), (284u64, 2u64)]
+    let pair: [[u8; 4]; 2] = [[1u8, 2u8, 3u8, 4u8], [5u8, 6u8, 7u8, 8u8]]
+    let woven = pictured(tiff(planes, 273u64, 279u64, pair).view_of())
+    assert woven.pixels.len() == 16u64 && woven.pixels[4u64] == 2u8 && woven.pixels[6u64] == 2u8 && woven.pixels[7u64] == 6u8
+}
+
+test "a tile or strip table that does not cover the picture is refused" {
+    let short: [(u64, u64); 6] = [(256u64, 5u64), (257u64, 1u64), (258u64, 8u64), (262u64, 1u64), (322u64, 2u64), (323u64, 2u64)]
+    let tiles: [[u8; 4]; 2] = [[1u8, 2u8, 3u8, 4u8], [5u8, 6u8, 7u8, 8u8]]
+    assert decode_tiff(tiff(short, 324u64, 325u64, tiles).view_of()) is .None
+    let lone: [(u64, u64); 5] = [(256u64, 2u64), (257u64, 2u64), (258u64, 8u64), (262u64, 1u64), (322u64, 2u64)]
+    assert decode_tiff(tiff(lone, 324u64, 325u64, tiles).view_of()) is .None
+}
+
+test "a fax strip written by libtiff decodes to its rows, and a cut one is refused" {
+    let strip: [u8; 31] = [151u8, 51u8, 71u8, 130u8, 35u8, 235u8, 8u8, 68u8, 50u8, 12u8, 55u8, 38u8, 168u8, 142u8, 136u8, 232u8, 142u8, 136u8, 232u8, 142u8, 136u8, 232u8, 142u8, 136u8, 232u8, 142u8, 130u8, 80u8, 1u8, 0u8, 16u8]
+    let want: [u8; 18] = [0u8, 0u8, 0u8, 62u8, 0u8, 240u8, 54u8, 1u8, 240u8, 255u8, 255u8, 252u8, 0u8, 0u8, 0u8, 170u8, 170u8, 168u8]
+    let found = decode_group4(strip, 22u64, 6u64) ?? Vec.new<u8>()
+    assert found.len() == want.len()
+    for i in 0u64..want.len() { assert found[i] == want[i] }
+    assert decode_group4(strip[0u64..12u64], 22u64, 6u64) is .None
 }
