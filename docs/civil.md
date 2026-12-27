@@ -224,6 +224,16 @@ Use `dwg.aec.install_label_styles(mut objects)` to install the standard collecto
 
 Choose a drawing anchor explicitly for both profile labels. The station and elevation alone do not specify the placement on a scaled graph. Read it with `entity.anchor()` or change it with `entity.set_anchor(point)` before writing a fresh body.
 
+### Alignment labels
+
+Use `dwg.aec.AlignmentLabels` to select a free label handle, alignment, collector style and layer. The optional GUID defaults to zero. Pass the draft objects and this target to one of the following writers.
+
+- `add_station_labels` takes a `StationRange`, major interval, optional minor interval and strictly increasing interior stations. A major group includes its start and end markers. Add it first to let a minor group point to its sibling. A minor interval must be smaller than the major interval.
+- `add_geometry_labels` takes a range, `GeometryPoint` records and the complete point kind words. Each record carries the element index, property ID and flag.
+- `add_element_label` takes an element ID, ratio from zero through one and drawing anchor. It reads the alignment and selects the tangent class for a line or the curve class for an arc.
+
+On a label entity, `station_increment()` reads the interval and `geometry_kinds()` returns the low byte of each geometry kind. Use `element()`, `geometry_point()` or `offset_anchor()` on a member of `group.labels` for the corresponding placement. For vertical alignments, `group.profile_entities()` gives the nonzero profile entity IDs in label order.
+
 ### Label styles
 
 Use `model.civil_labels.parse_format(text)` for Civil templates or call `style.contents()` on a text label style. The result separates literal text, line breaks and fields with their numeric property IDs and options. Keep unknown properties until a matching data source is available. Invalid field syntax remains literal text.
@@ -366,3 +376,5 @@ Pass the same drawing to `scan_dwg_aec` and `dwg.objects_reader.read_dwg_objects
 `scan.view_definition(index)` and `scan.view_reference(index)` decode multi-view blocks from the scan's record list. They keep all texts and the recorded parameter bits. Definitions pair each display representation with its view block. References keep their frame, definition handle and ordered view block handles. The supported reference form has at least two view blocks.
 
 To rebuild a definition or reference, call its `encode` method and append the result to `NamedObjects.aec`. The reference also takes a layer ID. Supply the view block records in the drawing's block table, preserving their source handles. A nonzero display handle must resolve in the output drawing. The R2018 writer remaps block and definition handles, creates `AEC_MVBLOCK_DEFS` under the named object dictionary and copies the stored scale and cut parameters. New parameter runs and view-dependent preview generation are outside this operation.
+
+`dwg.aec.add_profile_labels` writes vertical station, minor station, horizontal geometry, line, PVI, sag and crest groups. Pass the profile, profile view and collector handles in `ProfileLabels`. Supply the station range in drawing units. A minor group links to an existing major group on its profile. Geometry defaults to all thirteen point kinds. Use `Pvi` for individual nodes or `Vertices` for two endpoint IDs. Sag and crest groups start empty. The constructor accepts flat nodes without overrides and leaves label placement to the caller.
