@@ -222,6 +222,12 @@ Repeat `--shx` for each shape file. The command matches the filename to the shap
 
 Library callers can pass a parsed `plot.shx.Font` and its STYLE to `plot.render.bind_shapes(mut ext, style, font)` before plotting or saving. The low-level R2018 writer expects numbers to be resolved already. Repeated shapes share strokes. Bounds and plots apply size, width, oblique angle and rotation in the extrusion plane.
 
+## Building dimension pictures
+
+Use `edit.dimensions.build_blocks` with the document, extended entities, object store and a slice of linear or aligned dimension handles. Each new anonymous block contains extension and dimension lines, arrowheads, optional MTEXT and points on the nonplotting Defpoints layer. Styles can select closed, suppressed, oblique or architectural arrows. Tick arrows need a block definition and an XY dimension. Text widths use character estimates.
+
+The batch validates all requested dimensions and reserves their handles together. The document must support `edit.audit.reserve_extended`. Repeated handles, existing pictures, unsupported arrows and invalid directions fail before the drawing changes. The operation leaves user-positioned text where it was placed.
+
 ## Dimension styles
 
 The DXF readers and the serial and parallel DWG readers store DIMSTYLE entries in `tables.dim_styles`. Each entry carries the scale, arrows, extension lines, text, tolerances, units, precision, alternate measurements and colors. The jog angle uses radians in memory and degrees in DXF.
