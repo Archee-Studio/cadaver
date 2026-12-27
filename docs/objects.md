@@ -487,3 +487,9 @@ Use `ExtendedDxfDoc.replace_mlinestyle` to change offsets, line types, cap angle
 Call `ExtendedDxfDoc.relink_definition` with a definition handle and a nonempty path, then include that handle in `patch_objects`. It supports raster images, PDF, DWF and DGN underlays, both point cloud definitions and coordination models. It changes the stored path without opening the external file.
 
 The typed records in `ext_entities.underlay_defs`, `cloud_defs` and `coordination_defs` also let you change pages, load state, bounds, point counts and host visibility. Keep record order, class, owner and handle intact. The patch retains reactor and extension links, other application data and unrecognized groups.
+
+### Edit an existing geographic reference
+
+In a DXF read with `read_dxf_extended`, edit `geodata[i].data` or update the existing model-space reference with `set_model_space_geodata`. Pass the original geographic record handle to `patch_objects`. The patch keeps its owner, host block, version, reactors, extension dictionary and application data. The model accepts coordinate-system definitions, control point pairs and triangular faces indexed from zero. DXF and DWG reject nonfinite measurements and invalid mesh references. A partial mesh point or face prevents a source patch.
+
+The DXF writer emits version 1 datum and WKT tags and keeps legacy Civil fields separate from the control mesh. In newer versions it splits long coordinate-system definitions across continuation groups and retains an existing standalone WKT group. A new model-space reference needs a full save to include its block and dictionary links.

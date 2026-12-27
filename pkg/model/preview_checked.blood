@@ -1,0 +1,220 @@
+namespace model.preview
+
+@derive(Copy, Eq, Show)
+pub enum Reason {
+    Framing,
+    Count,
+    PayloadLength,
+    InvalidValue,
+    InvalidString,
+    TooLarge,
+    TooManyRecords,
+    TransformNesting,
+}
+
+@derive(Copy, Show)
+pub struct Error {
+    pub offset: u64 = 0u64
+    pub index: Option<u64> = .None
+    pub kind: Option<u32> = .None
+    pub reason: Reason = .Framing
+}
+
+pub struct Record {
+    pub kind: u32
+    pub data: Vec<u8> = Vec.new<u8>()
+}
+
+pub fn Record.command(record: Record) -> Option<ProxyGraphicOp> {
+    decode_single_op(record.kind, record.data.view_of())
+}
+
+pub fn Record.lw_path(record: Record) -> Option<LwPath> {
+    if record.kind == 33u32 { LwPath.decode(record.data.view_of()) } else { .None }
+}
+
+priv fn numbers(data: [u8], start: u64, n: u64) -> Option<Reason> {
+    let at = start
+    let end = at + n * 8u64
+    while at < end {
+        let value = read_f64_le(data, at) ?? return .Some(.PayloadLength)
+        if !std.f64.is_finite(value) { return .Some(.InvalidValue) }
+        at = at + 8u64
+    }
+    .None
+}
+
+priv fn exact(data: [u8], n: u64) -> Option<Reason> {
+    if data.len() == n { .None } else { .Some(.PayloadLength) }
+}
+
+@derive(Copy)
+priv struct TextCursor {
+    offset: u64
+    units: u64 = 0u64
+}
+
+priv fn TextCursor.take(mut c: TextCursor, data: [u8], unicode: bool, simple: bool) -> Option<Reason> {
+    let start = c.offset
+    let high = false
+    let invalid = false
+    while true {
+        if unicode {
+            let u = read_u16_le(data, c.offset) ?? return .Some(if simple { .InvalidString } else { .PayloadLength })
+            c.offset = c.offset + 2u64
+            if u == 0u16 { break }
+            let low = u >= 0xDC00u16 && u <= 0xDFFFu16
+            if high != low { invalid = true }
+            high = u >= 0xD800u16 && u <= 0xDBFFu16
+        } else {
+            if c.offset >= data.len() { return .Some(.PayloadLength) }
+            c.offset = c.offset + 1u64
+            if data[c.offset - 1u64] == 0u8 { break }
+        }
+    }
+    c.units = (c.offset - start) / (if unicode { 2u64 } else { 1u64 }) - 1u64
+    c.offset = (c.offset + 3u64) & 0xFFFFFFFFFFFFFFFCu64
+    if c.offset > data.len() || (simple && c.offset != data.len()) { return .Some(.PayloadLength) }
+    if high || invalid { return .Some(.InvalidString) }
+    .None
+}
+
+priv fn text_issue(kind: u32, data: [u8]) -> Option<Reason> {
+    let unicode = kind == 36u32 || kind == 38u32
+    let simple = kind == 36u32
+    let styled = kind == 11u32 || kind == 38u32
+    if simple && data.len() < 98u64 { return .Some(.PayloadLength) }
+    let c = TextCursor { offset: if styled { 72u64 } else { 96u64 } }
+    if numbers(data, 0u64, c.offset / 8u64) is .Some(r) { return .Some(r) }
+    if c.take(data, unicode, simple) is .Some(r) { return .Some(r) }
+    if !styled { return exact(data, c.offset) }
+    let size = (read_u32_le(data, c.offset) ?? return .Some(.PayloadLength)).to_i32()
+    let mode = read_u32_le(data, c.offset + 4u64) ?? return .Some(.PayloadLength)
+    if size < -1i32 || mode > 1u32 { return .Some(.InvalidValue) }
+    if unicode && size >= 0i32 && size.to_u64() != c.units { return .Some(.InvalidString) }
+    if numbers(data, c.offset + 8u64, 4u64) is .Some(r) { return .Some(r) }
+    c.offset = c.offset + 40u64
+    let n = if unicode { 7u64 } else { 5u64 }
+    while n > 0u64 {
+        let flag = read_u32_le(data, c.offset) ?? return .Some(.PayloadLength)
+        if flag > 1u32 { return .Some(.InvalidValue) }
+        c.offset = c.offset + 4u64
+        n = n - 1u64
+    }
+    if unicode {
+        c.offset = c.offset + 8u64
+        if c.take(data, true, false) is .Some(r) { return .Some(r) }
+    }
+    if c.take(data, unicode, false) is .Some(r) { return .Some(r) }
+    if c.take(data, unicode, false) is .Some(r) { return .Some(r) }
+    exact(data, c.offset)
+}
+
+priv fn points_issue(kind: u32, data: [u8]) -> Option<Reason> {
+    let count = (read_u32_le(data, 0u64) ?? return .Some(.PayloadLength)).to_u64()
+    let start = 4u64
+    if kind == 8u32 {
+        count = count * (read_u32_le(data, start) ?? return .Some(.PayloadLength)).to_u64()
+        start = 8u64
+    }
+    if count > (data.len() - start) / 24u64 { return .Some(.PayloadLength) }
+    if kind == 32u32 { count = count + 1u64 }
+    if numbers(data, start, 3u64 * count) is .Some(r) { return .Some(r) }
+    if kind == 8u32 { return .None }
+    let pos = start + count * 24u64
+    if kind != 9u32 { return exact(data, pos) }
+    let entries = (read_u32_le(data, pos) ?? return .Some(.PayloadLength)).to_u64()
+    pos = pos + 4u64
+    let end = pos + entries * 4u64
+    if end > data.len() { return .Some(.PayloadLength) }
+    while pos < end {
+        let size = (read_u32_le(data, pos) ?? 0u32).to_i32().to_i64()
+        let n = if size < 0i64 { 0i64 - size } else { size }
+        pos = pos + 4u64 * (1u64 + n.to_u64())
+        if pos > end { return .Some(.InvalidValue) }
+    }
+    .None
+}
+
+priv fn payload_issue(kind: u32, data: [u8]) -> Option<Reason> {
+    if kind == 21u32 || kind == 28u32 || kind == 31u32 { return exact(data, 0u64) }
+    if kind == 10u32 || kind == 11u32 || kind == 36u32 || kind == 38u32 { return text_issue(kind, data) }
+    if (kind >= 6u32 && kind <= 9u32) || kind == 32u32 { return points_issue(kind, data) }
+    if kind == 14u32 || kind == 16u32 || (kind >= 18u32 && kind <= 23u32) {
+        let word = read_u32_le(data, 0u64) ?? return .Some(.PayloadLength)
+        if kind == 14u32 && word > 256u32 { return .Some(.InvalidValue) }
+        if kind == 20u32 && word != 1u32 && word != 2u32 { return .Some(.InvalidValue) }
+        return exact(data, 4u64)
+    }
+    let n = if kind == 1u32 || kind == 12u32 || kind == 13u32 { 6u64 }
+        else if kind == 2u32 { 7u64 }
+        else if kind == 3u32 || kind == 5u32 { 9u64 }
+        else if kind == 4u32 { 11u64 }
+        else if kind == 24u32 || kind == 25u32 { 1u64 }
+        else if kind == 29u32 { 16u64 }
+        else { return .None }
+    if numbers(data, 0u64, n) is .Some(r) { return .Some(r) }
+    exact(data, 8u64 * n + (if kind == 4u32 || kind == 5u32 { 4u64 } else { 0u64 }))
+}
+
+priv fn check_record(kind: u32, data: [u8], depth: u64, offset: u64, index: u64) -> u64 fails { Error } {
+    if payload_issue(kind, data) is .Some(reason) {
+        fail Error { reason, offset, index: .Some(index), kind: .Some(kind) }
+    }
+    if kind == 29u32 || kind == 30u32 {
+        if depth >= 16u64 { fail Error { reason: .TransformNesting, offset, index: .Some(index), kind: .Some(kind) } }
+        return depth + 1u64
+    }
+    if kind == 31u32 && depth > 0u64 { return depth - 1u64 }
+    depth
+}
+
+pub fn decode_checked(data: [u8]) -> Vec<Record> fails { Error } {
+    if data.len() > MAX_STREAM_BYTES { fail Error { reason: .TooLarge } }
+    let (size, n) = parse_proxy_graphics_header(data) ?? fail Error {}
+    if size.to_u64() != data.len() { fail Error {} }
+    if n > 65536u32 { fail Error { reason: .TooManyRecords } }
+    let count = n.to_u64()
+    if count * 8u64 + 8u64 > data.len() { fail Error { reason: .Count } }
+    let records = Vec.with_capacity<Record>(count)
+    let offset = 8u64
+    let depth = 0u64
+    while records.len() < count {
+        let index = records.len()
+        if offset + 8u64 > data.len() { fail Error { offset, index: .Some(index) } }
+        let kind = read_u32_le(data, offset + 4u64) ?? 0u32
+        let length = (read_u32_le(data, offset) ?? 0u32).to_u64()
+        if length < 8u64 || length > data.len() - offset { fail Error { offset, index: .Some(index), kind: .Some(kind) } }
+        let end = offset + length
+        depth = check_record(kind, data[offset + 8u64..end], depth, offset, index)?
+        records.push(Record { kind, data: copy_bytes(data, offset + 8u64, end) })
+        offset = end
+    }
+    if offset != data.len() { fail Error { reason: .Count } }
+    records
+}
+
+pub fn encode_checked(records: [Record]) -> Vec<u8> fails { Error } {
+    if records.len() > 65536u64 { fail Error { reason: .TooManyRecords, offset: 4u64 } }
+    let size = 8u64
+    let depth = 0u64
+    let index = 0u64
+    while index < records.len() {
+        let record = records[index]
+        if record.data.len() + 8u64 > MAX_STREAM_BYTES - size {
+            fail Error { reason: .TooLarge, index: .Some(index), kind: .Some(record.kind), offset: size }
+        }
+        depth = check_record(record.kind, record.data.view_of(), depth, size, index)?
+        size = size + 8u64 + record.data.len()
+        index = index + 1u64
+    }
+    let w = bits.stream.BitWriter.new(.AC1032)
+    w.write_raw_ulong(size.to_u32())
+    w.write_raw_ulong(records.len().to_u32())
+    for record in records {
+        w.write_raw_ulong(record.data.len().to_u32() + 8u32)
+        w.write_raw_ulong(record.kind)
+        w.write_bytes(record.data.view_of())
+    }
+    w.into_bytes()
+}
