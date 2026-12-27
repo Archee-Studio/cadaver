@@ -266,6 +266,8 @@ Each `LwPolylineRow` stores an object plane. The vertices live in that plane at 
 
 Plotting and explosion use the object plane for arcs and map straight edges into world coordinates. Moving or reflecting a path updates its plane and vertices together. Queries use the world bounds of the vertex rectangle, which can omit a bulge or stroke width extending beyond it.
 
+Each path caches its world bounds. Adding the path through `CadDocument.push_lwpolyline` and using the edit functions keeps the cache current. After a direct edit to vertex coordinates, elevation or normal, call `model.entities.refresh_polyline_bounds(mut doc.lwpolylines, doc.lw_verts, index)` before querying the drawing. The two Z columns cost 16 bytes per path.
+
 All four modern DWG writers share a single vertex encoder. The reader checks that each optional array fits the vertex count and that the record has enough bits before reading any vertices.
 
 ### Polyline vertex identifiers
@@ -309,6 +311,12 @@ Use [checked DXF writes](dxf.md) to preserve the individual records behind each 
 Use `read_gltf_assembly(data, resources)` or `read_glb_assembly(data)` for static scenes. The result stores each mesh once in `source`, lists instances in parent-first order in `nodes` and supplies column-major world matrices in `world`. Call `flatten(max_triangles)` to expand instances into world coordinates. It transforms normals and reverses winding for reflected instances. The triangle budget applies to the expanded scene.
 
 `solid.gltf.write_assembly` takes meshes and instances in parent-first order. Multiple instances can share a mesh. It removes zero-area triangles, welds corners that have identical positions and normals, and flips triangles that face away from their supplied normals. Each primitive uses at most 65,535 vertices.
+
+### Mesh seams
+
+Use `solid.split.check_mesh(positions)` on consecutive triples of double-precision corners. It reports the bounding box, signed volume, triangle count and three edge counts. One incident face leaves an open edge. Two faces traversing an edge in the same direction have inconsistent winding. More than two faces make an edge nonmanifold. `solid.split.open_edges` returns directed endpoint pairs in coordinate order.
+
+`solid.split.heal_cracks(positions, normals, tolerance)` welds corners within one hundredth of the tolerance, drops degenerate and needle triangles and splits open edges at nearby boundary vertices. Missing corner normals use the original face normal. The result gives the number of inserted vertices and the repaired surface. Use a positive tolerance in drawing units. The operation stops after eight passes or when a pass inserts nothing. Check the result before treating it as a closed volume.
 
 ## Plotting and editing
 

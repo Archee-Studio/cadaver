@@ -576,3 +576,11 @@ After reopening the drawing, `scan.label_styles("GeneralLine")` returns named me
 Use `dwg.aec.duplicate_style(mut objects, style, "Proposed")` to name a copy in the same collection. Pass the staged handle of an alignment, surface, profile, profile view, section view, assembly, corridor, code set or label style. The name must be unique in that collection ignoring ASCII case.
 
 The new style owns independent copies of profile extensions and label components. An assembly receives its own marker styles. Shared table links keep their original targets. A missing dependency, unsupported style or name collision returns `None` and leaves the staged drawing unchanged.
+
+## Move styles between staged drawings
+
+Use `dwg.aec.copy_style_from(mut target, source, style)` for a named design or roadway style. Install the corresponding collection with `design_styles` or `roadway_styles` in both drawings first. The new handle belongs to the target. Standard table references resolve in that drawing. The import copies owned profile extensions, reuses matching roadway dependencies and adds missing assembly markers. Use `scan.styles(.CodeSet)` to list code sets after reopening.
+
+The import returns `None` without changing the target for duplicate names, missing collections, unresolved references, unnamed defaults, label styles and band sets. Custom layer and block definitions must already be available through supported table links.
+
+Use `dwg.aec.rename_style(mut objects, style, name)` to change a staged name in both the collection and record. Use `dwg.aec.remove_label_style(mut objects, style)` to remove a user-created label collector and its components. The operation checks for links from other Civil records and leaves any style still in use intact.
