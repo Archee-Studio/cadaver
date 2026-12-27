@@ -8,6 +8,27 @@ priv fn project(p: model.types.Vec2, b: Road, v: model.types.Vec2) -> f64 {
     b.station + ((p.x - b.start.x) * v.x + (p.y - b.start.y) * v.y)
 }
 
+priv fn on_corner(origin: model.types.Vec2, u: model.types.Vec2, side: f64, x: f64, y: f64) -> model.types.Vec2 {
+    advance(advance(origin, u, x), model.types.Vec2 { x: -u.y, y: u.x }, y * side)
+}
+
+priv fn spiral_join(e: model.aec.civil.Element, sweep: f64) -> Option<(model.types.Vec2, model.types.Vec2, model.types.Vec2, f64, f64)> {
+    if e.kind != .SpiralCurveSpiral { return .None }
+    let p = model.aec.civil.spiral_end(e.shape, e.length, e.radius) ?? return .None
+    let q = model.aec.civil.spiral_end(e.shape, e.exit_length, e.radius) ?? return .None
+    let x = model.aec.civil.spiral_turn(e.shape, e.length, 1.0 / e.radius) ?? return .None
+    let y = model.aec.civil.spiral_turn(e.shape, e.exit_length, 1.0 / e.radius) ?? return .None
+    let angle = sweep - x - y
+    if angle <= 1e-9 { return .None }
+    let finish = model.types.Vec2 {
+        x: p.x + (std.f64.sin(x + angle) - std.f64.sin(x)) * e.radius,
+        y: p.y + (std.f64.cos(x) - std.f64.cos(x + angle)) * e.radius,
+    }
+    let (sn, cs) = std.f64.sin_cos(sweep)
+    let end = model.types.Vec2 { x: finish.x + cs * q.x + sn * q.y, y: finish.y + sn * q.x - cs * q.y }
+    .Some((p, finish, end, x, angle))
+}
+
 priv fn corner(a: Road, b: Road, draft: model.aec.civil.CurbDraft) -> Option<model.aec.civil.AlignmentDesign> {
     if !a.reliable || !b.reliable { return .None }
     let zero = model.types.Vec2 {}
@@ -29,9 +50,35 @@ priv fn corner(a: Road, b: Road, draft: model.aec.civil.CurbDraft) -> Option<mod
     if cosine <= -1.0 || cosine >= 1.0 { return .None }
     let sweep = std.f64.acos(cosine)
     let (sn, cs) = std.f64.sin_cos(sweep)
-    let height = draft.radius * (1.0 - cs)
-    let before = draft.radius * sn - height * cs / sn
-    let after = height / sn
+    let curve = model.aec.civil.Element { id: 2i32, previous: 1i32, next: 3i32, kind: .FreeArc, radius: draft.radius }
+    if draft.approach is .Arcs(first, entry, last, exit) {
+        curve.kind = .ThreeCentered
+        curve.start_radius = first
+        curve.exit_radius = last
+        curve.length = entry
+        curve.exit_length = exit
+    } else if draft.approach is .Spirals(entry, exit, shape) {
+        if entry <= 1e-9 || exit <= 1e-9 { return .None }
+        curve.kind = .SpiralCurveSpiral
+        curve.length = entry
+        curve.exit_length = exit
+        curve.shape = shape
+    }
+    let spirals = curve.kind == .SpiralCurveSpiral
+    let join = spiral_join(curve, sweep)
+    let point = model.types.Vec2 {}
+    let length = 0.0
+    if join is .Some(group) {
+        point = group.2
+        length = curve.length + curve.radius * group.4 + curve.exit_length
+    } else {
+        if spirals { return .None }
+        let pieces = Vec.new<model.aec.civil.AlignSegRow>()
+        point = curve_parts(curve, 0.0, sweep, sweep, mut pieces) ?? return .None
+        for piece in pieces { length = length + piece.length }
+    }
+    let before = point.x - point.y * cs / sn
+    let after = point.y / sn
     let tin = t - before
     let tout = s + dir * after
     let stop = tout + dir * draft.overlap_out
@@ -40,7 +87,7 @@ priv fn corner(a: Road, b: Road, draft: model.aec.civil.CurbDraft) -> Option<mod
     let right = advance(meeting, travel, after)
     let start = advance(left, u, -draft.overlap_in)
     let end = advance(right, travel, draft.overlap_out)
-    let arc_end = draft.overlap_in + draft.radius * sweep
+    let arc_end = draft.overlap_in + length
     let total = arc_end + draft.overlap_out
     let hi = a.station + t - before
     let lo = hi - draft.overlap_in
@@ -56,7 +103,7 @@ priv fn corner(a: Road, b: Road, draft: model.aec.civil.CurbDraft) -> Option<mod
     d.style = draft.style
     d.kind = 3i32
     d.curb = .Some(move model.aec.civil.Curb {
-        radius: draft.radius, arc_end, pick, right: den * dir < 0.0, forward: draft.forward,
+        radius: draft.radius, approach: draft.approach, arc_end, pick, right: den * dir < 0.0, forward: draft.forward,
         incoming: model.aec.civil.Connection {
             road: a.handle, offset: draft.offset_in, overlap: draft.overlap_in, start: lo, end: hi,
             own_start: eps, own_end: draft.overlap_in - eps, meeting: a.station + t,
@@ -67,9 +114,31 @@ priv fn corner(a: Road, b: Road, draft: model.aec.civil.CurbDraft) -> Option<mod
             own_end: if draft.forward { total - gap } else { arc_end + gap }, meeting: project(meeting, b, v),
         },
     })
-    d.elements.push(model.aec.civil.Element { id: 1i32, next: 2i32, kind: .Line, a: start, b: left })
-    d.elements.push(model.aec.civil.Element { id: 2i32, previous: 1i32, next: 3i32, kind: .FreeArc, radius: draft.radius })
-    d.elements.push(model.aec.civil.Element { id: 3i32, previous: 2i32, kind: .Line, a: right, b: end })
+    let first = if spirals { 4i32 } else { 2i32 }
+    let last = if spirals { 6i32 } else { 2i32 }
+    d.elements.push(model.aec.civil.Element { id: 1i32, next: first, kind: .Line, a: start, b: left })
+    if !spirals { d.elements.push(move curve) }
+    d.elements.push(model.aec.civil.Element { id: 3i32, previous: last, kind: .Line, a: right, b: end })
+    if draft.approach is .Spirals(entry, exit, shape) {
+        let clockwise = den * dir < 0.0
+        let side = if clockwise { -1.0 } else { 1.0 }
+        let (p1, p2, _, heading, angle) = join ?? return .None
+        let from = on_corner(left, u, side, p1.x, p1.y)
+        let to = on_corner(left, u, side, p2.x, p2.y)
+        let h = heading + 0.5 * angle
+        let mx = p1.x + (std.f64.sin(h) - std.f64.sin(heading)) * draft.radius
+        let my = p1.y + (std.f64.cos(heading) - std.f64.cos(h)) * draft.radius
+        let mid = on_corner(left, u, side, mx, my)
+        let (sy, cx) = std.f64.sin_cos(side * (heading + angle))
+        let along = model.types.Vec2 { x: u.x * cx - u.y * sy, y: u.x * sy + u.y * cx }
+        d.elements.push(model.aec.civil.Element {
+            id: 4i32, previous: 1i32, next: 5i32, kind: .SpiralIn, a: left, b: u, length: entry, shape, radius: draft.radius, clockwise,
+        })
+        d.elements.push(model.aec.civil.Element { id: 5i32, previous: 4i32, next: 6i32, kind: .Arc, a: from, b: to, mid })
+        d.elements.push(model.aec.civil.Element {
+            id: 6i32, previous: 5i32, next: 3i32, kind: .SpiralOut, a: to, b: along, length: exit, shape, radius: draft.radius, clockwise,
+        })
+    }
     .Some(move d)
 }
 
@@ -86,6 +155,23 @@ priv fn curb_design(objects: dwg.writer_ac32.NamedObjects, draft: model.aec.civi
         }
     }
     .None
+}
+
+priv fn sample_approaches(mut plan: Solution) -> bool {
+    let pieces = Vec.new<model.aec.civil.AlignSegRow>()
+    for part in plan.segments {
+        if part.seg_kind != model.aec.civil.SEG_SPIRAL { pieces.push(move part.clone()); continue }
+        let points = model.aec.civil.spiral_samples(part) ?? return false
+        let i = 1u64
+        while i < points.len() {
+            let a = points[i - 1u64]
+            let b = points[i]
+            pieces.push(model.aec.civil.AlignSegRow { x1: a.x, y1: a.y, x2: b.x, y2: b.y, length: distance(a, b) })
+            i = i + 1u64
+        }
+    }
+    plan.segments = move pieces
+    true
 }
 
 pub fn add_curb_returns(mut objects: dwg.writer_ac32.NamedObjects, root: u64, first: u64, layer: u32, turns: [model.aec.civil.CurbDraft]) -> bool {
@@ -112,6 +198,7 @@ pub fn add_curb_returns(mut objects: dwg.writer_ac32.NamedObjects, root: u64, fi
         let d = curb_design(objects, draft) ?? return false
         d.companion = head + 1u64 + children.len()
         let plan = solve(d) ?? return false
+        if draft.approach is .Spirals(_, _, _) && !sample_approaches(mut plan) { return false }
         let tag = 0x80030001u32 + children.len().to_u32()
         children.push(move companion(d, plan, head, tag))
         let body = alignment_body(d, draft.name) ?? return false
