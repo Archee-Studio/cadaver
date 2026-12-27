@@ -256,6 +256,12 @@ Use `model.aec.profile.CorridorHeader.new`, `Baseline.new` and `Region.new` to c
 
 For geometry locks, set `geometry_lock` and call `dwg.civil_surface.corridor_anchors(mut design, corridor)` once per participating alignment before `add_profiles`. Each endpoint receives a station anchor on the alignment. Keep the region order unchanged after this call. Then append `dwg.profile.corridor_body(corridor, assemblies, styles)` to the drawing's AEC records. Pass the same assemblies used to write the drawing and the styles from `roadway_styles`. The caller supplies the linked records and any surface style and material handles. The body writer checks local target and boundary references. It rejects built sections and feature caches.
 
+### Writing built sections
+
+For evaluated sections, use `dwg.profile.built_corridor_body` with the corridor, assemblies, subassemblies, roadway styles and world bounds. Supply each region's samples in increasing station order. Offsets and elevations in an applied section are relative to the section origin. The writer converts child points to offsets from their parent attachment. Every link and shape must index existing members. Feature points use world coordinates. An exact match at adjacent piece endpoints joins those pieces. Give each baseline one feature per point code it draws.
+
+`dwg.aec.patch_corridor_build` applies a `model.aec.profile.CorridorBuild` to an existing R2018 corridor. Supply one section list per region in baseline order, one feature list per baseline, and world bounds. Each region needs at least one sample. The writer preserves the definition and existing code styles. Set `feature_style` for new codes. It checks the original record before changing a built or unbuilt corridor. Geometry locks with additional named stations are unsupported. The caller evaluates sections and world lines and keeps them consistent.
+
 ### Editing corridor regions
 
 `dwg.aec.patch_corridor_stations` changes an interior station boundary in an R2018 drawing. Number regions from zero across the baselines. The outer endpoints of each baseline stay fixed. Adjacent regions sharing the old boundary follow the move. The edit only changes full-width station words. Values of zero and one use a shorter encoding and cannot be moved by this operation.
