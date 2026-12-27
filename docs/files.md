@@ -222,6 +222,12 @@ Repeat `--shx` for each shape file. The command matches the filename to the shap
 
 Library callers can pass a parsed `plot.shx.Font` and its STYLE to `plot.render.bind_shapes(mut ext, style, font)` before plotting or saving. The low-level R2018 writer expects numbers to be resolved already. Repeated shapes share strokes. Bounds and plots apply size, width, oblique angle and rotation in the extrusion plane.
 
+## Building dimension pictures
+
+Use `edit.dimensions.build_blocks` with the document, extended entities, object store and a slice of linear or aligned dimension handles. Each new anonymous block contains extension and dimension lines, arrowheads, optional MTEXT and points on the nonplotting Defpoints layer. Styles can select closed, suppressed, oblique or architectural arrows. Tick arrows need a block definition and an XY dimension. Text widths use character estimates.
+
+The batch validates all requested dimensions and reserves their handles together. The document must support `edit.audit.reserve_extended`. Repeated handles, existing pictures, unsupported arrows and invalid directions fail before the drawing changes. The operation leaves user-positioned text where it was placed.
+
 ## Dimension styles
 
 The DXF readers and the serial and parallel DWG readers store DIMSTYLE entries in `tables.dim_styles`. Each entry carries the scale, arrows, extension lines, text, tolerances, units, precision, alternate measurements and colors. The jog angle uses radians in memory and degrees in DXF.
@@ -430,6 +436,10 @@ For a 2D polygon, call `model.tin.triangulate_xy(points, starts)` with unclosed 
 Set `scene.visual_style` before `Drawing.compile_into` to request fills. The shaded view uses front-facing mesh triangles and falls back to outlines when no triangle projects. Block instances use the same placement and color rules as linework. These are planar projections. They do not resolve occlusion between bodies, and views of tilted tori use approximate rings.
 
 ### Viewport rendering
+
+The DWG reader numbers viewports independently on each layout. The first viewport in the layout list owns the paper boundary, even when its handle comes last. The active viewport is a fallback when the list is missing. On R2004 and newer layouts without either link, authored windows begin at 2. IDs above 32767 remain unassigned.
+
+DXF group 68 preserves stacking order and off-screen windows alongside group 90. Sheets skip zero and negative display states. When converting to DWG, a zero state without the always-enabled flag sets the viewport off bit. A parked window can be visible again on a different display.
 
 A layout uses each viewport’s saved render mode. Wireframe modes draw the solid edges. Flat and Gouraud modes select projected front faces, with edges for modes 5 and 6. Hidden mode uses background fills and edges. Mixed sheets compile one shared model and select the geometry per window. The planar renderer does not compute per-pixel lighting or a depth buffer.
 

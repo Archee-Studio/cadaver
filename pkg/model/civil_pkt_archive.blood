@@ -1,0 +1,127 @@
+namespace model.pkt
+
+@derive(Eq)
+pub struct Part {
+    pub name: str
+    pub data: Vec<u8>
+}
+
+priv const PART_LIMIT: u64 = 67108864u64
+
+priv fn short(bytes: [u8], at: u64) -> u64 { std.bytes.load_u16_le(bytes, at).to_u64() }
+priv fn long(bytes: [u8], at: u64) -> u64 { std.bytes.load_u32_le(bytes, at).to_u64() }
+
+priv fn directory_end(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < 22u64 { return .None }
+    let at = bytes.len() - 22u64
+    loop {
+        if long(bytes, at) == 0x06054B50u64 && at + 22u64 + short(bytes, at + 20u64) == bytes.len() { return .Some(at) }
+        if at == 0u64 || bytes.len() - at >= 65557u64 { return .None }
+        at = at - 1u64
+    }
+}
+
+priv fn expand(input: [u8], method: u64, size: u64) -> Option<Vec<u8>> {
+    if method == 0u64 {
+        if input.len() != size { return .None }
+        let raw = Vec.filled<u8>(size, 0u8)
+        std.Vec.copy_from_slice(mut raw, 0u64, input, 0u64, size)
+        return .Some(move raw)
+    }
+    if method != 8u64 { return .None }
+    let raw = try { std.compress.deflate.inflate_raw(input, size)? }
+        catch {
+            std.compress.deflate.Error.Malformed => return .None,
+            std.compress.deflate.Error.Truncated => return .None,
+            std.compress.deflate.Error.OutputTooLarge => return .None,
+            std.compress.deflate.Error.ChecksumMismatch => return .None,
+            std.compress.deflate.Error.BlockLimit => return .None,
+            std.compress.deflate.Error.UnsupportedDictionary => return .None,
+        }
+    if raw.len() != size { return .None }
+    .Some(move raw)
+}
+
+pub fn read_parts(bytes: [u8], limit: u64) -> Option<Vec<Part>> {
+    let end = directory_end(bytes) ?? return .None
+    let count = short(bytes, end + 10u64)
+    let start = long(bytes, end + 16u64)
+    if long(bytes, end + 4u64) != 0u64 || short(bytes, end + 8u64) != count ||
+        start + long(bytes, end + 12u64) != end || start + count * 46u64 > end { return .None }
+    let parts = Vec.with_capacity<Part>(count)
+    let names = Map.new<str, bool>()
+    let at = start
+    let remaining = limit
+    while parts.len() < count {
+        if at + 46u64 > end || long(bytes, at) != 0x02014B50u64 { return .None }
+        let flags = short(bytes, at + 8u64)
+        let method = short(bytes, at + 10u64)
+        let crc = long(bytes, at + 16u64)
+        let packed = long(bytes, at + 20u64)
+        let size = long(bytes, at + 24u64)
+        let n = short(bytes, at + 28u64)
+        let local = long(bytes, at + 42u64)
+        if size > PART_LIMIT || size > remaining || (flags & 1u64) != 0u64 || short(bytes, at + 34u64) != 0u64 ||
+            local + 30u64 + n > start || long(bytes, local) != 0x04034B50u64 || short(bytes, local + 6u64) != flags ||
+            short(bytes, local + 8u64) != method || short(bytes, local + 26u64) != n || n == 0u64 { return .None }
+        if (flags & 8u64) == 0u64 && (long(bytes, local + 14u64) != crc || long(bytes, local + 18u64) != packed ||
+            long(bytes, local + 22u64) != size) { return .None }
+        let name_at = at + 46u64
+        at = name_at + n + short(bytes, at + 30u64) + short(bytes, at + 32u64)
+        if at > end || bytes[name_at..name_at + n] != bytes[local + 30u64..local + 30u64 + n] { return .None }
+        let name = std.text.from_utf8_slice(bytes[name_at..name_at + n]) ?? return .None
+        if names.contains(name) { return .None }
+        names.insert(name.clone(), true)
+        let offset = local + 30u64 + n + short(bytes, local + 28u64)
+        if offset + packed > start { return .None }
+        let data = expand(bytes[offset..offset + packed], method, size) ?? return .None
+        if bits.crc.crc32(0u32, data.view_of()).to_u64() != crc { return .None }
+        remaining = remaining - size
+        parts.push(move Part { name: move name, data: move data })
+    }
+    if at != end { return .None }
+    .Some(move parts)
+}
+
+priv fn part_header(mut b: std.bytes.Bytes, name: u16, size: u32, compressed: u32, crc: u32) {
+    for v in [20u16, 0u16, 8u16, 0u16, 0x21u16] { b.push_u16_le(v) }
+    for v in [crc, compressed, size] { b.push_u32_le(v) }
+    b.push_u16_le(name)
+    b.push_u16_le(0u16)
+}
+
+pub fn write_parts(parts: [Part]) -> Option<Vec<u8>> {
+    if parts.len() > 65535u64 { return .None }
+    let out = std.bytes.Bytes.new()
+    let directory = std.bytes.Bytes.new()
+    let names = Map.new<str, bool>()
+    for p in parts {
+        let n = p.name.len()
+        if p.data.len() > PART_LIMIT || n == 0u64 || n > 65535u64 || names.contains(p.name) { return .None }
+        names.insert(p.name.clone(), true)
+        let compressed = std.compress.deflate.deflate(p.data.view_of())
+        let crc = bits.crc.crc32(0u32, p.data.view_of())
+        let offset = out.len()
+        if offset + 98u64 + 2u64 * n + compressed.len() + directory.len() > 0xFFFFFFFFu64 { return .None }
+        out.push_u32_le(0x04034B50u32)
+        part_header(mut out, n.to_u16(), p.data.len().to_u32(), compressed.len().to_u32(), crc)
+        out.push_str(p.name)
+        out.push_bytes(compressed.view_of())
+        directory.push_u32_le(0x02014B50u32)
+        directory.push_u16_le(20u16)
+        part_header(mut directory, n.to_u16(), p.data.len().to_u32(), compressed.len().to_u32(), crc)
+        directory.push_bytes([0u8; 10])
+        directory.push_u32_le(offset.to_u32())
+        directory.push_str(p.name)
+    }
+    let start = out.len()
+    out.push_bytes(directory.view_of())
+    out.push_u32_le(0x06054B50u32)
+    out.push_u32_le(0u32)
+    out.push_u16_le(parts.len().to_u16())
+    out.push_u16_le(parts.len().to_u16())
+    out.push_u32_le(directory.len().to_u32())
+    out.push_u32_le(start.to_u32())
+    out.push_u16_le(0u16)
+    .Some(move std.bytes.Bytes.into_vec(move out))
+}

@@ -466,6 +466,12 @@ Use `doc.proxy_object(handle)` on an extended DXF document to inspect an `ACAD_P
 
 `doc.registered_object(handle)` reads ordered properties from a registered-class envelope or a direct wrapper, refedit tracker, xref panel, nonpersistent collection or McDbContainer2 record. Use `doc.set_registered_property(handle, index, value)` to replace a value of the same type. Handles are read-only. The index is zero-based and distinguishes repeated codes in a subclass.
 
+### Native class bodies
+
+Use `catalog.registration(handle)` to inspect a registered DWG entity or object without decoding its payload. Call `catalog.class_record(handle)` to copy the native bytes, source version, owner, reactors, extension handle and cached graphics. The copy lasts independently of the catalog. `record.streams()` returns fresh main, text and handle cursors positioned after the common data. Pass `record.bytes()` to their read methods.
+
+`record.preview()` keeps the order of type 6 polylines, Unicode labels, fill resets and unrecognized opcodes. Use `model.preview.decode_profiles(record.graphics.view_of())` for just the finite polylines. A damaged frame returns no preview. A malformed individual polyline becomes an unknown opcode, leaving neighboring records available.
+
 ### DXF data tables and links
 
 Read a standalone `DATATABLE` or `ACDBDATATABLE` with `doc.data_table(handle)`. Call `doc.replace_data_table(handle, table)` after changing values, flags or column labels. The table name, dimensions, column kinds and referenced objects must stay the same. The reference kinds distinguish object IDs, hard and soft owners, and hard and soft pointers. Unsupported column types stay in the saved document.
