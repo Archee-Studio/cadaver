@@ -8,9 +8,13 @@ For a catalog handle, `records.lookup(handle)` gives its owner, extension dictio
 
 ## Drafting defaults
 
-Use `CadDocument.drafting` to set drawing units, precision, scales, current indexed color and lineweight, point display, text height and drafting modes. Model and paper space have separate drawing limits and coordinate origins. The model coordinate system also keeps its X and Y axes. These settings leave existing geometry in place.
+Use `CadDocument.drafting` to set drawing units, precision, scales, current indexed color and lineweight, point display, text height and drafting modes. Model and paper space have separate drawing limits and coordinate origins. Each space keeps its X and Y axes and elevation. These settings leave existing geometry in place.
 
-DWG saves from R2000 and text and binary DXF saves use the same fields. R12 DXF omits insertion units and current lineweight. When working with a separate DXF header, use `header.drafting()` to copy its settings to a new document.
+DWG saves from R2000 and text and binary DXF saves use the same fields. R12 DXF omits insertion units and current lineweight. When working with a separate DXF header, use `header.drafting()` to copy its settings to a new document. A current lineweight outside the DXF table saves as ByLayer.
+
+The five integer and real user variables sit in `drafting.useri` and `drafting.userr`. Index 0 stores USERI1 or USERR1. Set `angbase` in radians. DXF uses degrees on disk. The drafting settings also carry chamfer values, default widths, thickness, fillet radius and sketch increment.
+
+Use `CadDocument.fingerprint_guid` for drawing identity and `version_guid` for revision identity. Vellum preserves supplied identifiers without generating replacements. Checked saves reject control characters, non-ASCII text and identifiers longer than 32,767 bytes. R12 omits both identifiers.
 
 ## Drawing templates
 
