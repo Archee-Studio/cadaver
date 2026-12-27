@@ -5,6 +5,7 @@ priv struct Term {
     lo: f64 = 0.0
     hi: f64 = 0.0
     range: bool = false
+    group: bool = false
 }
 
 priv struct Clause {
@@ -125,21 +126,22 @@ priv fn digits(mut w: bits.stream.BitWriter, s: str) {
     }
 }
 
-priv fn header(mut w: bits.stream.BitWriter, c: Clause) {
-    digits(mut w, "0000000")
-    w.write_3bits(c.kind)
-    w.write_byte(c.flags)
-    digits(mut w, "000000000000")
-    w.write_3bits(if c.kind == 1u8 { 0u8 } else if c.kind == 2u8 { 1u8 } else if c.kind == 3u8 { 5u8 } else { 2u8 })
-    w.write_bit(c.kind == 1u8)
+priv fn header(mut w: bits.stream.BitWriter, c: Clause, group: bool) {
+    digits(mut w, if group { "0000010" } else { "0000000" })
+    w.write_3bits(if group { 5u8 } else { c.kind })
+    w.write_byte(if group { 80u8 } else { c.flags })
+    digits(mut w, "00000000000")
+    w.write_bit(group)
+    w.write_3bits(if group || c.kind == 1u8 { 0u8 } else if c.kind == 2u8 { 1u8 } else if c.kind == 3u8 { 5u8 } else { 2u8 })
+    w.write_bit(!group && c.kind == 1u8)
 }
 
 priv fn leaf(mut b: dwg.aec.Body, c: Clause, op: u8, term: Term, value: f64, range_text: bool) {
     for text in [compare_name(op), "AeccQueryNodeATTRID", "", "", "AeccQueryNodeCONST", "", ""] {
         b.text.write_variable_text(text)
     }
-    header(mut b.main, c)
-    if range_text || c.kind >= 3u8 {
+    header(mut b.main, c, term.group)
+    if term.group || range_text || c.kind >= 3u8 {
         b.main.write_bit_long(8i32)
         b.text.write_variable_text(term.text)
     } else if term.range || c.kind == 2u8 {
@@ -156,7 +158,7 @@ priv fn nodes(mut b: dwg.aec.Body, c: Clause, both: bool) {
     let i = 0u64
     for term in c.terms {
         b.text.write_variable_text(term.text)
-        header(mut b.main, c)
+        header(mut b.main, c, term.group)
         b.main.write_bit(i == 0u64)
         b.main.write_bit(i + 1u64 == c.terms.len())
         b.main.write_byte(if c.terms.len() == 1u64 { c.op } else { 1u8 })
@@ -166,7 +168,7 @@ priv fn nodes(mut b: dwg.aec.Body, c: Clause, both: bool) {
     if both && !c.excluded { digits(mut b.main, "0011111111111111111111111100000000000000000000000001") }
 }
 
-priv fn leaves(mut b: dwg.aec.Body, c: Clause) {
+priv fn leaves(mut b: dwg.aec.Body, c: Clause, taken: [(str, model.cogo.Query)], depth: u32) -> bool {
     if c.excluded {
         b.text.write_variable_text("AeccQueryNodeNOT")
         b.text.write_variable_text("")
@@ -179,6 +181,19 @@ priv fn leaves(mut b: dwg.aec.Body, c: Clause) {
         i = i + 1u64
     }
     for term in c.terms {
+        if term.group {
+            if depth > 8u32 { return false }
+            let at = 0u64
+            while at < taken.len() && taken[at].0 != term.text { at = at + 1u64 }
+            if at == taken.len() { return false }
+            b.text.write_variable_text("AeccQueryNodeGENERATED_PARENS")
+            b.text.write_variable_text("")
+            let parts = clauses(taken[at].1, false) ?? return false
+            if parts.len() == 2u64 { b.text.write_variable_text("AeccQueryNodeAND") }
+            for part in parts { if !leaves(mut b, part, taken, depth + 1u32) { return false } }
+            leaf(mut b, c, 1u8, term, 0.0, false)
+            continue
+        }
         if term.range {
             for s in ["AeccQueryNodeGENERATED_PARENS", "", "AeccQueryNodeAND"] { b.text.write_variable_text(s) }
             leaf(mut b, c, 5u8, term, term.lo, false)
@@ -186,18 +201,41 @@ priv fn leaves(mut b: dwg.aec.Body, c: Clause) {
         }
         leaf(mut b, c, c.op, term, term.lo, term.range)
     }
+    true
 }
 
-fn statement(handle: u64, owner: u64, tag: i32, title: str, q: model.cogo.Query, all: bool) -> Option<dwg.aec.Body> {
+priv fn clauses(q: model.cogo.Query, all: bool) -> Option<Vec<Clause>> {
     let parts = Vec.new<Clause>()
+    if q.custom is .Some(_) { return .None }
     if all {
         let c = Clause { kind: 1u8, op: 3u8, terms: Vec.new<Term>() }
         c.terms.push(move Term { text: "0" })
         parts.push(move c)
-    } else {
-        if q.include is .Some(rule) { parts.push(move (clause(rule, false) ?? return .None)) }
-        if q.exclude is .Some(rule) { parts.push(move (clause(rule, true) ?? return .None)) }
+        return .Some(move parts)
     }
+    if q.include is .Some(rule) { parts.push(move (clause(rule, false) ?? return .None)) }
+    if q.groups.len() > 0u64 {
+        if parts.len() == 0u64 { parts.push(move Clause { kind: 5u8, terms: Vec.new<Term>() }) }
+        for name in q.groups {
+            if name == "" || parts[0u64].terms.len() == 255u64 { return .None }
+            parts[0u64].terms.push(move Term { text: name.clone(), group: true })
+        }
+    }
+    if q.exclude is .Some(rule) { parts.push(move (clause(rule, true) ?? return .None)) }
+    .Some(move parts)
+}
+
+fn statement(handle: u64, owner: u64, tag: i32, title: str, q: model.cogo.Query, all: bool) -> Option<dwg.aec.Body> {
+    query_statement(handle, owner, tag, title, q, all, [])
+}
+
+pub fn query_statement(handle: u64, owner: u64, tag: i32, title: str, q: model.cogo.Query, all: bool, taken: [(str, model.cogo.Query)]) -> Option<dwg.aec.Body> {
+    if q.custom is .Some(e) {
+        if q.include is .Some(_) || q.exclude is .Some(_) || q.groups.len() > 0u64 { return .None }
+        if q.case_sensitive { for node in e.nodes { if node is .Compare(a, _, _) { if a == .Name { return .None } } } }
+        return custom_statement(handle, owner, tag, title, e, q.case_sensitive)
+    }
+    let parts = clauses(q, all) ?? return .None
     let both = parts.len() == 2u64
     let n = if both { 1u64 } else { 0u64 }
     for c in parts {
@@ -217,6 +255,6 @@ fn statement(handle: u64, owner: u64, tag: i32, title: str, q: model.cogo.Query,
     b.text.write_variable_text("")
     for c in parts { nodes(mut b, c, both) }
     if both { b.text.write_variable_text("AeccQueryNodeAND") }
-    for c in parts { leaves(mut b, c) }
+    for c in parts { if !leaves(mut b, c, taken, 0u32) { return .None } }
     .Some(move b)
 }
