@@ -82,9 +82,9 @@ The DWG readers from R2000 on, the R10 to R12 reader for linetypes, and the text
 
 Plots dash each curve with the entity's linetype and scale. ByBlock content takes the linetype of its insert and keeps its own scale. With `PSLTSCALE` on, each viewport dashes model space so the pattern keeps its length on paper. One sheet compiles up to 16 different viewport scales, and further viewports use the model pattern.
 
-## Extension dictionaries in text DXF
+## Attached data in text DXF
 
-A text DXF written from a text DXF keeps the extension dictionary of each entity, with the dictionaries and records it owns. The full writer builds its objects from the model, so these records are copied from the source. A reference that cannot be kept is removed, so no entity names a missing dictionary. Entries of the named object dictionary whose names do not start with `ACAD`, `ACDB` or `AEC` are kept when they hold only dictionaries and records.
+A text DXF written from a text DXF keeps the extended data and the extension dictionary of each entity, with the dictionaries and records it owns. The full writer builds its records from the model, so these are copied from the source. A reference that cannot be kept is removed, so no entity names a missing dictionary. Entries of the named object dictionary whose names do not start with `ACAD`, `ACDB` or `AEC` are kept when they hold only dictionaries and records.
 
 ## Text styles
 
