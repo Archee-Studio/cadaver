@@ -166,6 +166,14 @@ The default `approach` is `.Tangent`, a circular return between two tangents. Us
 
 Read `design.curb` for the road references, station intervals, turn direction, approach, radius and corner pick point. The companion path samples each spiral while the alignment keeps the exact curve definitions. Intersection actions and attached profiles remain outside this operation.
 
+### Road intersections
+
+`dwg.civil_surface.add_intersection` takes the named objects and an `Intersection` with a new handle, name and two existing road handles in `main` and `other`. The roads must meet once on straight segments. A tee puts the through road first even when the caller passes the branch first. The writer creates a profile lock and an intersection action.
+
+Set `offsets` to `.Some(IntersectionOffsets { first: 700u64 })` to create two road edges on each side of the junction. Reserve 13 consecutive unused handles starting at `first`. The first four identify main left, main right, other left and other right, in that order. Each width defaults to 12 drawing units. Override `main_left`, `main_right`, `other_left` and `other_right` with positive distances. The optional `style` applies to all four offsets.
+
+This mode takes two unlinked centerlines from `alignment_body` and creates a siteless collection, four full-length offsets, their paired anchors and four offset actions. It does not add labels, profiles or curb returns. Use `scan.intersection_layout(index)` for the stations and angles. For standard two-road records, `roads` and `corners` hold the resolved road, profile, offset and curb handles. Missing references are zero.
+
 ## Pipe networks
 
 `scan.network.systems` lists gravity and pressure systems, names, part lists and member handles. The scan resolves membership after visiting every record. Members it cannot classify stay in `unresolved`. Use `scan.network.links` with a part handle to find its network, style and definition.

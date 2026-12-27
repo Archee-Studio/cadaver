@@ -1,0 +1,97 @@
+namespace dwg.civil_surface
+
+@derive(Copy)
+pub struct IntersectionOffsets {
+    pub first: u64
+    pub main_left: f64 = 12.0
+    pub main_right: f64 = 12.0
+    pub other_left: f64 = 12.0
+    pub other_right: f64 = 12.0
+    pub style: u64 = 0u64
+}
+
+priv fn offset_name(name: str, distance: f64) -> str {
+    let side = if distance < 0.0 { "Left" } else { "Right" }
+    let n = std.f64.round(std.f64.abs(distance) * 1000.0).to_u64()
+    let whole = n / 1000u64
+    let part = n % 1000u64
+    let zeros = if part < 10u64 { "00" } else if part < 100u64 { "0" } else { "" }
+    "$name-$side-$whole.$zeros$part"
+}
+
+priv fn existing_road(b: dwg.aec.Body) -> Option<(model.aec.civil.AlignmentDesign, str)> {
+    if b.dxf_name != "AECC_ALIGNMENT" || b.preview.len() != 0u64 { return .None }
+    let store = stored_road(b) ?? return .None
+    let d = store.designs.pop() ?? return .None
+    if d.kind != 1i32 || d.edge != 1u8 || d.related != [0i32; 3] || d.custom_attainment { return .None }
+    let refs = b.references.buffer.view_of()
+    let h = bits.stream.BitCursor.slice(0u64, refs.len(), .AC1032)
+    for _ in [0u8; 4] { if h.read_handle(refs).1 != 0u64 { return .None } }
+    d.style = h.read_handle(refs).1
+    if h.read_handle(refs).1 != 0u64 || h.has_error { return .None }
+    let words = b.text.buffer.clone()
+    if b.text.bit_shift != 0u8 { words.push(b.text.last_byte) }
+    let t = bits.stream.BitCursor.slice(0u64, words.len(), .AC1032)
+    t.set_end_bit(b.text.bit_position())
+    if t.read_variable_text(words.view_of()) != "AeccImpAlignment" { return .None }
+    for _ in [0u8; 2] { if t.read_variable_text(words.view_of()) != "" { return .None } }
+    let name = t.read_variable_text(words.view_of())
+    if name == "" || t.has_error { return .None }
+    .Some(move (move d, move name))
+}
+
+priv fn junction_offsets(mut objects: dwg.writer_ac32.NamedObjects, junction: Junction, config: Intersection, spec: IntersectionOffsets) -> bool {
+    let first = spec.first
+    if first == 0u64 || first > 0xFFFFFFFFFFFFFFFFu64 - 12u64 { return false }
+    if config.handle >= first && config.handle <= first + 12u64 { return false }
+    let root = first + 12u64
+    let head = first + 11u64
+    let roads = [objects.aec.len(), objects.aec.len()]
+    let i = 0u64
+    for b in objects.aec {
+        if b.handle >= first && b.handle <= first + 12u64 { return false }
+        if b.handle == junction.main.handle { roads[0u64] = i }
+        if b.handle == junction.other.handle { roads[1u64] = i }
+        if b.dxf_name == "AECC_TREE_NODE" && b.owner == 0u64 { root = b.handle }
+        i = i + 1u64
+    }
+    let children = Vec.new<dwg.aec.Body>()
+    let records = Vec.new<dwg.aec.Body>()
+    let widths = [[spec.main_left, spec.main_right], [spec.other_left, spec.other_right]]
+    for k in [0u64, 1u64] {
+        let index = roads[k]
+        if index >= objects.aec.len() { return false }
+        let (parent, name) = existing_road(objects.aec[index]) ?? return false
+        let plan = solve(parent) ?? return false
+        let order = parent.order() ?? return false
+        parent.companion = first + 4u64 + children.len()
+        let tag = 0x80030001u32 + children.len().to_u32()
+        children.push(move companion(parent, plan, head, tag))
+        for side in [0u64, 1u64] {
+            let width = widths[k][side]
+            if !std.f64.is_finite(width) || width <= 0.0 || width >= 1.0e16 { return false }
+            let distance = if side == 0u64 { -width } else { width }
+            let handle = first + 2u64 * k + side
+            let draft = model.aec.civil.OffsetDraft { handle, name: offset_name(name, distance), distance, style: spec.style }
+            let child = parallel_child(mut parent, plan, order.view_of(), draft) ?? return false
+            child.companion = first + 4u64 + children.len()
+            child.associative = true
+            child.speeds[0u64].speed = 60.0
+            let parts = solve(child) ?? return false
+            let child_tag = 0x80030001u32 + children.len().to_u32()
+            children.push(move companion(child, parts, head, child_tag))
+            let body = alignment_body(child, draft.name) ?? return false
+            body.layer = config.layer
+            records.push(move body)
+            objects.civil_actions.push(dwg.writer_ac32.CivilAction.OffsetAlignment(parent.handle, handle))
+        }
+        if !order_anchors(mut parent) { return false }
+        let base = alignment_body(parent, name) ?? return false
+        base.layer = objects.aec[index].layer
+        objects.aec[index] = move base
+    }
+    if !dwg.aec.offset_root(mut objects, root, first + 10u64, head, children.view_of()) { return false }
+    for b in move children { objects.aec.push(move b) }
+    for b in move records { objects.aec.push(move b) }
+    true
+}
