@@ -84,7 +84,7 @@ Plots dash each curve with the entity's linetype and scale. ByBlock content take
 
 ## Extension dictionaries in text DXF
 
-A text DXF written from a text DXF keeps the extension dictionary of each entity, with the dictionaries and records it owns. The full writer builds its objects from the model, so these records are copied from the source. A reference that cannot be kept is removed, so no entity names a missing dictionary. Custom entries under the named object dictionary are not copied yet.
+A text DXF written from a text DXF keeps the extension dictionary of each entity, with the dictionaries and records it owns. The full writer builds its objects from the model, so these records are copied from the source. A reference that cannot be kept is removed, so no entity names a missing dictionary. Entries of the named object dictionary whose names do not start with `ACAD`, `ACDB` or `AEC` are kept when they hold only dictionaries and records.
 
 ## Text styles
 

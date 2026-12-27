@@ -123,7 +123,7 @@ priv fn kept_file(src: [u8]) -> KeptFile {
 priv fn owned_tree(src: [u8], file: KeptFile, objects: Map<u64, u64>, used: Map<u64, u64>, root: u64, entity: u64, plain: bool) -> Option<Vec<u64>> {
     let first = objects.lookup(root) ?? return .None
     let head = file.records[first]
-    if head.owner != entity || !kept_is(src, file.groups[head.first], "DICTIONARY") { return .None }
+    if head.owner != entity { return .None }
     let found = Vec.new<u64>()
     let seen = Map.new<u64, u64>()
     found.push(first)
@@ -170,6 +170,54 @@ priv fn owned_tree(src: [u8], file: KeptFile, objects: Map<u64, u64>, used: Map<
     .Some(found)
 }
 
+priv struct RootEntry {
+    name_from: u64
+    name_to: u64
+    handle: u64
+}
+
+priv fn root_dictionary(src: [u8], file: KeptFile) -> Option<u64> {
+    let i = 0u64
+    while i < file.records.len() {
+        let record = file.records[i]
+        if record.area == 2u8 && record.owner == 0u64 && kept_is(src, file.groups[record.first], "DICTIONARY") { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn entries_of(src: [u8], file: KeptFile, record: KeptRecord) -> Vec<RootEntry> {
+    let found = Vec.new<RootEntry>()
+    let k = record.first + 1u64
+    while k + 1u64 < record.end {
+        let name = file.groups[k]
+        let target = file.groups[k + 1u64]
+        if name.code == 3i64 && (target.code == 350i64 || target.code == 360i64) {
+            found.push(RootEntry { name_from: name.from, name_to: name.to, handle: kept_hex(src, target.from, target.to) })
+        }
+        k = k + 1u64
+    }
+    found
+}
+
+priv fn reserved(name: str) -> bool {
+    let upper = model.blocks.block_key(name)
+    upper.starts_with("ACAD") || upper.starts_with("ACDB") || upper.starts_with("AEC")
+}
+
+priv fn only_data(src: [u8], file: KeptFile, tree: [u64]) -> bool {
+    for index in tree {
+        let kind = file.groups[file.records[index].first]
+        if !kept_is(src, kind, "DICTIONARY") && !kept_is(src, kind, "XRECORD") && !kept_is(src, kind, "ACDBDICTIONARYWDFLT") { return false }
+    }
+    true
+}
+
+priv fn ascii(raw: [u8]) -> bool {
+    for c in raw { if c >= 128u8 { return false } }
+    true
+}
+
 priv fn record_end(src: [u8], file: KeptFile, record: KeptRecord) -> u64 {
     if record.end < file.groups.len() { file.groups[record.end].at } else { src.len() }
 }
@@ -186,15 +234,23 @@ pub fn keep_extensions(source: [u8], move written: Vec<u8>, plain: bool) -> Vec<
     if !(model.types.bytes_eq(source[a..b], "0") || model.types.bytes_eq(source[a..b], "999")) { return written }
     let from = kept_file(source)
     let wanted = Map.new<u64, u64>()
-    let objects = Map.new<u64, u64>()
     let i = 0u64
     while i < from.records.len() {
         let record = from.records[i]
-        if record.area == 1u8 && record.handle != 0u64 && record.dictionary != 0u64 { wanted.insert(record.handle, record.dictionary) }
-        if record.area == 2u8 && record.handle != 0u64 { objects.insert(record.handle, i) }
+        if record.area == 1u8 && record.handle != 0u64 && record.dictionary != 0u64 {
+            wanted.insert(record.handle, record.dictionary)
+        }
         i = i + 1u64
     }
-    if wanted.len() == 0u64 { return written }
+    let named = Vec.new<RootEntry>()
+    let source_root = root_dictionary(source, from)
+    if source_root is .Some(at) {
+        for entry in entries_of(source, from, from.records[at]) {
+            let name = std.bytes.to_str(source[entry.name_from..entry.name_to]) ?? ""
+            if name != "" && !reserved(name) { named.push(RootEntry { name_from: entry.name_from, name_to: entry.name_to, handle: entry.handle }) }
+        }
+    }
+    if wanted.len() == 0u64 && named.is_empty() { return written }
     let into = kept_file(written.view_of())
     let used = Map.new<u64, u64>()
     i = 0u64
@@ -204,8 +260,16 @@ pub fn keep_extensions(source: [u8], move written: Vec<u8>, plain: bool) -> Vec<
         i = i + 1u64
     }
     let edits = Vec.new<Insertion>()
+    let added = Vec.new<u8>()
     let copied = Vec.new<u64>()
     let largest = 0u64
+    let objects = Map.new<u64, u64>()
+    i = 0u64
+    while i < from.records.len() {
+        let record = from.records[i]
+        if record.area == 2u8 && record.handle != 0u64 { objects.insert(record.handle, i) }
+        i = i + 1u64
+    }
     for record in into.records {
         if record.area != 1u8 { continue }
         let dictionary = wanted.lookup(record.handle) ?? continue
@@ -246,6 +310,40 @@ pub fn keep_extensions(source: [u8], move written: Vec<u8>, plain: bool) -> Vec<
             }
         }
     }
+    let moved = Map.new<u64, u64>()
+    let root = 0u64
+    if source_root is .Some(from_at) && root_dictionary(written.view_of(), into) is .Some(to_at) {
+        let top = from.records[from_at].handle
+        let target = into.records[to_at]
+        let present = Map.new<str, u64>()
+        for entry in entries_of(written.view_of(), into, target) {
+            present.insert(model.blocks.block_key(std.bytes.to_str(written.view_of()[entry.name_from..entry.name_to]) ?? ""), 0u64)
+        }
+        for entry in named {
+            let name = std.bytes.to_str(source[entry.name_from..entry.name_to]) ?? ""
+            if present.lookup(model.blocks.block_key(name)) is .Some(_) { continue }
+            if plain && !ascii(source[entry.name_from..entry.name_to]) { continue }
+            let tree = owned_tree(source, from, objects, used, entry.handle, top, plain) ?? continue
+            if !only_data(source, from, tree.view_of()) { continue }
+            for index in tree {
+                let handle = from.records[index].handle
+                used.insert(handle, 0u64)
+                copied.push(index)
+                moved.insert(index, target.handle)
+                largest = std.num.max(largest, handle)
+            }
+            root = top
+            for c in std.bytes.of_str("3\n").view_of() { added.push(c) }
+            for c in source[entry.name_from..entry.name_to] { added.push(c) }
+            for c in std.bytes.of_str("\n350\n").view_of() { added.push(c) }
+            push_hex_line(mut added, entry.handle)
+            added.push(10u8)
+        }
+        if !added.is_empty() {
+            let at = record_end(written.view_of(), into, target)
+            edits.push(Insertion { at: at, until: at, handle: 0u64 })
+        }
+    }
     if edits.is_empty() && copied.is_empty() { return written }
     let objects_end = written.len()
     for record in into.records {
@@ -281,6 +379,8 @@ pub fn keep_extensions(source: [u8], move written: Vec<u8>, plain: bool) -> Vec<
             for c in std.bytes.of_str("102\n{ACAD_XDICTIONARY\n360\n").view_of() { out.push(c) }
             push_hex_line(mut out, edit.handle)
             for c in std.bytes.of_str("\n102\n}\n").view_of() { out.push(c) }
+        } else if edit.until == edit.at {
+            for c in added { out.push(c) }
         }
         done = edit.until
     }
@@ -292,7 +392,15 @@ pub fn keep_extensions(source: [u8], move written: Vec<u8>, plain: bool) -> Vec<
         let record = from.records[index]
         let at = from.groups[record.first].at
         let end = record_end(source, from, record)
+        let owner = moved.lookup(index) ?? 0u64
+        let k = record.first
         while at < end {
+            while k < record.end && from.groups[k].from < at { k = k + 1u64 }
+            if owner != 0u64 && k < record.end && at == from.groups[k].from && from.groups[k].code == 330i64 && kept_hex(source, from.groups[k].from, from.groups[k].to) == root {
+                push_hex_line(mut out, owner)
+                at = from.groups[k].to
+                continue
+            }
             if source[at] != 13u8 { out.push(source[at]) }
             at = at + 1u64
         }
