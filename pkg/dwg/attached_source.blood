@@ -241,6 +241,77 @@ fn collect_styles(o: DwgObjectsResult, mut out: model.entities_ext.Styles) {
     }
 }
 
+priv fn fits(mut a: model.assoc.Action, older: bool) -> bool {
+    if !older || a.version <= 1i16 { return true }
+    if !a.parameters.is_empty() || !a.values.is_empty() { return false }
+    a.version = 1i16
+    true
+}
+
+priv fn inline_nodes(mut g: model.assoc.ConstraintGroup) {
+    g.layout = model.assoc.Layout.Inline
+    for i in 1u64..g.nodes.len() {
+        if g.nodes[i].source_class == "" { g.nodes[i].source_class = g.nodes[i].class_name.clone() }
+    }
+    let first = true
+    g.nodes.retain(|node| {
+        let keep = first || node.class_name != ""
+        first = false
+        keep
+    })
+}
+
+fn recast(found: model.attached.Stored, h: u64, from: model.types.DxfVersion, to: bits.version.Version) -> Option<(dwg.dynamic.Encoded, Vec<u8>)> {
+    let kind = canonical_component(ascii_upper(found.dxf_name))
+    let data = Vec.with_capacity<u8>(found.bytes.len() + 16u64)
+    dwg.writer_ac32.push_modular_short(mut data, found.bytes.len())
+    if from == .AC1024 || from == .AC1027 || from == .AC1032 { dwg.writer_ac32.push_modular_char_unsigned(mut data, found.handle_bits) }
+    for byte in found.bytes { data.push(byte) }
+    data.push(0u8)
+    data.push(0u8)
+    let rec = read_object_record_at(data.view_of(), 0u64, from)
+    if !rec.ok { return .None }
+    let common = read_common_non_entity_data(mut rec.mr, data.view_of(), from)
+    if common.handle != h || truncated(rec.mr) { return .None }
+    let start = rec.mr.handle.bit_position()
+    let decoded = dwg.dynamic.definition(mut rec.mr, data.view_of(), h, kind) ?? return .None
+    if decoded is .Group(g) && g.layout != .Legacy && g.layout != .Registry && to >= .AC1027 { return .None }
+    let older = to < .AC1027
+    let crossed = (from == .AC1027 || from == .AC1032) == older
+    decoded = match move decoded {
+        .Group(g) => {
+            if crossed && !fits(mut g.action, older) { return .None }
+            if g.layout == .Registry && older { inline_nodes(mut g) }
+            .Group(move g)
+        }
+        .Network(a) => {
+            if crossed && !fits(mut a, older) { return .None }
+            .Network(move a)
+        }
+        .Variable(v) => {
+            if crossed && !fits(mut v.action, older) { return .None }
+            .Variable(move v)
+        }
+        .Dependency(at, link) => .Dependency(at, move link),
+        other => {
+            if crossed && kind.starts_with("ASSOC") { return .None }
+            move other
+        }
+    }
+    let encoded = dwg.dynamic.encode_definition(decoded, to) ?? return .None
+    let end = rec.mr.handle.bit_position()
+    let kinds = Vec.with_capacity<u8>(encoded.references.len())
+    rec.mr.handle.set_bit_position(data.view_of(), start)
+    while rec.mr.handle.bit_position() < end {
+        let at = kinds.len()
+        let pair = rec.mr.handle.read_handle(data.view_of())
+        if rec.mr.handle.has_error || at >= encoded.references.len() || bits.stream.resolve_handle(pair.0, pair.1, h) != encoded.references[at] { return .None }
+        kinds.push(if pair.0 >= 2u8 && pair.0 <= 5u8 { pair.0 } else { 4u8 })
+    }
+    if kinds.len() != encoded.references.len() { return .None }
+    .Some((move encoded, move kinds))
+}
+
 priv fn host(tc: i16) -> bool {
     symbol(tc) != "" || (tc >= 48i16 && tc <= 68i16 && tc % 2i16 == 0i16)
 }
