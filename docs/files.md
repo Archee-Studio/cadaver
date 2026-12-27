@@ -174,6 +174,10 @@ For `LAYOUTPRINTCONFIG` and SPDS `Format`, inspect `proxy_entities[i].native`. T
 
 For `ACAD_PROXY_ENTITY_WRAPPER`, `Wall`, `mcsDbObject`, `NOTEPOSITION`, `spdsLevelMark` and `spdsRelationMark`, call `proxy.registered()`. The result exposes ordered subclass properties with typed values and a separate binary payload with its bit count. Use `proxy.set_registered(data)` after changing properties. It returns false for invalid payload widths or unsupported value types and leaves the entity intact. Native class records carry opaque data. Records with properties use a proxy envelope on DWG save.
 
+`model.preview.decode_checked` validates a complete proxy graphics stream. The error reports the byte offset, record index, type and reason when available. Both `decode_checked` and `encode_checked` limit one stream to 1 MiB, 65,536 records and 16 nested transforms. Each record keeps the original payload and padding, including unknown commands. Use `record.command()` to read a recognized command.
+
+For a compressed type 33 polyline, `record.lw_path()` returns a path with optional elevation, normal, thickness, constant width, bulges, vertex IDs and width pairs. An unrecognized payload stays opaque. Use `path.encode()` to replace the record data after editing. The plotter follows bulges and closing edges in the stored plane using the centerline.
+
 The plotter reads cached polylines, filled polygons, center-defined circles and arcs, UTF-8 and Unicode labels, indexed colors and nested matrix transforms. Unrecognized graphics remain in the drawing. Use `model.preview.Cursor.new(bytes)` and `cursor.next(bytes)` to inspect one record at a time. The DXF chunk and list functions remain available in `dxf.cjk`.
 
 ## Embedded OLE objects
