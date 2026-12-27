@@ -288,6 +288,8 @@ A POLYLINE can also hold a polyface mesh or a rectangular polygon mesh. The poly
 
 Use `edit.mesh.explode(geometry, source, mode, limit)` to get a document of parts. Choose `.Mesh(row)` for MESH and `.Polyline(row)` for a polyface or polygon mesh. In `.Native` mode, MESH emits triangles and quads, skipping larger faces. A polyface emits points, lines or faces and honors explicit face colors. A polygon mesh wraps closed rows and columns. In `.Facets` mode, MESH emits a fan of triangles, a polyface emits faces in the parent color, and polygon grids stay open. Both modes skip invalid vertex references. A malformed span, truncated mesh, unsupported source or result over the entity limit returns `.None`.
 
+`edit.explode_path.mline(geometry, row, limit)` returns a document with one line per style element and segment, fill solids when the style has fill on, and square or round end caps. It uses the named MLINESTYLE, or one line along the path when there is none. `edit.explode_path.wipeout(geometry, row, limit)` returns the sides of the wipeout boundary. Both return `.None` for a bad row, a broken vertex span or more parts than the limit. Parts keep the owner and layer of the source; assign handles before inserting them into a drawing.
+
 `SolidRow.invisible_edges` keeps the four edge bits of 3DFACE in DWG and DXF group 70. The low bit hides the edge from the first to the second corner. The high bit of the four hides the edge back to the first corner. Wireframe plots skip masked and zero-length edges. Shaded plots fill the face even if every edge is hidden.
 
 ## Filled quadrilaterals
@@ -316,6 +318,8 @@ Use `ext.annotations.resolve(viewport, entity)` to inspect the selection. After 
 
 Some older drawings store a separate copy of a label for each scale. The drawing reader uses the recomposition dictionary and scale records to show one logical entity in source order. It keeps unrelated entities on the same layers. Use `dwg.reader.read_stored_bytes` or `dxf.reader.read_stored_bytes` for the physical records. Both namespaces expose `read_annotations` to list scale copies and column pieces.
 
+An R2018 DWG save puts each extended entity back into its block. For a drawing with stored scale copies, the default dimension, hatch, leader or multileader takes the place of the object and the other copies stay in their anonymous block. Only the default TEXT and MTEXT is written. DXF saves from these readers still list the other extended copies with the model space entities.
+
 Use [checked DXF writes](dxf.md) to preserve the individual records behind each annotation. The full and delta writers update the stored copies of translated text, multiline text and inserts. The CLI checks an edit before writing to its destination.
 
 ## Mesh interchange
@@ -333,6 +337,16 @@ For drawing geometry use `solid.gltf.Builder` with `Settings`. Each call to `fil
 Call `Drawing.open_plot` and `Drawing.export_model` for the same result in Blood. For the earlier raw solid-table export including 2D fills, use `vellum convert input.dxf model.glb glb-raw` or `Drawing.export_glb`. Spatial clipping, material names from drawing XDATA and external references are outside this export path.
 
 `finish` produces a GLB and counts for triangles, vertices, materials, degenerate triangles and rejected fills. An optional gap limit applies to fills with normals in drawing units. Materials group by layer, RGB and opacity or by application and material tag. Each primitive shares vertices only where position, normal and projected texture coordinates agree. Index width grows to 32 bits after 65,535 vertices.
+
+### Mesh files into drawings
+
+`vellum convert part.stl part.dxf dxf` reads STL (ASCII or binary), OBJ with its material libraries, glTF, GLB, COLLADA and FBX (ASCII or binary) and writes MESH entities. The output is one of `dxf`, `dxf-binary`, `dwg-ac32`, `svg`, `pdf`, `png` or `glb`. In Blood, call `solid.drawing.read_stl`, `read_obj`, `read_gltf`, `read_collada` or `read_fbx`, then `Drawing.from_import`. `obj_libraries` and `gltf_files` name the side files to supply. A side file must sit in or below the folder of the input.
+
+The result follows acadrust's importers. Corners closer than 1e-9 are welded, each face becomes a triangle, and layers are named `imported_` plus the material, solid, node or geometry name. A material color becomes the true color of the layer and the mesh. Coordinates are taken as they are: units and up axes in the file are not applied.
+
+Vellum refuses a file that acadrust reads in part: a face that names a missing vertex, a cyclic glTF or FBX hierarchy, an out-of-range glTF node, a buffer that ends early, or XML that is cut off or nested past 256 elements. An import stops at four million triangles. A COLLADA `polygons` element keeps every `p` polygon, and unknown elements inside a `node` are skipped whole. COLLADA transforms multiply in document order, as the [specification](https://www.khronos.org/files/collada_spec_1_4.pdf) requires, so the last one listed reaches the points first. acadrust 0.6.9 multiplies them the other way and places a node with several transforms differently. A COLLADA `rotate` can differ from acadrust in the last bit, because sine differs between math libraries.
+
+`vellum convert input.dwg part.stl stl` and `... part.obj obj` write the faces of the GLB model export as binary STL, or as OBJ with a material library beside it, in millimetres with Z up. `dae` writes COLLADA. A mesh file converts the same way. Its coordinates are then read as millimetres, because the reader applies no units or up axis. A drawing with no faces is refused. STL triangles follow acadrust's interchange writer. OBJ and COLLADA objects are one per material, where acadrust makes one per layer or block. In Blood, call `solid.drawing.write_stl`, `write_obj` or `write_collada` with the GLB bytes.
 
 ### Mesh seams
 
@@ -368,6 +382,10 @@ The top view expands nested INSERT and MINSERT references. Each array cell start
 
 `edit.spatial.rotate3d` and `mirror3d` take a selection of handles and return the number processed. They support lines, points, circles, arcs, solids, 3D faces, rays and construction lines. Angles are in radians. Use `reference_angle` to measure a signed turn about an axis. Circles and arcs keep their centers in object coordinates. DXF output includes the extrusion direction for tilted planes.
 
+`edit.spatial.rotate_drawing` and `mirror_drawing` also take the extended entities. They turn or mirror both kinds of record in one call, and a block reference carries its attributes. They change nothing and list the handles in `refused` when any selected entity is unsupported: 3DSOLID, REGION, BODY, SURFACE, raw and proxy records, embedded-MTEXT attributes and unknown handles. `mirror3d` refuses a selection with an unsupported base entity the same way.
+
+The results follow acadrust 0.6.9. Positions, directions and sizes match bit for bit under a fixed matrix. Values that go through sine, cosine or arctangent can differ in the last digits, because Blood and the system math library round them differently.
+
 `edit.region.combine` takes two simple polygon rings. It returns oriented boundaries with ring offsets. Self-crossing input is rejected. `edit.nurbs` accepts clamped knots and positive weights. XY intersections use a supplied tolerance.
 
 ## Architecture and Civil 3D
@@ -389,6 +407,8 @@ Use `dwg.writer_ac32.NamedObjects.geo` for DWG. The geographic payload, mesh and
 ## Mirrored annotations
 
 Line and plane mirrors keep TEXT and MTEXT readable by default. Pass `model.entities.MirrorOptions` to `edit.cad_ops.mirror_with_options` or `edit.spatial.mirror3d_with_options` to mirror glyphs as well. Set `mirror_text` from the drawing’s MIRRTEXT variable. For a measured single-line label, supply its width in drawing units as `text_width`. Otherwise the estimate uses character widths, height and width factor.
+
+`plot.mtext_explode.explode(document, row, limit)` returns a document of TEXT entities for one MTEXT, one per wrapped line. Formatted text gives one entity per run, with its height, width factor, color and font. It returns `.None` for paragraph indents, margins and tabs, a bad row or more entities than the limit. Font names are written as text style names, so add missing styles before saving.
 
 ## Custom line types
 

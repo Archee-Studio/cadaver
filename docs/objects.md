@@ -567,13 +567,13 @@ Use `doc.scene_object(handle)` to inspect a sun or sun study, a light list, the 
 
 ## Semantic inventory
 
-Use `model.inventory.Index.from_document(doc)` for the current in-memory tables and entities. For the native DWG records, call `objects.inventory(doc)` with the results of `dwg.objects_reader.read_dwg_objects` and `dwg.reader.read_dwg_bytes` on the same input. The DWG pass also sees block delimiters, native object records, class names and non-entity extended data. The document provides the header, summary and preview payloads.
+Use `model.inventory.Index.from_document(doc)` for the current in-memory tables and entities. For the native DWG records, call `objects.inventory(doc)` with the results of `dwg.objects_reader.read_dwg_objects` and `dwg.reader.read_dwg_bytes` on the same input. The DWG pass also sees block delimiters, attributes, vertices, sequence ends, native object records, class names and non-entity extended data. The document provides the header, summary and preview payloads.
 
 Resolve a handle with `index.resolve(h)`. Zero identifies the document. A missing target returns `None`. A node has a kind and an index in its source. Use `index.type_name(node)` to read the shared type name. In a document the source index is the table row or entity order. In a DWG it is the handle entry. Rebuild after editing.
 
 `index.outgoing(h)` borrows a contiguous slice of ownership, extension dictionary and reactor links without copying it. To include links from unresolved table controls, scan `index.links`. Both endpoints are handles. An undecodable application payload has absent values. The skipped count reports damaged records detected during indexing. A zero count alone does not prove file fidelity.
 
-For a text or binary DXF use `dxf.reader.inventory(bytes)`. The source index is the byte offset of the record. The inventory describes the file before a reader adds default tables, objects or classes. It includes BLOCK and ENDBLK delimiters and leaves VERTEX and SEQEND with their parent records. Table control links are available through `index.links`. Records without a stored handle can be visited by position. Handle zero still resolves to the document. Non-entity data uses the matching APPID handle, or zero if no entry matches by ASCII case.
+For a text or binary DXF use `dxf.reader.inventory(bytes)`. The source index is the byte offset of the record. The inventory describes the file before a reader adds default tables, objects or classes. It includes BLOCK, ENDBLK, VERTEX and SEQEND records. Both inventories link underlay definitions to their owner. Table control links are available through `index.links`. Records without a stored handle can be visited by position. Handle zero still resolves to the document. Non-entity data uses the matching APPID handle, or zero if no entry matches by ASCII case.
 
 ## Registered applications
 
