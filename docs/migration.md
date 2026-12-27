@@ -14,6 +14,8 @@ For `bits.stream.MergedBitCursor`, replace `from_cursors` and the two flags with
 | `dwg.lazy.LazyRecord` | `dwg.lazy.Record` |
 | `dwg.objects_reader.SectionViewStyle` | `model.objects.SectionViewStyle` |
 | `dwg.objects_reader.ViewStyle` | `model.objects.ViewStyle` |
+| `dxf.cjk.ProxyGraphicOp` | `model.preview.ProxyGraphicOp` |
+| `dxf.cjk.ProxyVec3` | `model.types.Vec3` |
 | `edit.audit.AuditIssue` | `edit.audit.Issue` |
 | `edit.audit.AuditReport` | `edit.audit.Report` |
 | `edit.audit.AuditSeverity` | `edit.audit.Severity` |

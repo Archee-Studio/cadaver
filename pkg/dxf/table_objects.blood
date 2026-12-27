@@ -1,0 +1,163 @@
+namespace dxf.ext
+
+struct TableObjects {
+    entities: Map<u64,(u64,u64)> = Map.new<u64,(u64,u64)>()
+    bodies: Map<u64,Vec<u8>> = Map.new<u64,Vec<u8>>()
+    targets: Vec<u64> = Vec.new<u64>()
+    root: u64 = 0u64
+    record: u64 = 0u64
+    existing: bool = false
+}
+
+fn table_dictionary(t: TableObjects, mut out: std.bytes.Bytes) {
+    if t.record == 0u64 || t.existing { return }
+    w_str(mut out,3i64,"ACDB_RECOMPOSE_DATA")
+    w_hex(mut out,350i64,t.record)
+}
+
+fn table_recompose(t: TableObjects, root: u64, mut out: std.bytes.Bytes) {
+    if t.record == 0u64 || t.existing { return }
+    split_record(mut out,t.record,root)
+    w_i64(mut out,90i64,1i64)
+    for h in t.targets { w_hex(mut out,330i64,h) }
+}
+
+priv fn table_objects_header(mut out: std.bytes.Bytes, owner: u64, dictionary: u64, record: u64, content: u64, geometry: u64, rows: u64) {
+    split_dictionary(mut out,dictionary,owner)
+    w_str(mut out,3i64,"ACAD_XREC_ROUNDTRIP")
+    w_hex(mut out,360i64,record)
+    split_record(mut out,record,dictionary)
+    w_str(mut out,102i64,"ACAD_ROUNDTRIP_2008_TABLE_ENTITY")
+    w_hex(mut out,360i64,content)
+    out.push_str("70\n2\n90\n1\n10\n0.0\n20\n0.0\n30\n0.0\n90\n0\n")
+    w_i64(mut out,90i64,rows.to_i64() - 1i64)
+    w_hex(mut out,361i64,geometry)
+    w_str(mut out,0i64,"TABLECONTENT")
+    w_hex(mut out,5i64,content)
+    w_str(mut out,102i64,"{ACAD_REACTORS")
+    w_hex(mut out,330i64,record)
+    w_str(mut out,102i64,"}")
+    w_hex(mut out,330i64,record)
+}
+
+priv fn collect_table(ext: ExtendedDxfDoc, mut sets: AttributeSets, mut base: u64, i: u64, source: bool,
+    g: model.cells.Grid, t: model.cells.TableContent, display: [str]) {
+    let v = ext.ext_entities.tables.view_of()
+    if t.rows.len() != v.row_count[i].to_u64() || t.columns.len() != v.col_count[i].to_u64() { return }
+    for row in t.rows { if row.cells.len() != t.columns.len() { return } }
+    let h = v.handle[i]
+    if source && ext.extensions.contains(h) {
+        if g.content_handle == 0u64 || g.content is .None { return }
+        sets.tables.targets.push(h)
+        let copies = FieldCopies { owner:g.content_handle,next:base }
+        let data = std.bytes.Bytes.new()
+        write_linked_content(mut data,t,g,ext.objects,mut copies,display)
+        sets.tables.bodies.insert(g.content_handle,data.into_vec())
+        if g.geometry_handle != 0u64 && g.geometry.len() == display.len() {
+            let geometry = std.bytes.Bytes.new()
+            write_linked_geometry(mut geometry,t,g)
+            sets.tables.bodies.insert(g.geometry_handle,geometry.into_vec())
+        }
+        sets.objects.push_bytes(copies.objects.view_of())
+        base = copies.next
+        return
+    }
+    if h == 0u64 { h = base; base = base + 1u64 }
+    let dictionary = base
+    let record = base + 1u64
+    let content = base + 2u64
+    let geometry = base + 3u64
+    sets.tables.entities.insert(i,(h,dictionary))
+    sets.tables.targets.push(h)
+    table_objects_header(mut sets.objects,h,dictionary,record,content,geometry,t.rows.len())
+    let copies = FieldCopies { owner:content,next:base + 4u64 }
+    write_linked_content(mut sets.objects,t,g,ext.objects,mut copies,display)
+    w_str(mut sets.objects,0i64,"TABLEGEOMETRY")
+    w_hex(mut sets.objects,5i64,geometry)
+    w_hex(mut sets.objects,330i64,record)
+    write_linked_geometry(mut sets.objects,t,g)
+    sets.objects.push_bytes(copies.objects.view_of())
+    base = copies.next
+}
+
+fn collect_tables(ext: ExtendedDxfDoc, mut sets: AttributeSets, mut base: u64, source: bool) {
+    if ext.header.version != .Unknown && ext.header.version < .AC1021 { return }
+    if source && ext.objects.table_styles.len() > 0u64 {
+        for dict in ext.objects.dictionaries.values_view() {
+            if ext.objects.get_tablestyle(dict.owner) is .Some(_) && dict.get("ACAD_ROUNDTRIP_2008_TABLESTYLE_CELLSTYLEMAP") is .Some(_) {
+                sets.tables.targets.push(dict.owner)
+            }
+        }
+    }
+    let v = ext.ext_entities.tables.view_of()
+    let empty = model.cells.Grid.new()
+    let i = 0u64
+    while i < ext.ext_entities.tables.len() {
+        let idx = i
+        i = i + 1u64
+        let rows = v.row_count[idx].to_u64()
+        let cols = v.col_count[idx].to_u64()
+        let start = v.cell_start[idx].to_u64()
+        let end = start + v.cell_len[idx].to_u64()
+        if rows == 0u64 || cols == 0u64 || rows * cols > 1000000u64 || rows * cols != end - start || end > ext.ext_entities.table_cells.len() { continue }
+        let n = v.grid_index[idx].to_u64()
+        let grid = if n > 0u64 && n <= ext.ext_entities.table_grids.len() { ext.ext_entities.table_grids[n - 1u64] } else { empty }
+        let display = ext.ext_entities.table_cells.view_of()[start..end]
+        if grid.content is .Some(t) { collect_table(ext,mut sets,mut base,idx,source,grid,t,display) }
+        else if grid.to_content(v.name[idx],v.style_handle[idx],rows,cols,display) is .Some(t) {
+            collect_table(ext,mut sets,mut base,idx,source,grid,t,display)
+        }
+    }
+    if sets.tables.targets.len() == 0u64 { return }
+    sets.tables.targets.sort()
+    if source && has_root(ext,sets) {
+        for d in ext.objects.dictionaries.values_view() {
+            if sets.replaced.contains(d.handle) { continue }
+            sets.tables.root = d.handle
+            if d.get("ACDB_RECOMPOSE_DATA") is .Some(h) {
+                sets.tables.record = h
+                sets.tables.existing = true
+            }
+            break
+        }
+    }
+    let seen = Map.new<u64,bool>()
+    if sets.tables.existing {
+        if ext.objects.get_xrecord(sets.tables.record) is .Some(record) {
+            for entry in record.entries {
+                if entry.0 == 330i32 && entry.1 is .Handle(h) { seen.insert(h,true) }
+            }
+        }
+    } else { sets.tables.record = base; base = base + 1u64 }
+    for h in move std.mem.take(mut sets.tables.targets) {
+        if !seen.contains(h) { sets.tables.targets.push(h); seen.insert(h,true) }
+    }
+}
+
+priv fn stored_tables(src: [u8], lengths: Map<u64,u64>, t: TableObjects, mut out: std.bytes.Bytes) {
+    if t.bodies.len() == 0u64 { out.push_bytes(src); return }
+    let r = ExtCursor { len:src.len() }
+    let active = false
+    let handle = 0u64
+    let start = 0u64
+    while true {
+        let p = next_pair(src,mut r)
+        if !p.valid { break }
+        if p.code == 0i64 {
+            active = eq_kw(pair_bytes(src,p),"TABLECONTENT") || eq_kw(pair_bytes(src,p),"TABLEGEOMETRY")
+            handle = 0u64
+        } else if active && p.code == 5i64 { handle = pair_handle(src,p) }
+        else if active && p.code == 100i64 && (eq_kw(pair_bytes(src,p),"AcDbLinkedData") || eq_kw(pair_bytes(src,p),"AcDbTableGeometry")) {
+            active = false
+            if t.bodies.lookup(handle) is .Some(body) {
+                let length = lengths.lookup(handle) ?? continue
+                if length > src.len() - r.at { continue }
+                out.push_bytes(src[start..p.pair_start])
+                out.push_bytes(body.view_of())
+                start = r.at + length
+                r.at = start
+            }
+        }
+    }
+    out.push_bytes(src[start..src.len()])
+}
