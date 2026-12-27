@@ -7,6 +7,7 @@ struct PendingDictionary {
     fresh: bool = false
     names: Vec<str> = Vec.new<str>()
     targets: Vec<u64> = Vec.new<u64>()
+    swaps: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
 }
 
 struct Stored {
@@ -29,6 +30,22 @@ struct Stored {
     next: u64
 }
 
+priv fn named_row(mut scan: DwgScan, sections: dwg.headers.DwgSections, handle: u64, mut rows: Map<u64, u64>) {
+    let handles = dwg.sections.read_handles_section(sections.handles.view_of())
+    for i in 0u64..handles.len() {
+        if handles.handle[i] != handle { continue }
+        let rec = read_object_record_at(sections.objects.view_of(), handles.offset[i], .AC1032)
+        if !rec.ok { return }
+        if scan.object_bytes.is_empty() { scan.object_bytes = sections.objects.clone() }
+        rows.insert(handle, scan.records.len())
+        scan.records.push(DwgRecord {
+            handle, class_number: rec.type_code, cpp_name: "", is_object: true, kind: .OtherAec, dxf_name: "DICTIONARY",
+            span_start: rec.span_start, span_end: rec.span_end,
+        })
+        return
+    }
+}
+
 fn open_stored(data: [u8]) -> Stored fails { Error } {
     if dwg.headers.detect_version(data) != .AC1032 { fail Error { msg: "Civil editing requires R2018" } }
     let sections = try { dwg.headers.extract_sections(data)? }
@@ -43,6 +60,7 @@ fn open_stored(data: [u8]) -> Stored fails { Error } {
         rows.insert(scan.records[i].handle, i)
         i = i + 1u64
     }
+    if !rows.contains(header.named_objects_dict_handle) { named_row(mut scan, sections, header.named_objects_dict_handle, mut rows) }
     if scan.object_bytes.len() > 0u64 {
         let objects = scan.object_bytes.view_of()
         let table = dwg.sections.read_handles_section(sections.handles)
@@ -356,6 +374,23 @@ fn Stored.dictionary_add(mut s: Stored, dictionary: u64, name: str, target: u64)
     true
 }
 
+fn Stored.dictionary_set(mut s: Stored, dictionary: u64, name: str, target: u64) -> bool {
+    let old = s.entry_of(dictionary, name) ?? return s.dictionary_add(dictionary, name, target)
+    if s.pending_dictionary(dictionary) is .None {
+        if !s.rows.contains(dictionary) { return false }
+        s.dictionaries.push(PendingDictionary { handle: dictionary, owner: 0u64 })
+    }
+    let at = s.pending_dictionary(dictionary) ?? return false
+    for i in 0u64..s.dictionaries[at].names.len() {
+        if model.objects.eq_ignore_ascii_case(s.dictionaries[at].names[i], name) {
+            s.dictionaries[at].targets[i] = target
+            return true
+        }
+    }
+    s.dictionaries[at].swaps.push((old, target))
+    true
+}
+
 fn Stored.dictionary_new(mut s: Stored, owner: u64, hard: bool) -> u64 {
     let handle = s.allocate()
     s.dictionaries.push(PendingDictionary { handle, owner, hard, fresh: true })
@@ -409,9 +444,14 @@ fn Stored.dictionary_record(s: Stored, at: u64) -> Option<Vec<u8>> {
     let cloning = rec.mr.main.read_bit_short(data)
     let hard = rec.mr.main.read_byte(data)
     if count <= 0i32 || count > 100000i32 || text < 0i64 || rec.mr.main.has_error { return .None }
+    let entries = rec.mr.handle.bit_position()
+    let targets = Vec.new<u64>()
     for _ in 0i32..count {
         let _ = rec.mr.read_variable_text(data)
-        let _ = rec.mr.read_handle_resolved(data)
+        let target = rec.mr.read_handle_resolved(data)
+        let now = target
+        for swap in held.swaps { if swap.0 == target { now = swap.1 } }
+        targets.push(now)
     }
     if rec.mr.text.has_error || rec.mr.handle.has_error { return .None }
     let raw = data[rec.mr.main.base..row.span_end.to_u64()]
@@ -421,7 +461,11 @@ fn Stored.dictionary_record(s: Stored, at: u64) -> Option<Vec<u8>> {
     b.main.write_bit_short(cloning)
     b.main.write_byte(hard)
     dwg.delta.copy_bit_range(mut b.text, raw, text.to_u64(), rec.mr.text.text_stream_pos.to_u64())
-    dwg.delta.copy_bit_range(mut b.handle, raw, refs, rec.mr.handle.bit_position())
+    if held.swaps.is_empty() { dwg.delta.copy_bit_range(mut b.handle, raw, refs, rec.mr.handle.bit_position()) }
+    else {
+        dwg.delta.copy_bit_range(mut b.handle, raw, refs, entries)
+        for target in targets { b.handle.write_handle(if hard != 0u8 { 3u8 } else { 2u8 }, target) }
+    }
     for i in 0u64..held.names.len() {
         b.text.write_variable_text(held.names[i])
         b.handle.write_handle(if hard != 0u8 { 3u8 } else { 2u8 }, held.targets[i])

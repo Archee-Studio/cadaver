@@ -37,7 +37,9 @@ A layout uses each viewport's saved render mode. Wireframe modes draw solid edge
 
 ## Wipeouts
 
-A wipeout hides the lines, fills and referenced images drawn before it and nothing drawn after it, in PNG, SVG and PDF. Draw order is the handle order, or the sort key of the drawing's sort table, level by level through block references. Its frame is not drawn. A wipeout on a layer that is off or frozen masks nothing.
+A wipeout hides the lines, fills and referenced images drawn before it and nothing drawn after it, in PNG, SVG and PDF. Draw order is the handle order, or the sort key of the drawing's sort table, level by level through block references. Its frame is not drawn. A wipeout on a layer that is off or frozen masks nothing. On a layout, a paper wipeout drawn after a viewport also hides what the viewport shows, and paper objects drawn before the viewport lie under it. The layout setting that plots paper space last puts every viewport first.
+
+A rectangular viewport's frame is plotted after its content unless the viewport is invisible or its layer does not plot. A clipped viewport shows its clip object instead.
 
 ## Referenced images
 
