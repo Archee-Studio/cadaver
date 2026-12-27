@@ -1,0 +1,212 @@
+namespace model.entities_ext
+
+priv struct Lines {
+    tag: str = ""
+    has_tag: bool = false
+    kind: u8 = 0u8
+    following: Vec<u64> = Vec.new<u64>()
+    embedded: bool = false
+    text: model.entities.MTextRow = model.entities.MTextRow {}
+}
+
+priv fn text_number(mut m: model.entities.MTextRow, code: i32, v: f64) {
+    if code == 10i32 { m.x = v }
+    else if code == 20i32 { m.y = v }
+    else if code == 30i32 { m.z = v }
+    else if code == 11i32 { m.frame.dx = v }
+    else if code == 21i32 { m.frame.dy = v }
+    else if code == 31i32 { m.frame.dz = v }
+    else if code == 210i32 { m.frame.nx = v }
+    else if code == 220i32 { m.frame.ny = v }
+    else if code == 230i32 { m.frame.nz = v }
+    else if code == 40i32 { m.height = v }
+    else if code == 41i32 { m.rect_width = v }
+    else if code == 42i32 { m.layout.extents_width = v }
+    else if code == 43i32 { m.layout.extents_height = v }
+    else if code == 44i32 { m.layout.spacing_factor = v }
+    else if code == 45i32 { m.background.scale = v }
+    else if code == 46i32 { m.layout.rect_height = v }
+}
+
+priv fn parse_lines(record: model.objects.XRecord) -> Lines {
+    let lines = Lines {}
+    let body = false
+    let value = std.bytes.Bytes.new()
+    for pair in record.entries {
+        let code = pair.0
+        if !body {
+            if code == 1i32 {
+                if pair.1 is .Str(marker) && marker == "Embedded Object" { body = true }
+                else { break }
+            } else if code == 70i32 && lines.kind == 0u8 && pair.1 is .I16(kind) { lines.kind = kind.to_u8() }
+            else if code == 2i32 && !lines.has_tag && pair.1 is .Str(tag) { lines.tag = tag.clone(); lines.has_tag = true }
+            else if code == 340i32 && pair.1 is .Handle(h) { lines.following.push(h) }
+            continue
+        }
+        lines.embedded = true
+        if pair.1 is .Str(text) {
+            if code == 1i32 || code == 3i32 { value.push_str(text) }
+            else if code == 7i32 { lines.text.style = text.clone() }
+        } else if pair.1 is .Double(v) { text_number(mut lines.text, code, v) }
+        else if pair.1 is .Point3D(x, y, z) {
+            text_number(mut lines.text, code, x)
+            text_number(mut lines.text, code + 10i32, y)
+            text_number(mut lines.text, code + 20i32, z)
+        } else if pair.1 is .I16(v) {
+            if code == 71i32 && v >= 1i16 && v <= 9i16 { lines.text.attachment = v }
+            else if code == 72i32 && (v == 3i16 || v == 5i16) { lines.text.drawing_dir = v }
+            else if code == 73i32 { lines.text.layout.spacing_style = v }
+            else if code == 63i32 { lines.text.background.aci = v }
+        } else if pair.1 is .I32(v) {
+            if code == 90i32 { lines.text.background.flags = v }
+            else if code == 421i32 { lines.text.background.rgb = v & 0xFFFFFFi32 }
+            else if code == 441i32 { lines.text.background.transparency = v }
+        }
+    }
+    lines.text.value = value.to_str() ?? ""
+    if lines.text.frame.dx != 0.0 || lines.text.frame.dy != 0.0 {
+        lines.text.rotation = std.f64.atan2(lines.text.frame.dy, lines.text.frame.dx) * 57.29577951308232
+    }
+    lines
+}
+
+priv fn simple_text(value: str) -> bool {
+    let i = 0u64
+    while i < value.len() {
+        let c = value.byte(i)
+        if c == 123u8 || c == 125u8 { return false }
+        if c == 92u8 {
+            i = i + 1u64
+            if i == value.len() || value.byte(i) != 80u8 { return false }
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn placement(
+    m: model.entities.MTextRow, normal: model.types.Vec3, rotation: f64, height: f64, insertion: model.types.Vec3,
+) -> (i16, i16, model.types.Vec3, model.types.Vec3) {
+    let a = m.attachment - 1i16
+    let column = a % 3i16
+    let row = a / 3i16
+    let p = model.transform.wcs_to_ocs(model.types.Vec3 { x: m.x, y: m.y, z: m.z }, normal)
+    let start = insertion
+    if column == 0i16 {
+        let drop = height * (2i16 - row).to_f64() * 0.5
+        let (sn, cs) = std.f64.sin_cos(rotation * 0.01745329251994329577)
+        start = model.types.Vec3 { x: p.x + sn * drop, y: p.y - cs * drop, z: p.z }
+    }
+    (column, 3i16 - row, p, start)
+}
+
+priv fn bind_lines(
+    mut e: ExtendedEntities, by_handle: Map<u64, u64>, mut drop: Map<u64, bool>,
+    h: u64, move lines: Lines, definition: bool, dwg: bool,
+) {
+    let i = match by_handle.lookup(h) { .Some(index) => index, .None => return }
+    if definition { e.attdefs.tag[i] = lines.tag.clone() }
+    else { e.attribs.tag[i] = lines.tag.clone() }
+    if !lines.embedded || (lines.kind != 2u8 && lines.kind != 4u8) { return }
+    let owner = if definition { e.attdefs.owner[i] } else { e.attribs.owner[i] }
+    let shown = std.bytes.Bytes.new()
+    if definition { shown.push_str(e.attdefs.default_value[i]) }
+    else { shown.push_str(e.attribs.value[i]) }
+    for next in lines.following {
+        if next == 0u64 || next == h || drop.lookup(next) is .Some(_) { continue }
+        let j = match by_handle.lookup(next) { .Some(index) => index, .None => continue }
+        if definition {
+            if e.attdefs.owner[j] != owner { continue }
+            shown.push_str("\\P")
+            shown.push_str(e.attdefs.default_value[j])
+        } else {
+            if e.attribs.owner[j] != owner { continue }
+            shown.push_str("\\P")
+            shown.push_str(e.attribs.value[j])
+        }
+        drop.insert(next, true)
+    }
+    let joined = shown.to_str() ?? ""
+    let text = move lines.text
+    if text.value == "" { text.value = joined.clone() }
+    let idx = e.attribute_text.len().to_u32() + 1u32
+    if definition {
+        e.attdefs.mtext_flag[i] = lines.kind
+        e.attdefs.embedded_index[i] = idx
+        e.attdefs.default_value[i] = text.value.clone()
+        if dwg && e.attdefs.halign[i] == 0i16 && e.attdefs.valign[i] == 0i16 {
+            let n = model.types.Vec3 { x: e.attdefs.nx[i], y: e.attdefs.ny[i], z: e.attdefs.nz[i] }
+            let start = model.types.Vec3 { x: e.attdefs.x[i], y: e.attdefs.y[i], z: e.attdefs.z[i] }
+            let (a, b, p, q) = placement(text, n, e.attdefs.rotation[i], e.attdefs.height[i], start)
+            e.attdefs.halign[i] = a
+            e.attdefs.valign[i] = b
+            e.attdefs.ax[i] = p.x
+            e.attdefs.ay[i] = p.y
+            e.attdefs.az[i] = p.z
+            e.attdefs.x[i] = q.x
+            e.attdefs.y[i] = q.y
+            e.attdefs.z[i] = q.z
+        }
+    } else {
+        e.attribs.mtext_flag[i] = lines.kind
+        e.attribs.embedded_index[i] = idx
+        e.attribs.value[i] = text.value.clone()
+        if dwg && e.attribs.halign[i] == 0i16 && e.attribs.valign[i] == 0i16 {
+            let n = model.types.Vec3 { x: e.attribs.nx[i], y: e.attribs.ny[i], z: e.attribs.nz[i] }
+            let start = model.types.Vec3 { x: e.attribs.x[i], y: e.attribs.y[i], z: e.attribs.z[i] }
+            let (a, b, p, q) = placement(text, n, e.attribs.rotation[i], e.attribs.height[i], start)
+            e.attribs.halign[i] = a
+            e.attribs.valign[i] = b
+            e.attribs.ax[i] = p.x
+            e.attribs.ay[i] = p.y
+            e.attribs.az[i] = p.z
+            e.attribs.x[i] = q.x
+            e.attribs.y[i] = q.y
+            e.attribs.z[i] = q.z
+        }
+    }
+    let plain = simple_text(joined)
+    e.attribute_text.push(move AttributeText { mtext: move text, has_single_line: plain, single_line: move joined })
+}
+
+pub fn ExtendedEntities.restore_attributes(mut e: ExtendedEntities, objects: model.objects.Store, extensions: Map<u64, u64>, dwg: bool) {
+    if objects.xrecords.len() == 0u64 || e.attdefs.len() + e.attribs.len() == 0u64 { return }
+    let defs = Map.new<u64, u64>()
+    let attrs = Map.new<u64, u64>()
+    let drop = Map.new<u64, bool>()
+    let seen = Map.new<u64, bool>()
+    let i = 0u64
+    while i < e.attdefs.len() {
+        if e.attdefs.embedded_index[i] == 0u32 { defs.insert(e.attdefs.handle[i], i) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < e.attribs.len() {
+        if e.attribs.embedded_index[i] == 0u32 { attrs.insert(e.attribs.handle[i], i) }
+        i = i + 1u64
+    }
+    for dict in objects.dictionaries.values_view() {
+        let h = extensions.lookup(dict.handle) ?? dict.owner
+        if h == 0u64 || drop.lookup(h) is .Some(_) { continue }
+        let handle = match dict.get("ACAD_MLATT") { .Some(id) => id, .None => continue }
+        if seen.lookup(handle) is .Some(_) { continue }
+        let record = match objects.get_xrecord(handle) { .Some(x) => x, .None => continue }
+        if !record.entries_complete { continue }
+        seen.insert(handle, true)
+        let lines = parse_lines(record)
+        if !lines.has_tag { continue }
+        if defs.lookup(h) is .Some(_) { bind_lines(mut e, defs, mut drop, h, move lines, true, dwg) }
+        else if attrs.lookup(h) is .Some(_) { bind_lines(mut e, attrs, mut drop, h, move lines, false, dwg) }
+    }
+    if drop.len() == 0u64 { return }
+    let d = AttDefRow.SoA.with_capacity(e.attdefs.len())
+    while e.attdefs.pop() is .Some(row) {
+        if drop.lookup(row.handle) is .None { d.push(move row) }
+    }
+    while d.pop() is .Some(row) { e.attdefs.push(move row) }
+    let a = AttribRow.SoA.with_capacity(e.attribs.len())
+    while e.attribs.pop() is .Some(row) {
+        if drop.lookup(row.handle) is .None { a.push(move row) }
+    }
+    while a.pop() is .Some(row) { e.attribs.push(move row) }
+}
