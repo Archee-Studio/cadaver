@@ -610,7 +610,7 @@ Native mode makes a LEADER into a hook-aware polyline or spline with a separate 
 
 `vellum edit in.dwg out.dxf move 10 0 --layer WALL` changes a selection and leaves the rest alone. Operations are `move`, `copy`, `rotate`, `rotate3d`, `mirror`, `scale`, `explode` and `delete`. The selection is a list of `--handle` values, or everything matching `--layer` and `--kind`. The answer is JSON with each old handle and the handles that now hold its geometry. `explode` takes lightweight and 2D or 3D polylines, solids, 3D faces, MTEXT, inserts without attributes or arrays, multilines, wipeouts and helixes, which become their spline.
 
-A DXF is edited as text. Only the groups an operation changes are rewritten, so linetypes, extended data and records Vellum does not model stay byte for byte, and new handles move `$HANDSEED` forward. Changed numbers are written with six decimals. A DWG input is first converted to DXF exactly as `convert` does, and is refused when that conversion would lose a record.
+A DXF is edited as text. Only the groups an operation changes are rewritten, so linetypes, extended data and records Vellum does not model stay byte for byte, and new handles move `$HANDSEED` forward. Changed numbers are written with every digit they need. A DWG input is first converted to DXF exactly as `convert` does, and is refused when that conversion would lose a record.
 
 DWG output is limited on purpose. The full DWG writers renumber handles and leave out records, so only `move` writes DWG, by patching the original records of simple entities with a `+Z` normal in R2004, R2010, R2013 and R2018 files. The result is read back and has to match the DXF result, or nothing is written.
 
