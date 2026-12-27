@@ -132,6 +132,8 @@ The plotter reads cached polylines, filled polygons, center-defined circles and 
 
 OLE2FRAME keeps its compound file in `ExtendedEntities.ole_bytes`. Use the row’s `data_start` and `data_len` to pass one frame to `solid.acis.extract_presentation`. It returns the bytes of a native raster image, a DIB bitmap or a Windows or enhanced metafile when present. The reader never runs the object or follows links. The plotter draws the frame and maps WMF and EMF rectangles, polylines and filled polygons into it. It skips unknown records and stops at the first invalid record boundary or after 100,000 records. For PNG and uncompressed 8-bit indexed, 24-bit BGR and 32-bit BGRA bitmaps, SVG and PDF embed the image once per source and reuse it for transformed inserts. PNG samples the same pixels at output resolution. The decoder accepts up to eight million pixels. A row of zero alpha bytes in an uncompressed 32-bit DIB is opaque. Unsupported picture formats show the frame alone. Clipping hides pixels at display time. The SVG and PDF still contain the complete image.
 
+GIF previews use the first image on its logical screen. Both palette layouts, transparent indices, interlacing and frame offsets are supported. Later frames and animation timing are ignored.
+
 The PNG reader supports grayscale, indexed, truecolor and alpha samples at all standard bit depths, including Adam7 interlacing and transparency keys. It checks chunk CRCs and limits decompression to the expected scanline size. Animated files supply only the default image.
 
 R2018 and DXF writers update the upper left and lower right corners in a recognized 128-byte header. They preserve the two other corners, extension bytes, stored size and compound sector layout. An unknown envelope passes through unchanged. DWG mode 2 becomes model space when crossing DXF because group 72 is a boolean.
@@ -267,6 +269,12 @@ For R2018 output, create one `dwg.dynamic.History` per solid using its zero-base
 The extended DWG reader loads the R2013 and R2018 AcDs datastore. It binds inline or paged modeler records by the full entity handle. A page must match the expected offset, total length, sequence and part size before any bytes reach the solid. An unreadable record leaves the previous body in place. Ordinary geometry and handle reads skip this section. Use `solid3ds.acis_start` and `solid3ds.acis_len` to slice `acis_bytes`. Attachment does not interpret the body or compute its reference point.
 
 When an R2018 solid has SAT text, the writer converts its records to SAB before storing them in AcDs. Binary input stays binary. Use `solid.acis_brep.sat_to_sab` to convert UTF-8 SAT bytes directly. It keeps one decoded record at a time. `solid.acis_brep.write_sab` accepts a parsed model and a flag for ASM BinaryFile4. The tests cover analytic surfaces, coordinates, topology and stream termination. Some spline and procedural subtype conventions remain unverified.
+
+### Wireframes, materials and revisions
+
+Look up a DWG modeler record by its zero-based `solid3ds` row with `ext.modeler.get_view(i)`. The record includes the display cache, reference point, viewport silhouettes, secondary modeler data, material references and revision fields. A wire keeps its local points and transform separately. Call `wire.position(point)` to apply its scale, basis and translation. The plan plot uses visible cached edges when it cannot draw the body.
+
+R2018 saves keep the cache header and isoline settings. They leave the display points and view-specific silhouettes for the receiving application to rebuild from the body. To create materials with the drawing, call `dwg.writer_ac32.write_solid_materials`. Set each input material's `handle` to the value used in the corresponding modeler bindings. The writer remaps those handles and clears unresolved pointers while keeping array indices and absolute references.
 
 ### Editing surfaces
 
