@@ -256,7 +256,13 @@ A HELIX stores a spline followed by the axis, radius, pitch, turn count, handedn
 
 When a new helix has only parameters, Vellum generates a bounded linear spline around the normalized axis. The plotter draws the projected axis when its endpoints differ. An imported spline takes precedence over parameter-based sampling.
 
-## Polyline vertex identifiers
+## Lightweight polylines
+
+Each `LwPolylineRow` stores an object plane. The vertices live in that plane at `elevation`. Groups 210, 220 and 230 carry the extrusion normal and group 39 carries the signed thickness. The default normal is positive Z. Bit 1 of group 70 closes the path and bit 128 continues its linetype across vertices.
+
+All four modern DWG writers share a single vertex encoder. The reader checks that each optional array fits the vertex count and that the record has enough bits before reading any vertices.
+
+### Polyline vertex identifiers
 
 The ASCII, SIMD and binary DXF readers keep LWPOLYLINE vertex identifiers in `LwVertexRow.vertex_id`. R2010 and newer DXF files use group 91. R13 through R2007 use the polyline’s extension dictionary. Its `ACAD_XREC_ROUNDTRIP` record carries a count and signed identifiers in chunks of up to 127 bytes. If any vertex already has a nonzero ID, the reader leaves that polyline’s IDs alone.
 
