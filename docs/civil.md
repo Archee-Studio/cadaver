@@ -230,6 +230,10 @@ Use `scan.network.parcel_boundary(index)` to get all closed loops, plan area and
 
 `dwg.civil_network.write_site`, `write_member`, `write_topology` and `write_parcel` return bodies for `NamedObjects.aec`. Supply the graph's member and face handles in edge and face order. Use the site's handle for the outside face. Supply each distinct parcel number once. Edge endpoints must agree at shared nodes. Finish a closed edge by repeating its first point with zero bulge and zero face IDs.
 
+Use `dwg.aec.add_sites(mut objects, root, node, sites)` to register a batch under a Civil root. Each site needs a unique name, a handle and a container handle. The writer assigns the site IDs and links the shared site node. Supply a topology body or `dwg.civil_network.empty_site_container(container, site, line_style)` for each container. Use zero for the line style when no style is registered. New sites take layer indices in spiral, arc, line order.
+
+Read `scan.site_settings(index)` by record index. The returned layers are drawing handles in the same order. `dwg.aec.patch_site_settings(data, handle, settings)` edits an R2018 site's name, description, display mode, elevation, tessellation, layers and parcel counters. Renaming a registered site also updates its node. Tessellation must be positive. Counters start at one.
+
 Use `dwg.aec.parcel_body(parcel, properties, name_id)` to write a parcel with a name, description, address, tax ID, style and label style. Supply a unique negative name ID for a stored name or zero for an unnamed parcel. The properties control pinning and tooltips. For compatibility with readers that only accept one label for named parcels, leave the name empty on multipart parcels.
 
 Read `scan.parcel_properties(index)` by record index. Pass the edited properties and the parcel handle to `dwg.aec.patch_parcel_properties(data, handle, properties)` for R2018. An empty name clears the stored name. Set the address or tax ID to `.None` to remove that key. Each part retains its label and face list.
