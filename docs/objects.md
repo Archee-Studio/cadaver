@@ -249,3 +249,21 @@ For `ObjectEdit.BreakData(handle, points)`, start with the point list from `deco
 `ObjectEdit.Index` takes a handle, Julian day and milliseconds. `ObjectEdit.IdBuffer` changes the flag byte while retaining every object ID. The host rebuilds its own acceleration data. Vellum keeps spatial and layer index caches intact during unrelated edits.
 
 The catalog recognizes fixed dummy, long transaction, plot style placeholder and project records. A project reports its declared byte count and any complete inline payload. Storage in a separate section stays in the source file.
+
+## Nested dictionaries
+
+For a new R2018 drawing, `NamedObjects.tree` holds named roots, dictionaries and XRecords. Assign each dictionary and record a unique nonzero input handle. Use `roots` for key and handle pairs in the named objects dictionary. Each nested key belongs to the dictionary that contains it. An owner of zero lets the writer infer the parent.
+
+```blood
+let objects = dwg.writer_ac32.NamedObjects.new()
+let tags = model.objects.Dictionary.new(71u64,0u64)
+tags.add_entry("Steel",72u64)
+tags.default_handle = .Some(72u64)
+let plate = model.objects.XRecord.new(72u64,71u64)
+plate.entries.push((1i32,.Str("Plate")))
+objects.tree.roots.push(("Tags",71u64))
+objects.tree.dictionaries.push(move tags)
+objects.tree.records.push(move plate)
+```
+
+A default must name a direct member. The writer checks names without regard to ASCII case and rejects repeated ownership, cycles and unreachable objects. A tree record can point to another tree object or a drawing entity. Forward references work in any declaration order.
