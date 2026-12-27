@@ -30,7 +30,7 @@ pub struct Outcome {
     pub report: Vec<u8>
 }
 
-pub const USAGE: str = "usage: vellum edit <input.dwg|input.dxf> <output.dxf|output.dwg> <operation> <selection>\noperations: move dx dy [dz] | copy dx dy [dz] | rotate cx cy degrees | rotate3d x1 y1 z1 x2 y2 z2 degrees | mirror x1 y1 x2 y2 | scale cx cy [cz] factor | explode | delete\nselection: --handle hex (repeatable), or --layer name and/or --kind DXF_TYPE (repeatable)\nA DWG output needs an R2004, R2010, R2013 or R2018 DWG input, and explodes only lightweight polylines, solids and 3D faces."
+pub const USAGE: str = "usage: vellum edit <input.dwg|input.dxf> <output.dxf|output.dwg> <operation> <selection>\noperations: move dx dy [dz] | copy dx dy [dz] | rotate cx cy degrees | rotate3d x1 y1 z1 x2 y2 z2 degrees | mirror x1 y1 x2 y2 | scale cx cy [cz] factor | explode | delete\nselection: --handle hex (repeatable), or --layer name and/or --kind DXF_TYPE (repeatable)\nA DWG output needs an R2004, R2010, R2013 or R2018 DWG input, and explodes only blocks, lightweight polylines, solids and 3D faces."
 
 priv fn upper(s: str) -> str { std.text.ascii_upper_str(s) }
 
@@ -236,6 +236,58 @@ priv fn transform(mut m: Model, request: Request, handles: [u64]) -> edit.spatia
     }
 }
 
+priv fn motion(request: Request) -> dwg.delta.Motion {
+    let n = request.numbers.view_of()
+    match request.operation {
+        .Move => dwg.delta.Motion { tx: n[0u64], ty: n[1u64], tz: if n.len() > 2u64 { n[2u64] } else { 0.0 }, plain: true }
+        .Rotate => {
+            let turn = n[2u64] * 0.017453292519943295
+            let c = std.f64.cos(turn)
+            let s = std.f64.sin(turn)
+            dwg.delta.Motion {
+                a: c, b: 0.0 - s, c: s, d: c, tx: n[0u64] - (c * n[0u64] - s * n[1u64]),
+                ty: n[1u64] - (s * n[0u64] + c * n[1u64]), turn: turn, plain: true,
+            }
+        }
+        .Scale => {
+            let f = n[n.len() - 1u64]
+            let z = if n.len() > 3u64 { n[2u64] } else { 0.0 }
+            dwg.delta.Motion { a: f, d: f, tx: n[0u64] * (1.0 - f), ty: n[1u64] * (1.0 - f), tz: z * (1.0 - f), size: f, plain: f > 0.0 }
+        }
+        _ => dwg.delta.Motion {}
+    }
+}
+
+priv struct Carry {
+    matrix: model.transform.Mat4
+    size: f64
+}
+
+priv fn carry(request: Request) -> Carry {
+    let n = request.numbers.view_of()
+    match request.operation {
+        .Rotate => Carry {
+            matrix: model.transform.Mat4.rotation_with_origin(model.types.Vec3 { z: 1.0 }, n[2u64] * 0.017453292519943295, model.types.Vec3 { x: n[0u64], y: n[1u64] }),
+            size: 1.0,
+        }
+        .Rotate3d => Carry {
+            matrix: model.transform.Mat4.rotation_with_origin(
+                model.types.Vec3 { x: n[3u64] - n[0u64], y: n[4u64] - n[1u64], z: n[5u64] - n[2u64] }, n[6u64] * 0.017453292519943295, point(n, 0u64)),
+            size: 1.0,
+        }
+        .Mirror => Carry {
+            matrix: model.transform.Mat4.mirror_plane(model.types.Vec3 { x: n[0u64], y: n[1u64] }, model.types.Vec3 { x: n[1u64] - n[3u64], y: n[2u64] - n[0u64] }),
+            size: 1.0,
+        }
+        .Scale => {
+            let center = model.types.Vec3 { x: n[0u64], y: n[1u64], z: if n.len() > 3u64 { n[2u64] } else { 0.0 } }
+            let f = n[n.len() - 1u64]
+            Carry { matrix: model.transform.Mat4.scaling_with_origin(f, f, f, center), size: std.f64.abs(f) }
+        }
+        _ => Carry { matrix: offset(n), size: 1.0 }
+    }
+}
+
 priv fn past(operation: Operation) -> str {
     match operation {
         .Move => "move"
@@ -284,7 +336,8 @@ priv fn counterpart(data: [u8], sheet: edit.splice.Sheet, record: u64, other: [u
 priv fn rewritable(kind: str) -> bool {
     kind == "LINE" || kind == "CIRCLE" || kind == "ARC" || kind == "POINT" || kind == "ELLIPSE" || kind == "LWPOLYLINE"
         || kind == "TEXT" || kind == "MTEXT" || kind == "INSERT" || kind == "ATTRIB" || kind == "SOLID" || kind == "TRACE"
-        || kind == "3DFACE" || kind == "RAY" || kind == "XLINE" || kind == "SPLINE"
+        || kind == "3DFACE" || kind == "RAY" || kind == "XLINE" || kind == "SPLINE" || kind == "HATCH" || kind == "LEADER"
+        || kind == "POLYLINE" || kind == "VERTEX" || kind == "DIMENSION"
 }
 
 priv fn in_place(data: [u8], sheet: edit.splice.Sheet, selected: [u64], operation: Operation, first: u64) -> dwg.delta.EditPlan fails { vellum.engine.Error } {
@@ -395,13 +448,71 @@ priv fn verify(expected: [u8], patched: [u8]) fails { vellum.engine.Error } {
     if count != 0u64 { fail vellum.engine.Error { msg: "the DWG would lose entities; write a .dxf instead; nothing was written" } }
 }
 
+priv struct Pictures {
+    blocks: Map<str, u64> = Map.new<str, u64>()
+    users: Map<str, u64> = Map.new<str, u64>()
+}
+
+priv fn named(data: [u8], sheet: edit.splice.Sheet, record: u64) -> Option<str> {
+    let held = edit.splice.value(data, sheet, record, 2i64) ?? return .None
+    let text = held.to_str() ?? return .None
+    if text.len() == 0u64 { return .None }
+    .Some(text.clone())
+}
+
+priv fn pictures(data: [u8], sheet: edit.splice.Sheet) -> Pictures {
+    let out = Pictures {}
+    for i in 0u64..sheet.records.len() {
+        let kind = edit.splice.kind_of(data, sheet, i)
+        if edit.splice.is_word(kind, "BLOCK") {
+            if named(data, sheet, i) is .Some(name) { out.blocks.insert(name, i) }
+        } else if edit.splice.is_word(kind, "DIMENSION") || edit.splice.is_word(kind, "INSERT") {
+            if named(data, sheet, i) is .Some(name) {
+                let seen = out.users.lookup(name) ?? 0u64
+                out.users.insert(name, seen + 1u64)
+            }
+        }
+    }
+    move out
+}
+
+priv fn with_pictures(data: [u8], sheet: edit.splice.Sheet, selected: [u64], operation: Operation) -> Vec<u64> fails { vellum.engine.Error } {
+    let out = Vec.new<u64>()
+    let taken = Map.new<u64, u8>()
+    let dimensioned = false
+    for record in selected {
+        out.push(record)
+        taken.insert(record, 1u8)
+        if edit.splice.is_word(edit.splice.kind_of(data, sheet, record), "DIMENSION") { dimensioned = true }
+    }
+    if !dimensioned { return move out }
+    let index = pictures(data, sheet)
+    for record in selected {
+        if kind_text(data, sheet, record) != "DIMENSION" { continue }
+        if operation != .Move && operation != .Rotate {
+            fail refuse(operation, data, sheet, record, "a dimension can only be moved, rotated or deleted")
+        }
+        let name = named(data, sheet, record) ?? fail refuse(operation, data, sheet, record, "it has no drawn picture")
+        if (index.users.lookup(name) ?? 0u64) != 1u64 { fail refuse(operation, data, sheet, record, "its drawn picture is shared") }
+        let k = (index.blocks.lookup(name) ?? fail refuse(operation, data, sheet, record, "its drawn picture is missing")) + 1u64
+        while k < sheet.records.len() && !edit.splice.is_word(edit.splice.kind_of(data, sheet, k), "ENDBLK") {
+            if !taken.contains(k) { taken.insert(k, 1u8); out.push(k) }
+            k = k + 1u64
+        }
+    }
+    move out
+}
+
 priv fn geometry(mut work: Work, data: [u8], sheet: edit.splice.Sheet, selected: [u64], raw: [u8], old: [u8], request: Request, dwg_out: bool) -> Vec<u8> fails { vellum.engine.Error } {
     let operation = request.operation
     let old_sheet = scan(old)?
     let handles = Vec.new<u64>()
-    for record in selected {
+    let chosen = selected.len()
+    let wanted = with_pictures(data, sheet, selected, operation)?
+    let moving = wanted.view_of()
+    for record in moving {
         let kind = kind_text(data, sheet, record)
-        if (std.text.find(kind, "DIMENSION") ?? 18446744073709551615u64) != 18446744073709551615u64 || kind == "ACAD_TABLE" {
+        if kind == "ACAD_TABLE" || ((std.text.find(kind, "DIMENSION") ?? 18446744073709551615u64) != 18446744073709551615u64 && kind != "DIMENSION") {
             fail refuse(operation, data, sheet, record, "its drawn picture would not follow")
         }
         if kind == "VIEWPORT" && operation != .Move {
@@ -421,11 +532,21 @@ priv fn geometry(mut work: Work, data: [u8], sheet: edit.splice.Sheet, selected:
         }
         fail vellum.engine.Error { msg: "cannot $verb an unsupported entity:$names; nothing was written" }
     }
-    let patched = if dwg_out { write_in_place(raw, after, in_place(data, sheet, selected, operation, work.next)?)? } else { Vec.new<u8>() }
+    let patched = if dwg_out {
+        let plan = in_place(data, sheet, moving, operation, work.next)?
+        plan.motion = motion(request)
+        let shift = carry(request)
+        plan.matrix = .Some(shift.matrix)
+        plan.size = shift.size
+        write_in_place(raw, after, plan)?
+    } else { Vec.new<u8>() }
     let new = serialize(move after)?
     let new_sheet = scan(new.view_of())?
     let copying = operation == .Copy
-    for record in selected {
+    let shift = carry(request)
+    let all = edit.splice.objects(data, sheet)
+    for at in 0u64..moving.len() {
+        let record = moving[at]
         let before = counterpart(data, sheet, record, old, old_sheet) ?? fail refuse(operation, data, sheet, record, "it cannot be rewritten faithfully")
         let next = counterpart(data, sheet, record, new.view_of(), new_sheet) ?? fail refuse(operation, data, sheet, record, "it cannot be rewritten faithfully")
         let unit = edit.splice.unit(sheet, record)
@@ -437,12 +558,24 @@ priv fn geometry(mut work: Work, data: [u8], sheet: edit.splice.Sheet, selected:
             }
         }
         let text = std.bytes.Bytes.new()
+        let owned = Vec.new<u64>()
+        if copying && !dwg_out && all.end > 0u64 {
+            for r in unit {
+                for held in edit.splice.owned_by(data, sheet, all, r) {
+                    if names.handles.contains(held) { continue }
+                    names.handles.insert(held, work.next)
+                    work.next = work.next + 1u64
+                    owned.push(held)
+                }
+            }
+        }
         let i = 0u64
         while i < unit.len() {
             if edit.splice.unmoved(data, sheet, unit[i], old, old_sheet, before[i]) is .Some(code) {
                 fail refuse(operation, data, sheet, record, "group $code holds geometry that would stay behind")
             }
             let change = edit.splice.changes(data, sheet, unit[i], old, old_sheet, before[i], new.view_of(), new_sheet, next[i])
+            edit.splice.carry_data(data, sheet, unit[i], shift.matrix, shift.size, mut change)
             if copying || change.touched {
                 let one = std.bytes.Bytes.new()
                 edit.splice.emit(data, sheet, unit[i], change, names, mut one)
@@ -454,11 +587,13 @@ priv fn geometry(mut work: Work, data: [u8], sheet: edit.splice.Sheet, selected:
         let done = Change { handle: sheet.records[record].handle, kind: kind_text(data, sheet, record) }
         if copying {
             work.plan.add_after(unit[unit.len() - 1u64], text.into_vec())
+            work.plan.objects_end = all.end
+            edit.splice.copy_owned(data, sheet, all, owned.view_of(), names, mut work.plan.objects)
             done.fresh.push(names.handles.lookup(done.handle) ?? 0u64)
         } else {
             done.fresh.push(done.handle)
         }
-        work.changes.push(move done)
+        if at < chosen { work.changes.push(move done) }
     }
     move patched
 }
@@ -598,14 +733,36 @@ priv fn piece(d: model.doc.CadDocument, i: u64, source: u64, target: u64) -> Opt
     .None
 }
 
+priv fn member_of(data: [u8], sheet: edit.splice.Sheet, record: u64, insert: u64, target: u64, parts: u64, row: u64) -> dwg.delta.Member {
+    let layer = edit.splice.value(data, sheet, record, 8i64)
+    let color = edit.splice.value(data, sheet, record, 62i64)
+    let style = edit.splice.value(data, sheet, record, 6i64)
+    let weight = edit.splice.value(data, sheet, record, 370i64)
+    dwg.delta.Member {
+        source: sheet.records[record].handle, target, insert, parts, row,
+        layer: if layer is .Some(v) { edit.splice.is_word(v, "0") } else { true },
+        color: edit.splice.value(data, sheet, record, 420i64) is .None && number_is(color, 0.0),
+        linetype: if style is .Some(v) { upper((v.to_str() ?? "").clone()) == "BYBLOCK" } else { false },
+        weight: number_is(weight, -2.0),
+    }
+}
+
+priv fn number_is(value: Option<[u8]>, wanted: f64) -> bool {
+    let held = value ?? return false
+    let text = (held.to_str() ?? "").clone()
+    let n = std.num.parse_f64(std.text.trim(text)) ?? return false
+    n == wanted
+}
+
 priv fn explode(mut work: Work, data: [u8], sheet: edit.splice.Sheet, selected: [u64], raw: [u8], dwg_out: bool) -> Vec<u8> fails { vellum.engine.Error } {
     let m = load(raw)?
     let plan = dwg.delta.EditPlan {}
+    let all = edit.splice.objects(data, sheet)
     for record in selected {
         if dwg_out {
             let kind = kind_text(data, sheet, record)
-            if kind != "LWPOLYLINE" && kind != "SOLID" && kind != "3DFACE" {
-                fail refuse(.Explode, data, sheet, record, "only lightweight polylines, solids and 3D faces can be exploded inside the DWG, write a .dxf instead")
+            if kind != "LWPOLYLINE" && kind != "SOLID" && kind != "3DFACE" && kind != "INSERT" {
+                fail refuse(.Explode, data, sheet, record, "only blocks, lightweight polylines, solids and 3D faces can be exploded inside the DWG, write a .dxf instead")
             }
         }
         if kind_text(data, sheet, record) == "HELIX" {
@@ -640,6 +797,12 @@ priv fn explode(mut work: Work, data: [u8], sheet: edit.splice.Sheet, selected: 
             let source = sheet.records[record].handle
             let listing = dwg.delta.Listing { head: source }
             let n = 0u64
+            while n < built.doc.order_kind.len() && !built.members.is_empty() {
+                let member = built.members[n]
+                plan.members.push(member_of(data, sheet, member, source, work.next + n, plan.parts.len(), n))
+                listing.added.push(work.next + n)
+                n = n + 1u64
+            }
             while n < built.doc.order_kind.len() {
                 let made = piece(built.doc, n, source, work.next + n) ?? fail refuse(.Explode, data, sheet, record, "its parts cannot be written inside the DWG")
                 plan.pieces.push(move made)
@@ -660,9 +823,13 @@ priv fn explode(mut work: Work, data: [u8], sheet: edit.splice.Sheet, selected: 
             k = k + 1u64
         }
         let unit = edit.splice.unit(sheet, record)
-        for r in unit { work.plan.drop.insert(r, 1u8) }
+        for r in unit {
+            work.plan.drop.insert(r, 1u8)
+            for held in edit.splice.owned_by(data, sheet, all, r) { work.plan.cut(all, held) }
+        }
         work.plan.add_after(unit[unit.len() - 1u64], added.into_vec())
         work.changes.push(move done)
+        if dwg_out && !built.members.is_empty() { plan.parts.push(move built.doc) }
     }
     if !dwg_out { return Vec.new<u8>() }
     plan.seed = work.next
@@ -714,7 +881,11 @@ pub fn run(raw: [u8], request: Request, target: Target) -> Outcome fails { vellu
     let original = load(raw)?
     let page = original.doc.code_page.clone()
     let old = serialize(move original)?
-    let data = if from_dwg {
+    let data = if from_dwg && !target.dwg {
+        let drawing = vellum.engine.Drawing.open_plot(duplicate(raw))?
+        drawing.keep_layouts(raw)
+        drawing.convert_dxf(false)?
+    } else if from_dwg {
         duplicate(old.view_of())
     } else if binary {
         try { dxf.binary.binary_to_ascii_dxf(raw)? }
@@ -740,9 +911,13 @@ pub fn run(raw: [u8], request: Request, target: Target) -> Outcome fails { vellu
         if target.dwg {
             patched = write_in_place(raw, load(raw)?, in_place(data.view_of(), sheet, selected.view_of(), operation, top)?)?
         }
+        let all = edit.splice.objects(data.view_of(), sheet)
         for record in selected {
             let done = Change { handle: sheet.records[record].handle, kind: kind_text(data.view_of(), sheet, record) }
-            for r in edit.splice.unit(sheet, record) { work.plan.drop.insert(r, 1u8) }
+            for r in edit.splice.unit(sheet, record) {
+                work.plan.drop.insert(r, 1u8)
+                for held in edit.splice.owned_by(data.view_of(), sheet, all, r) { work.plan.cut(all, held) }
+            }
             work.changes.push(move done)
         }
     } else if operation == .Explode {
