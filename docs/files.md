@@ -34,7 +34,7 @@ The layout follows acadrust: RC4 on each page marked as encrypted, with a key fr
 
 ## Saving and converting
 
-The `convert` targets `dwg-ac15`, `dwg-ac18`, `dwg-ac21` and `dwg-ac32` write R2000, R2004, R2007 and R2018. From Blood, `dwg.writer_ac32.write_dwg_ac32` saves R2018 with named block geometry.
+The `convert` targets `dwg-ac15`, `dwg-ac18`, `dwg-ac21` and `dwg-ac32` write R2000, R2004, R2007 and R2018. From Blood, `dwg.writer_ac32.encode(drawing, extended, .AC1032)` saves R2018 with named block geometry.
 
 The R10 DWG reader accepts AC1006 drawings with 158 or 160 header variables. It follows relocation records and assigns handles when the file omits them. An unknown numeric DWG signature returns an error.
 

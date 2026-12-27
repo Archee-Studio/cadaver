@@ -50,7 +50,11 @@ With a font folder, TrueType text is sized by cap height, as a CAD program sizes
 
 A referenced image's clip vertices count rows from the top of the image, as wipeouts and captured maps do, and its pixel centres sit on whole numbers. acadrust counts image rows from the bottom.
 
+A plot wraps a periodic spline stored by its control points into its closed curve and draws a spline stored by fit points as the cubic through them, where acadrust reads the periodic knots as clamped and fits its own curve.
+
 Plots leave out what a CAD plot leaves out: invisible entities, layers that are off, frozen or marked not to plot, and the constraint dimensions of dynamic blocks on `*ADSK_CONSTRAINTS`. acadrust keeps non-plotting layers and draws the constraint dimensions.
+
+A plot places a TEXT whose normal points along -Z in object coordinates, as the file stores it, where acadrust reads its point as a world point, and turns and stretches aligned and fit TEXT between their two points. MTEXT holding format codes keeps its attachment point, draws its underlines, follows `\T` tracking and lies in the plane its normal and world X direction give, where acadrust drops the attachment and the underlines, ignores the tracking and reads the direction as an angle in that plane. The width, oblique and mirror settings of a text style are not applied to TEXT a second time, since the entity carries its own. RTEXT reads `%%` codes, hatch loops that cross fill even-odd, and proxy graphics draw more record types than acadrust does. Hidden lines and shading are computed for the plot itself, where acadrust leaves them to its GPU.
 
 An R2000 drawing written by Vellum gives every viewport its record in the viewport entity table. acadrust does so only for R14 and older and writes a null reference for a viewport of a newer drawing.
 
@@ -64,19 +68,23 @@ Extended data distances are scaled by a correctly rounded cube root of the volum
 
 A Civil record that holds a number which is not finite is refused, where acadrust keeps the number. A point number setting above 2147483647 is refused, where acadrust stores it as a negative number.
 
+A widening or reversal transition and a reverse-curve group of a stored alignment are solved by a search from several starting values that keeps the shortest solution. The search follows the last bit of sine and cosine, which differs between math libraries, so where no plain solution turns up and only one winding many times round is left, Vellum and acadrust can settle on different ones.
+
 A move, turn or scale carries the stored pattern origin of a hatch along and gives a hatch without one none, where acadrust records one.
 
 A dictionary cloning flag outside 0 to 5 is kept as read, where acadrust writes 0.
 
 An empty assembly can be removed, where acadrust refuses an assembly with no subassembly. A subassembly package is read only when every local header agrees with the central directory (name, flags, method, sizes, checksum, disk numbers), where acadrust reads by the central directory alone. The writers of a package's content types and workflow order attributes differently, with the same XML.
 
-A move keeps the stored angles of an arc, where acadrust brings them into one turn. An image definition with no pixel height has no aspect ratio, where acadrust answers 1.
+A move keeps the stored angles of arcs, text, points, underlays, shapes and hatches, where acadrust brings them into one turn. An image definition with no pixel height has no aspect ratio, where acadrust answers 1.
 
 An entity that claims an ordinary block which the block header does not list is left out of the document, where acadrust keeps it outside the block. The lazy reader does not apply the member lists.
 
 A read that folds the copies of an annotative object back into one keeps their layers, where acadrust removes a layer nothing else uses and reports its handle. Every entity names its layer by position, so a read does not renumber the layers.
 
 A solid history kept from a source drawing is written as it was stored, so one without an evaluation graph stays without one, where acadrust adds a graph before it writes. A history opened for editing and written by Vellum has the graph.
+
+A custom entity that no reader decodes is written back only into the DWG version it came from, with its handles mapped to the new drawing, and a handle that names no written record becomes null, where acadrust copies the record bytes. A group lists the members that were written, where acadrust keeps every handle. A format record read from DXF has no binary body, so a DWG write of it is refused, where acadrust writes an empty one.
 
 Vellum does not build a stored AEC or Civil record again from its parts. An edit patches the stored bits, which keeps the reference forms and padding, a write at the source version carries an unchanged object record as stored, and no writer carries one to another DWG version.
 

@@ -12,7 +12,7 @@ A visible ATTRIB is drawn once at its stored position, even for an array. A stan
 
 ## Blocks and clipping
 
-Plots expand nested INSERT and MINSERT references. Each array cell starts at the block base point, rotation applies to the row and column spacing, and scale to the block geometry. A member on layer `0` takes the insert's layer, and ByBlock colour, lineweight and linetype follow the insert. Members are tessellated in local XY before placement, so the result is a top view without the depth of single vertices.
+Plots expand nested INSERT and MINSERT references. Each array cell starts at the block base point, rotation applies to the row and column spacing, and scale to the block geometry. A member on layer `0` takes the insert's layer, and ByBlock colour, lineweight and linetype follow the insert. A linetype a member takes from the insert also cuts its wide band. Members are tessellated in local XY before placement, so the result is a top view without the depth of single vertices.
 
 `Scene.skipped_inserts` counts missing targets, cycles, empty arrays and arrays over one million cells. A scene stops expanding after eight million work units (traversal steps, source ranges, segments and triangle indices) and counts that too. With `Scene.collect_sources`, `SourceRange.handle` names the outer reference and `member` the original geometry.
 
@@ -72,6 +72,10 @@ A lightweight or 2D polyline with width is filled as a band, tapers and dashes i
 The DWG readers resolve layer linetypes after the tables. R2000 to R2007 and R2018 output remap the pattern's text styles and definitions; the limit is 255 elements and 256 units of text including terminators, stored as bytes with Unicode escapes in R2000 and R2004 and as UTF-16 later. DXF elements keep lengths, flags, style handles, offsets, scale and rotation in degrees. R12 keeps lengths only.
 
 ## Color tables
+
+In a DWG, Architecture walls, doors, windows, openings, stairs, railings, curtain walls and grids are drawn as symbols from their own data, and a multi-view block from the block it places. Other AEC and Civil 3D objects, and any that cannot be read, are drawn from their whole cached graphics, where acadrust keeps only the polylines.
+
+Without a pen table, a wireframe plot of a drawing with `LWDISPLAY` on draws each line at its object lineweight: ByLayer takes the layer's, and the default is 0.25 mm. With `LWDISPLAY` off, lines are hairlines.
 
 `vellum convert plan.dwg sheet.pdf pdf --ctb office.ctb` plots a white sheet; combine with `--viewport` for a layout. The pens work with DXF input and SVG and PNG output too. Indexed colors follow the table's color overrides, grayscale, screening and scaled widths. True colors keep their RGB and object width. PDF uses points, screen formats 96 pixels per inch, zero width is a hairline and raster strokes have round caps. Named styles, custom end and join settings and fill overrides are not applied.
 
@@ -134,3 +138,16 @@ The plotter draws cached proxy polylines, filled polygons, center-defined circle
 ## Fills and solids
 
 `Drawing.open_plot` loads inline SAT and binary bodies. The top view follows face boundaries, removes repeated projected segments within a body and skips unreadable bodies; spheres and tori without trim loops get analytic rings. Curves use the drawing chord tolerance, at most 128 segments per ring. Set `scene.visual_style` before `Drawing.compile_into` to request fills; the shaded view uses front-facing mesh triangles and falls back to outlines when none project. These projections do not resolve occlusion between bodies, and tilted tori use approximate rings. See [solids](solids.md#tessellation).
+
+## On the graphics card
+
+`pkg/gpu` draws the same scene offscreen on the graphics card, with a depth buffer and 4x multisampling, as acadrust's `render_rgba` does. `examples/gpu-plot` writes it to a PNG:
+
+```sh
+blood build gpu_plot.main --release -o gpu_plot
+./gpu_plot plan.dwg plan.png 1600 1200
+```
+
+The package is optional: `app` does not depend on it, so the `vellum` command makes no foreign calls. Only macOS has a device layer, written for Metal. `shader.wgsl` is kept beside it for a layer on Linux and Windows, which is not written. The camera, instances, atlas and buffers need no device.
+
+The scene carries line segments and triangles, so circles, splines and text reach the card as segments at the chosen tolerance. `Batch` also takes arcs, NURBS, spheres, tori and glyph runs from a caller that has them. Picking, panning and a window belong to the caller.

@@ -651,7 +651,7 @@ fn wrap_sentinel_section_ac32(
 
 fn write_classes_ac32(
     lwpoly_count: i32, a: NamedObjects, ext: model.entities_ext.ExtendedEntities, associations: Associations,
-    version: bits.version.Version, extra: [model.attached.Stored],
+    version: bits.version.Version, unread: u64, extra: [model.attached.Stored],
 ) -> Vec<u8> {
     let b: ObjBuilder32 = ObjBuilder32.versioned(version)
     if version >= .AC1021 {
@@ -664,7 +664,7 @@ fn write_classes_ac32(
     let ids = geometry_classes(classes.last + associations.active, ext)
     let color_last = if a.book_colors.len() > 0u64 { ids.last + 1i16 } else { ids.last }
     let base = proxy_base(ids.last, a)
-    b.main.write_bit_short(base + ext.proxy_classes.len().to_i16() + extra.len().to_i16())
+    b.main.write_bit_short(base + (ext.proxy_classes.len() + unread).to_i16() + extra.len().to_i16())
     bits.stream.BitWriter.write_byte(mut b.main, 0u8)
     bits.stream.BitWriter.write_byte(mut b.main, 0u8)
     bits.stream.BitWriter.write_bit(mut b.main, true)
@@ -772,6 +772,13 @@ fn write_classes_ac32(
     if a.book_colors.len() > 0u64 { object_class(mut b, color_last, "AcDbColor", "DBCOLOR", a.book_colors.len()) }
     if a.raster_variables is .Some(_) { object_class(mut b,color_last + 1i16,"AcDbRasterVariables","RASTERVARIABLES",1u64) }
     emit_proxy_classes(mut b, ext, base)
+    if unread > 0u64 {
+        for i in 0u64..ext.unread_classes.len() {
+            let c = ext.unread_classes[i]
+            emit_registration(mut b, base + (ext.proxy_classes.len() + i + 1u64).to_i16(), c, 498i16, c.count)
+        }
+    }
+    if ids.detail_style != 0i16 { object_class(mut b, ids.detail_style, "AcDbDetailViewStyle", "ACDBDETAILVIEWSTYLE", ext.styles.details.len()) }
     for item in extra {
         b.main.write_bit_short(item.class)
         b.main.write_bit_short(item.proxy_flags)
@@ -2154,10 +2161,6 @@ fn finalize_ac32(move fw: Ac32FileWriter) -> Vec<u8> {
     fw.buf
 }
 
-pub fn write_dwg_ac32(d: model.doc.CadDocument) -> Vec<u8> {
-    write_geometry(d, model.entities_ext.ExtendedEntities.new())
-}
-
 priv fn modeled_materials(mut objects: NamedObjects, ext: model.entities_ext.ExtendedEntities) {
     let i = 0u64
     for (handle, material) in ext.modeler_materials {
@@ -2187,23 +2190,25 @@ priv fn geometry_objects(d: model.doc.CadDocument, ext: model.entities_ext.Exten
     objects
 }
 
-fn write_geometry(d: model.doc.CadDocument, ext: model.entities_ext.ExtendedEntities) -> Vec<u8> {
-    for p in ext.proxy_entities {
-        if p.native is .Some(.Format { source }) && !(source is .Some(.AC1032)) { return Vec.new<u8>() }
+pub fn encode(d: model.doc.CadDocument, ext: model.entities_ext.ExtendedEntities, version: bits.version.Version) -> Vec<u8> fails { Error } {
+    let full = version >= .AC1032
+    if full {
+        for p in ext.proxy_entities {
+            if p.native is .Some(.Format { source }) && source is .None { fail Error { msg: "A proxy entity read from DXF has no DWG record" } }
+        }
     }
     let blocks = model.blocks.Plan.build(d)
-    let objects = geometry_objects(d,ext,blocks)
-    encode_geometry(d, objects, Map.new<u64, u64>(), move blocks, ext, move MapPlan {}, move DynamicPlan {}, move Associations {}, .AC1032) ?? Vec.new<u8>()
+    let objects = if full { geometry_objects(d, ext, blocks) } else { older_objects(d, ext, blocks, version) }
+    encode_geometry(d, objects, Map.new<u64, u64>(), move blocks, ext, move MapPlan {}, move DynamicPlan {}, move Associations {}, version)?
 }
 
-fn write_older(d: model.doc.CadDocument, ext: model.entities_ext.ExtendedEntities, version: bits.version.Version) -> Vec<u8> {
+priv fn older_objects(d: model.doc.CadDocument, ext: model.entities_ext.ExtendedEntities, blocks: model.blocks.Plan, version: bits.version.Version) -> NamedObjects {
     let objects = NamedObjects.new()
     if ext.raster_images.len() + ext.image_defs.len() > 0u64 { collect_images(mut objects, ext) }
     if version >= .AC1018 { objects.add_books(d.appearance, ext.appearance) }
     if version >= .AC1021 { modeled_materials(mut objects, ext) }
-    let blocks = model.blocks.Plan.build(d)
     objects.hold_styles(d, ext, blocks, version)
-    encode_geometry(d, objects, Map.new<u64, u64>(), move blocks, ext, move MapPlan {}, move DynamicPlan {}, move Associations {}, version) ?? Vec.new<u8>()
+    objects
 }
 
 fn ObjectStream32.space(os: ObjectStream32, owner: u64) -> u64 {
@@ -2311,6 +2316,7 @@ priv fn record_owners(ext: model.entities_ext.ExtendedEntities) -> Vec<u64> {
     for item in ext.position_markers { owners.push(item.owner) }
     for item in ext.coordination_models { owners.push(item.owner) }
     for item in ext.proxy_entities { owners.push(item.owner) }
+    for item in ext.unread { owners.push(item.owner) }
     for item in ext.section_symbols { owners.push(item.owner) }
     for item in ext.view_borders { owners.push(item.owner) }
     owners
@@ -2344,7 +2350,8 @@ priv fn encode_geometry(
     let full = version >= .AC1032
     let page = if full { 30u16 } else { bits.legacy.dwg_page(bits.legacy.dwg_index(d.code_page)) }
     validate_embedded(ext.embedded,a)?
-    let apps = prepare_apps(a, d.tables, ids, blocks, registered_names(d.tables)?)?
+    let app_page: Option<u16> = if version < .AC1021 { .Some(page) } else { .None }
+    let apps = prepare_apps(a, d.tables, ids, blocks, registered_names(d.tables)?, app_page)?
     add_app_names(mut apps.names, d.attached)
     let os: ObjectStream32 = ObjectStream32.new()
     os.version = version
@@ -2473,7 +2480,7 @@ priv fn encode_geometry(
         }
         next_h = next_h + 2u64 * vertex_records.len()
     }
-    geometry.defer_bindings = ext.appearance.styles.len() != 0u64 || ext.appearance.previews.len() != 0u64 || full && (ext.appearance.values.len() != 0u64 || !ext.leader_xdata.is_empty())
+    geometry.defer_bindings = ext.appearance.styles.len() != 0u64 || ext.appearance.previews.len() != 0u64 || !ext.leader_xdata.is_empty() || full && ext.appearance.values.len() != 0u64
     geometry.hidden_mask = hidden_mask(d)
     os.hidden_mask = geometry.hidden_mask
     if sheet != 0u64 { geometry.spaces.insert(sheet, H_PAPER_SPACE_BR) }
@@ -2488,7 +2495,7 @@ priv fn encode_geometry(
             li = li + 1u64
         }
     }
-    if ext.leaders.len() > 0u64 || ext.viewports.len() > 0u64 || !ext.dimension_xdata.is_empty() || !ext.dimension_links.is_empty() || !ext.proxy_entities.is_empty() || ext.hatch_boundary_handles.len() > 0u64 || ext.tables.len() > 0u64 || ext.arc_texts.len() > 0u64 {
+    if ext.leaders.len() > 0u64 || ext.viewports.len() > 0u64 || !ext.dimension_xdata.is_empty() || !ext.dimension_links.is_empty() || !ext.proxy_entities.is_empty() || !ext.unread.is_empty() || ext.hatch_boundary_handles.len() > 0u64 || ext.tables.len() > 0u64 || ext.arc_texts.len() > 0u64 {
         let ord = 0u64
         while ord < ent_count {
             if ord_handles[ord] != 0u64 {
@@ -2567,7 +2574,7 @@ priv fn encode_geometry(
     }
     let links = Vec.new<(str, u64)>()
     let section_styles = next_h
-    if full && !ext.section_styles.is_empty() {
+    if !ext.section_styles.is_empty() {
         for item in ext.section_styles {
             if item.handle != 0u64 { references.insert(item.handle, next_h) }
             next_h = next_h + 1u64
@@ -2575,9 +2582,25 @@ priv fn encode_geometry(
         links.push(("ACAD_SECTIONVIEWSTYLE", next_h))
         next_h = next_h + 1u64
     }
+    let detail_styles = next_h
+    if !ext.styles.details.is_empty() {
+        for row in ext.styles.details {
+            references.insert(row.1, next_h)
+            next_h = next_h + 1u64
+        }
+        links.push(("ACAD_DETAILVIEWSTYLE", next_h))
+        next_h = next_h + 1u64
+    }
+    let unread = unread_rows(d, ext, version)
+    let unread_first = next_h
+    for row in unread {
+        references.insert(ext.unread[row.at].handle, next_h)
+        owned_ent_handles.push(next_h)
+        next_h = next_h + 1u64
+    }
     let proxies = next_h
     for item in ext.proxy_entities {
-        if !full { break }
+        if !carried(item, version) { continue }
         if item.handle != 0u64 { references.insert(item.handle, next_h) }
         owned_ent_handles.push(next_h)
         next_h = next_h + 1u64
@@ -2747,7 +2770,8 @@ priv fn encode_geometry(
     if a.groups.len() > 0u64 { os.memberships = group_memberships(a,ids,next_h)? }
     let links_out = ObjectStream32 { data: Vec.new<u8>(), handle_map: Vec.new<dwg.sections.HandleEntry>() }
     links_out.version = version
-    let dim_extensions = if full { emit_dimension_links(mut links_out, mut os.memberships, ext, references, classes.dimassoc, dim_first, dim_blocks.view_of(), link_first)? } else { Map.new<u64, u64>() }
+    links_out.page = page
+    let dim_extensions = emit_dimension_links(mut links_out, mut os.memberships, ext, references, classes.dimassoc, dim_first, dim_blocks.view_of(), link_first)?
     let plots = next_h + a.groups.len()
     let scales = plots + a.plots.len()
     if !ext.view_borders.is_empty() || !ext.section_symbols.is_empty() || !a.scale_keys.is_empty() {
@@ -2782,7 +2806,7 @@ priv fn encode_geometry(
     let block_first = if nested { early } else { assets.end }
     let sab = emit_modeler(mut geometry, modeler, ext, classes, material_ids, layer_handle_by_id, layer0_handle, blocks, block_first)?
     let di = 0u64
-    if full && !ext.dimension_xdata.is_empty() { geometry.defer_bindings = true }
+    if !ext.dimension_xdata.is_empty() { geometry.defer_bindings = true }
     let dh = dim_first
     while di < ext.dimensions.len() {
         if dim_blocks[di] != 0u64 {
@@ -2852,7 +2876,7 @@ priv fn encode_geometry(
     let app_first = map.end
     os.annotation = annotation_app(apps.names.view_of(), app_first)
     bind_apps(mut os, apps, blocks, block_first, app_first)
-    if full && (!ext.dimension_xdata.is_empty() || !ext.leader_xdata.is_empty()) { dimension_apps(mut apps, ext)? }
+    if !ext.dimension_xdata.is_empty() || !ext.leader_xdata.is_empty() { dimension_apps(mut apps, ext, full)? }
     dynamic.first = app_first + apps.names.len()
     let color_first = dynamic.first + dynamic.links.len() + dynamic.bodies.len()
     let plot_first = color_first + a.book_colors.len()
@@ -2886,14 +2910,20 @@ priv fn encode_geometry(
         ri = ri + 1u64
     }
     bind_dimension_lines(mut dimension_styles, d.tables, line_types)
-    if full && (!ext.dimension_xdata.is_empty() || !ext.leader_xdata.is_empty()) {
+    if !ext.dimension_xdata.is_empty() || !ext.leader_xdata.is_empty() {
         bind_dimension_data(mut geometry, ext, apps, d.tables, text_styles, line_types, blocks, block_first, app_first, references)?
     }
-    if full && !ext.proxy_entities.is_empty() {
+    if !ext.proxy_entities.is_empty() {
         emit_proxies(mut geometry, ext, proxy_base(classes.last, a), proxies, layer_handle_by_id, layer0_handle, references)?
     }
-    if full && !ext.section_styles.is_empty() {
-        emit_section_styles(mut geometry, classes.section_style, ext, section_styles, d.tables, text_styles, line_types, references)?
+    if !unread.is_empty() {
+        emit_unread(mut geometry, ext, unread.view_of(), proxy_base(classes.last, a), unread_first, layer_handle_by_id, layer0_handle, references)?
+    }
+    if !ext.section_styles.is_empty() {
+        emit_section_styles(mut geometry, classes.section_style, ext, section_styles, d.tables, text_styles, line_types, blocks, block_first, references)?
+    }
+    if !ext.styles.details.is_empty() {
+        emit_detail_styles(mut geometry, classes.detail_style, ext.styles.details.view_of(), detail_styles, d.tables, text_styles, line_types, blocks, block_first, references)?
     }
     emit_ltype_control(mut os, line_types)
     emit_symbol_control(mut os, OBJ_VIEW_CONTROL, H_VIEW_CONTROL, view_first, d.tables.views.len())
@@ -2945,7 +2975,8 @@ priv fn encode_geometry(
     emit_color_dictionary(mut os, a, color_first)
     if multiline_styles.standard == 0u64 { emit_mlinestyle_standard(mut os) }
     else { emit_mline_style(mut os, ext.mline_styles[multiline_styles.standard - 1u64], H_MLINESTYLE_STANDARD, line_types)? }
-    if version < .AC1018 { os.layout_type = proxy_base(classes.last, a) + ext.proxy_classes.len().to_i16() + 1i16 }
+    let unread_count = if unread.is_empty() { 0u64 } else { ext.unread_classes.len() }
+    if version < .AC1018 { os.layout_type = proxy_base(classes.last, a) + (ext.proxy_classes.len() + unread_count).to_i16() + 1i16 }
     emit_layout(mut os, H_LAYOUT_MODEL, import_page(d, a.model_layout), H_MODEL_SPACE_BR)
     if primary_layout < d.layouts.len() {
         emit_layout(mut os, H_LAYOUT_PAPER, bound_layout(d.layouts[primary_layout], references, sheet_viewports(ext)), H_PAPER_SPACE_BR)
@@ -3164,7 +3195,7 @@ priv fn encode_geometry(
         os.emit(h + 1u64, move b)
     }
     let extra_classes = Vec.new<model.attached.Stored>()
-    let classes_sec: Vec<u8> = write_classes_ac32(lwpoly_count, a, ext, associations, version, extra_classes.view_of())
+    let classes_sec: Vec<u8> = write_classes_ac32(lwpoly_count, a, ext, associations, version, unread_count, extra_classes.view_of())
     let listed = if d.attached.items.is_empty() { Vec.new<dwg.sections.DwgClass>() }
         else { dwg.sections.read_classes_page(classes_sec.view_of(), dwg.convert.from_bits_ver(version), 0u8, os.page) }
     for source in references.keys_view() {
@@ -3183,7 +3214,7 @@ priv fn encode_geometry(
         if !plan.names.is_empty() { relabel_objects(mut os.data, mut os.handle_map, version, plan.names.view_of(), os.raws) }
         let records = moved(current, plan.names.view_of())
         let seed = carry_attached(mut os.data, mut os.handle_map, d, version, os.page, ord_handles.view_of(), os.origins.view_of(), plan.names.view_of(), app_list.view_of(), app_first, layer_list(layer_names.view_of(), layer_handles.view_of()).view_of(), plan.seed, listed.view_of(), mut extra_classes)
-        if !extra_classes.is_empty() { classes_sec = write_classes_ac32(lwpoly_count, a, ext, associations, version, extra_classes.view_of()) }
+        if !extra_classes.is_empty() { classes_sec = write_classes_ac32(lwpoly_count, a, ext, associations, version, unread_count, extra_classes.view_of()) }
         if version == .AC1015 {
             os.chains.push(model_owned.clone())
             os.chains.push(paper.clone())
@@ -3217,7 +3248,7 @@ priv fn encode_geometry(
         }
     }
     let seed = carry_attached(mut os.data, mut os.handle_map, d, version, os.page, ord_handles.view_of(), os.origins.view_of(), plan.names.view_of(), app_list.view_of(), app_first, layer_list(layer_names.view_of(), layer_handles.view_of()).view_of(), plan.seed, listed.view_of(), mut extra_classes)
-        if !extra_classes.is_empty() { classes_sec = write_classes_ac32(lwpoly_count, a, ext, associations, version, extra_classes.view_of()) }
+        if !extra_classes.is_empty() { classes_sec = write_classes_ac32(lwpoly_count, a, ext, associations, version, unread_count, extra_classes.view_of()) }
     let header_sec: Vec<u8> = write_header_ac32(d, blocks, block_first, seed, moved(current, plan.names.view_of()), bbox, plan.names.view_of())
     let summary_sec: Vec<u8> = dwg.summary.write(d.summary_info, true)
     let app_info_sec: Vec<u8> = dwg.metadata.application(.AC1032)
