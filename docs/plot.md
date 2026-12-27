@@ -73,6 +73,8 @@ The DWG readers resolve layer linetypes after the tables. R2000 to R2007 and R20
 
 ## Color tables
 
+In a DWG, Architecture walls, doors, windows, openings, stairs, railings, curtain walls and grids are drawn as symbols from their own data, and a multi-view block from the block it places. Other AEC and Civil 3D objects, and any that cannot be read, are drawn from their whole cached graphics, where acadrust keeps only the polylines.
+
 Without a pen table, a wireframe plot of a drawing with `LWDISPLAY` on draws each line at its object lineweight: ByLayer takes the layer's, and the default is 0.25 mm. With `LWDISPLAY` off, lines are hairlines.
 
 `vellum convert plan.dwg sheet.pdf pdf --ctb office.ctb` plots a white sheet; combine with `--viewport` for a layout. The pens work with DXF input and SVG and PNG output too. Indexed colors follow the table's color overrides, grayscale, screening and scaled widths. True colors keep their RGB and object width. PDF uses points, screen formats 96 pixels per inch, zero width is a hairline and raster strokes have round caps. Named styles, custom end and join settings and fill overrides are not applied.
