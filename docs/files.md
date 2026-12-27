@@ -54,7 +54,11 @@ The R10 DWG reader accepts AC1006 drawings with 158 or 160 header variables. It 
 
 R10 and R12 DWG conversion decodes polylines with their vertices and faces, block attributes and their definitions, dimensions, shapes and paper viewports with their `ACAD/MVIEW` view. `vellum convert` writes these drawings as R2018 DWG or R2000 DXF. R2000 DXF keeps block contents and attributes, which the R12 writer behind `Drawing.save_dxf_full` cannot hold for every one of these records. A shape without a bound SHX file takes its number as its DXF name. Converting an R12 text DXF to text DXF writes the source unchanged.
 
-A conversion that writes a drawing names what it left out. When a record of the source has no place in the output, `vellum convert` prints a warning with each type and count and adds the same counts to its JSON under `not_written`. The output is still written. DXF and R2018 DWG keep every entity in its model space, paper layout or block, together with the layout names and tab order. The R2000, R2004 and R2007 DWG writers keep the same spaces, layouts, blocks and attributes as R2018. They leave out multileaders, multilines, meshes, helixes, tables, solids, OLE objects, lights, underlays, point clouds, proxies and the other record types that only the R2018 writer encodes, and count them. They also do not carry groups, scale lists, materials or visual styles. R2000 layouts do not list their viewports. R12 DXF holds one paper layout. R12 DWG holds one paper layout, block contents, attributes and their definitions. R13 and R14 DWG paper viewports take their view from the same `ACAD/MVIEW` data. Frozen layers, snap and grid spacing and the circle sides of such a view are not carried.
+DWG output from R2000 to R2018 keeps the handle of every entity, table record, block record, layout and named object that has one, when it is valid and no other record holds it. A duplicate or zero handle gets a new one. Records that Vellum adds take handles after the largest one, and `HANDSEED` follows. Where the source uses one of the writer's standard numbers for something else, the standard record moves. Extension dictionaries, and objects that Vellum does not read, do not keep their numbers. R12 output and DXF output number records as before.
+
+A conversion that writes a drawing names what it left out. When a record of the source has no place in the output, `vellum convert` prints a warning with each type and count and adds the same counts to its JSON under `not_written`. The output is still written. DXF and R2018 DWG keep every entity in its model space, paper layout or block, together with the layout names and tab order. The R2000, R2004 and R2007 DWG writers keep the same spaces, layouts, blocks and attributes as R2018. They leave out multileaders, multilines, meshes, helixes, tables, solids, OLE objects, lights, underlays, point clouds, proxies and the other record types that only the R2018 writer encodes, and count them. R2000 to R2007 output does not carry materials. A conversion from DWG to R2000 or later also counts, under `not_written`, the groups, scales, materials, visual styles, multiline styles, table styles, multileader styles, plot settings, view styles and color book entries that the output has no record of. R2018 output drops groups, scales, visual styles and table styles of an existing drawing today. DXF output and DXF input are not counted this way.
+
+A table in a drawing older than R2004 is read as an insert of its picture block, with the same handle. Its cells are not read. R2000 layouts do not list their viewports. R12 DXF holds one paper layout. R12 DWG holds one paper layout, block contents, attributes and their definitions. R13 and R14 DWG paper viewports take their view from the same `ACAD/MVIEW` data. Frozen layers, snap and grid spacing and the circle sides of such a view are not carried.
 
 The current pre-R13 view and drafting settings live in `CadDocument.legacy_header`, independently of named viewports. Snap angles use radians. The R12 writer retains the 204-variable R11 layout or 205-variable R12 layout, the AC1009 or AD1009 marker, the maintenance byte and the declared code page. R10 imports use default user units. Read a unit label with `unit_name(index)` or replace it with `set_unit_name(index, name)`. Slots run from zero through three. The setter rejects embedded NULs and labels longer than 32 encoded bytes without changing the old label.
 
@@ -83,6 +87,18 @@ The DWG readers from R2000 on, the R10 to R12 reader for linetypes, and the text
 A plot shows model space. When model space is empty, it shows the first paper layout that holds something, and `vellum render-png` names that layout in a note and as `layout` in its JSON. Content of paper layouts is never drawn over model space.
 
 Plots dash each curve with the entity's linetype and scale. ByBlock content takes the linetype of its insert and keeps its own scale. With `PSLTSCALE` on, each viewport dashes model space so the pattern keeps its length on paper. One sheet compiles up to 16 different viewport scales, and further viewports use the model pattern.
+
+## Attached data in text DXF
+
+A text DXF written from a text DXF keeps the extended data and the extension dictionary of each entity, with the dictionaries and records it owns. The full writer builds its records from the model, so these are copied from the source. A reference that cannot be kept is removed, so no entity names a missing dictionary. Entries of the named object dictionary whose names do not start with `ACAD`, `ACDB` or `AEC` are kept when they hold only dictionaries and records.
+
+## Data store
+
+An R2018 DWG written from an R2018 DWG with no solids keeps the source data store section, `AcDb:AcDsPrototype_1b`, byte for byte. With solids, the section is built from them.
+
+## Imported R12 layouts
+
+A drawing read from R12 or older DWG gets the page defaults for its Model and Layout1 layouts. DXF output and DWG output from R2000 on carry them.
 
 ## Text styles
 
@@ -186,7 +202,7 @@ DXF writes rotation in groups 43, 44 and 45, matching the [LIGHT layout](https:/
 
 `tables.views` holds named VIEW records. The center is in display coordinates, the direction points from the target to the eye and the twist is in degrees. The model uses DXF group 71 bit 16 for `front_clip_at_eye`. DWG stores its inverse. Both formats retain clipping, lighting, the associated coordinate system and camera visibility.
 
-`ext_entities.cameras` refers to these records by handle. Named UCS records in `tables.ucs` retain their origin, axes, elevation and base system. R2018 output assigns new handles to views and coordinate systems and updates the links between them, their cameras and live sections. It keeps other references such as background and visual style handles, which need the original object catalog to resolve. Cameras have no plotted geometry.
+`ext_entities.cameras` refers to these records by handle. Named UCS records in `tables.ucs` retain their origin, axes, elevation and base system. DWG output keeps the handles of views and coordinate systems and the links between them, their cameras and live sections. It keeps other references such as background and visual style handles, which need the original object catalog to resolve. Cameras have no plotted geometry.
 
 A VPORT table entry describes one model-space pane. The entries in `tables.vports` can share a name. The first `*Active` pane gets the active R2018 handle, including when its case differs. A drawing without one gets a default active pane on DWG output. The table stores view twist and snap rotation in radians. DXF groups 51 and 50 use degrees. Paper-space VIEWPORT entities are separate.
 
@@ -395,7 +411,7 @@ Vellum refuses a file that acadrust reads in part: a face that names a missing v
 
 ### Mesh output
 
-`vellum convert input part.glb glb` writes mesh output from a drawing or a mesh file. The targets are `glb`, `gltf` with a `.bin` beside it, `fbx` (ASCII 7.4), `obj` with a `.mtl` beside it, `dae` and `stl` (binary).
+`vellum convert input part.glb glb` writes mesh output from a drawing or a mesh file. The targets are `glb`, `gltf` with a `.bin` beside it, `fbx` (binary 7.4, which Blender opens), `fbx-ascii`, `obj` with a `.mtl` beside it, `dae` and `stl` (binary).
 
 | Target | Unit | Up axis |
 | --- | --- | --- |
@@ -407,7 +423,7 @@ A mesh file keeps its node names, hierarchy, materials, normals and texture coor
 
 A drawing gives the faces of the GLB model export as one object per block name used by a model-space insert, and one per layer for the rest, with layer colors and normals. acadrust makes one object per insert. A drawing with more than 128 such block names gets objects per layer only, with a warning. Each block name costs one more pass over the drawing. A drawing with no faces is refused.
 
-In Blood, build a `solid.drawing.Scene` with a mesh reader or with `scene_drawing`, then call `write_scene_glb`, `write_scene_gltf`, `write_scene_fbx`, `write_scene_obj`, `write_scene_collada` or `write_scene_stl`.
+In Blood, build a `solid.drawing.Scene` with a mesh reader or with `scene_drawing`, then call `write_scene_glb`, `write_scene_gltf`, `write_scene_fbx_binary`, `write_scene_fbx` (ASCII), `write_scene_obj`, `write_scene_collada` or `write_scene_stl`.
 
 ### Mesh seams
 
