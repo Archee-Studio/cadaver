@@ -71,6 +71,8 @@ pub struct Scene {
     pub seg_y1: Vec<f32>
     pub widths_mm: Vec<f64>
     pub paper: bool = false
+    types: Linetypes = Linetypes {}
+    enlarged: Map<u64, f64> = Map.new<u64, f64>()
     pub seg_rgba: Vec<u32>
 
     pub tri_x: Vec<f32>
@@ -555,26 +557,31 @@ priv fn face_edge(mut out: Scene, x: f64, y: f64, z: f64, u: f64, v: f64, w: f64
 }
 
 priv fn compile_core(d: model.doc.CadDocument, glyphs: [model.entities_ext.ShapeGlyph], chord_tol: f64, mut out: Scene) {
-    compile_styled(d, glyphs, chord_tol, plot.sheet.VisualStyleConfig.from_preset(out.visual_style), mut out)
+    let types = Linetypes.build(d, glyphs)
+    compile_styled(d, types, chord_tol, plot.sheet.VisualStyleConfig.from_preset(out.visual_style), mut out)
+    out.types = move types
 }
 
-priv fn compile_styled(d: model.doc.CadDocument, glyphs: [model.entities_ext.ShapeGlyph], chord_tol: f64, visual: plot.sheet.VisualStyleConfig, mut out: Scene) {
+fn Scene.fine(s: Scene, tol: f64, owner: u64) -> f64 {
+    if s.enlarged.is_empty() { return tol }
+    tol / (s.enlarged.lookup(owner) ?? 1.0)
+}
+
+priv fn compile_styled(d: model.doc.CadDocument, types: Linetypes, chord_tol: f64, visual: plot.sheet.VisualStyleConfig, mut out: Scene) {
     let runs = Vec.new<plot.dash.Run>()
-    let styles = Vec.new<Pattern>()
-    let layers = line_patterns(d.tables, glyphs, mut styles)
     let nl: u64 = d.lines.len()
     let i: u64 = 0u64
     while i < nl {
         if d.lines.get_view(i) is .Some(row) {
             let rgba: u32 = source_color(d, row.handle, row.owner, row.flags, row.layer, row.color_aci, row.color_rgb, row.line_weight, mut out)
-            let layer = row.layer.to_owned().to_u64()
-            if layer < layers.len() && layers[layer] > 0u64 {
-                let style = layers[layer] - 1u64
+            let slot = types.slot(d, row.handle, row.layer.to_owned().to_u64())
+            if slot > 0u64 {
+                let style = slot - 1u64
                 let dx = row.x2 - row.x1
                 let dy = row.y2 - row.y1
                 let dz = row.z2 - row.z1
                 let length = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
-                plot.dash.fitted(length, styles[style].lengths.view_of(), mut runs)
+                plot.dash.fitted(length, types.styles[style].lengths.view_of(), mut runs)
                 for run in runs {
                     let (a, b) = match run { .Dash(start, end) => (start, end), .Dot(t) => (t, t) }
                     let u = a / length
@@ -582,8 +589,9 @@ priv fn compile_styled(d: model.doc.CadDocument, glyphs: [model.entities_ext.Sha
                     out.push_seg(row.x1 + u * dx, row.y1 + u * dy, row.x1 + v * dx, row.y1 + v * dy, rgba)
                     if out.collect_representations { out.save_depth(row.z1 + u * dz, row.z1 + v * dz) }
                 }
-                draw_marks(styles[style], length, row.x1, row.y1, dx, dy, rgba, mut out)
+                draw_marks(types.styles[style], length, row.x1, row.y1, dx, dy, rgba, mut out)
             } else {
+                out.plain_source()
                 Scene.push_seg(mut out, row.x1, row.y1, row.x2, row.y2, rgba)
                 if out.collect_representations { out.save_depth(row.z1, row.z2) }
             }
@@ -596,15 +604,17 @@ priv fn compile_styled(d: model.doc.CadDocument, glyphs: [model.entities_ext.Sha
     while i < nc {
         if d.circles.get_view(i) is .Some(row) {
             let rgba: u32 = source_color(d, row.handle, row.owner, row.flags, row.layer, row.color_aci, row.color_rgb, row.line_weight, mut out)
+            let curve = out.begin_curve(types.slot(d, row.handle, row.layer.to_owned().to_u64()))
             if row.nx == 0.0 && row.ny == 0.0 && row.nz >= 0.0 {
                 let first = out.segment_count()
-                emit_circle(mut out, row.cx, row.cy, row.radius, chord_tol, rgba)
+                emit_circle(mut out, row.cx, row.cy, row.radius, out.fine(chord_tol, row.owner.to_owned()), rgba)
                 if out.collect_representations { out.elevate(first, row.cz) }
             } else {
                 let center = model.types.Vec3 { x:row.cx.to_owned(), y:row.cy.to_owned(), z:row.cz.to_owned() }
                 let normal = model.types.Vec3 { x:row.nx.to_owned(), y:row.ny.to_owned(), z:row.nz.to_owned() }
-                inclined_arc(center, normal, row.radius, 0.0, 360.0, chord_tol, rgba, mut out)
+                inclined_arc(center, normal, row.radius, 0.0, 360.0, out.fine(chord_tol, row.owner.to_owned()), rgba, mut out)
             }
+            out.end_curve(curve, types, arc_length(row.radius, 0.0, 360.0))
         }
         i = i + 1u64
     }
@@ -614,15 +624,17 @@ priv fn compile_styled(d: model.doc.CadDocument, glyphs: [model.entities_ext.Sha
     while i < na {
         if d.arcs.get_view(i) is .Some(row) {
             let rgba: u32 = source_color(d, row.handle, row.owner, row.flags, row.layer, row.color_aci, row.color_rgb, row.line_weight, mut out)
+            let curve = out.begin_curve(types.slot(d, row.handle, row.layer.to_owned().to_u64()))
             if row.nx == 0.0 && row.ny == 0.0 && row.nz >= 0.0 {
                 let first = out.segment_count()
-                emit_arc(mut out, row.cx, row.cy, row.radius, row.start_angle, row.end_angle, chord_tol, rgba)
+                emit_arc(mut out, row.cx, row.cy, row.radius, row.start_angle, row.end_angle, out.fine(chord_tol, row.owner.to_owned()), rgba)
                 if out.collect_representations { out.elevate(first, row.cz) }
             } else {
                 let center = model.types.Vec3 { x:row.cx.to_owned(), y:row.cy.to_owned(), z:row.cz.to_owned() }
                 let normal = model.types.Vec3 { x:row.nx.to_owned(), y:row.ny.to_owned(), z:row.nz.to_owned() }
-                inclined_arc(center, normal, row.radius, row.start_angle, row.end_angle, chord_tol, rgba, mut out)
+                inclined_arc(center, normal, row.radius, row.start_angle, row.end_angle, out.fine(chord_tol, row.owner.to_owned()), rgba, mut out)
             }
+            out.end_curve(curve, types, arc_length(row.radius, row.start_angle, row.end_angle))
         }
         i = i + 1u64
     }
@@ -638,12 +650,17 @@ priv fn compile_styled(d: model.doc.CadDocument, glyphs: [model.entities_ext.Sha
             let closed = (lw.poly_flags[i] & 1u16) != 0u16
             let rgba = source_color(d,lw.handle[i],lw.owner[i],lw.flags[i],lw.layer[i],lw.color_aci[i],lw.color_rgb[i],lw.line_weight[i],mut out)
             let plane = StrokePlane.new(lw.nx[i],lw.ny[i],lw.nz[i],lw.elevation[i])
+            let curve = out.begin_curve(types.slot(d, lw.handle[i], lw.layer[i].to_u64()))
             let a = first
+            let length = 0.0
+            let fine = out.fine(chord_tol, lw.owner[i])
             while a + 1u64 < end || (closed && a < end) {
                 let b = if a + 1u64 == end { first } else { a + 1u64 }
-                plane.bulge(mut out,vertices.x[a],vertices.y[a],vertices.x[b],vertices.y[b],vertices.bulge[a],chord_tol,rgba)
+                if curve.slot != 0u64 { length = length + bulge_length(vertices.x[a],vertices.y[a],vertices.x[b],vertices.y[b],vertices.bulge[a]) }
+                plane.bulge(mut out,vertices.x[a],vertices.y[a],vertices.x[b],vertices.y[b],vertices.bulge[a],fine,rgba)
                 a = a + 1u64
             }
+            out.end_curve(curve, types, length)
         }
         i = i + 1u64
     }
@@ -653,6 +670,7 @@ priv fn compile_styled(d: model.doc.CadDocument, glyphs: [model.entities_ext.Sha
     while i < ne {
         if d.ellipses.get_view(i) is .Some(row) {
             let rgba: u32 = source_color(d, row.handle, row.owner, row.flags, row.layer, row.color_aci, row.color_rgb, row.line_weight, mut out)
+            let curve = out.begin_curve(types.slot(d, row.handle, row.layer.to_owned().to_u64()))
             emit_ellipse(
                 mut out,
                 row.cx,
@@ -665,9 +683,10 @@ priv fn compile_styled(d: model.doc.CadDocument, glyphs: [model.entities_ext.Sha
                 row.ratio,
                 row.start_param,
                 row.end_param,
-                chord_tol,
+                out.fine(chord_tol, row.owner.to_owned()),
                 rgba,
             )
+            out.end_curve(curve, types, ellipse_length(row.mx, row.my, row.mz, row.ratio, row.start_param, row.end_param))
         }
         i = i + 1u64
     }
@@ -740,11 +759,11 @@ priv fn compile_styled(d: model.doc.CadDocument, glyphs: [model.entities_ext.Sha
 
     emit_annotations(d, mut out)
     let np: u64 = d.points.len()
-    let mark: f64 = if chord_tol > 0.0 { chord_tol * 2.0 } else { 0.5 }
     i = 0u64
     while i < np {
         if d.points.get_view(i) is .Some(row) {
             let rgba: u32 = source_color(d, row.handle, row.owner, row.flags, row.layer, row.color_aci, row.color_rgb, row.line_weight, mut out)
+            let mark = if chord_tol > 0.0 { out.fine(chord_tol, row.owner.to_owned()) * 10.0 } else { 0.5 }
             let px: f64 = row.x.to_owned()
             let py: f64 = row.y.to_owned()
             Scene.push_seg(mut out, px - mark, py, px + mark, py, rgba)
