@@ -95,6 +95,14 @@ Explosion applies the block base point, resolves layer zero and ByBlock colors a
 
 The operation returns no result for missing, external, array or protected root definitions, unsupported members and unrepresentable nested arrays. It does not clone extension dictionaries. For a flattened copy with repeated rows or columns use `ncopy_block_entities`.
 
+## Handle ranges
+
+`edit.audit.reserve_handles` checks a typed document before moving its seed. Use `reserve_with_objects` when an object store accompanies the drawing. Owners, block markers, filters, table links and object references can reach beyond the greatest entity handle. The first available handle is the greater of the seed and one above the highest protected value. A zero seed therefore recovers from the records. A zero count skips inspection and leaves the seed alone.
+
+A nonempty interval must fit below its representable exclusive end and must exclude the reserved handle `0x5C9DE1B7A3F2468B`. Only a successful reservation updates the seed. `get` indexes the original interval and `take` advances a cursor. Storage for the interval is constant. Checking identities takes one map entry per record.
+
+The check covers the core document and the supplied object store. It rejects raw drawing data, embedded field expressions in entity text, opaque objects and incomplete or binary XRECORD entries. Extended entities and external metadata are separate inputs and remain outside this check.
+
 ## Ordered handle selection
 
 A batch of H requests assigns each distinct nonzero handle its first output slot. An index hit fills that slot only when the drawing ordinal still points to the requested handle. Every unresolved slot contains N, one past the last drawing ordinal.
