@@ -108,6 +108,8 @@ ASCII DXF, binary DXF and native DWG type 498 expose `proxy_entities` on `model.
 
 R2018 DWG remaps references to known drawing handles. Missing targets become null. Original DXF groups following `70 1` survive DXF saves. Converting these vendor-specific groups to DWG requires the originating application's binary format, so the native writer keeps only the available binary streams. DXF has no slot for the separate DWG subclass string.
 
+For `LAYOUTPRINTCONFIG` and SPDS `Format`, inspect `proxy_entities[i].native`. The layout configuration stores its class version and print flag in DWG. DXF carries only the flag. SPDS data stays opaque. DXF subclass groups survive DXF saves. The R2018 writer needs matching R2018 binary streams to save a `Format` record. It returns an empty buffer for incompatible input and the CLI leaves the destination untouched.
+
 The plotter reads cached polylines, filled polygons, center-defined circles and arcs, UTF-8 and Unicode labels, indexed colors and nested matrix transforms. Unrecognized graphics remain in the drawing. Use `model.preview.Cursor.new(bytes)` and `cursor.next(bytes)` to inspect one record at a time. The DXF chunk and list functions remain available in `dxf.cjk`.
 
 ## Embedded OLE objects
