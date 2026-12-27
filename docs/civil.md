@@ -500,3 +500,9 @@ On saved R2018 files `set_connection_connector` accepts the control's own connec
 Call `dwg.civil_surface.add_overlay` with an `Overlay` and distinct handles of staged TIN or embedded grid surfaces. Give the output its own handle, name and nonzero 16-byte definition ID. The drawing insertion unit defaults to metres. Minimum, maximum and last-source merges write a snapshot. Difference takes exactly two inputs, base followed by comparison, and stores a native TIN volume definition with cut and fill factors.
 
 Use `provide { model.tin.SurfaceOverlay.Aligned }` when the visible faces share XY coordinates and connectivity. Vertex numbers, triangle order and cyclic corner order can differ. Minimum and maximum split crossing faces on the zero-difference line and share new vertices across adjacent edges. The aligned layer rejects a subsequent source if a preceding split changed its topology. For other triangulations supply a `model.tin.SurfaceOverlay` layer. It receives compact visible meshes and the drawing scale in metres per unit. Invalid results leave staged objects unchanged.
+
+### Composite terrain
+
+`dwg.aec.add_composite` records each source handle and its own nonzero 16-byte operation ID in paste order. It accepts distinct staged TINs and embedded grids. Supply a `model.tin.SurfaceOverlay` layer for overlapping members. The last visible source wins.
+
+On a scan, `paste_members` expands nested composites in source order. `paste_order` lists surfaces that rebuild automatically after a change, sorted by handle within each dependency level. Both reject cycles. Use `set_stored_triangles` to replace one R2018 TIN's stored geometry while retaining its original history, text and pointers. This operation rejects snapshots. Pass the resulting file and changed handle to `rebuild_pastes`. It updates the affected pure paste composites in one batch and fails if a dependent surface also needs a different build operation.
