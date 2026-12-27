@@ -268,6 +268,12 @@ For evaluated sections, use `dwg.profile.built_corridor_body` with the corridor,
 
 `dwg.aec.patch_corridor_targets` replaces all targets of a region. Pass an empty list to clear them. The target subassembly must belong to the region's assembly and target objects must exist in the drawing. Before changing targets the writer checks that it can reproduce the original record byte for byte apart from its checksum. Baseline, region and surface identifiers survive the rewrite. Both operations reject built or geometry-locked corridors.
 
+### Extracted feature lines
+
+Use `scan.site_feature(index)` for regular and automatic feature lines. `scan.edge_vertices(container, edge)` follows the edge to its site topology and returns the vertices with elevations and bulges. For an extracted corridor line, `scan.corridor_feature(index)` includes the originating corridor, link code, style and the opaque bits following the edge number. `line.vertices(scan)` follows the same topology.
+
+`scan.feature_root(index)` gives the ordered child handles, identifiers and reference words of the feature-style root. `scan.corridor_site(index)` collects a corridor line with its container body and root entry. Use `dwg.aec.add_corridor_sites` with destination handles for the Civil root, parcel node and feature-style root. Remap the line, corridor, container and style handles before adding records to a different drawing. A new site may use `CorridorSite.from_graph` with a single edge, an outside face and a line carrying the original tail. The writer preserves that tail and does not generate it from geometry.
+
 ## Architecture
 
 `dwg.architecture.standard` installs the Standard material and style objects for a list of classes in `dwg.writer_ac32.NamedObjects`. Call it once per drawing. Reserve seven consecutive source handles starting at the supplied handle. Each wall, door or window needs its own distinct source handle. `default_layer` returns the layer ID for the class, adding the standard layer if needed.
