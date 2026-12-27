@@ -36,7 +36,9 @@ The writer assigns fresh handles to the tables and fields, emits a hard pointer 
 
 ## Editing a DXF field
 
-Read the extended document with `dxf.ext.read_dxf_extended`. To save an edit to an existing field or list, call `dxf.ext.patch_fields` with the original bytes, the edited document and the selected handles. This keeps model entities, paper space, block definitions and annotation columns around the changed records. Text DXF keeps unselected bytes. Binary DXF goes through the text transcoder. A missing, repeated or mistyped selection fails.
+Read the extended document with `dxf.ext.read_dxf_extended`. To save an edit to an existing field or list, call `dxf.ext.patch_fields` with the original bytes, the edited document and the selected handles. This keeps model entities, paper space, block definitions and annotation columns around the changed records. Text and binary DXF keep unselected bytes. A missing, repeated, stale or mistyped selection fails. Use `patch_objects` to include fields and other supported objects in a single patch. Reopen the saved drawing before the next patch.
+
+The reader joins field code fragments and accepts the inline and named layouts for cached values. A changed record uses named values. Unchanged fields keep their original layout. Unknown groups inside an edited field follow its typed values. The owner, reactors and application data stay in the record.
 
 The extended writer also emits newly authored fields. It writes the extended document only. Use the patch function when a drawing contains base geometry. Modern FIELD values carry flags, units, formats, display strings and typed bodies. Point bodies use group 11 and coordinates. Binary values use groups of up to 127 bytes. Field settings and embedded values have independent scopes for group codes 90 through 98.
 
