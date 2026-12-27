@@ -12,6 +12,12 @@
 - A broken drawing opens as far as it can, with a list of what was lost.
 - When a file and its written specification disagree, the file made by the original program wins, and the reason goes in this folder.
 
+## Stored thumbnails
+
+`vellum thumbnail plan.dwg image.bin` reads the header and preview container without decoding any drawing entities. It writes the original payload and reports `dib`, `png` or `wmf` and the byte count. DIB data has no BMP file header. A missing or invalid preview returns a nonzero exit code and leaves the output untouched.
+
+`dwg.preview.read` accepts a complete DWG byte slice. The full reader also exposes `CadDocument.preview`. R2000, R2004, R2007 and R2018 writers preserve this image and update its absolute offset. Editing the drawing does not regenerate the thumbnail. Clear the field to remove a stale image.
+
 ## File dependencies
 
 The DWG reader exposes `AcDb:FileDepList` as `CadDocument.file_dependencies`. R2004, R2007 and R2018 saves keep the feature name, filename, stored path, identifiers, timestamp in seconds since 1980, byte count, graphics flag and reference count. An empty identifier means the file did not supply one. Paths are metadata. Opening the drawing does not open the files they name.
@@ -342,6 +348,12 @@ For older files, call `solid.acis_brep.for_version(mut body, target)` before wri
 ### Plotting modeler data
 
 `Drawing.open_plot` loads inline SAT and binary solid bodies. The default top view follows face boundaries. It removes repeated projected segments within each body and skips unreadable bodies. Spheres and tori without trim loops get analytic rings. Curved outlines use the drawing chord tolerance with a maximum of 128 segments per ring.
+
+`solid.acis_brep.tessellate_brep` projects planar faces onto a local basis. Loop nesting determines openings and islands regardless of winding or order. Ellipse edges follow stored sweep angles, including major arcs, before the body transform is applied. Invalid trim data can leave a face empty.
+
+SAT and SAB store the placement matrix for row vectors. The reader transposes it into the column-vector `BrepTransform` convention and accepts both numeric fields and a packed ShapeManager string. Tessellation transforms analytic points and applies the inverse transpose to normals. This keeps mirrored and sheared spheres, tori and elliptical cylinders aligned with their outlines.
+
+For a 2D polygon, call `model.tin.triangulate_xy(points, starts)` with unclosed rings of XY points and their first indices beginning at zero. Use simple, nonintersecting rings. The result indexes the original points in counterclockwise order.
 
 Set `scene.visual_style` before `Drawing.compile_into` to request fills. The shaded view uses front-facing mesh triangles and falls back to outlines when no triangle projects. Block instances use the same placement and color rules as linework. These are planar projections. They do not resolve occlusion between bodies, and views of tilted tori use approximate rings.
 
