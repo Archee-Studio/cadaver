@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { problems as portProblems } from "./progress";
 import { source, versionSource } from "./version";
 
 const root = join(import.meta.dir, "..");
@@ -10,7 +11,7 @@ const allowed = new Set([
   "THIRD_PARTY_NOTICES.md", "VERSION", "app", "bench", "docs", "drawings", "examples", "justfile",
   "package.lock", "pkg", "records", "workspace.blood",
 ]);
-const problems: string[] = [];
+const problems: string[] = portProblems();
 
 const listed = Bun.spawnSync(["git", "ls-files", "--cached", "--others", "--exclude-standard"], { cwd: root });
 if (listed.exitCode !== 0) throw new Error(listed.stderr.toString());
