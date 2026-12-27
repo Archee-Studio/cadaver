@@ -20,6 +20,8 @@
 
 ## Summary information
 
+`CadDocument.code_page` selects the text encoding for native R2000 and R2004 DWG. Set it before writing, for example to `ANSI_932` for Japanese or `DOS850` for Western European text. The serial and parallel readers apply the stored page to drawing text, symbol names, registered applications and line type labels. R2004 summary and dependency records use the same page. Unrepresentable characters use Unicode escapes. Legacy DWG uses Windows-1252 for the ASCII and UTF-8 indices, matching acadrust. R2007 and newer DWG store Unicode directly.
+
 `CadDocument.summary_info` stores the eight built-in DWG text properties and an ordered list of custom name and value pairs. Repeated names keep their order. R2004 uses the drawing code page and Unicode escapes. R2007 and R2018 use UTF-16. A save writes at most 65,535 nonempty pairs. Each string has a 16-bit length including its terminator. Summary timestamps are not restored.
 
 ## File dependencies
