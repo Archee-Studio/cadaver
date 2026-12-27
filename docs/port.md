@@ -68,6 +68,8 @@ A move, turn or scale carries the stored pattern origin of a hatch along and giv
 
 A dictionary cloning flag outside 0 to 5 is kept as read, where acadrust writes 0.
 
+An empty assembly can be removed, where acadrust refuses an assembly with no subassembly. A subassembly package is read only when every local header agrees with the central directory (name, flags, method, sizes, checksum, disk numbers), where acadrust reads by the central directory alone. The writers of a package's content types and workflow order attributes differently, with the same XML.
+
 A move keeps the stored angles of an arc, where acadrust brings them into one turn. An image definition with no pixel height has no aspect ratio, where acadrust answers 1.
 
 ## Escapes in text
