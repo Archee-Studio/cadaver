@@ -221,6 +221,10 @@ The writer creates the five base type descriptors once. It checks table names wi
 
 ## Extended entity data
 
+For DXF, `read_dxf_extended` collects application records in `xdata_by_handle`. Text uses the source code page. Group 1000 keeps leading and trailing spaces and decodes escaped line breaks.
+
+Use `dxf.ext.patch_xdata(src, edits)` to edit an existing ASCII or binary drawing. Each `XDataEdit` selects an entity, object or table entry by handle and an application by name. Set `app` to a complete `model.xdata.AppXData` record. To remove it, set `remove` to true and leave its values empty. A new application on a host must already appear in the APPID table or be ACAD. The patch leaves other applications and source bytes alone. Duplicate targets, unbalanced braces and malformed groups stop the edit before it returns any bytes.
+
 Use `objects.eed(handle)` for the original DWG application handles and raw payloads. Use `objects.xdata(handle)` for named, typed `model.xdata` records. Both work on entities, table records and ordinary objects. Missing handles or damaged framing return `None`. An unknown code or truncated item keeps that entire application in the raw view only.
 
 `ExtendedData.apply_transform(matrix)` updates the typed records and reports whether any value changed. It transforms world positions with the full matrix, displacements with the linear part and directions with the linear part followed by normalization. A direction that collapses to zero stays unchanged. Distance and scale values multiply by the cube root of the absolute linear determinant. Local triples and scalar reals stay unchanged. Save the changed records with the host's XDATA patch. Geometry edits and XDATA edits remain separate operations.
