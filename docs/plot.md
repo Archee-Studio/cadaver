@@ -32,6 +32,18 @@ Each orthographic window projects along its view direction and places the result
 
 A layout uses each viewport's saved render mode. Wireframe modes draw solid edges, Flat and Gouraud fill front faces (with edges for modes 5 and 6), and Hidden uses background fills and edges. A mixed sheet compiles one model and selects geometry per window. There is no per-pixel lighting. Saved visual style handles win over render modes when the display settings are available; the extended reader indexes them in `visual_styles` and DXF keeps the source VISUALSTYLE record. `plot.sheet.VisualStylePreset.from_name` knows the 14 standard styles and their spellings, `VisualStyleConfig.from_preset` and `from_fields` resolve them, and export formats support different subsets. Model-space SVG, PNG and PDF use the active VPORT; set `scene.use_active_style` for the same with `Drawing.compile_into`.
 
+## Wipeouts
+
+A wipeout hides the lines, fills and referenced images drawn before it and nothing drawn after it, in PNG, SVG and PDF. Draw order is the handle order, or the sort key of the drawing's sort table, level by level through block references. Its frame is not drawn. A wipeout on a layer that is off or frozen masks nothing.
+
+## Referenced images
+
+```sh
+vellum render-png site.dwg site.png --image-dir photos
+```
+
+`--image-dir` repeats on `render-png` and `convert` to SVG, PDF or PNG. Only the named folders are read, not their subfolders, and files match the image definition by name without regard to case or the folder stored in the drawing. An image that is absent or unreadable keeps its frame and is listed under `missing_images` in the JSON. GIF, PNG, TIFF and BMP are read; JPEG is not. Clip boundary, rotation, brightness, contrast, fade and the transparency flag apply. Images lie beneath all lines and fills. Without `--image-dir` neither image nor frame is drawn. In Blood set `Drawing.image_files` to name and byte pairs, with lower case file names.
+
 ## Annotation scales
 
 Each layout viewport can select its own TEXT and MTEXT positions, rotations and sizes. A sheet hides labels without the viewport's scale unless the layout asks for all annotations. Labels marked to stay horizontal compensate for viewport twist and insert rotations. A clipped insert can keep its stored label geometry.
