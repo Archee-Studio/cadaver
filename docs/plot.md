@@ -51,6 +51,8 @@ vellum render-png site.dwg site.png --image-dir photos
 
 Each layout viewport can select its own TEXT and MTEXT positions, rotations and sizes. A sheet hides labels without the viewport's scale unless the layout asks for all annotations. Labels marked to stay horizontal compensate for viewport twist and insert rotations. A clipped insert can keep its stored label geometry.
 
+A LEADER draws the arrowhead block its dimension style names in DIMLDRBLK, and a MULTILEADER the block it or one of its lines names, sized and turned along the first segment. The default arrowhead is the closed filled triangle `edit explode` writes for a MULTILEADER; a MULTILEADER segment shorter than it has none. Annotation-scale pictures of leaders keep the default triangle.
+
 A scaled LEADER uses its selected vertices and the style's paper arrow size, including a DIMASZ override, with the annotation scale in place of DIMSCALE; a first segment shorter than two arrows has no arrow. A scaled HATCH uses the selected pattern lines, and a tolerance the selected position and direction. A dimension uses the block saved for the scale, or keeps the stored picture or measured lines. A MULTILEADER can switch text, branches, landing points and block placement; source edits to the context update scale, base, height, arrow size and gap.
 
 Set `scene.collect_sources` and `scene.collect_representations` before precompiling a layout; a plain model plot draws only the stored picture. `ext.annotations.resolve(viewport, entity)` shows the selection, and `doc.refresh_annotations()` rebuilds the index after you edit scale records.
