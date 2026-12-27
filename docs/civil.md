@@ -75,6 +75,10 @@ Use `model.arrangement.crossings(a, b, c, d)` for the parameters and XY points s
 
 Pass paths in drawing order to `model.arrangement.split_paths`. Each resulting edge holds zero-based indices into the shared node array. Crossings take the later path's interpolated elevation. Shared endpoints keep their earlier elevations. Subarcs retain their center and their share of the signed sweep. The split describes connectivity before face numbering.
 
+Use `model.arrangement.build(paths)` to number the faces on the left and right of each segment. The outside face is 1. A new cut can split an existing face. A feature line that crosses a lot boundary can renumber the faces it touches. Use the returned face IDs instead of assuming a dense sequence.
+
+Call `arrangement.topology(container, site)` with distinct nonzero handles to obtain a fresh site graph. `graph.boundary(face_ids)` follows the perimeter of the selected faces and measures circular segments directly. Pass the graph to `dwg.civil_network.write_topology` with member handles in path order and parcel handles in face order. The in-memory closing point repeats the first point. Closed edges store it once in the drawing. This path builds a new lot and feature line network. It does not recover the editing history of an existing site.
+
 ## Grading
 
 Use `scan.grading(index)` to read the parcel and label style of an `AECC_GRADING` entity. `scan.grading_group(index)` returns either the tree of name tags and group handles or a named group with its parcel, members, creator and optional tessellation settings. The longer settings layout leaves the automatic surface and volume flags unknown.
