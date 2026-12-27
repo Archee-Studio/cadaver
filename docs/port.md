@@ -47,3 +47,7 @@ The built-in stroke font started as acadrust's. Its lowercase `a` had a bowl sho
 With a font folder, TrueType text is sized by cap height, as a CAD program sizes it, where acadrust uses the em square. MTEXT wraps at the measured width of each word, where acadrust estimates a width per character. Exploding MTEXT into TEXT uses the same layout as the plot, where acadrust estimates a width of 0.6 of the text height per character and splits columns evenly by line count.
 
 Plots leave out what a CAD plot leaves out: invisible entities, layers that are off, frozen or marked not to plot, and the constraint dimensions of dynamic blocks on `*ADSK_CONSTRAINTS`. acadrust keeps non-plotting layers and draws the constraint dimensions.
+
+Moving, turning or mirroring a dimension keeps its stored measurement while the geometry still measures the same, where acadrust computes it again.
+
+Extended data distances are scaled by a correctly rounded cube root of the volume factor, so they do not depend on the math library of the machine. acadrust uses that library and can differ in the last bit.
