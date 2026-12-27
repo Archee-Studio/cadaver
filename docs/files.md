@@ -100,9 +100,11 @@ PDF, DWF and DGN references use separate dictionaries. Each entry identifies the
 
 A placement keeps its insertion point, extrusion direction, three scale factors, rotation, clipping polygon, contrast and fade. Use `clip_inverted` to edit the clipping direction. Angles in the model use degrees. The engine never opens a path from a drawing.
 
-Use `vellum convert drawing.dwg plan.svg svg --underlay survey.dwf` to plot ASCII DWF line records. Repeat the option for more files. SVG, PDF and PNG honor placement, visibility, clipping, monochrome and fade. The compiler shares each decoded file between placements and limits expansion to eight million line or clip edge operations.
+Use `vellum convert drawing.dwg plan.svg svg --underlay survey.dwf --underlay sheet.pdf` to plot ASCII DWF line records and PDF paths. Repeat the option for more files. SVG, PDF and PNG honor placement, visibility, clipping, monochrome and fade. The compiler shares each decoded file between placements and limits expansion to eight million line or clip edge operations.
 
-In Blood, call `Drawing.bind_dwf(path, bytes)` after `Drawing.open_plot`. An exact normalized path takes priority over matching filenames. Unloaded definitions stay unloaded. The reader accepts finite coordinates in `(Line x,y x,y)` records and skips other opcodes. Packaged DWFx files and files without supported lines return an error. Page selection, contrast adjustment, PDF and DGN content remain unsupported.
+In Blood, call `Drawing.bind_underlay(path, bytes)` after `Drawing.open_plot`. An exact normalized path takes priority over matching filenames. Unloaded definitions stay unloaded. The reader accepts finite coordinates in `(Line x,y x,y)` records and skips other opcodes. Packaged DWFx files and files without supported lines return an error. DWF sheet selection, contrast adjustment and DGN content remain unsupported.
+
+For PDFs the definition selects a one-based page in object number order. Missing or nonnumeric page names select the first page. The reader accepts ordinary indirect page objects and raw or Flate-compressed content streams. It uses the local MediaBox origin and draws the page frame. Supported operations include graphics state transforms, line paths, cubic curves with eight steps, rectangles and simple fan fills. Pages share a 64 MiB stream budget and two million path points per supplied file. Text, images, complex fill rules, inherited page boxes and object streams remain unsupported.
 
 ## Drawing views and section lines
 
@@ -173,6 +175,10 @@ The DWG extended reader also collects type 499 objects in `proxy_objects`. DWG t
 For `LAYOUTPRINTCONFIG` and SPDS `Format`, inspect `proxy_entities[i].native`. The layout configuration stores its class version and print flag in DWG. DXF carries only the flag. SPDS data stays opaque. DXF subclass groups survive DXF saves. The R2018 writer needs matching R2018 binary streams to save a `Format` record. It returns an empty buffer for incompatible input and the CLI leaves the destination untouched.
 
 For `ACAD_PROXY_ENTITY_WRAPPER`, `Wall`, `mcsDbObject`, `NOTEPOSITION`, `spdsLevelMark` and `spdsRelationMark`, call `proxy.registered()`. The result exposes ordered subclass properties with typed values and a separate binary payload with its bit count. Use `proxy.set_registered(data)` after changing properties. It returns false for invalid payload widths or unsupported value types and leaves the entity intact. Native class records carry opaque data. Records with properties use a proxy envelope on DWG save.
+
+`model.preview.decode_checked` validates a complete proxy graphics stream. The error reports the byte offset, record index, type and reason when available. Both `decode_checked` and `encode_checked` limit one stream to 1 MiB, 65,536 records and 16 nested transforms. Each record keeps the original payload and padding, including unknown commands. Use `record.command()` to read a recognized command.
+
+For a compressed type 33 polyline, `record.lw_path()` returns a path with optional elevation, normal, thickness, constant width, bulges, vertex IDs and width pairs. An unrecognized payload stays opaque. Use `path.encode()` to replace the record data after editing. The plotter follows bulges and closing edges in the stored plane using the centerline.
 
 The plotter reads cached polylines, filled polygons, center-defined circles and arcs, UTF-8 and Unicode labels, indexed colors and nested matrix transforms. Unrecognized graphics remain in the drawing. Use `model.preview.Cursor.new(bytes)` and `cursor.next(bytes)` to inspect one record at a time. The DXF chunk and list functions remain available in `dxf.cjk`.
 
