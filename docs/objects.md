@@ -351,3 +351,9 @@ The extended DXF reader follows the table extension dictionary and the table sec
 The extended DXF writer and the DWG geometry converter create linked table data for R2007 and later. A fresh table gets its own extension dictionary and roundtrip XRecord. A field used by the linked content gets a separate copy, including nested fields, so the original remains owned by the table. The root dictionary lists tables and mapped styles under `ACDB_RECOMPOSE_DATA`.
 
 Changing a display string replaces that cell’s old contents and cached field in both representations. The writer retains adjacent contents, custom data, formatting and geometry. For an existing table it updates the recognized object bodies in place in the DXF record sequence, keeping the surrounding owner, reactor and private data. An existing extension with malformed or missing linked content stays intact.
+
+### DXF proxy objects and registered classes
+
+Use `doc.proxy_object(handle)` on an extended DXF document to inspect an `ACAD_PROXY_OBJECT`. Its `streams()` method returns the binary payload and string stream in separate buffers. Each keeps its declared bit length. To change the payload, call `set_streams(data_bits, data, text_bits, text)` on the record, then `doc.replace_proxy(record)`. Objects carrying their own DXF groups reject binary replacement. The writer updates class numbers when the class list changes.
+
+`doc.registered_object(handle)` reads ordered properties from a registered-class envelope or a direct wrapper, refedit tracker, xref panel, nonpersistent collection or McDbContainer2 record. Use `doc.set_registered_property(handle, index, value)` to replace a value of the same type. Handles are read-only. The index is zero-based and distinguishes repeated codes in a subclass.
