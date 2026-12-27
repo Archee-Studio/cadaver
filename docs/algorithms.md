@@ -124,3 +124,9 @@ For V operations and E links the indexed traversal uses expected O(V + E) time a
 The [PNG filters](https://www.w3.org/TR/png-3/) predict each byte from reconstructed neighbors. For an 8-bit RGBA Sub row, each color channel forms a prefix sum modulo 256. Four adjacent pixels fit in one 16-byte vector. Add the previous vector’s last pixel to the first pixel, then add shifted copies at distances of four and eight bytes. This is a horizontal [SIMD prefix scan](https://arxiv.org/abs/2312.14874) across four interleaved channels. The last partial vector uses the same recurrence one byte at a time.
 
 Average and Paeth depend on the previous decoded pixel. Their RGBA loops evaluate the four channels together. Noninterlaced 8-bit RGBA rows reuse the inflation buffer. Once a row has supplied its neighbors to the next row, its filter byte can be removed without disturbing any later prediction.
+
+## Dimension snaps
+
+Use `dxf.ext.associate_dimension(bytes, dimension, slot, entity, target)` on a DXF with explicit handles. It returns a new drawing, or no value if the edit cannot be represented. Slots range from zero to three. Choose `.Start` or `.End` on a line or arc, `.Center` on a circle or arc, and `.Vertex(index)` on a lightweight polyline. Vertices use zero-based indices.
+
+The edit reuses the dimension’s extension dictionary and DIMASSOC handle. It adds a reactor to the new target and removes it from a previous target only after the last reference is gone. New handles account for the seed and explicit reference codes. Text DXF keeps unrelated source ranges. Binary DXF is decoded and re-encoded. The edit changes the association only. Recomputing the dimension graphics and editing native DWG links are separate operations.

@@ -1,0 +1,99 @@
+namespace dxf.ext
+
+priv struct SnapRecord {
+    tag: ExtPair
+    body: u64
+    after_handle: u64
+    end: u64
+    extension: u64
+}
+
+priv struct SnapIndex {
+    records: Map<u64,SnapRecord> = Map.new<u64,SnapRecord>()
+    objects_end: u64 = 0u64
+    eof: u64 = 0u64
+    maximum: u64 = 0u64
+    seed: u64 = 1u64
+    seed_pair: ExtPair = ExtPair {}
+}
+
+priv fn snap_index(src: [u8]) -> Option<SnapIndex> {
+    let scan = ExtCursor { len: src.len() }
+    let index = SnapIndex {}
+    let objects = false
+    while scan.at < scan.len || scan.peek.valid {
+        let tag = next_pair(src, mut scan)
+        if !tag.valid { return .None }
+        if tag.code == 999i64 { continue }
+        if tag.code != 0i64 { return .None }
+        let name = pair_bytes(src, tag)
+        let section = eq_kw(name, "SECTION")
+        if eq_kw(name, "EOF") { index.eof = tag.pair_start; break }
+        if eq_kw(name, "ENDSEC") && objects { index.objects_end = tag.pair_start; objects = false }
+        let body = scan.at
+        let after = 0u64
+        let h = 0u64
+        let link = ExtensionLink {}
+        let seed = false
+        while scan.at < scan.len {
+            let p = next_pair(src, mut scan)
+            if !p.valid { return .None }
+            let code = p.code
+            if code == 0i64 { unread_pair(mut scan, p); break }
+            if section && code == 2i64 && eq_kw(pair_bytes(src, p), "OBJECTS") {
+                if index.objects_end != 0u64 || objects { return .None }
+                objects = true
+            }
+            if code == 9i64 { seed = eq_kw(pair_bytes(src, p), "$$HANDSEED"); continue }
+            if seed && code == 5i64 {
+                index.seed = pair_handle(src, p)
+                index.seed_pair = p
+                seed = false
+                continue
+            }
+            if code == 5i64 || code == 105i64 || (code >= 320i64 && code <= 369i64) ||
+                (code >= 390i64 && code <= 399i64) || code == 480i64 || code == 481i64 || code == 1005i64 {
+                let value = pair_handle(src, p)
+                if value > index.maximum { index.maximum = value }
+            }
+            if extension_pair(mut link, src, p) { continue }
+            if !section && (code == 5i64 || code == 105i64) && after == 0u64 {
+                if code == 5i64 && eq_kw(name, "DIMSTYLE") { continue }
+                h = pair_handle(src, p)
+                after = scan.at
+            }
+        }
+        if link.depth != 0u64 { return .None }
+        if h != 0u64 {
+            if index.records.contains(h) { return .None }
+            let end = if scan.peek.valid { scan.peek.pair_start } else { scan.len }
+            index.records.insert(h, SnapRecord { tag, body, after_handle: after, end, extension: link.handle })
+        }
+    }
+    if index.eof == 0u64 || objects { return .None }
+    .Some(move index)
+}
+
+priv fn snap_curve(src: [u8], rec: SnapRecord) -> Option<model.assoc.DimensionCurve> {
+    let name = pair_bytes(src, rec.tag)
+    if eq_kw(name, "LINE") { return .Some(.Line) }
+    if eq_kw(name, "CIRCLE") { return .Some(.Circle) }
+    let arc = eq_kw(name, "ARC")
+    if !arc && !eq_kw(name, "LWPOLYLINE") { return .None }
+    let scan = ExtCursor { at: rec.body, len: rec.end }
+    let start: Option<f64> = .None
+    let end: Option<f64> = .None
+    let count = 0u64
+    let closed = false
+    while scan.at < scan.len {
+        let p = next_pair(src, mut scan)
+        if !p.valid { return .None }
+        if p.code == 50i64 { start = .Some(pair_f64(src, p) * (model.transform.PI / 180.0)) }
+        if p.code == 51i64 { end = .Some(pair_f64(src, p) * (model.transform.PI / 180.0)) }
+        if p.code == 10i64 { count = count + 1u64 }
+        if p.code == 70i64 { closed = (pair_i64(src, p) & 1i64) != 0i64 }
+    }
+    if arc { return .Some(.Arc(start ?? return .None, end ?? return .None)) }
+    if count > 2147483647u64 { return .None }
+    .Some(.Polyline(count.to_u32(), closed))
+}
