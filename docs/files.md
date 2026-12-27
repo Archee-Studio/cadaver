@@ -328,6 +328,8 @@ Use `solid.split.check_mesh(positions)` on consecutive triples of double-precisi
 
 `solid.split.heal_cracks(positions, normals, tolerance)` welds corners within one hundredth of the tolerance, drops degenerate and needle triangles and splits open edges at nearby boundary vertices. Missing corner normals use the original face normal. The result gives the number of inserted vertices and the repaired surface. Use a positive tolerance in drawing units. The operation stops after eight passes or when a pass inserts nothing. Check the result before treating it as a closed volume.
 
+`solid.split.close_gaps(positions, normals, limit)` fills small openings and bridges nearby chains of edges facing opposite directions. The positive limit bounds new diagonals and distances across a seam in drawing units. A triangular opening needs no new diagonal. A nonpositive limit leaves the geometry alone. The result counts filled holes and bridged edges. Its remaining edge count measures uncovered source edges. Use `check_mesh` for the topology of the output, since bridging can introduce new edges.
+
 ### Separating fused members
 
 Call `solid.split.partition(positions, normals, planes, tolerance)` with closed, outward-facing triangle shells. Each `AxisPlane` gives an axis (0 for X, 1 for Y, 2 for Z) and a coordinate. Supply up to 64 planes. A corner within the tolerance snaps to the plane. Cuts preserve holes and interpolate normals. Inspect `stray_edges` and `failed_caps` before using the pieces.
