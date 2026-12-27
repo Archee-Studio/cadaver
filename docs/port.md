@@ -72,6 +72,12 @@ An empty assembly can be removed, where acadrust refuses an assembly with no sub
 
 A move keeps the stored angles of an arc, where acadrust brings them into one turn. An image definition with no pixel height has no aspect ratio, where acadrust answers 1.
 
+A read that folds the copies of an annotative object back into one keeps their layers, where acadrust removes a layer nothing else uses and reports its handle. Every entity names its layer by position, so a read does not renumber the layers.
+
+A solid history kept from a source drawing is written as it was stored, so one without an evaluation graph stays without one, where acadrust adds a graph before it writes. A history opened for editing and written by Vellum has the graph.
+
+Vellum does not build a stored AEC or Civil record again from its parts. An edit patches the stored bits, which keeps the reference forms and padding, a write at the source version carries an unchanged object record as stored, and no writer carries a class record to another DWG version.
+
 ## Escapes in text
 
 Before R2007, `\U+XXXX` in a drawing stands for a character its code page cannot hold, and Vellum decodes it. From R2007 on text is Unicode, so the same letters are what a person typed and Vellum keeps them as text, as acadrust does.
