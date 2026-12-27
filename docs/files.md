@@ -56,6 +56,12 @@ PDF, DWF and DGN references use separate dictionaries. Each entry identifies the
 
 A placement keeps its insertion point, extrusion direction, three scale factors, rotation, clipping polygon, contrast and fade. Use `clip_inverted` to edit the clipping direction. Angles in the model use degrees. The engine never opens a file named in an underlay and does not plot its contents.
 
+## Coordination models
+
+The extended readers accept both `COORDINATION_MODEL` and `NAVISWORKSMODEL`. Each placement in `coordination_models` stores the 16 transform values in file order, followed by a separate unit factor. Its `definition_handle` selects a shared entry in `coordination_defs`. The definition keeps its path, extents, load status and host visibility. Conversion rebuilds the placement links and keeps the source dictionary name when available. Fresh drawings use `NAVISWORKSMODELDEF` as the default dictionary name. Set `coordination_dictionary` to change it.
+
+The engine stores references without opening or rendering external models.
+
 ## Image references and wipeouts
 
 The extended readers keep IMAGE and WIPEOUT geometry, including pixel axes, display settings and clip boundaries. An IMAGE references an IMAGEDEF by handle. Multiple placements can share the same definition, dictionary name and source path. Each placement has its own reactor. R2018 saves rebuild these links and modern DXF exports include the image dictionary. The drawing stores a reference to an external file. Reading it never opens that file.
