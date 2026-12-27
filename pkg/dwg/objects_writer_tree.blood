@@ -1,0 +1,116 @@
+namespace dwg.writer_ac32
+
+pub struct DictionaryTree {
+    pub roots: Vec<(str,u64)> = Vec.new<(str,u64)>()
+    pub dictionaries: Vec<model.objects.Dictionary> = Vec.new<model.objects.Dictionary>()
+    pub records: Vec<model.objects.XRecord> = Vec.new<model.objects.XRecord>()
+}
+
+priv struct TreePlan {
+    first: u64
+    ids: Map<u64,u64> = Map.new<u64,u64>()
+    owners: Vec<u64> = Vec.new<u64>()
+}
+
+priv fn default_dictionary_count(tree: DictionaryTree) -> i32 {
+    let count = 1i32
+    for d in tree.dictionaries { if d.default_handle is .Some(_) { count = count + 1i32 } }
+    count
+}
+
+fn valid_key(key: str) -> bool {
+    if key.len() == 0u64 || key.len() > 32766u64 { return false }
+    let i = 0u64
+    while i < key.len() {
+        if key.byte(i) < 32u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn tree_name(mut names: Map<str,bool>, key: str) fails { Error } {
+    let upper = dwg.objects_reader.ascii_upper(key)
+    if !valid_key(key) || names.contains(upper) { fail Error { msg: "Duplicate or invalid dictionary key" } }
+    names.insert(move upper,true)
+}
+
+priv fn attach(mut plan: TreePlan, mut queue: Vec<u64>, entries: [(str,u64)], owner: u64,
+    declared: u64, default_handle: Option<u64>, tree: DictionaryTree) fails { Error } {
+    if entries.len() > 2147483647u64 { fail Error { msg: "Too many dictionary entries" } }
+    let names = Map.new<str,bool>()
+    let found = default_handle is .None
+    for e in entries {
+        if declared != 0u64 { tree_name(mut names,e.0)? }
+        let h = plan.ids.lookup(e.1) ?? fail Error { msg: "Missing dictionary member" }
+        let index = h - plan.first
+        if plan.owners[index] != 0u64 { fail Error { msg: "Repeated dictionary member" } }
+        let parent = if index < tree.dictionaries.len() { tree.dictionaries[index].owner }
+            else { tree.records[index - tree.dictionaries.len()].owner }
+        if parent != 0u64 && parent != declared { fail Error { msg: "Conflicting dictionary owner" } }
+        plan.owners[index] = owner
+        if index < tree.dictionaries.len() { queue.push(index) }
+        if default_handle == .Some(e.1) { found = true }
+    }
+    if !found { fail Error { msg: "Default is not a dictionary member" } }
+}
+
+priv fn bind_target(mut plan: TreePlan, ids: Map<u64,u64>, h: u64) {
+    if ids.lookup(h) is .Some(target) { plan.ids.insert(h,target) }
+}
+
+priv fn tree_plan(tree: DictionaryTree, first: u64, ids: Map<u64,u64>) -> TreePlan fails { Error } {
+    let plan = TreePlan { first }
+    let size = tree.dictionaries.len() + tree.records.len()
+    if size == 0u64 && tree.roots.len() == 0u64 { return plan }
+    if size > 2147483646u64 { fail Error { msg: "Too many dictionary objects" } }
+    let n = tree.dictionaries.len()
+    let i = 0u64
+    while i < size {
+        let key = if i < n { tree.dictionaries[i].handle } else { tree.records[i - n].handle }
+        if key == 0u64 || ids.contains(key) || plan.ids.contains(key) { fail Error { msg: "Invalid or repeated dictionary object handle" } }
+        plan.ids.insert(key,first + i)
+        plan.owners.push(0u64)
+        i = i + 1u64
+    }
+    let queue = Vec.new<u64>()
+    attach(mut plan,mut queue,tree.roots.view_of(),H_NOD,0u64,.None,tree)?
+    i = 0u64
+    while i < queue.len() {
+        let index = queue[i]
+        let d = tree.dictionaries[index]
+        attach(mut plan,mut queue,d.entries.view_of(),first + index,d.handle,d.default_handle,tree)?
+        i = i + 1u64
+    }
+    for owner in plan.owners { if owner == 0u64 { fail Error { msg: "Unreachable or cyclic dictionary object" } } }
+    for r in tree.records {
+        for e in r.entries { if e.1 is .Handle(h) { bind_target(mut plan,ids,h) } }
+        for link in r.references { bind_target(mut plan,ids,link.handle) }
+        validate_record(r,plan.ids)?
+    }
+    move plan
+}
+
+priv fn emit_tree(mut os: ObjectStream32, tree: DictionaryTree, plan: TreePlan) {
+    let i = 0u64
+    for d in tree.dictionaries {
+        let b = ObjBuilder32.new()
+        let owner = plan.owners[i]
+        let code = if d.default_handle is .Some(_) { OBJ_DICTIONARYWDFLT } else { OBJ_DICTIONARY }
+        ob_common_reactors(mut b,code,plan.first + i,owner,0u64,[owner])
+        b.main.write_bit_long(d.entries.len().to_i32())
+        b.main.write_bit_short(d.duplicate_cloning)
+        b.main.write_byte(if d.hard_owner { 1u8 } else { 0u8 })
+        for e in d.entries { dictionary_entry(mut b,e.0,plan.ids.lookup(e.1) ?? 0u64) }
+        if d.default_handle is .Some(h) { b.handle.write_handle(REF_HARD_PTR,plan.ids.lookup(h) ?? 0u64) }
+        os.emit(plan.first + i,move b)
+        i = i + 1u64
+    }
+    for r in tree.records {
+        let b = ObjBuilder32.new()
+        let owner = plan.owners[i]
+        ob_common_reactors(mut b,79i16,plan.first + i,owner,0u64,[owner])
+        write_record(mut b,r,plan.ids)
+        os.emit(plan.first + i,move b)
+        i = i + 1u64
+    }
+}

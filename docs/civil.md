@@ -14,7 +14,15 @@ For a grid stored beside a drawing, give `dwg.civil_surface.read_grid_file` the 
 
 For a complete R2018 drawing, use `tin_body`, `grid_body` or `alignment_body` to add the name, text and reference streams. Push each body into `dwg.writer_ac32.NamedObjects.aec` and call `write_dwg_ac32_objects`. Use unique, nonzero source handles. The writer registers the classes, assigns new handles and remaps references in model space. Every nonzero reference must point to a supplied entity. The grid member parameter holds the external file suffix, or an empty string for an embedded grid.
 
-These writers emit surface geometry with an empty definition list. They do not reconstruct build history, style dictionaries or companion objects. Keep the original drawing to retain that information.
+The geometry writers above emit an empty definition list. Keep the original drawing to retain its build history, style dictionaries and companion objects.
+
+### Design triangles
+
+Pass the source handle, `Vec3` points, zero-based `[u32; 3]` faces and one hidden flag per face to `model.tin.from_triangles`. Every face must wind counterclockwise in plan. The function returns a civil store with one surface at index 0. It preserves the given diagonals and drops unused vertices. A missing result indicates invalid geometry, inconsistent flags or a boundary the fill cannot close.
+
+The mesh starts with four corners 100 drawing units outside the used points. The remaining vertices follow their first use in the faces. Hidden triangles cover the surrounding area and any holes. Boundary calculations run in coordinates relative to the lower left corner to retain precision at large eastings.
+
+Use `dwg.civil_surface.snapshot_body(store, 0u64, name, description, id)` to write this mesh as both the live surface and its rebuild snapshot. Supply a unique nonzero 16-byte ID for the snapshot definition. Pass the resulting body to the same R2018 writer.
 
 ## Display styles
 
@@ -179,6 +187,16 @@ This mode takes two unlinked centerlines from `alignment_body` and creates a sit
 Call `dwg.aec.add_intersection_location_label` with the named objects, intersection handle, free label handle and layer ID. The first label installs the default Civil label collections and the Basic intersection style. Later labels share that style. The writer leaves the two creation and modification timestamps zeroed.
 
 Use `scan.intersection_label(index)` to resolve the intersection and style handles. The two intersection references must agree. Default label definitions live in `records/aec/labels.blood`. Each style row specifies its class, owner index, four field runs and half-open ranges for children, reference targets and text. A target of -1 denotes a null handle. The values -2, -3 and -4 select layer 0, ByBlock and the Standard text style.
+
+### Label styles
+
+Use `scan.label_style(index)` for collectors, text, property fields, text iterators, radial lines, blocks, ticks and direction arrows. A collector's `components` lists its component handles in display order. Resolve those handles against the same scan. `references` includes the style's own reference at index 0.
+
+Read a stored field with `style.get("height")`. Call `style.overridden("height")` to distinguish an explicit value from one inherited from the defaults. The field names and override bits live in `records/aec/label_fields.blood`. A blank name skips a reserved field.
+
+Use `style.set("height", .Number(4.25))` or `style.set("contents", .Text("Station"))` and check the returned boolean. Setting a field activates its override when one exists. `style.inherit("height")` clears the override and leaves the stored value in place. Flags use `.Byte(0u8)` or `.Byte(1u8)`. The anchor field holds the encoded value including its upper bits.
+
+`dwg.aec.patch_label_style(data, style)` returns a new R2018 drawing. It preserves unchanged fields and the original text and handle streams, then checks the decoded replacement before repacking. References, component membership, names and IDs are read-only in this operation.
 
 ## Pipe networks
 
