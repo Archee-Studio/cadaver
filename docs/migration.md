@@ -72,3 +72,13 @@ Use `model.objects.Material`, `MaterialColor`, `MaterialMap`, `Texture` and `Tex
 ## Visual styles
 
 Use `model.objects.VisualSettings` in place of `dwg.writer_ac32.VisualStyle`. The full `VisualStyle`, `VisualProperty` and `VisualValue` types moved from `dwg.objects_reader` to `model.objects`.
+
+## Sun studies, display and rendering
+
+Use `model.objects` for `Sun` and `RasterVariables` from `dwg.writer_ac32`. The following types moved from `dwg.objects_reader` to `model.objects` as well.
+
+- `SunStudy`, `MotionPath`, `PointPath` and `CurvePath`
+- `GradientBackground`, `GroundPlaneBackground`, `IblBackground`, `ImageBackground`, `SkyLightBackground` and `SolidBackground`
+- `RenderEntry`, `RenderEnvironment` and `RenderGlobal`
+
+The preset types `RenderSettings`, `RapidRtRenderSettings`, `MentalRayRenderSettings` and `TvDeviceProperties` moved from `dwg.objects_reader` to `model.objects`.
