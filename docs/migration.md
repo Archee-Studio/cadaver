@@ -86,3 +86,7 @@ The preset types `RenderSettings`, `RapidRtRenderSettings`, `MentalRayRenderSett
 ## DGN line styles
 
 Use `model.dgn` for `Style`, `Body`, `Definition`, `Symbol`, `Pattern`, `Stroke` and `Placement` from `dwg.dgn`. Change `Pattern.auto_phase` from `i32` to `f64` to keep fractional DXF phases.
+
+## Dimension breaks and indexes
+
+Use `model.objects` for the shared `BreakPoint`, `IndexItem` and `LayerIndexEntry` types from `dwg.objects_reader`.
