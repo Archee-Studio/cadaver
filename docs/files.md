@@ -12,6 +12,14 @@
 - A broken drawing opens as far as it can, with a list of what was lost.
 - When a file and its written specification disagree, the file made by the original program wins, and the reason goes in this folder.
 
+## Password protected drawings
+
+`convert`, `render-png`, `query`, `audit` and `edit` open a password protected R2004, R2010, R2013 or R2018 DWG when the password comes from `--password-file PATH`, or from standard input with `--password-file -`. The first line is the password. It is never read from the command line itself, never printed and never written to a file. A wrong password stops the command. There is no recovery and no other way in.
+
+A converted or edited drawing has no password, and `convert` and `edit` say so. `edit` writes such a drawing as DXF only. Password protected R2007 drawings, `patch-dwg` on protected drawings and saving with a password are not supported.
+
+The layout follows acadrust: RC4 on the data of each page marked as encrypted, with a key from the MD5 of the upper case password in UTF-16, checked against the `AcDb:Security` section. It has been tested with drawings that Vellum encrypts in its own tests, not yet with one encrypted by AutoCAD.
+
 ## Stored thumbnails
 
 `vellum thumbnail plan.dwg image.bin` reads the header and preview container without decoding any drawing entities. It writes the original payload and reports `dib`, `png` or `wmf` and the byte count. DIB data has no BMP file header. A missing or invalid preview returns a nonzero exit code and leaves the output untouched.
@@ -68,7 +76,7 @@ The CLI reads binary DXF and writes it with the `dxf-binary` conversion target. 
 
 ## Properties an entity sets for itself
 
-An entity can override its linetype, linetype scale, colour book name, transparency and visibility. Few entities do, so `CadDocument.appearance.styles` and `ExtendedEntities.appearance.styles` hold only the exceptions, by handle. An entity without a handle keeps none. Line weight, thickness and colour stay in the entity rows.
+An entity can override its linetype, linetype scale, colour book name and transparency. Few entities do, so `CadDocument.appearance.styles` and `ExtendedEntities.appearance.styles` hold only the exceptions, by handle. An entity without a handle keeps none. Line weight, thickness, colour and visibility stay in the entity rows.
 
 The DWG readers from R2000 on, the R10 to R12 reader for linetypes, and the text and binary DXF readers fill them. DXF output and R2018 DWG output write them back. R2018 DWG output drops colour book names, and reading a book colour from DWG keeps the nearest index colour, not the true colour or the name. R2000 to R2007 DWG, R12 DWG and R12 DXF output still write the layer's linetype at scale 1 with no transparency. Plot style names on single entities are not kept. Edits that copy an entity do not copy these overrides yet.
 

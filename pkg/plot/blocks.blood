@@ -55,10 +55,44 @@ priv fn project_point(m: model.transform.Mat4, x: f32, y: f32) -> (f64, f64) {
     (m.m00 * x.to_f64() + m.m01 * y.to_f64() + m.m03, m.m10 * x.to_f64() + m.m11 * y.to_f64() + m.m13)
 }
 
+priv fn hidden(d: model.doc.CadDocument, style: SourceRange) -> bool {
+    if (style.flags & 2u16) != 0u16 { return true }
+    if d.tables.layers.get_view(model.tables.LayerId { id: style.layer }) is .Some(layer) {
+        return unplotted(layer.is_on, layer.is_plottable, layer.flags, layer.name)
+    }
+    false
+}
+
+priv fn unplotted(on: bool, plottable: bool, flags: u16, name: str) -> bool {
+    !on || !plottable || (flags & 1u16) != 0u16 || name == "*ADSK_CONSTRAINTS"
+}
+
+priv fn any_bit(flags: [u16], mask: u16) -> bool {
+    for f in flags { if (f & mask) != 0u16 { return true } }
+    false
+}
+
+priv fn may_hide(d: model.doc.CadDocument) -> bool {
+    let i = 0u64
+    while i < d.tables.layers.len() {
+        if d.tables.layers.get_view(model.tables.LayerId { id: i.to_u32() }) is .Some(layer) {
+            if unplotted(layer.is_on, layer.is_plottable, layer.flags, layer.name) { return true }
+        }
+        i = i + 1u64
+    }
+    let mask = if d.entities_section_start == 0u32 { 2u16 } else { 1u16 }
+    any_bit(d.lines.view_of().flags, mask) || any_bit(d.circles.view_of().flags, mask)
+        || any_bit(d.arcs.view_of().flags, mask) || any_bit(d.points.view_of().flags, mask)
+        || any_bit(d.lwpolylines.view_of().flags, mask) || any_bit(d.texts.view_of().flags, mask)
+        || any_bit(d.mtexts.view_of().flags, mask) || any_bit(d.ellipses.view_of().flags, mask)
+        || any_bit(d.solids.view_of().flags, mask) || any_bit(d.rays.view_of().flags, mask)
+}
+
 priv fn project_member(
     source: model.doc.CadDocument, d: model.doc.CadDocument, input: Scene, index: u64, style: SourceRange,
     m: model.transform.Mat4, mut remaining: u64, mut out: Scene,
 ) -> bool {
+    if !out.collect_representations && hidden(d, style) { return true }
     let src = input.sources[index]
     let next = index + 1u64
     let end = if next < input.sources.len() { input.sources[next].first_segment } else { input.segment_count() }
@@ -278,14 +312,66 @@ priv fn walk_blocks(d: model.doc.CadDocument, input: Scene, pictures: Vec<Pictur
     }
 }
 
+priv fn enlargements(d: model.doc.CadDocument, plan: model.blocks.Plan) -> Map<u64, f64> {
+    let found = Map.new<u64, f64>()
+    let v = d.inserts.view_of()
+    let scales = Vec.new<f64>()
+    let any = false
+    let i = 0u64
+    while i < d.inserts.len() {
+        let x = std.f64.abs(v.sx[i])
+        let y = std.f64.abs(v.sy[i])
+        let scale = if x > y { x } else { y }
+        if scale > 1.0 && std.f64.is_finite(scale) { any = true }
+        scales.push(scale)
+        i = i + 1u64
+    }
+    if !any { return move found }
+    let targets = Vec.new<Option<u64>>()
+    let owners = Vec.new<Option<u64>>()
+    i = 0u64
+    while i < d.inserts.len() {
+        targets.push(plan.by_name.lookup(model.blocks.block_key(v.block_name[i])))
+        owners.push(plan.by_handle.lookup(v.owner[i]))
+        i = i + 1u64
+    }
+    let largest = Vec.new<f64>()
+    for _ in plan.records { largest.push(1.0) }
+    let pass = 0u64
+    let changed = true
+    while changed && pass < 16u64 {
+        changed = false
+        i = 0u64
+        while i < targets.len() {
+            if targets[i] is .Some(target) {
+                let outer = if owners[i] is .Some(owner) { largest[owner] } else { 1.0 }
+                let scale = scales[i] * outer
+                if scale > largest[target] && std.f64.is_finite(scale) {
+                    largest[target] = scale
+                    changed = true
+                }
+            }
+            i = i + 1u64
+        }
+        pass = pass + 1u64
+    }
+    i = 0u64
+    while i < plan.records.len() {
+        if largest[i] > 1.0 && plan.records[i].handle != 0u64 { found.insert(plan.records[i].handle, largest[i]) }
+        i = i + 1u64
+    }
+    move found
+}
+
 pub fn compile_into(d: model.doc.CadDocument, tol: f64, mut out: Scene) {
-    if d.tables.block_records.len() == 0u64 {
+    let hides = may_hide(d)
+    if d.tables.block_records.len() == 0u64 && !hides {
         out.skipped_inserts = out.skipped_inserts + d.inserts.len()
         compile_core(d, [], tol, mut out)
         return
     }
     let plan = model.blocks.Plan.from_tables(d.tables)
-    if plan.records.is_empty() {
+    if plan.records.is_empty() && !hides {
         out.skipped_inserts = out.skipped_inserts + d.inserts.len()
         compile_core(d, [], tol, mut out)
         return
@@ -295,6 +381,7 @@ pub fn compile_into(d: model.doc.CadDocument, tol: f64, mut out: Scene) {
     input.use_active_style = out.use_active_style
     input.line_factor = out.line_factor
     input.collect_sources = true
+    input.enlarged = enlargements(d, plan)
     compile_core(d, [], tol, mut input)
     expand_blocks(d, input, Vec.new<Picture>(), mut plan, mut out)
 }
@@ -302,7 +389,7 @@ pub fn compile_into(d: model.doc.CadDocument, tol: f64, mut out: Scene) {
 pub fn compile_extended_into(d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities, tol: f64, mut out: Scene) {
     let pictures = Vec.new<Picture>()
     let plan = model.blocks.Plan.from_tables(d.tables)
-    if plan.records.is_empty() {
+    if plan.records.is_empty() && d.raw_entities.is_empty() && !may_hide(d) {
         out.skipped_inserts = out.skipped_inserts + d.inserts.len()
         compile_full(d, e, tol, plan, mut pictures, mut out)
         return
@@ -312,6 +399,7 @@ pub fn compile_extended_into(d: model.doc.CadDocument, e: model.entities_ext.Ext
     input.use_active_style = out.use_active_style
     input.line_factor = out.line_factor
     input.collect_sources = true
+    input.enlarged = enlargements(d, plan)
     input.collect_representations = out.collect_representations
     compile_full(d, e, tol, plan, mut pictures, mut input)
     if out.collect_sources && !e.annotations.hosts.is_empty() {
