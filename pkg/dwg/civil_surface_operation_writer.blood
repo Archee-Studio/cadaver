@@ -1,0 +1,221 @@
+namespace dwg.civil_surface
+
+priv fn operation_kind(op: Operation) -> i32 {
+    match op {
+        .AddPoints(_) => 47i32
+        .PointGroup => 0i32
+        .Breaklines(l) => if l.kind == 14i32 || l.kind == 15i32 || l.kind == 24i32 { l.kind } else { -1i32 }
+        .Contours(_) => 27i32
+        .Boundary(_) => 13i32
+        .AddVertex(_) => 1i32
+        .VertexElevation(_) => 20i32
+        .DeleteVertex(_) => 2i32
+        .SwapEdge(_) => 9i32
+        .DeleteLine(_) => 23i32
+        .MoveVertex(_, _) => 8i32
+        .AddLine(_, _) => 22i32
+        .Raise(_) => 17i32
+        .Import(_, _) => 33i32
+        .DeleteLines(_) => 35i32
+        .DeleteVertices(_) => 36i32
+        .VerticesElevation(_, _, _) => 37i32
+        .WallBreaklines(_, _, _) => 16i32
+        .Faces(_, _, _, _) => 42i32
+        .DrawingObjects(_, _, _) => 31i32
+        .Smooth(_, _, _, _) => 11i32
+        .Transform(_) => 34i32
+        .Snapshot(_) => 40i32
+        .PasteSurface => 12i32
+        .PointFile(_, _) => 30i32
+        .CorridorSurface(_) => 41i32
+        .TinFile(_) => 5i32
+        .MinimizeFlatAreas(_, _) => 25i32
+        .GradingGroup => 29i32
+        .Simplify(_, _, _, _, _, _) => 43i32
+        .TinVolume(_, _) => 6i32
+        .GridVolume(_, _, _, _, _) => 3i32
+        .DemFile(_, _, _) => 7i32
+        .TinDemFile(_, _, _) => 28i32
+    }
+}
+
+pub fn Definition.new(id: [u8; 16], move op: Operation) -> Definition {
+    let kind = operation_kind(op)
+    let d = Definition { id, kind, flags: 9i32, operation: move op, texts: Vec.new<str>(), sources: Vec.new<u64>() }
+    if kind == 15i32 { d.flags = d.flags | 2i32 }
+    if ((kind >= 13i32 && kind <= 16i32 && kind != 14i32) || kind == 24i32 || kind == 27i32) &&
+        dwg.aec.definition_sources(d) > 0u64 { d.flags = d.flags | 4i32 }
+    if d.operation is .VerticesElevation(_, _, true) { d.flags = d.flags | 32i32 }
+    move d
+}
+
+priv fn emit_xy(mut w: bits.stream.BitWriter, p: model.types.Vec2) -> bool {
+    if !finite_point(p) { return false }
+    w.write_bit_double(p.x)
+    w.write_bit_double(p.y)
+    true
+}
+
+priv fn emit_xyz(mut w: bits.stream.BitWriter, p: model.types.Vec3) -> bool {
+    if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) || !std.f64.is_finite(p.z) { return false }
+    w.write_bit_double(p.x)
+    w.write_bit_double(p.y)
+    w.write_bit_double(p.z)
+    true
+}
+
+priv fn emit_points(mut w: bits.stream.BitWriter, points: [model.types.Vec3]) -> bool {
+    if points.len() > 2147483647u64 { return false }
+    w.write_bit_long(points.len().to_i32())
+    for p in points { if !emit_xyz(mut w, p) { return false } }
+    true
+}
+
+priv fn emit_vertices(mut w: bits.stream.BitWriter, points: [model.types.Vec2]) -> bool {
+    if points.len() > 2147483647u64 { return false }
+    w.write_bit_long(points.len().to_i32())
+    for p in points {
+        if !finite_point(p) { return false }
+        w.write_raw_double(p.x)
+        w.write_raw_double(p.y)
+    }
+    true
+}
+
+priv fn emit_lines(mut w: bits.stream.BitWriter, l: model.aec.civil.SurfaceInput) -> bool {
+    if l.offsets.len() == 0u64 || l.offsets[0u64] != 0u64 { return false }
+    let count = l.objects.to_u64() + l.offsets.len() - 1u64
+    if count > 2147483647u64 || l.offsets[l.offsets.len() - 1u64] != l.points.len() { return false }
+    w.write_bit_long(count.to_i32())
+    w.write_bit_long(l.objects.to_i32())
+    w.write_bit_double(l.mid_ordinate)
+    w.write_bit_long((l.offsets.len() - 1u64).to_i32())
+    let i = 1u64
+    while i < l.offsets.len() {
+        let a = l.offsets[i - 1u64]
+        let b = l.offsets[i]
+        if b < a || b > l.points.len() || !emit_points(mut w, l.points.view_of()[a..b]) { return false }
+        i = i + 1u64
+    }
+    w.write_bit_long(count.to_i32())
+    i = 1u64
+    while i <= count { w.write_bit_long(i.to_i32()); i = i + 1u64 }
+    w.write_bit_double(l.maximum_distance)
+    w.write_bit_double(l.weeding_distance)
+    w.write_bit_double(l.weeding_angle)
+    true
+}
+
+priv fn emit_time(mut w: bits.stream.BitWriter, time: u64) {
+    w.write_bit_long((time >> 32u64).to_i32())
+    w.write_bit_long(time.to_i32())
+}
+
+priv fn emit_dem(mut w: bits.stream.BitWriter, time: u64, stored: Option<u64>, options: u8) -> bool {
+    if options > 7u8 { return false }
+    emit_time(mut w, time)
+    if stored is .Some(value) {
+        if (value & 0xE0u64) != 0u64 { return false }
+        w.write_raw_ulong_long(value)
+    } else if options == 0u8 { return false }
+    w.write_3bits(options)
+    true
+}
+
+priv fn emit_operation(mut w: bits.stream.BitWriter, d: Definition) -> bool {
+    if d.kind < 0i32 || d.kind != operation_kind(d.operation) || d.id == [0u8; 16] { return false }
+    w.write_bit_long(d.kind)
+    w.write_bit_long(d.flags)
+    w.write_bit_long(16i32)
+    w.write_bytes(d.id)
+    if !(d.kind >= 13i32 && d.kind <= 16i32) && d.kind != 24i32 && d.kind != 27i32 { w.write_bit_long(0i32) }
+    match d.operation {
+        .PointGroup => {}
+        .PasteSurface => {}
+        .GradingGroup => {}
+        .AddPoints(p) => { return emit_points(mut w, p.view_of()) }
+        .Breaklines(l) => { return emit_lines(mut w, l) }
+        .Contours(l) => {
+            if !emit_lines(mut w, l) { return false }
+            w.write_bit_long(0i32)
+        }
+        .Boundary(l) => {
+            let b = l.boundary_type
+            if (b != 1i32 && b != 2i32 && b != 4i32 && b != 8i32) || !emit_lines(mut w, l) { return false }
+            w.write_bit_long(b)
+            w.write_bit_long(if l.non_destructive { 1i32 } else { 0i32 })
+        }
+        .WallBreaklines(l, stored, z) => {
+            if z.len() > 2147483647u64 || !emit_lines(mut w, l) { return false }
+            for x in stored { w.write_bit_long(x) }
+            w.write_bit_long(z.len().to_i32())
+            for x in z { w.write_bit_double(x) }
+        }
+        .AddVertex(p) => { return emit_xyz(mut w, p) }
+        .VertexElevation(p) => { return emit_xyz(mut w, p) }
+        .DeleteVertex(p) => { return emit_xy(mut w, p) }
+        .SwapEdge(p) => { return emit_xy(mut w, p) }
+        .DeleteLine(p) => { return emit_xy(mut w, p) }
+        .MoveVertex(a, b) => { return emit_xy(mut w, a) && emit_xy(mut w, b) }
+        .AddLine(a, b) => { return emit_xy(mut w, a) && emit_xy(mut w, b) }
+        .Raise(z) => w.write_bit_double(z)
+        .Import(t, v) => { emit_time(mut w, t); w.write_bit_long(v) }
+        .DeleteLines(v) => { return emit_vertices(mut w, v.view_of()) }
+        .DeleteVertices(v) => { return emit_vertices(mut w, v.view_of()) }
+        .VerticesElevation(v, z, delta) => {
+            if delta != ((d.flags & 32i32) != 0i32) || !emit_vertices(mut w, v.view_of()) { return false }
+            w.write_bit_double(z)
+        }
+        .Faces(kind, keep, p, edges) => {
+            w.write_bit_long(kind)
+            w.write_bit_long(if keep { 1i32 } else { 0i32 })
+            if edges.len() > 2147483647u64 || !emit_points(mut w, p.view_of()) { return false }
+            w.write_bit_long(edges.len().to_i32())
+            for pair in edges { for vertex in pair { w.write_bit_long(vertex) } }
+        }
+        .DrawingObjects(kind, keep, p) => {
+            w.write_bit_long(kind)
+            w.write_bit_long(if keep { 1i32 } else { 0i32 })
+            return emit_points(mut w, p.view_of())
+        }
+        .Smooth(values, options, samples, points) => {
+            for x in values { w.write_bit_double(x) }
+            w.write_bit_long(options)
+            return emit_points(mut w, samples.view_of()) && emit_points(mut w, points.view_of())
+        }
+        .Transform(matrix) => {
+            for x in matrix { w.write_raw_double(x) }
+            w.write_bit_long(0i32)
+        }
+        .Snapshot(v) => w.write_bit_long(v)
+        .PointFile(t, options) => {
+            if options > 7u8 { return false }
+            emit_time(mut w, t)
+            w.write_3bits(options)
+        }
+        .CorridorSurface(id) => w.write_bytes(id)
+        .TinFile(t) => emit_time(mut w, t)
+        .MinimizeFlatAreas(counts, options) => {
+            for x in counts { w.write_bit_long(x) }
+            w.write_bit_long(options)
+        }
+        .Simplify(method, options, percent, change, area, removed) => {
+            w.write_bit_long(method)
+            w.write_bit_long(options)
+            w.write_bit_double(percent)
+            w.write_bit_double(change)
+            w.write_bit_long(area)
+            w.write_bit_long(removed)
+        }
+        .TinVolume(cut, fill) => { w.write_bit_double(cut); w.write_bit_double(fill) }
+        .GridVolume(cut, fill, spacing, stored, orientation) => {
+            w.write_bit_double(cut)
+            w.write_bit_double(fill)
+            if !emit_xy(mut w, spacing) || !emit_xy(mut w, stored) { return false }
+            w.write_bit_double(orientation)
+        }
+        .DemFile(t, stored, options) => { return emit_dem(mut w, t, stored, options) }
+        .TinDemFile(t, stored, options) => { return emit_dem(mut w, t, stored, options) }
+    }
+    true
+}
