@@ -232,6 +232,14 @@ Use `scan.network.parcel_boundary(index)` to get all closed loops, plan area and
 
 These writers accept a precomputed graph. They do not split intersections, rebuild grading records or generate proxy images. Keep the source drawing for graded sites and unknown container layouts.
 
+## Road assemblies
+
+Use `scan.assembly(index)` for the insertion point and named groups of an `AECC_ASSEMBLY`. Each node records the handle of its subassembly, its parent and the attachment point on that parent. A group starts at the assembly origin. Use `scan.subassembly(index)` for the library and script identity, coded points, links, shapes and integer, number and text parameters. Coordinates are local offsets and elevations. Links index points and shapes index links.
+
+To author a road section, assign an assembly handle and a 16-byte identifier. Add each group's root first, then its children in parent order. Build the parts with `dwg.profile.Subassembly.new` and provide their evaluated geometry. Append `dwg.profile.assembly_body` and `dwg.profile.subassembly_body` to the drawing's AEC records. The writer groups parameters by type and preserves their explicit indices. It does not run library scripts.
+
+`dwg.aec.roadway_styles(mut objects)` installs the standard assembly, subassembly, code set and corridor styles, their line, link and shape styles and the shared intersection and marker tree. Assign the returned style and code set handles before creating the parts. Further calls reuse the tree.
+
 ## Corridors
 
 `scan.profiles.corridors` contains the corridor headers. Check `geometry_complete` before using a corridor's `baselines`. An unsupported or truncated baseline leaves the header available with an empty baseline list.
