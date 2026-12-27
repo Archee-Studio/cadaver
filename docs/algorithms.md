@@ -101,7 +101,7 @@ The operation returns no result for missing, external, array or protected root d
 
 A nonempty interval must fit below its representable exclusive end and must exclude the reserved handle `0x5C9DE1B7A3F2468B`. Only a successful reservation updates the seed. `get` indexes the original interval and `take` advances a cursor. Storage for the interval is constant. Checking identities takes one map entry per record.
 
-The check covers the core document and the supplied object store. It rejects raw drawing data, embedded field expressions in entity text, opaque objects and incomplete or binary XRECORD entries. Extended entities and external metadata are separate inputs and remain outside this check.
+The check covers the core document and the supplied object store. It rejects raw drawing data, embedded field expressions in entity text, opaque objects and incomplete or binary XRECORD entries. For drawings with extended geometry, call `reserve_extended(mut document, geometry, objects, count)`. It checks splines, hatches, dimensions, viewports, 2D and 3D polylines, attributes, attribute definitions and multilines together with the document and object store. It rejects other entity kinds and unsupported detached definitions. All three entry points require a complete set of inputs for the drawing being edited. External metadata remains outside the check.
 
 ## Ordered handle selection
 
