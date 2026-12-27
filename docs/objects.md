@@ -311,3 +311,9 @@ New R2018 drawings place both lists under the filter's own `ACAD_XREC_ROUNDTRIP`
 `ImageDef.with_dimensions(path,width,height)` starts with unit pixel size. Set dots per inch with `set_resolution_dpi` or pixels per centimeter with `set_resolution_ppcm`. The physical dimensions use the chosen unit. Path and extension queries work on the stored path without opening a file.
 
 `MLineStyle.standard()` places two lines half a unit to either side. Sort the elements before creating geometry when their offsets need to run from low to high. Ties retain their original order. Multiline style angles in the model use degrees.
+
+## Named table cells
+
+Use `dwg.objects_reader.TableStyle.from_settings` to build a table style with title, header and data rows. Call `create_cell_style(name, source)` with an existing cell name to copy its formatting, or an empty string to start with default formatting. The method returns a new ID. Find a row in `overrides` by `cell_index(name)` or `cell_index_by_id(id)`. The second item in each pair holds the named cell. The three built-in row names cannot be renamed or deleted.
+
+Use `set_edge_hidden` on the named cell for a grid edge and `set_merge_all` or `set_margins` on its style. Push the finished style into `NamedObjects.native_table_styles`. Fresh R2018 files list basic `table_styles` first, then native styles. Nonzero text style and linetype handles must identify symbols in the input drawing. Template references and legacy cell maps require the source drawing.

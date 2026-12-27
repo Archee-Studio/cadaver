@@ -1,0 +1,111 @@
+namespace dwg.aec
+
+pub struct CorridorSite {
+    pub line: CorridorFeature
+    pub identifier: str
+    pub word: i32
+    main: bits.stream.BitWriter
+}
+
+pub fn CorridorSite.from_graph(move line: CorridorFeature, identifier: str, word: i32, graph: model.civil_network.Topology) -> Option<CorridorSite> {
+    if !feature_key(identifier) || graph.handle != line.container || graph.edges.len() != 1u64 ||
+        graph.edges[0u64].id != line.edge || graph.faces.len() != 1u64 || graph.next_key != 1i32 { return .None }
+    let body = dwg.civil_network.write_topology(graph, [line.handle], [0u64], []) ?? return .None
+    .Some(move CorridorSite { line: move line, identifier: identifier.clone(), word, main: move body.main })
+}
+
+pub fn DwgScan.corridor_site(scan: DwgScan, index: u64) -> Option<CorridorSite> {
+    let line = scan.corridor_feature(index) ?? return .None
+    let at = record_index(scan, line.container) ?? return .None
+    let r = grading_record(scan, at, "AECC_FEATURE_STYLE") ?? return .None
+    let data = scan.object_bytes.view_of()
+    let first = r.main.bit_position()
+    let end = r.text.bit_position()
+    let identifier = r.text.read_variable_text(data)
+    if !feature_key(identifier) || r.text.has_error || first >= end { return .None }
+    let owner = 0u64
+    for graph in scan.network.topologies {
+        if graph.handle == line.container {
+            for edge in graph.edges { if edge.id == line.edge { owner = graph.owner } }
+        }
+    }
+    let root = record_index(scan, owner) ?? return .None
+    let children = scan.feature_root(root) ?? return .None
+    let word = 0i32
+    let found = false
+    for child in children {
+        if child.identifier == identifier {
+            if found || child.handle != line.container { return .None }
+            word = child.word
+            found = true
+        }
+    }
+    if !found { return .None }
+    let main = bits.stream.BitWriter.new(.AC1032)
+    dwg.delta.copy_bit_range(mut main, data[r.main.base..data.len()], first, end)
+    .Some(move CorridorSite { line: move line, identifier, word, main: move main })
+}
+
+priv fn feature_container(entry: CorridorSite, head: u64) -> Option<Body> {
+    let site = Body.new("AECC_FEATURE_STYLE", entry.line.container)
+    site.owner = head
+    site.key = entry.identifier.clone()
+    site.main = entry.main.clone()
+    let raw = materialize(site.main)
+    let cursor = bits.stream.BitCursor.slice(0u64, raw.len(), .AC1032)
+    cursor.set_end_bit(site.main.bit_position())
+    let graph = dwg.civil_network.read_topology(cursor, raw.view_of(), site.handle, head) ?? return .None
+    let found = false
+    for edge in graph.edges {
+        if edge.id == entry.line.edge {
+            for v in edge.vertices { site.bounds.expand_pt(v.position.x, v.position.y, v.position.z) }
+            found = true
+        }
+    }
+    if !found { return .None }
+    site.text.write_variable_text(entry.identifier)
+    site.text.write_variable_text("")
+    for id in [entry.line.handle, 0u64, 0u64, 0u64] { site.references.write_handle(4u8, id) }
+    .Some(move site)
+}
+
+pub fn add_corridor_sites(mut objects: dwg.writer_ac32.NamedObjects, root: u64, parcel: u64, head: u64, entries: [CorridorSite]) -> bool {
+    if root == 0u64 || root == parcel || root == head || entries.len() == 0u64 { return false }
+    let children = Vec.new<FeatureChild>()
+    let taken = Map.new<u64, str>()
+    let at = objects.aec.len()
+    let i = 0u64
+    for body in objects.aec {
+        if body.handle == head {
+            if body.owner != parcel || body.dxf_name != "AECC_FEATURE_STYLE" { return false }
+            children = tree_children(body) ?? return false
+            at = i
+        }
+        taken.insert(body.handle, body.dxf_name.clone())
+        i = i + 1u64
+    }
+    if at == objects.aec.len() && taken.contains(parcel) { return false }
+    if at < objects.aec.len() && (taken.lookup(parcel) != .Some("AECC_ALIGNMENT_PARCEL_NODE") || taken.lookup(root) != .Some("AECC_TREE_NODE")) { return false }
+    let records = Vec.new<Body>()
+    for entry in entries {
+        let line = entry.line
+        if taken.lookup(line.corridor) != .Some("AECC_CORRIDOR") ||
+            (line.style != 0u64 && taken.lookup(line.style) != .Some("AECC_FEATURELINE_STYLE")) { return false }
+        for h in [line.handle, line.container] {
+            if taken.contains(h) || h == root || h == parcel || h == head { return false }
+            taken.insert(h, "")
+        }
+        let entity = corridor_feature_body(line) ?? return false
+        let site = feature_container(entry, head) ?? return false
+        children.push(FeatureChild { handle: line.container, identifier: entry.identifier.clone(), word: entry.word })
+        records.push(move entity)
+        records.push(move site)
+    }
+    let tree = feature_root_body(head, parcel, children.view_of()) ?? return false
+    if at == objects.aec.len() {
+        if !feature_branch(mut objects, root, parcel, head) { return false }
+        objects.aec.push(move tree)
+    } else { objects.aec[at] = move tree }
+    for body in move records { objects.aec.push(move body) }
+    true
+}
