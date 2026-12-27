@@ -12,6 +12,8 @@ For `bits.stream.MergedBitCursor`, replace `from_cursors` and the two flags with
 | `dwg.aec.AecDwgScan` | `dwg.aec.DwgScan` |
 | `dwg.lazy.LazyDwgIndex` | `dwg.lazy.DwgIndex` |
 | `dwg.lazy.LazyRecord` | `dwg.lazy.Record` |
+| `dwg.objects_reader.SectionViewStyle` | `model.objects.SectionViewStyle` |
+| `dwg.objects_reader.ViewStyle` | `model.objects.ViewStyle` |
 | `edit.audit.AuditIssue` | `edit.audit.Issue` |
 | `edit.audit.AuditReport` | `edit.audit.Report` |
 | `edit.audit.AuditSeverity` | `edit.audit.Severity` |
@@ -44,3 +46,5 @@ For `bits.stream.MergedBitCursor`, replace `from_cursors` and the two flags with
 Replace `doc.attribute_text` on an extended DXF document with `doc.ext_entities.attribute_text` and `dxf.ext.AttributeText` with `model.entities_ext.AttributeText`. The same rows now travel with DWG geometry. A nonzero `embedded_index` is still one plus the vector offset.
 
 DWG and DXF share associative data types. Change the namespace from `dwg.dynamic` to `model.assoc` for `Value`, `Argument`, `ValueParameter`, `Cell`, `Dependency`, `Action`, `PersistentId`, `Target`, `Link`, `Variable`.
+
+Constraint groups also use `model.assoc`. The moved types are `Relation`, `Spline`, `Geometry`, `Circular`, `Constraint`, `ConstraintNode`, `ConstraintGroup`.
