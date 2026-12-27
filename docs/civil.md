@@ -24,6 +24,14 @@ For a complete R2018 drawing, use `tin_body`, `grid_body` or `alignment_body` to
 
 The geometry writers above emit an empty definition list. Keep the original drawing to retain its build history, style dictionaries and companion objects.
 
+### Writing build history
+
+Use `dwg.civil_surface.tin_with_history` or `grid_with_history` with a `History` as the final argument. To start one, call `History.new()` and append `Definition.new(id, operation)` entries to `definitions`. Give each operation a unique nonzero 16-byte ID. Set `auto_rebuild` to store the rebuild option. Supply the already built mesh or nodes. These functions serialize the build steps without running them.
+
+A file operation needs its path in `texts`. A pasted surface needs its name and source handle. A volume comparison needs two texts and two source handles, comparison first. For breaklines, use kinds 14, 15 and 24 for standard, proximity and non-destructive lines. Keep one source handle per linked object and include the final point count in the line offsets. Use a snapshot operation only with a snapshot mesh. A grid can store DEM imports and grid comparisons.
+
+To replace a TIN's analysis in an R2018 drawing, call `dwg.aec.patch_elevation_ranges(data, handle, ranges)`. An empty list clears the analysis. Supply up to 63 ranges with finite, increasing lower and upper elevations, an indexed or true color word, and measured areas, extents, triangle counts and volume. Each label and hatch is stored as given. A drawing whose existing range references point to other objects cannot be edited this way.
+
 ### Design triangles
 
 Pass the source handle, `Vec3` points, zero-based `[u32; 3]` faces and one hidden flag per face to `model.tin.from_triangles`. Every face must wind counterclockwise in plan. The function returns a civil store with one surface at index 0. It preserves the given diagonals and drops unused vertices. A missing result indicates invalid geometry, inconsistent flags or a boundary the fill cannot close.
