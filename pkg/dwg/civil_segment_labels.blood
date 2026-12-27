@@ -148,3 +148,79 @@ pub fn DwgScan.segment_table_anchors(scan: DwgScan, index: u64) -> Option<(model
     let b = table_anchor(mut r.main, data, 1694u64) ?? return .None
     .Some((a, b))
 }
+
+priv fn face_double(mut r: bits.stream.BitCursor, data: [u8]) -> bool {
+    if r.read_2bits(data) != 0u8 { return false }
+    let _ = r.read_raw_double(data)
+    !r.has_error
+}
+
+priv struct FaceLabel {
+    moved: bool
+    wide: bool
+    at: u64
+}
+
+priv fn face_label(scan: DwgScan, index: u64) -> Option<FaceLabel> {
+    let r = grading_record(scan, index, "AECC_PARCEL_FACE_LABEL") ?? return .None
+    let data = scan.object_bytes.view_of()
+    let refs = 0u64
+    while r.handle.remaining_bits() >= 8u64 && !r.handle.has_error {
+        let _ = r.handle.read_handle(data)
+        refs = refs + 1u64
+    }
+    if r.handle.has_error || r.main.remaining_bits() < 353u64 { return .None }
+    r.main.set_bit_position(data, r.main.bit_position() + 68u64)
+    if r.main.read_2bits(data) != 1u8 || r.main.read_byte(data) != 0x20u8 { return .None }
+    for _ in 0u64..125u64 { if r.main.read_bit(data) { return .None } }
+    r.main.set_bit_position(data, r.main.bit_position() + 148u64)
+    if r.main.read_2bits(data) != 2u8 || r.main.has_error { return .None }
+    let at = r.main.bit_position()
+    let moved = refs == 7u64
+    let wide = refs == 8u64
+    let suffix = if refs == 5u64 { 358u64 } else if moved { 558u64 } else if wide { 424u64 } else { return .None }
+    if r.main.remaining_bits() != suffix { return .None }
+    if moved {
+        r.main.set_bit_position(data, at + 65u64)
+        if !face_double(mut r.main, data) || !face_double(mut r.main, data) { return .None }
+        r.main.set_bit_position(data, r.main.bit_position() + 3u64)
+    }
+    r.main.set_bit_position(data, r.main.bit_position() + (if wide { 138u64 } else { 72u64 }))
+    for _ in 0u64..4u64 { if !face_double(mut r.main, data) { return .None } }
+    if r.main.has_error || r.main.remaining_bits() != 22u64 { return .None }
+    .Some(FaceLabel { moved, wide, at })
+}
+
+priv fn moved_face(scan: DwgScan, index: u64, at: u64, point: model.types.Vec2) -> Option<Vec<u8>> {
+    let row = scan.records[index]
+    let data = scan.object_bytes.view_of()
+    let rec = read_object_record_at(data, row.span_start.to_u64(), scan.version)
+    let refs = rec.mr.handle.bit_position()
+    if !rec.ok || !native_start(mut rec.mr, data, row, scan.version) { return .None }
+    let raw = data[rec.mr.main.base..row.span_end.to_u64()]
+    if at > refs { return .None }
+    let w = bits.stream.BitWriter.new(.AC1032)
+    dwg.delta.copy_bit_range(mut w, raw, 0u64, at)
+    for c in std.bytes.of_str("01000000010100000001101000000010000000001011000000000011000001001").view_of() { w.write_bit(c == 49u8) }
+    for x in [point.x, point.y] { w.write_2bits(0u8); w.write_raw_double(x) }
+    w.write_3bits(4u8)
+    dwg.delta.copy_bit_range(mut w, raw, at, refs)
+    let start = w.bit_position()
+    for _ in 0u64..5u64 { let _ = rec.mr.handle.read_handle(data) }
+    if rec.mr.handle.has_error { return .None }
+    dwg.delta.copy_bit_range(mut w, raw, refs, rec.mr.handle.bit_position())
+    w.write_handle(4u8, 0u64)
+    w.write_handle(5u8, 0u64)
+    .Some(move dwg.delta.wrap_body(move w.into_bytes(), start))
+}
+
+pub fn set_parcel_label_position(data: [u8], handle: u64, point: model.types.Vec2) -> Vec<u8> fails { Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail Error { msg: "Label edits require R2018" } }
+    if !std.f64.is_finite(point.x) || !std.f64.is_finite(point.y) { fail Error { msg: "Expected a finite position" } }
+    let scan = scan_dwg_aec(data)?
+    let index = record_index(scan, handle) ?? fail Error { msg: "Missing parcel area label" }
+    let face = face_label(scan, index) ?? fail Error { msg: "Unsupported parcel area label" }
+    if face.moved || face.wide { fail Error { msg: "Only a label that was never moved can be moved" } }
+    let record = moved_face(scan, index, face.at, point) ?? fail Error { msg: "Cannot rewrite the parcel area label" }
+    write_grade(data, handle, move record)?
+}
