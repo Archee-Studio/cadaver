@@ -18,6 +18,10 @@
 
 `dwg.preview.read` accepts a complete DWG byte slice. The full reader also exposes `CadDocument.preview`. R2000, R2004, R2007 and R2018 writers preserve this image and update its absolute offset. Editing the drawing does not regenerate the thumbnail. Clear the field to remove a stale image.
 
+## Summary information
+
+`CadDocument.summary_info` stores the eight built-in DWG text properties and an ordered list of custom name and value pairs. Repeated names keep their order. R2004 uses the drawing code page and Unicode escapes. R2007 and R2018 use UTF-16. A save writes at most 65,535 nonempty pairs. Each string has a 16-bit length including its terminator. Summary timestamps are not restored.
+
 ## File dependencies
 
 The DWG reader exposes `AcDb:FileDepList` as `CadDocument.file_dependencies`. R2004, R2007 and R2018 saves keep the feature name, filename, stored path, identifiers, timestamp in seconds since 1980, byte count, graphics flag and reference count. An empty identifier means the file did not supply one. Paths are metadata. Opening the drawing does not open the files they name.
@@ -352,6 +356,8 @@ For older files, call `solid.acis_brep.for_version(mut body, target)` before wri
 `solid.acis_brep.tessellate_brep` projects planar faces onto a local basis. Loop nesting determines openings and islands regardless of winding or order. Ellipse edges follow stored sweep angles, including major arcs, before the body transform is applied. Invalid trim data can leave a face empty.
 
 SAT and SAB store the placement matrix for row vectors. The reader transposes it into the column-vector `BrepTransform` convention and accepts both numeric fields and a packed ShapeManager string. Tessellation transforms analytic points and applies the inverse transpose to normals. This keeps mirrored and sheared spheres, tori and elliptical cylinders aligned with their outlines.
+
+A cylinder or cone can have openings across its angular seam. The tessellator sweeps sampled loops in angle and height, then evaluates the analytic radius and normal for each strip. A collapsed loop, an inconsistent sweep or a face with over 524,288 strips falls back to the angular and height bounds. Curves without a sampler use endpoint chords.
 
 For a 2D polygon, call `model.tin.triangulate_xy(points, starts)` with unclosed rings of XY points and their first indices beginning at zero. Use simple, nonintersecting rings. The result indexes the original points in counterclockwise order.
 
