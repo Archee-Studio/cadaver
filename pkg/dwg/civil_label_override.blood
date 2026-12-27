@@ -228,6 +228,65 @@ pub fn set_label_text(data: [u8], handle: u64, index: u64, text: str) -> Vec<u8>
     edit_label(data, handle, index, .None, text)?
 }
 
+priv fn key_value_at(mut group: LabelGroup, key: u64) -> Option<(u64, u64)> {
+    let held = group.labels[0u64].nodes[0u64].keys[key].value
+    let value = if held is .Number(x) { x } else { return .None }
+    if value == 0.0 || value == 1.0 { return .None }
+    let before = (group.encode() ?? return .None).into_bytes()
+    group.labels[0u64].nodes[0u64].keys[key].value = .Number(std.f64.from_bits(std.f64.to_bits(value) ^ 0xFFFFFFFFFFFFFFFFu64))
+    let after = (group.encode() ?? return .None).into_bytes()
+    group.labels[0u64].nodes[0u64].keys[key].value = .Number(value)
+    for i in 0u64..before.len() {
+        let changed = before[i] ^ after[i]
+        if changed == 0u8 { continue }
+        let bit = 0u64
+        while (changed & (0x80u8 >> bit.to_u8())) == 0u8 { bit = bit + 1u64 }
+        return .Some((i * 8u64 + bit, key))
+    }
+    .None
+}
+
+pub fn set_offset_elevation_label(data: [u8], handle: u64, offset: f64, elevation: f64) -> Vec<u8> fails { Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail Error { msg: "Label edits require R2018" } }
+    let scan = scan_dwg_aec(data)?
+    let index = record_index(scan, handle) ?? fail Error { msg: "Missing Civil record" }
+    let row = scan.records[index]
+    if row.dxf_name != "AECC_OFFSET_ELEVATION_LABEL" { fail Error { msg: "Expected an offset elevation label" } }
+    let group = stored_labels(scan, index) ?? fail Error { msg: "Invalid label group" }
+    if !offset_form(group) { fail Error { msg: "Unsupported offset elevation label" } }
+    let rec = read_object_record_at(scan.object_bytes.view_of(), row.span_start.to_u64(), scan.version)
+    if !rec.ok || !native_start(mut rec.mr, scan.object_bytes.view_of(), row, scan.version) { fail Error { msg: "Invalid label group" } }
+    let start = rec.mr.main.bit_position()
+    let writes = Vec.new<dwg.delta.BitWrite>()
+    for i in 0u64..2u64 {
+        let (at, key) = key_value_at(mut group, i) ?? fail Error { msg: "The label does not store a full value" }
+        let value = if group.labels[0u64].nodes[0u64].keys[key].key == 0x0201D009u32 { offset } else { elevation }
+        writes.push(dwg.delta.BitWrite { at: start + at, width: 64u32, value: std.u64.swap_bytes(std.f64.to_bits(value)) })
+    }
+    let record = Vec.with_capacity<u8>((row.span_end - row.span_start).to_u64())
+    for byte in scan.object_bytes[row.span_start.to_u64()..row.span_end.to_u64()] { record.push(byte) }
+    let revised = try {
+        dwg.delta.revise_record(record.view_of(), scan.version, handle, Map.new<u64, bool>(), false, writes.view_of())?
+    } catch { dwg.delta.Error { msg } => fail Error { msg } }
+    write_grade(data, handle, move revised)?
+}
+
+pub fn remove_section_label(data: [u8], handle: u64, index: u64) -> Vec<u8> fails { Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail Error { msg: "Label edits require R2018" } }
+    let scan = scan_dwg_aec(data)?
+    let row = record_index(scan, handle) ?? fail Error { msg: "Missing label group" }
+    let e = scan.label_entity(row) ?? fail Error { msg: "Invalid label group" }
+    let slots = section_slots(e.class)
+    if slots == 0u64 || e.class == "AECC_SECTION_GRADEBREAK_LABEL_GROUP" { fail Error { msg: "Expected a section label group" } }
+    let count = e.group.labels.len()
+    if index >= count { fail Error { msg: "Missing label" } }
+    let extra = if e.class == "AECC_SECTION_MINOR_OFFSET_LABEL_GROUP" { 1u64 } else { 0u64 }
+    if e.references.len() != 5u64 + slots * count + extra { fail Error { msg: "Unsupported label layout" } }
+    try { let _ = e.group.labels.remove(index)? } catch { std.NotFound { .. } => fail Error { msg: "Missing label" } }
+    let record = revised_labels(scan, row, e.group, .Drop(5u64 + slots * index, slots)) ?? fail Error { msg: "Unsupported label record" }
+    write_grade(data, handle, move record)?
+}
+
 pub fn set_label_collector(data: [u8], handle: u64, style: u64) -> Vec<u8> fails { Error } {
     if dwg.headers.detect_version(data) != .AC1032 { fail Error { msg: "Label edits require R2018" } }
     let scan = scan_dwg_aec(data)?
@@ -261,6 +320,12 @@ pub fn set_label_collector(data: [u8], handle: u64, style: u64) -> Vec<u8> fails
         let e = scan.label_entity(index) ?? fail Error { msg: "Invalid label references" }
         if e.references.len() != 5u64 + section_slots(name) * e.group.labels.len() || e.references[3u64].0 != 5u8 {
             fail Error { msg: "Unsupported label layout" }
+        }
+    }
+    if name == "AECC_OFFSET_ELEVATION_LABEL" {
+        let e = scan.label_entity(index) ?? fail Error { msg: "Invalid label references" }
+        if !offset_form(group) || e.references.len() < 4u64 || e.references[3u64].1 == 0u64 {
+            fail Error { msg: "Unsupported offset elevation label" }
         }
     }
     if listed {
