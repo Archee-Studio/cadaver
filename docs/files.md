@@ -240,7 +240,7 @@ R2018 output links DIMENSION and LEADER to their named styles and resolves arrow
 
 When a picture is absent, the plotter uses the named style for label height, color and numeric formatting. Use `model.dimensions.label` with a length in drawing units or an angle in degrees. It handles rounding, scale factors, precision, zero suppression, decimal commas, prefixes, suffixes and text overrides. A single space hides the label. The first `\X` starts a second line.
 
-The geometry readers retain per-dimension application XDATA in `dimension_xdata`. Use `model.dimstyle.apply` on a copy of the named style to apply the DSTYLE record. Picture construction and fallback labels use the overrides. DSTYLE stores the jog angle in radians. R2018 output registers application names and remaps handles to known geometry, layers, text styles, linetypes and blocks. An unresolved handle fails the write.
+The geometry readers retain per-dimension application XDATA in `dimension_xdata`, and the DSTYLE record of each LEADER in `leader_xdata`. A DWG LEADER from R2000 on stores no arrow size, so the plot takes it from the named style and these overrides. Use `model.dimstyle.apply` on a copy of the named style to apply the DSTYLE record. Picture construction and fallback labels use the overrides. DSTYLE stores the jog angle in radians. R2018 output registers application names and remaps handles to known geometry, layers, text styles, linetypes and blocks. An unresolved handle fails the write.
 
 The DWG reader uses block control order to resolve anonymous picture names. A dimension keeps its picture block across conversions. DXF group 70 bit 128 marks user placement of the text. DWG bit zero marks default placement.
 
@@ -318,7 +318,7 @@ Use `ext.annotations.resolve(viewport, entity)` to inspect the selection. After 
 
 Some older drawings store a separate copy of a label for each scale. The drawing reader uses the recomposition dictionary and scale records to show one logical entity in source order. It keeps unrelated entities on the same layers. Use `dwg.reader.read_stored_bytes` or `dxf.reader.read_stored_bytes` for the physical records. Both namespaces expose `read_annotations` to list scale copies and column pieces.
 
-An R2018 DWG save puts each extended entity back into its block. For a drawing with stored scale copies, the default dimension, hatch, leader or multileader takes the place of the object and the other copies stay in their anonymous block. Only the default TEXT and MTEXT is written. DXF saves from these readers still list the other extended copies with the model space entities.
+An R2018 DWG save puts each extended entity back into its block. For a drawing with stored scale copies, the default dimension, hatch, leader or multileader takes the place of the object and the other copies stay in their anonymous block. TEXT, MTEXT and INSERT follow the same rule: the drawing in memory holds the default copy in the object's place and the others in the anonymous block, so R2018 DWG and DXF saves write them. The R12 to R2007 DWG writers have no blocks of their own, so they leave the other copies out and `vellum convert` counts them in `not_written`. DXF saves from these readers still list the other extended copies with the model space entities.
 
 Use [checked DXF writes](dxf.md) to preserve the individual records behind each annotation. The full and delta writers update the stored copies of translated text, multiline text and inserts. The CLI checks an edit before writing to its destination.
 
