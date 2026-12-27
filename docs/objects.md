@@ -220,7 +220,7 @@ For hatches the editable fields are pattern lines, pattern scale and base point.
 
 The object store resolves group and XRecord names after reading the dictionaries. If several dictionaries list a group, the lowest dictionary handle supplies its name. The unnamed flag stays independent. XRecords use the last key in UTF-8 byte order.
 
-`ObjectEdit.Group`, `.Scale`, `.Image` and `.Sort` accept the corresponding records from `DwgObjectsResult.decode`. Group membership stays fixed. Set the first item of a draw order entry to change its sort key, keeping its entity handle in the second item. Use `.Underlay` for PDF, DWF and DGN paths and pages. `.Variable` changes a dictionary variable's text while retaining its schema.
+`ObjectEdit.Group`, `.Scale`, `.Image` and `.Sort` accept the corresponding records from `DwgObjectsResult.decode`. On a new drawing `objects.add_unnamed_group(handles)` returns the first free `*An` dictionary key. Use `group.add_entity(handle)` and `group.remove_entity(handle)` before submitting a group edit. The writer changes the member list and the corresponding entity reactors together. Multiple groups may change the same entity in one transaction. Missing entities and duplicate members reject the update. Use `catalog.reactors(handle)` to inspect the result. Set the first item of a draw order entry to change its sort key, keeping its entity handle in the second item. Use `.Underlay` for PDF, DWF and DGN paths and pages. `.Variable` changes a dictionary variable's text while retaining its schema.
 
 `NamedObjects.raster_variables` writes drawing-wide frame mode, quality and image units. `ObjectEdit.RasterVariables` and `.Wipeout` update these display settings in existing drawings.
 
