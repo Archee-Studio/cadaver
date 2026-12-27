@@ -318,6 +318,8 @@ Use `ext.annotations.resolve(viewport, entity)` to inspect the selection. After 
 
 Some older drawings store a separate copy of a label for each scale. The drawing reader uses the recomposition dictionary and scale records to show one logical entity in source order. It keeps unrelated entities on the same layers. Use `dwg.reader.read_stored_bytes` or `dxf.reader.read_stored_bytes` for the physical records. Both namespaces expose `read_annotations` to list scale copies and column pieces.
 
+An R2018 DWG save puts each extended entity back into its block. For a drawing with stored scale copies, the default dimension, hatch, leader or multileader takes the place of the object and the other copies stay in their anonymous block. Only the default TEXT and MTEXT is written. DXF saves from these readers still list the other extended copies with the model space entities.
+
 Use [checked DXF writes](dxf.md) to preserve the individual records behind each annotation. The full and delta writers update the stored copies of translated text, multiline text and inserts. The CLI checks an edit before writing to its destination.
 
 ## Mesh interchange
