@@ -76,6 +76,8 @@ DXF writes rotation in groups 43, 44 and 45, matching the [LIGHT layout](https:/
 
 `ext_entities.cameras` refers to these records by handle. Named UCS records in `tables.ucs` retain their origin, axes, elevation and base system. R2018 output assigns new handles to views and coordinate systems and updates the links between them, their cameras and live sections. It keeps other references such as background and visual style handles, which need the original object catalog to resolve. Cameras have no plotted geometry.
 
+A VPORT table entry describes one model-space pane. The entries in `tables.vports` can share a name. The first `*Active` pane gets the active R2018 handle, including when its case differs. A drawing without one gets a default active pane on DWG output. The table stores view twist and snap rotation in radians. DXF groups 51 and 50 use degrees. Paper-space VIEWPORT entities are separate.
+
 ## Section objects
 
 `SECTIONOBJECT` keeps the front and back vertex lists, vertical direction, heights, indicator and settings handle in `ext_entities.sections`. The plotter draws the two plan traces independently. The settings handle remains a reference. A fresh geometry write does not copy the separate section settings object or compute a solid cut.
