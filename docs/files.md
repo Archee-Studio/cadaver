@@ -66,6 +66,14 @@ The CLI requires a recognizable drawing header. Text DXF can start with a UTF-8 
 
 The CLI reads binary DXF and writes it with the `dxf-binary` conversion target. Extended entity serialization covers the fields in the model. Complex leader contexts, table styles, mesh property overrides and multiline formatting can contain additional data.
 
+## Properties an entity sets for itself
+
+An entity can override its linetype, linetype scale, colour book name, transparency and visibility. Few entities do, so `CadDocument.appearance.styles` and `ExtendedEntities.appearance.styles` hold only the exceptions, by handle. An entity without a handle keeps none. Line weight, thickness and colour stay in the entity rows.
+
+The DWG readers from R2000 on, the R10 to R12 reader for linetypes, and the text and binary DXF readers fill them. DXF output and R2018 DWG output write them back. R2018 DWG output drops colour book names, and reading a book colour from DWG keeps the nearest index colour, not the true colour or the name. R2000 to R2007 DWG, R12 DWG and R12 DXF output still write the layer's linetype at scale 1 with no transparency. Plot style names on single entities are not kept. Edits that copy an entity do not copy these overrides yet.
+
+Plots dash each curve with the entity's linetype and scale. ByBlock content takes the linetype of its insert and keeps its own scale. With `PSLTSCALE` on, each viewport dashes model space so the pattern keeps its length on paper. One sheet compiles up to 16 different viewport scales, and further viewports use the model pattern.
+
 ## Text styles
 
 A STYLE record carries the primary and big font filenames, text generation flags, fixed and last-used heights, width factor and oblique angle. The in-memory angle uses degrees. The R2018 writer remaps references from TEXT, MTEXT, ATTRIB, ATTDEF, MULTILEADER and DIMSTYLE to the new style handles. It keeps unnamed shape files as distinct records.
@@ -618,4 +626,4 @@ Anything that cannot be changed faithfully is refused with its handle and kind b
 
 ## Linetypes in plots
 
-Plots cut lines, circles, arcs, ellipses, splines, helixes and 2D and 3D polylines to their linetype. The pattern runs across polyline vertices and is scaled by `$LTSCALE`. A block member on layer `0` or with a ByBlock linetype takes the linetype of its insert. A linetype or linetype scale set on one entity applies to ASCII DXF input only. DWG and binary DXF input use the layer linetype. Text and shapes inside a linetype are drawn on straight lines only. `PSLTSCALE` is not applied in layouts.
+Plots cut lines, circles, arcs, ellipses, splines, helixes and 2D and 3D polylines to their linetype. The pattern runs across polyline vertices and is scaled by `$LTSCALE`. A block member on layer `0` or with a ByBlock linetype takes the linetype of its insert. A linetype or linetype scale set on one entity applies to DWG, text DXF and binary DXF input. Text and shapes inside a linetype are drawn on straight lines only. `PSLTSCALE` is applied per viewport in layouts.
