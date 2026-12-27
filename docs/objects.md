@@ -327,3 +327,9 @@ Use `dwg.objects_reader.TableStyle.from_settings` to build a table style with ti
 Use `set_edge_hidden` on the named cell for a grid edge and `set_merge_all` or `set_margins` on its style. Push the finished style into `NamedObjects.native_table_styles`. Fresh R2018 files list basic `table_styles` first, then native styles. Nonzero text style and linetype handles must identify symbols in the input drawing. Template references and legacy cell maps require the source drawing.
 
 Use `ObjectEdit.TableStyle` with a decoded modern style to append cells, rename custom cells and add grid edges in an existing drawing. A new cell with no font uses the drawing’s Standard text style or its first available text style. A copied cell keeps its source font. Existing cell IDs, row names, font references and border linetypes stay fixed. Removing cells from a source drawing is rejected because tables may reference them by ID.
+
+## Linked table data
+
+For a table row with nonzero `grid_index`, read `table_grids[grid_index - 1]` from the extended entities. The grid keeps the display cells and, when available, the full `content` including additional values, tooltips, styles, attributes, data links and merged ranges. DWG holds geometry in each content cell. DXF stores it in the grid’s separate `geometry` vector in row order.
+
+The extended DXF reader follows the table extension dictionary and the table section of `ACAD_XREC_ROUNDTRIP`. It checks content and geometry dimensions separately. If one target is invalid the other can still be read. Check `table_issues` for the table handle and reason. The original DXF objects stay in the document for saving.

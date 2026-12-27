@@ -1,0 +1,247 @@
+namespace solid.acis_brep
+
+@derive(Copy)
+pub struct PointerIssue {
+    pub record: i64
+    pub pointer: i64
+    pub token: Option<u64>
+}
+
+pub fn validate(m: AcisModel) -> Vec<PointerIssue> {
+    let issues = Vec.new<PointerIssue>()
+    let limit = m.records.len().to_i64()
+    for r in m.records {
+        if r.attribute >= limit {
+            issues.push(PointerIssue { record: r.id, pointer: r.attribute, token: .None })
+        }
+        let i = 0u64
+        for t in r.tokens {
+            if t is .Pointer(p) && p >= limit {
+                issues.push(PointerIssue { record: r.id, pointer: p, token: .Some(i) })
+            }
+            i = i + 1u64
+        }
+    }
+    issues
+}
+
+@derive(Copy)
+pub struct Subtype {
+    pub record: u64
+    pub start: u64
+    pub end: u64
+}
+
+pub fn subtype_index(m: AcisModel) -> Vec<Option<Subtype>> {
+    let out = Vec.new<Option<Subtype>>()
+    let stack = Vec.new<(u64, u64)>()
+    let at = 0u64
+    for r in m.records {
+        let i = 0u64
+        while i < r.tokens.len() {
+            if r.tokens[i] is .SubtypeStart {
+                let reference = i + 1u64 < r.tokens.len() && r.tokens[i + 1u64] is .Ident(s) && s == "ref"
+                if reference { stack.push((U64_MAX, i)) }
+                else { stack.push((out.len(), i)); out.push(.None) }
+            } else if r.tokens[i] is .SubtypeEnd {
+                let pair = stack.pop() ?? (U64_MAX, 0u64)
+                if pair.0 != U64_MAX {
+                    out[pair.0] = .Some(Subtype { record: at, start: pair.1 + 1u64, end: i })
+                }
+            }
+            i = i + 1u64
+        }
+        stack.clear()
+        at = at + 1u64
+    }
+    out
+}
+
+priv fn first_link(mut links: Map<i64, i64>, key: i64, id: i64) {
+    if key >= 0i64 && !links.contains(key) { links.insert(key, id) }
+}
+
+priv fn repair_link(mut row: AcisRecord, pos: u64, links: Map<i64, i64>) -> bool {
+    if pos >= row.tokens.len() || rec_token_ptr(row, pos) >= 0i64 { return false }
+    let id = links.lookup(row.id) ?? return false
+    if !(row.tokens[pos] is .Pointer(_)) { return false }
+    row.tokens[pos] = .Pointer(id)
+    let index = 0u64
+    let i = 0u64
+    while i < pos {
+        if row.tokens[i] is .Pointer(_) { index = index + 1u64 }
+        i = i + 1u64
+    }
+    if index < row.refs.len() { row.refs[index] = id }
+    true
+}
+
+pub fn complete_brep_links(mut m: AcisModel) -> u64 {
+    let vertices = Map.new<i64, i64>()
+    let edges = Map.new<i64, i64>()
+    for row in m.records {
+        let name = base_entity_name(row.entity_type)
+        if name == "edge" {
+            first_link(mut vertices, rec_token_ptr(row, 1u64), row.id)
+            first_link(mut vertices, rec_token_ptr(row, 3u64), row.id)
+        } else if name == "coedge" { first_link(mut edges, rec_token_ptr(row, 4u64), row.id) }
+    }
+    let count = 0u64
+    let i = 0u64
+    while i < m.records.len() {
+        let name = base_entity_name(m.records[i].entity_type)
+        if name == "vertex" && repair_link(mut m.records[i], 1u64, vertices) { count = count + 1u64 }
+        if name == "edge" && repair_link(mut m.records[i], 5u64, edges) { count = count + 1u64 }
+        i = i + 1u64
+    }
+    count
+}
+
+priv fn core_record(name: str) -> bool {
+    if name == "color-adesk-attrib" || name == "truecolor-adesk-attrib" { return true }
+    let t = base_entity_name(name)
+    t == "body" || t == "lump" || t == "shell" || t == "subshell" || t == "face" || t == "loop"
+        || t == "coedge" || t == "edge" || t == "vertex" || t == "wire" || t == "point" || t == "curve"
+        || t == "surface" || t == "pcurve" || t == "transform" || t == "asmheader"
+}
+
+priv fn restore_pointer(id: i64, remap: [i64], strip: bool) -> i64 {
+    if id >= 0i64 && id.to_u64() < remap.len() { return remap[id.to_u64()] }
+    if strip { -1i64 } else { id }
+}
+
+priv fn restore_row(mut row: AcisRecord, id: i64, remap: [i64], strip: bool) {
+    row.id = id
+    row.attribute = restore_pointer(row.attribute, remap, strip)
+    let i = 0u64
+    while i < row.tokens.len() {
+        if row.tokens[i] is .Pointer(p) { row.tokens[i] = .Pointer(restore_pointer(p, remap, strip)) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < row.refs.len() {
+        row.refs[i] = restore_pointer(row.refs[i], remap, strip)
+        i = i + 1u64
+    }
+}
+
+pub fn strip_for_sab(mut m: AcisModel) -> u64 {
+    let remap = Vec.with_capacity<i64>(m.records.len())
+    let n = 0i64
+    for row in m.records {
+        if core_record(row.entity_type) { remap.push(n); n = n + 1i64 }
+        else { remap.push(-1i64) }
+    }
+    let removed = m.records.len() - n.to_u64()
+    if removed == 0u64 { return removed }
+    let rows = Vec.with_capacity<AcisRecord>(n.to_u64())
+    let i = 0u64
+    while i < remap.len() {
+        if remap[i] >= 0i64 {
+            let row = m.records[i].clone()
+            restore_row(mut row, remap[i], remap.view_of(), true)
+            rows.push(move row)
+        }
+        i = i + 1u64
+    }
+    m.records = move rows
+    m.header.num_records = n.to_i32()
+    m.header.spatial_resolution = 1.0
+    removed
+}
+
+@derive(Copy, Eq)
+enum Tail {
+    Complete
+    Surface
+    Cone
+    Curve
+    Edge
+}
+
+fn required_tail(name: str, words: u64, size: u64) -> Tail {
+    if words == 0u64 && (name == "plane-surface" || name == "sphere-surface" || name == "torus-surface") { return .Surface }
+    if name == "cone-surface" && words <= 2u64 { return .Cone }
+    if words == 0u64 && (name == "straight-curve" || name == "ellipse-curve") { return .Curve }
+    if name == "edge" && size == 8u64 { return .Edge }
+    .Complete
+}
+
+priv fn tail_for(row: AcisRecord) -> Tail {
+    let words = 0u64
+    let i = 1u64
+    while i < row.tokens.len() {
+        match row.tokens[i] {
+            .Pointer(_) => {}, .Int(_) => {}, .Float(_) => {}, .Position(_, _, _) => {}, .Direction(_, _, _) => {},
+            _ => { words = words + 1u64 },
+        }
+        i = i + 1u64
+    }
+    required_tail(row.entity_type, words, row.tokens.len())
+}
+
+priv fn restore_word(mut row: AcisRecord, word: str) {
+    row.tokens.push(.Ident(word.clone()))
+    row.strings.push(word.clone())
+}
+
+priv fn finish_row(mut row: AcisRecord, tail: Tail) {
+    if tail == .Complete { return }
+    if tail == .Edge {
+        row.tokens.push(.Str("unknown"))
+        row.strings.push("unknown")
+        return
+    }
+    if tail != .Curve {
+        restore_word(mut row, if tail == .Cone { "forward" } else { "forward_v" })
+        restore_word(mut row, "I")
+        restore_word(mut row, "I")
+    }
+    restore_word(mut row, "I")
+    restore_word(mut row, "I")
+}
+
+fn body_remap(m: AcisModel) -> (i32, Vec<i64>) {
+    let count = m.header.num_bodies
+    let remap = Vec.new<i64>()
+    if m.header.version >= 700i32 && count == 0i32 {
+        for r in m.records {
+            if r.entity_type == "body" { count = count + 1i32 }
+        }
+        if count > 0i32 {
+            let root = 0i64
+            let other = count.to_i64()
+            for r in m.records {
+                if r.entity_type == "body" { remap.push(root); root = root + 1i64 }
+                else { remap.push(other); other = other + 1i64 }
+            }
+        }
+    }
+    (count, move remap)
+}
+
+pub fn completed_for_restore(m: AcisModel) -> Option<AcisModel> {
+    if m.header.version < 700i32 { return .None }
+    let (bodies, remap) = body_remap(m)
+    let needs_tail = false
+    if remap.len() == 0u64 {
+        for r in m.records {
+            if tail_for(r) != .Complete { needs_tail = true; break }
+        }
+        if !needs_tail { return .None }
+    }
+    let result = AcisModel { header: m.header.clone(), records: Vec.with_capacity<AcisRecord>(m.records.len()) }
+    result.header.num_bodies = bodies
+    let pass = if remap.len() == 0u64 { 1u64 } else { 0u64 }
+    while pass < 2u64 {
+        for r in m.records {
+            if remap.len() != 0u64 && (r.entity_type == "body") != (pass == 0u64) { continue }
+            let row = r.clone()
+            finish_row(mut row, tail_for(r))
+            if remap.len() != 0u64 { restore_row(mut row, result.records.len().to_i64(), remap.view_of(), false) }
+            result.records.push(move row)
+        }
+        pass = pass + 1u64
+    }
+    .Some(move result)
+}
