@@ -119,10 +119,12 @@ For ezdxf 1.4.5, use ASCII DXF for R2000 through R2010 solids. Its binary reader
 
 ## Associative networks
 
-Read `ExtendedDxfDoc.associations` by object handle. Each record stores its owner, reactors, extension dictionary and one of four payloads. Actions, networks, variables and dependencies share the `model.assoc` types with DWG. Dependency targets can refer to an object, a named value or a persistent geometry identifier.
+Read `ExtendedDxfDoc.associations` by object handle. Each record stores its owner, reactors, extension dictionary and one of five payloads. Actions, networks, variables, 2D constraint groups and dependencies share the `model.assoc` types with DWG. Dependency targets can refer to an object, a named value or a persistent geometry identifier.
 
 Use `write_dxf_extended` to save changes. Keep the action version consistent with the drawing. Version 1 omits the action parameter and value lists. Version 2 carries them on the action. Editing the expression of a variable does not recalculate its cached value.
 
 In a value parameter, group 330 can mean either a handle value or the reference that follows a value. Empty values have no tag. When several interpretations fit, the reader assigns extra handles to the earliest eligible arguments, as acadrust does. The order on disk stays intact.
 
 Records with unsupported subclasses, unexpected trailing groups or impossible counts remain in `stored_objects`. A failed parse leaves the following record available to the reader.
+
+Constraint groups use inline nodes through R2010 and a root plus a registry from R2013. The writer keeps sparse node IDs, raises the next node ID past the largest live ID and keeps higher saved counters. Links, dimensional dependencies, work planes and spline storage lengths travel with the group. These records describe the constraints. They do not solve them.
