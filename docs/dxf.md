@@ -77,6 +77,12 @@ MULTILEADER records from R2007 through R2018 use the same geometry as DXF leader
 
 Custom style definitions, attribute substitutions inside a content block, nonstandard line types and independent annotation-scale objects can lose detail during conversion.
 
+## Page setups and layout coordinates
+
+`read_dxf_extended` reads both standalone `PLOTSETTINGS` and each layout's embedded `AcDbPlotSettings`. Use `layout.settings` for the paper, margins, plot window, scale and shading. The layout's own `plot_flags` and `ucs_ortho_type` come from the later `AcDbLayout` subclass, where groups 70 and 76 have different meanings. The legacy `layout.paper_size` field supplies a fallback when `layout.settings.paper_size` is empty.
+
+`write_dxf_extended` writes both kinds of page setup from their typed fields and keeps application groups and unrecognized plot setting tags. DXF uses the plot view name and the active viewport handle. The DWG plot view handle and complete viewport list have no equivalent in this record.
+
 ## Imported identities
 
 R12 records can omit entity and block handles. Vellum reserves source handles before allocating missing ones. When rebuilding an absent block record table, the declared handle seed sets a lower bound for allocation. Model and paper space headers participate in that sequence. For entities without an explicit owner, block membership and paper space group 67 determine the containing record.
