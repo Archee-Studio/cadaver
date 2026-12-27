@@ -92,9 +92,13 @@ Plots dash each curve with the entity's linetype and scale. ByBlock content take
 
 A text DXF written from a text DXF keeps the extended data and the extension dictionary of each entity, with the dictionaries and records it owns. The full writer builds its records from the model, so these are copied from the source. A reference that cannot be kept is removed, so no entity names a missing dictionary. Entries of the named object dictionary whose names do not start with `ACAD`, `ACDB` or `AEC` are kept when they hold only dictionaries and records.
 
+## Data store
+
+An R2018 DWG written from an R2018 DWG with no solids keeps the source data store section, `AcDb:AcDsPrototype_1b`, byte for byte. With solids, the section is built from them.
+
 ## Imported R12 layouts
 
-A drawing read from R12 or older DWG gets the page defaults for its Model and Layout1 layouts. DXF and R2018 DWG output carry them; R2000 to R2007 DWG output does not yet.
+A drawing read from R12 or older DWG gets the page defaults for its Model and Layout1 layouts. DXF output and DWG output from R2000 on carry them.
 
 ## Text styles
 
