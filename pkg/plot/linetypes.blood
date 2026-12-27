@@ -1,0 +1,324 @@
+namespace plot.render
+
+const CURVE_SOURCE: u16 = 32768u16
+
+priv struct OwnType {
+    name: str = ""
+    scale: f64 = 1.0
+}
+
+struct Linetypes {
+    styles: Vec<Pattern> = Vec.new<Pattern>()
+    slots: Map<str, u64> = Map.new<str, u64>()
+    names: Vec<str> = Vec.new<str>()
+    layers: Vec<u64> = Vec.new<u64>()
+    own: Map<u64, OwnType> = Map.new<u64, OwnType>()
+    zero: u64 = 0u64
+}
+
+priv fn slot_key(name: str, scale: f64) -> str { "$name|$scale" }
+
+priv fn pattern_of(t: model.tables.Tables, key: str, scale: f64, glyphs: [model.entities_ext.ShapeGlyph]) -> Option<Pattern> {
+    if key == "CONTINUOUS" || !(scale > 0.0) || !std.f64.is_finite(scale) { return .None }
+    let i = 0u64
+    while i < t.line_types.len() {
+        if t.line_types.get_view(model.tables.LineTypeId { id: i.to_u32() }) is .Some(row) {
+            if row.elements.len() > 0u64 && model.blocks.block_key(row.name) == key {
+                let style = Pattern {}
+                for e in row.elements {
+                    let span = std.f64.abs(e.length) * scale
+                    if e.flags != 0i16 {
+                        let held = model.tables.LineElement {
+                            length: e.length * scale, flags: e.flags, shape: e.shape, style: e.style,
+                            scale: e.scale * scale, rotation: e.rotation, x: e.x * scale, y: e.y * scale, text: e.text.clone(),
+                        }
+                        if line_mark(held, style.period + span * 0.5, glyphs) is .Some(mark) { style.marks.push(move mark) }
+                    }
+                    style.period = style.period + span
+                    style.lengths.push(e.length * scale)
+                }
+                return .Some(move style)
+            }
+        }
+        i = i + 1u64
+    }
+    if plot.patterns.builtin_linetype(key) is .Some(lengths) {
+        let style = Pattern {}
+        for length in lengths { style.lengths.push(length * scale) }
+        return .Some(move style)
+    }
+    .None
+}
+
+fn arc_length(radius: f64, start_deg: f64, end_deg: f64) -> f64 {
+    let sweep = end_deg - start_deg
+    if !std.f64.is_finite(sweep) { return 0.0 }
+    if sweep <= 0.0 {
+        sweep = sweep - 360.0 * std.f64.floor(sweep / 360.0)
+        if sweep == 0.0 { sweep = 360.0 }
+    }
+    std.f64.abs(radius) * sweep * DEG_TO_RAD
+}
+
+fn bulge_length(x0: f64, y0: f64, x1: f64, y1: f64, bulge: f64) -> f64 {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let chord = std.f64.sqrt(dx * dx + dy * dy)
+    let b = std.f64.abs(bulge)
+    if !(b > 0.000000001) || !std.f64.is_finite(b) { return chord }
+    chord * (1.0 + b * b) / (4.0 * b) * 4.0 * std.f64.atan2(b, 1.0)
+}
+
+fn ellipse_length(mx: f64, my: f64, mz: f64, ratio: f64, start: f64, end: f64) -> f64 {
+    let a = std.f64.sqrt(mx * mx + my * my + mz * mz)
+    let b = a * ratio
+    let turn = 6.283185307179586
+    let sweep = end - start
+    if !std.f64.is_finite(sweep + a + b) { return 0.0 }
+    if sweep <= 0.0 {
+        sweep = sweep - turn * std.f64.floor(sweep / turn)
+        if sweep == 0.0 { sweep = turn }
+    }
+    let step = sweep / 256.0
+    let total = 0.0
+    let i = 0u64
+    while i < 256u64 {
+        let (sn, cs) = std.f64.sin_cos(start + (i.to_f64() + 0.5) * step)
+        total = total + std.f64.sqrt(a * a * sn * sn + b * b * cs * cs) * step
+        i = i + 1u64
+    }
+    total
+}
+
+priv fn Linetypes.want(mut types: Linetypes, t: model.tables.Tables, name: str, scale: f64, glyphs: [model.entities_ext.ShapeGlyph]) -> u64 {
+    let key = slot_key(name, scale)
+    if types.slots.lookup(key) is .Some(slot) { return slot }
+    let slot = 0u64
+    if pattern_of(t, name, scale, glyphs) is .Some(style) {
+        types.styles.push(move style)
+        slot = types.styles.len()
+    }
+    types.slots.insert(key, slot)
+    slot
+}
+
+priv fn inherited(name: str) -> bool { name == "" || name == "BYLAYER" || name == "BYBLOCK" }
+
+fn needs_patterns(t: model.tables.Tables) -> bool {
+    let i = 0u64
+    while i < t.line_types.len() {
+        if t.line_types.get_view(model.tables.LineTypeId { id: i.to_u32() }) is .Some(row) {
+            if row.elements.len() > 0u64 { return true }
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < t.layers.len() {
+        if t.layers.get_view(model.tables.LayerId { id: i.to_u32() }) is .Some(layer) {
+            if layer.line_type != "Continuous" && layer.line_type != "CONTINUOUS" { return true }
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+fn Linetypes.build(d: model.doc.CadDocument, glyphs: [model.entities_ext.ShapeGlyph]) -> Linetypes {
+    let types = Linetypes {}
+    if !needs_patterns(d.tables) { return move types }
+    let global = d.drafting.ltscale
+    if !(global > 0.0) || !std.f64.is_finite(global) { global = 1.0 }
+    let i = 0u64
+    while i < d.tables.layers.len() {
+        let name = "CONTINUOUS"
+        if d.tables.layers.get_view(model.tables.LayerId { id: i.to_u32() }) is .Some(layer) { name = model.blocks.block_key(layer.line_type) }
+        types.layers.push(types.want(d.tables, name, global, glyphs))
+        types.names.push(name)
+        i = i + 1u64
+    }
+    types.zero = (d.tables.find_layer("0") ?? model.tables.LayerId { id: 0u32 }).id.to_u64()
+    types.own = entity_linetypes(d.raw_source.view_of())
+    let used = Vec.new<(str, f64)>()
+    for held in types.own.values_view() { used.push((held.name.clone(), held.scale)) }
+    for (name, scale) in used {
+        if inherited(name) {
+            let k = 0u64
+            while k < types.names.len() {
+                let layer = types.names[k].clone()
+                let _ = types.want(d.tables, layer, global * scale, glyphs)
+                k = k + 1u64
+            }
+        } else {
+            let _ = types.want(d.tables, name, global * scale, glyphs)
+        }
+    }
+    if types.styles.is_empty() { types.layers = Vec.new<u64>(); types.own = Map.new<u64, OwnType>() }
+    move types
+}
+
+fn Linetypes.slot(types: Linetypes, d: model.doc.CadDocument, handle: u64, layer: u64) -> u64 {
+    if types.own.len() != 0u64 && types.own.lookup(handle) is .Some(held) {
+        if held.name == "BYBLOCK" { return 0u64 }
+        let global = d.drafting.ltscale
+        if !(global > 0.0) || !std.f64.is_finite(global) { global = 1.0 }
+        let name = if inherited(held.name) {
+            if layer < types.names.len() { types.names[layer].clone() } else { "CONTINUOUS" }
+        } else { held.name.clone() }
+        return types.slots.lookup(slot_key(name, global * held.scale)) ?? 0u64
+    }
+    if layer < types.layers.len() { types.layers[layer] } else { 0u64 }
+}
+
+@derive(Copy)
+struct Curve {
+    slot: u64 = 0u64
+    first: u64 = 0u64
+    collected: bool = false
+}
+
+fn Scene.begin_curve(mut s: Scene, slot: u64) -> Curve {
+    let curve = Curve { slot, first: s.segment_count(), collected: s.collect_representations }
+    if slot != 0u64 { s.collect_representations = true }
+    else { s.plain_source() }
+    curve
+}
+
+fn Scene.end_curve(mut s: Scene, curve: Curve, types: Linetypes, exact: f64) {
+    if curve.slot == 0u64 { return }
+    let factor = 1.0
+    if exact > 0.0 {
+        let chord = 0.0
+        let i = curve.first
+        while i < s.segment_count() {
+            let (z0, z1) = s.segment_height(i)
+            let dx = s.seg_x1[i].to_f64() - s.seg_x0[i].to_f64()
+            let dy = s.seg_y1[i].to_f64() - s.seg_y0[i].to_f64()
+            chord = chord + std.f64.sqrt(dx * dx + dy * dy + (z1 - z0) * (z1 - z0))
+            i = i + 1u64
+        }
+        factor = chord / exact
+    }
+    s.dash_from(curve.first, types.styles[curve.slot - 1u64].lengths.view_of(), factor)
+    s.collect_representations = curve.collected
+    if !curve.collected && s.depth.len() > curve.first { s.depth.truncate(curve.first) }
+}
+
+fn Scene.dash_from(mut s: Scene, first: u64, lengths: [f64], factor: f64) {
+    let end = s.segment_count()
+    if first >= end || !(factor > 0.0) { return }
+    let points = Vec.with_capacity<model.types.Vec3>(end - first + 1u64)
+    let (z0, _) = s.segment_height(first)
+    points.push(model.types.Vec3 { x: s.seg_x0[first].to_f64(), y: s.seg_y0[first].to_f64(), z: z0 })
+    let i = first
+    while i < end {
+        let (_, z) = s.segment_height(i)
+        points.push(model.types.Vec3 { x: s.seg_x1[i].to_f64(), y: s.seg_y1[i].to_f64(), z: z })
+        i = i + 1u64
+    }
+    let rgba = s.seg_rgba[first]
+    let scaled = Vec.with_capacity<f64>(lengths.len())
+    for length in lengths { scaled.push(length * factor) }
+    let pieces = plot.dash.fit_path(points.view_of(), scaled.view_of())
+    if pieces.is_empty() { return }
+    s.seg_x0.truncate(first)
+    s.seg_y0.truncate(first)
+    s.seg_x1.truncate(first)
+    s.seg_y1.truncate(first)
+    s.seg_rgba.truncate(first)
+    if s.depth.len() > first { s.depth.truncate(first) }
+    for piece in pieces {
+        match piece {
+            .Dash(a, b, _, _, _) => {
+                s.push_seg(a.x, a.y, b.x, b.y, rgba)
+                s.save_depth(a.z, b.z)
+            }
+            .Dot(p) => {
+                s.push_seg(p.x, p.y, p.x, p.y, rgba)
+                s.save_depth(p.z, p.z)
+            }
+        }
+    }
+}
+
+fn Scene.plain_source(mut s: Scene) {
+    if !s.collect_sources || s.sources.is_empty() { return }
+    let last = s.sources.len() - 1u64
+    s.sources[last].flags = s.sources[last].flags | CURVE_SOURCE
+}
+
+fn Linetypes.inside(types: Linetypes, d: model.doc.CadDocument, member: SourceRange, insert: SourceRange) -> u64 {
+    if (member.flags & CURVE_SOURCE) == 0u16 || types.styles.is_empty() { return 0u64 }
+    let own = if types.own.lookup(member.handle) is .Some(held) { held.name.clone() } else { "" }
+    if own != "BYBLOCK" && !(member.layer.to_u64() == types.zero && (own == "" || own == "BYLAYER")) { return 0u64 }
+    types.slot(d, insert.handle, insert.layer.to_u64())
+}
+
+priv fn word(data: [u8], from: u64, to: u64) -> str {
+    let text = data[from..to].to_str() ?? ""
+    model.blocks.block_key(text)
+}
+
+priv fn entity_linetypes(data: [u8]) -> Map<u64, OwnType> {
+    let out = Map.new<u64, OwnType>()
+    if data.len() == 0u64 || data[0u64] == 65u8 { return move out }
+    let at = 0u64
+    let n = data.len()
+    let section = false
+    let named = false
+    let handle = 0u64
+    let markers = 0u64
+    let held = OwnType {}
+    let changed = false
+    while at < n {
+        let code = 0u64
+        let digits = 0u64
+        while at < n && data[at] != 10u8 {
+            let c = data[at]
+            if c >= 48u8 && c <= 57u8 && code < 100000u64 { code = code * 10u64 + (c - 48u8).to_u64(); digits = digits + 1u64 }
+            at = at + 1u64
+        }
+        at = at + 1u64
+        if digits == 0u64 || at > n { break }
+        let from = at
+        while at < n && data[at] != 10u8 { at = at + 1u64 }
+        let to = at
+        while to > from && (data[to - 1u64] == 13u8 || data[to - 1u64] == 32u8) { to = to - 1u64 }
+        while from < to && data[from] == 32u8 { from = from + 1u64 }
+        at = at + 1u64
+        if code == 0u64 {
+            if changed && handle != 0u64 { out.insert(handle, OwnType { name: held.name.clone(), scale: held.scale }) }
+            handle = 0u64
+            markers = 0u64
+            held = OwnType {}
+            changed = false
+            named = word(data, from, to) == "SECTION"
+            if word(data, from, to) == "ENDSEC" { section = false }
+            continue
+        }
+        if named && code == 2u64 {
+            let name = word(data, from, to)
+            section = name == "ENTITIES" || name == "BLOCKS"
+            named = false
+        }
+        if !section { continue }
+        if code == 100u64 { markers = markers + 1u64 }
+        if markers > 1u64 { continue }
+        if code == 5u64 {
+            let i = from
+            while i < to {
+                let c = data[i]
+                let v = if c >= 48u8 && c <= 57u8 { c - 48u8 } else if c >= 65u8 && c <= 70u8 { c - 55u8 }
+                    else if c >= 97u8 && c <= 102u8 { c - 87u8 } else { 0u8 }
+                if handle < 0x0FFFFFFFFFFFFFFFu64 { handle = handle * 16u64 + v.to_u64() }
+                i = i + 1u64
+            }
+        } else if code == 6u64 {
+            held.name = word(data, from, to)
+            changed = held.name != "BYLAYER"
+        } else if code == 48u64 {
+            let text = data[from..to].to_str() ?? ""
+            held.scale = std.num.parse_f64(text) ?? 1.0
+            if held.scale != 1.0 { changed = true }
+        }
+    }
+    move out
+}
