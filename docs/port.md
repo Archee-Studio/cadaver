@@ -56,6 +56,8 @@ Extended data distances are scaled by a correctly rounded cube root of the volum
 
 `model.geometry` gives an exact box for an ellipse and follows the bulges of a polyline, where acadrust takes a square of the longer axis and the vertices alone. A ray or construction line has no box there, where acadrust returns one 2e10 long. Text and shape boxes stay ordered for a negative height, and a zero normal reads as +Z.
 
+A Civil record that holds a number which is not finite is refused, where acadrust keeps the number.
+
 A move keeps the stored angles of an arc, where acadrust brings them into one turn. An image definition with no pixel height has no aspect ratio, where acadrust answers 1.
 
 ## Escapes in text
