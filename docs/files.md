@@ -224,7 +224,7 @@ Library callers can pass a parsed `plot.shx.Font` and its STYLE to `plot.render.
 
 ## Building dimension pictures
 
-Use `edit.dimensions.build_blocks` with the document, extended entities, object store and a slice of linear or aligned dimension handles. Each new anonymous block contains extension and dimension lines, arrowheads, optional MTEXT and points on the nonplotting Defpoints layer. Styles can select closed, suppressed, oblique or architectural arrows. Tick arrows need a block definition and an XY dimension. Text widths use character estimates.
+Use `edit.dimensions.build_blocks` with the document, extended entities, object store and a slice of linear, aligned, angular, radius or diameter dimension handles. Angular pictures use the selected arc through the supplied point. Radial pictures support horizontal landings and outside leaders. Angular and radial pictures require the XY plane and closed or suppressed arrows. Radial pictures require matching arrows and reject negative center marks, horizontal labels above a landing and diameter lines through the center when DIMTOFL is set outside. Each new anonymous block contains extension and dimension lines, arrowheads, optional MTEXT and points on the nonplotting Defpoints layer. Styles can select closed, suppressed, oblique or architectural arrows. Tick arrows need a block definition and an XY dimension. Text widths use character estimates.
 
 The batch validates all requested dimensions and reserves their handles together. The document must support `edit.audit.reserve_extended`. Repeated handles, existing pictures, unsupported arrows and invalid directions fail before the drawing changes. The operation leaves user-positioned text where it was placed.
 

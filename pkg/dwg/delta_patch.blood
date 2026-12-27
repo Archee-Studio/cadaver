@@ -95,11 +95,6 @@ fn push_u16_le(mut out: Vec<u8>, v: u16) {
     out.push(((v >> 8u16) & 0xFFu16).to_u8())
 }
 
-fn push_u16_be(mut out: Vec<u8>, v: u16) {
-    out.push(((v >> 8u16) & 0xFFu16).to_u8())
-    out.push((v & 0xFFu16).to_u8())
-}
-
 fn push_u32_le(mut out: Vec<u8>, v: u32) {
     out.push((v & 0xFFu32).to_u8())
     out.push(((v >> 8u32) & 0xFFu32).to_u8())
@@ -425,42 +420,6 @@ fn push_modular_char_unsigned(mut dst: Vec<u8>, val_in: u64) {
     dst.push(val.to_u8())
 }
 
-fn encode_mc_unsigned(val_in: u64, mut out: Vec<u8>) {
-    let val: u64 = val_in
-    while val >= 0x80u64 {
-        out.push(((val & 0x7Fu64) | 0x80u64).to_u8())
-        val = val >> 7u64
-    }
-    out.push(val.to_u8())
-}
-
-@overflow(wrap)
-fn encode_smc_signed(val: i64, mut out: Vec<u8>) {
-    if val < 0i64 {
-        let v: u64 = 0u64.wrapping_sub(val.to_u64())
-        while v >= 64u64 {
-            out.push(((v & 0x7Fu64) | 0x80u64).to_u8())
-            v = v >> 7u64
-        }
-        out.push((v | 0x40u64).to_u8())
-    } else {
-        let v: u64 = val.to_u64()
-        while v >= 64u64 {
-            out.push(((v & 0x7Fu64) | 0x80u64).to_u8())
-            v = v >> 7u64
-        }
-        out.push(v.to_u8())
-    }
-}
-
-fn finalize_handle_chunk(mut output: Vec<u8>, chunk_start: u64) {
-    let chunk_len: u16 = (output.len() - chunk_start).to_u16()
-    output[chunk_start] = ((chunk_len >> 8u16) & 0xFFu16).to_u8()
-    output[chunk_start + 1u64] = (chunk_len & 0xFFu16).to_u8()
-    let crc: u16 = bits.crc.crc16(bits.crc.CRC16_SEED, output[chunk_start..output.len()])
-    push_u16_be(mut output, crc)
-}
-
 fn bsearch_handle_direct(handles: dwg.sections.HandleEntry.SoA, target: u64) -> Option<u64> {
     let lo: u64 = 0u64
     let hi: u64 = handles.len()
@@ -494,56 +453,6 @@ fn bsearch_handle_ordered(handles: dwg.sections.HandleEntry.SoA, order: [u64], t
         }
     }
     .None
-}
-
-fn encode_handles_arrays(
-    handle_ids: [u64],
-    handle_offsets: [u64],
-    order: [u64],
-    sorted: bool,
-) -> Vec<u8> {
-    let n: u64 = handle_ids.len()
-    let out: Vec<u8> = Vec.with_capacity<u8>(n * 4u64 + 64u64)
-    let prev_h: u64 = 0u64
-    let prev_o: i64 = 0i64
-    let chunk_start: u64 = 0u64
-    out.push(0u8)
-    out.push(0u8)
-
-    let hbuf: Vec<u8> = Vec.with_capacity<u8>(10u64)
-    let obuf: Vec<u8> = Vec.with_capacity<u8>(10u64)
-    let i: u64 = 0u64
-    while i < n {
-        let idx: u64 = if sorted { i } else { order[i] }
-        let h: u64 = handle_ids[idx]
-        let o: i64 = handle_offsets[idx].to_i64()
-        hbuf.clear()
-        obuf.clear()
-        encode_mc_unsigned(h - prev_h, mut hbuf)
-        encode_smc_signed(o - prev_o, mut obuf)
-        if (out.len() - chunk_start) + hbuf.len() + obuf.len() > 2032u64 {
-            finalize_handle_chunk(mut out, chunk_start)
-            chunk_start = out.len()
-            out.push(0u8)
-            out.push(0u8)
-            hbuf.clear()
-            obuf.clear()
-            encode_mc_unsigned(h, mut hbuf)
-            encode_smc_signed(o, mut obuf)
-        }
-        std.Vec.append_copy(mut out, hbuf)
-        std.Vec.append_copy(mut out, obuf)
-        prev_h = h
-        prev_o = o
-        i = i + 1u64
-    }
-    finalize_handle_chunk(mut out, chunk_start)
-
-    let term_start: u64 = out.len()
-    out.push(0u8)
-    out.push(0u8)
-    finalize_handle_chunk(mut out, term_start)
-    out
 }
 
 fn copy_bit_range(mut w: bits.stream.BitWriter, src: [u8], start_bit: u64, end_bit: u64) {
@@ -1631,7 +1540,10 @@ fn patch_records(data: [u8], ops: [PatchOp], records: [Vec<u8>]) -> Vec<u8> fail
     }
 
     let handles_raw: Vec<u8> = extract_section_bytes(data, sections[hi])?
-    let handles: dwg.sections.HandleEntry.SoA = dwg.sections.read_handles_section(handles_raw)
+    let map = dwg.sections.read_checked_handles(handles_raw)
+    if !map.complete { fail Error { msg: "Incomplete AcDb:Handles section" } }
+    if !map.crc_valid { fail Error { msg: "Invalid AcDb:Handles checksum" } }
+    let handles = map.entries
     let is_sorted: bool = dwg.sections.handles_are_sorted(handles)
     let order: Vec<u64> = if is_sorted {
         Vec.new<u64>()
@@ -1690,8 +1602,6 @@ fn patch_records(data: [u8], ops: [PatchOp], records: [Vec<u8>]) -> Vec<u8> fail
     if size_changed {
         let objects = extract_section_bytes(data, sections[oi])?
         let nh: u64 = handles.len()
-        let h_ids: Vec<u64> = Vec.with_capacity<u64>(nh)
-        let h_offs: Vec<u64> = Vec.with_capacity<u64>(nh)
         let sorted = dwg.sections.sorted_indices(offsets.view_of())
         let shifts = Vec.with_capacity<i64>(sorted.len() + 1u64)
         shifts.push(0i64)
@@ -1711,11 +1621,13 @@ fn patch_records(data: [u8], ops: [PatchOp], records: [Vec<u8>]) -> Vec<u8> fail
         }
         append_range(mut rebuilt, objects, cursor, objects.len())
         objects = rebuilt
+        let encoder = dwg.sections.HandleEncoder.new(nh)
         let i_handle = 0u64
         let before = 0u64
         let previous = 0u64
         while i_handle < nh {
-            let off = handles.offset[i_handle]
+            let idx = if is_sorted { i_handle } else { order[i_handle] }
+            let off = handles.offset[idx]
             if off < previous {
                 let lo = 0u64
                 let hi_bound = before
@@ -1730,8 +1642,7 @@ fn patch_records(data: [u8], ops: [PatchOp], records: [Vec<u8>]) -> Vec<u8> fail
             }
             let shifted = off.to_i64() + shifts[before]
             if shifted < 0i64 { fail Error { msg: "Invalid shifted DWG object offset" } }
-            h_ids.push(handles.handle[i_handle])
-            h_offs.push(shifted.to_u64())
+            encoder.push(handles.handle[idx], shifted)
             previous = off
             i_handle = i_handle + 1u64
         }
@@ -1744,7 +1655,7 @@ fn patch_records(data: [u8], ops: [PatchOp], records: [Vec<u8>]) -> Vec<u8> fail
         sections[oi].data_size = objects.len()
         sections[oi].pages = obj_pages
 
-        let new_handles_raw: Vec<u8> = encode_handles_arrays(h_ids, h_offs, order, is_sorted)
+        let new_handles_raw: Vec<u8> = dwg.sections.HandleEncoder.finish(move encoder)
         let h_pages: Vec<RawPage> = rebuild_section_pages(
             sections[hi].section_id,
             new_handles_raw,
