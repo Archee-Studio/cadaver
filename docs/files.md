@@ -132,6 +132,10 @@ The extended readers keep IMAGE and WIPEOUT geometry, including pixel axes, disp
 
 IMAGE polygons in memory omit a repeated closing point from DXF. The DXF writer closes polygonal boundaries and updates their vertex counts. Two vertices represent opposite corners of a rectangle. DWG versions before R2010 have no clip inversion bit. Wipeouts preserve their own polygon coordinates. This path does not render image pixels or apply wipeout masks.
 
+A captured online map stores RGBA pixels inside the DWG. A nonzero `RasterImageRow.capture` identifies a one-based entry in `ExtendedEntities.captures`. This path reads the entity form of `GEOMAPIMAGE` and writes it to R2018. It needs no network connection. The image dimensions must match four bytes per pixel, top row first.
+
+Use `set_capture_frame` with a zero-based raster row index and the new origin and pixel axes. Saving or plotting recomputes the capture corners and moves the provider mark with the image. An unchanged placement keeps the original corners. Plots use the stored pixels, clip and attribution. Brightness, contrast and fade stay in the DWG. A fresh save clears references to map definition objects it cannot remap. DXF output does not carry the embedded pixels.
+
 ## Lights
 
 LIGHT records keep the lamp color separate from the entity color. Hotspot and falloff use degrees in memory and DXF. The DWG reader and writer convert these angles to and from radians.
