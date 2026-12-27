@@ -60,6 +60,10 @@ Extended data distances are scaled by a correctly rounded cube root of the volum
 
 A Civil record that holds a number which is not finite is refused, where acadrust keeps the number.
 
+A move, turn or scale carries the stored pattern origin of a hatch along and gives a hatch without one none, where acadrust records one.
+
+A dictionary cloning flag outside 0 to 5 is kept as read, where acadrust writes 0.
+
 A move keeps the stored angles of an arc, where acadrust brings them into one turn. An image definition with no pixel height has no aspect ratio, where acadrust answers 1.
 
 ## Escapes in text
@@ -69,3 +73,5 @@ Before R2007, `\U+XXXX` in a drawing stands for a character its code page cannot
 In a DXF, `\U+` escapes in names are decoded in every version, a byte that is not UTF-8 in a drawing with no code page reads as Windows-1252, ANSI_1361 is Johab, a code page counts without `$ACADVER` and in binary files, and names lose their outer spaces. A damaged value that starts with a number is read where acadrust drops it, and a point keeps its readable coordinates.
 
 A SAT counted string longer than the data is refused, where acadrust takes what is left. An OLE object is read through the one compound file reader, which requires the file signature, where acadrust reads past a damaged one, and a TIFF picture stored natively is plotted, where acadrust takes the cached preview.
+
+The bit writer writes a unicode string of a pre-2007 record as length, code page byte and code page bytes, which is what both readers read, where acadrust writes UTF-16. A record written again from an existing drawing is padded with one bits, as a new record is.
