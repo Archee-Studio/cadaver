@@ -80,6 +80,8 @@ A solid history kept from a source drawing is written as it was stored, so one w
 
 Vellum does not build a stored AEC or Civil record again from its parts. An edit patches the stored bits, which keeps the reference forms and padding, a write at the source version carries an unchanged object record as stored, and no writer carries a class record to another DWG version.
 
+A down level write draws a spline that has only fit points, or a periodic cubic, as the curve through them, where acadrust joins the fit points or builds its own knots. Extra paper layouts become blocks, where acadrust writes none of their entities to R12. A dimension whose picture block is missing and cannot be drawn is counted as not written, where acadrust writes the record without its block.
+
 ## Escapes in text
 
 Before R2007, `\U+XXXX` in a drawing stands for a character its code page cannot hold, and Vellum decodes it. From R2007 on text is Unicode, so the same letters are what a person typed and Vellum keeps them as text, as acadrust does.
