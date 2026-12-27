@@ -23,3 +23,7 @@ Vellum starts as a port of [acadrust](https://github.com/hakanaktt/acadrust), a 
 Ported code stays under the Mozilla Public License 2.0, like the code it came from. acadrust itself carries code from ACadSharp. `THIRD_PARTY_NOTICES.md` keeps both credits.
 
 See [library migration](migration.md) for type and constructor changes.
+
+## Where Vellum differs on purpose
+
+The built-in stroke font started as acadrust's. Its lowercase `a` had a bowl shorter than its stem, so it read as `d`, and its lowercase `s` was mirrored. Vellum draws both correctly, so plots that use these letters differ from acadrust's.
