@@ -278,7 +278,7 @@ Look up a DWG modeler record by its zero-based `solid3ds` row with `ext.modeler.
 
 R2018 saves keep the cache header and isoline settings. They leave the display points and view-specific silhouettes for the receiving application to rebuild from the body. To create materials with the drawing, call `dwg.writer_ac32.write_solid_materials`. Set each input material's `handle` to the value used in the corresponding modeler bindings. The writer remaps those handles and clears unresolved pointers while keeping array indices and absolute references.
 
-The extended DWG reader loads referenced material definitions once into `ext.modeler_materials`. Each entry pairs the original handle with a `model.objects.Material`. Edit the shared entry to update every binding. The regular R2018 geometry save writes those definitions and reconnects their handles, including procedural textures and the supported material asset records. Supplying a list to `write_solid_materials` replaces the collected definitions for that save.
+The extended DWG reader loads material definitions once into `ext.modeler_materials`. Each entry pairs the original handle with a `model.objects.Material`. Edit the shared entry to update every binding. The regular R2018 geometry save writes those definitions and reconnects their handles, including procedural textures and the supported material asset records. Supplying a list to `write_solid_materials` replaces the collected definitions for that save.
 
 ### Editing surfaces
 
@@ -346,3 +346,5 @@ Saved viewport style handles take precedence over numeric render modes when the 
 Look up an entity by handle in `doc.appearance.values` for standard geometry or `ext.appearance.values` for extended geometry. Entries store a material mode, target handle and shadow flags. A missing entry means ByLayer with normal shadow casting and reception. DWG readers preserve the four material modes in order from zero to three as ByLayer, ByBlock, Global and an explicit handle. Layers expose `material_handle`.
 
 Modern DXF stores explicit material references in group 347 and shadow flags in group 284. A reference alone does not create a material definition. Use an extended document to retain its source objects.
+
+R2018 saves remap material handles for layers, ordinary entities, extended entities and modeler slots through the same definitions. Use the extended reader and writer to keep those definitions together. A missing explicit target falls back to ByLayer and keeps its shadow flags. The extended writer buffers the geometry stream while assigning handles when extended entities have appearance overrides.
