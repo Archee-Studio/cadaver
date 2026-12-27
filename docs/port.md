@@ -78,6 +78,7 @@ An empty assembly can be removed, where acadrust refuses an assembly with no sub
 
 - Moving a paper space viewport moves the viewport and leaves its view target and UCS origin, where acadrust's matrix form of a move carries them along and its translate does not.
 - A DXF write splits a long SAT record into group 1 and group 3 pieces of one line, where acadrust wraps it into two lines.
+- An angle dimension whose points leave its plane is measured in the plane, where acadrust measures the skew lines in space.
 A move keeps the stored angles of arcs, text, points, underlays, shapes, hatches, multileaders and view borders, where acadrust brings them into one turn. An image definition with no pixel height has no aspect ratio, where acadrust answers 1.
 
 An entity that claims an ordinary block which the block header does not list is left out of the document, where acadrust keeps it outside the block. The lazy reader does not apply the member lists.
