@@ -11,6 +11,22 @@ Vellum starts as a port of [acadrust](https://github.com/hakanaktt/acadrust), a 
 5. DXF both ways.
 6. `solid`, `plot` and `edit`.
 
+## Progress
+
+`just progress` prints how far the port is. `just progress dxf` lists the files whose path holds that word, and `just progress partial` the files in that state, longest first. The numbers come from [port.tsv](port.tsv), which has one row for each of the 488 Rust files of the pinned acadrust. Quote its numbers and no others.
+
+| State | Meaning |
+| --- | --- |
+| `done` | compared with acadrust, nothing known to be open |
+| `partial` | compared in part, and the row names what is open |
+| `built` | written in Blood, no comparison on record |
+| `missing` | not written |
+| `skipped` | nothing to port, and the row says why |
+
+- A pull request that changes the state of a file changes its row.
+- `proof` says what was compared and names the pull request. A `done` row is settled: compare it again only when the code behind it changes.
+- `just check` refuses a row without its proof, its open part or its Blood modules.
+
 ## Proof
 
 - Vellum and acadrust read the same drawings, and every record has to match.
@@ -27,5 +43,7 @@ See [library migration](migration.md) for type and constructor changes.
 ## Where Vellum differs on purpose
 
 The built-in stroke font started as acadrust's. Its lowercase `a` had a bowl shorter than its stem, so it read as `d`, and its lowercase `s` was mirrored. Vellum draws both correctly, so plots that use these letters differ from acadrust's.
+
+With a font folder, TrueType text is sized by cap height, as a CAD program sizes it, where acadrust uses the em square. MTEXT wraps at the measured width of each word, where acadrust estimates a width per character. Exploding MTEXT into TEXT uses the same layout as the plot, where acadrust estimates a width of 0.6 of the text height per character and splits columns evenly by line count.
 
 Plots leave out what a CAD plot leaves out: invisible entities, layers that are off, frozen or marked not to plot, and the constraint dimensions of dynamic blocks on `*ADSK_CONSTRAINTS`. acadrust keeps non-plotting layers and draws the constraint dimensions.
