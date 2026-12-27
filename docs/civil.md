@@ -135,7 +135,15 @@ Editing a profile view style's vertical exaggeration through `patch_display_styl
 
 `dwg.civil_surface.add_alignment` solves a linked design into geometry for queries. Fixed lines and three-point arcs carry their own endpoints. A free arc or a spiral–curve–spiral group fits between two lines and trims them at the tangent points. Spiral shape codes 256 through 262 select clothoid, sine half-wave, Japanese cubic, Bloss, cubic parabola, sinusoidal and biquadratic curves. Angles use radians. For a standalone spiral, `a` is the start and `b` is the direction vector.
 
-`write_alignment` emits a native centerline, utility or rail main-stream body. It rejects broken links and curves that cannot fit. It writes the geometry stamp and timing tables, without a superelevation block or custom keys. Offsets, intersections, best-fit records and companion objects need additional data. Keep the original drawing when these are present.
+`write_alignment` emits a native centerline, utility or rail main-stream body. It rejects broken links and curves that cannot fit. It writes the geometry stamp and timing tables. Use `alignment_body` to include the text and handle streams. Existing custom keys and best-fit records remain outside this writer.
+
+### Superelevation
+
+Add a `model.aec.civil.Superelevation` to `design.superelevation` for each curve that carries cross slopes. Set `element` to the curve element ID. Enter its `CriticalStation` rows in increasing raw station order. Each station stores eight slope ratios, with the four lanes first and then the four shoulders. Each set runs left outside, left inside, right outside and right inside. Set `ending` for a station measured from the curve end on disk. Both reading and writing use absolute raw stations in the model.
+
+Station kinds 1 and 6 begin and end normal crown. Kinds 2 and 5 begin and end normal shoulder. Kinds 3 and 4 begin and end full superelevation. Kinds 7, 8 and 9 mark level crown, low shoulder match and reverse crown. Kind 10 adds a manual station. The writer numbers manual stations within each curve.
+
+Superelevation cannot be added to an offset alignment. The reader can extract critical stations from records with custom attainment settings when the repeated element and slope fields agree. A design with `custom_attainment` set is read-only because the writer cannot preserve those settings. Keep the original drawing in that case.
 
 
 ### Offset alignments
