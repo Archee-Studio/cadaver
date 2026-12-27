@@ -564,3 +564,15 @@ Add inputs to `pkg.flow.parameters` with `parameter_side`, `parameter_double`, `
 Call `pkg.parts()` and then `write_parts` to serialize the archive. Tool inputs and enumeration choices come from the workflow and its metadata. If you set an image or help filename, include the corresponding bytes in `pkg.assets`.
 
 For an existing package, pass the result of `read_parts` to `read_package` to check the workflow against the catalog, content types, empty code data and named assets. Use this path to change declarations and regenerate the matching tool inputs. An installed package can retain a compiled library as opaque data. Its workflow must stay unchanged.
+
+## New label styles
+
+Call `dwg.aec.label_kinds()` to list the 60 supported label kinds. Use `dwg.aec.add_label_style(mut objects, "GeneralLine", "Boundary", false)` for a new metric style or pass `true` for unitless settings. The return value is a staged handle for the collector. The writer installs the shared label defaults, including the Basic intersection label, creates missing collections and allocates the kind's owned components. The style name must be nonblank and unique within the collection ignoring ASCII case.
+
+After reopening the drawing, `scan.label_styles("GeneralLine")` returns named members and their drawing handles. Use `scan.label_style(index)` to inspect each collector and its component records. Apply supported field edits with `dwg.aec.patch_label_style`.
+
+## Duplicate styles
+
+Use `dwg.aec.duplicate_style(mut objects, style, "Proposed")` to name a copy in the same collection. Pass the staged handle of an alignment, surface, profile, profile view, section view, assembly, corridor, code set or label style. The name must be unique in that collection ignoring ASCII case.
+
+The new style owns independent copies of profile extensions and label components. An assembly receives its own marker styles. Shared table links keep their original targets. A missing dependency, unsupported style or name collision returns `None` and leaves the staged drawing unchanged.
