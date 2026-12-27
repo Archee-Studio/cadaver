@@ -56,14 +56,34 @@ priv fn marker_name(style: u64, index: u64, name: str) -> str {
 
 priv struct StyleCopy {
     base: u64
+    importing: bool
+    owner: u64
+    parent: Body
     records: Vec<Body> = Vec.new<Body>()
     remap: Map<u64, u64> = Map.new<u64, u64>()
     marker_index: u64 = 0u64
     markers: Option<Collection> = .None
 }
 
+priv fn staged_collection(items: [Body], tree: StyleTree, key: u32, kind: str) -> Option<u64> {
+    for b in items {
+        if b.dxf_name != "AECC_TREE_NODE" || style_id(b) != .Some(31u32) { continue }
+        let c = collection(b) ?? return .None
+        let handle = c.find(key.to_i32()) ?? return .None
+        let index = tree.indices.lookup(handle) ?? return .None
+        if items[index].dxf_name != kind || items[index].owner != b.handle { return .None }
+        return .Some(index)
+    }
+    .None
+}
+
+priv fn member_key(c: Collection, old: u32, keep: bool) -> Option<u32> {
+    if keep && c.find(old.to_i32()) is .None { return .Some(old) }
+    next_member(c, old)
+}
+
 priv fn clone_marker(items: [Body], tree: StyleTree, b: Body, name: str, mut plan: StyleCopy) -> Option<u64> {
-    let index = tree.indices.lookup(b.owner) ?? return .None
+    let index = staged_collection(items, tree, 0x11Bu32, b.dxf_name) ?? return .None
     if plan.markers is .None {
         let c = collection(items[index]) ?? return .None
         plan.markers = .Some(move c)
@@ -72,19 +92,46 @@ priv fn clone_marker(items: [Body], tree: StyleTree, b: Body, name: str, mut pla
     if index != plan.marker_index { return .None }
     let old = style_id(b) ?? return .None
     let n = plan.records.len()
-    let guid = marker_name(plan.base, n, name)
     let c = plan.markers.clone() ?? return .None
-    if c.find(old.to_i32()) != .Some(b.handle) { return .None }
-    let id = next_member(c, old) ?? return .None
+    let guid = if plan.importing {
+        if old < 0x80000000u32 { return c.find(old.to_i32()) }
+        let strings = style_strings(b) ?? return .None
+        if strings.len() == 0u64 || strings[0u64] == "" { return .None }
+        for item in c.children {
+            if model.objects.eq_ignore_ascii_case(item.name, strings[0u64]) { return .Some(item.handle) }
+        }
+        strings[0u64].clone()
+    } else {
+        if items[index].handle != b.owner || c.find(old.to_i32()) != .Some(b.handle) { return .None }
+        marker_name(plan.base, n, name)
+    }
+    let id = member_key(c, old, plan.importing) ?? return .None
     let h = plan.base + n
-    let m = renamed(b, h, b.owner, id, guid) ?? return .None
+    let m = renamed(b, h, items[index].handle, id, guid) ?? return .None
     if !c.add(move Member { key: id.to_i32(), handle: h, name: move guid }) { return .None }
     plan.markers = .Some(move c)
     plan.records.push(move m)
     .Some(h)
 }
 
-priv fn owned_copies(items: [Body], tree: StyleTree, source: Body, name: str, mut plan: StyleCopy) -> bool {
+priv fn existing_member(items: [Body], tree: StyleTree, target: [Body], dest: StyleTree, b: Body) -> Option<u64> {
+    let owner = tree.indices.lookup(b.owner) ?? return .None
+    let source = collection(items[owner]) ?? return .None
+    let key = style_id(b) ?? return .None
+    if source.find(key.to_i32()) != .Some(b.handle) { return .None }
+    let index = staged_collection(target, dest, source.key.to_u32(), b.dxf_name) ?? return .None
+    let c = collection(target[index]) ?? return .None
+    if key < 0x80000000u32 { return c.find(key.to_i32()) }
+    for child in source.children {
+        if child.handle != b.handle { continue }
+        for item in c.children {
+            if model.objects.eq_ignore_ascii_case(item.name, child.name) { return .Some(item.handle) }
+        }
+    }
+    .None
+}
+
+priv fn owned_copies(items: [Body], tree: StyleTree, target: [Body], dest: StyleTree, source: Body, name: str, mut plan: StyleCopy) -> bool {
     let raw = source.references.buffer.view_of()
     let r = bits.stream.BitCursor.slice(0u64, raw.len(), .AC1032)
     while r.remaining_bits() != 0u64 {
@@ -102,55 +149,90 @@ priv fn owned_copies(items: [Body], tree: StyleTree, source: Body, name: str, mu
             copy.label_template = 255u64
             plan.remap.insert(id, copy.handle)
             plan.records.push(move copy)
-        } else if source.dxf_name == "AECC_ASSEMBLY_STYLE" && items[i].dxf_name == "AECC_ROADWAYMARKER_STYLE" {
-            let h = clone_marker(items, tree, items[i], name, mut plan) ?? return false
+        } else if (plan.importing || source.dxf_name == "AECC_ASSEMBLY_STYLE") && items[i].dxf_name == "AECC_ROADWAYMARKER_STYLE" {
+            let h = clone_marker(target, dest, items[i], name, mut plan) ?? return false
+            plan.remap.insert(id, h)
+        } else if plan.importing {
+            let h = existing_member(items, tree, target, dest, items[i]) ?? return false
             plan.remap.insert(id, h)
         }
     }
     true
 }
 
-priv fn remap_refs(mut b: Body, remap: Map<u64, u64>) -> bool {
+priv fn remap_refs(mut b: Body, remap: Map<u64, u64>, strict: bool) -> bool {
     let raw = b.references.buffer.view_of()
     let r = bits.stream.BitCursor.slice(0u64, raw.len(), .AC1032)
     let w = bits.stream.BitWriter.new(.AC1032)
     while r.remaining_bits() > 0u64 {
         let (code, id) = r.read_handle(raw)
         if r.has_error { return false }
+        if strict && id != 0u64 && !remap.contains(id) { return false }
         w.write_handle(code, remap.lookup(id) ?? id)
     }
     b.references = move w
     true
 }
 
-pub fn duplicate_style(mut objects: dwg.writer_ac32.NamedObjects, style: u64, name: str) -> Option<u64> {
-    if style == 0u64 || std.text.trim(name) == "" { return .None }
-    let tree = style_tree(objects.aec.view_of()) ?? return .None
+priv fn stage_style(items: [Body], tree: StyleTree, target: [Body], dest: StyleTree, style: u64, name: str) -> Option<StyleCopy> {
     let index = tree.indices.lookup(style) ?? return .None
-    let source = objects.aec[index]
+    let source = items[index]
     if !sibling_kind(source.dxf_name) { return .None }
     let owner = tree.indices.lookup(source.owner) ?? return .None
-    let parent = objects.aec[owner].clone()
-    let c = collection(parent) ?? return .None
+    let c = collection(items[owner]) ?? return .None
     let key = style_id(source) ?? return .None
     if c.find(key.to_i32()) != .Some(style) { return .None }
-    let id = if source.dxf_name == "AECC_LABEL_COLLECTOR_STYLE" { tree.next } else { next_member(c, key) ?? return .None }
-    let handle = tree.base
-    let copy = renamed(source, handle, parent.handle, id, name) ?? return .None
-    if !c.add(move Member { key: id.to_i32(), handle, name: name.clone() }) || !c.store(mut parent, false) { return .None }
-    let plan = StyleCopy { base: handle }
+    let importing = name == ""
+    let label = source.dxf_name == "AECC_LABEL_COLLECTOR_STYLE"
+    let text = if importing {
+        if label || key < 0x80000000u32 { return .None }
+        for item in c.children {
+            if item.handle == style { break item.name.clone() }
+        } else { return .None }
+    } else { name.clone() }
+    let to = if importing { staged_collection(target, dest, c.key.to_u32(), source.dxf_name) ?? return .None } else { owner }
+    let parent = target[to].clone()
+    let members = collection(parent) ?? return .None
+    if members.key != c.key { return .None }
+    let id = if label { dest.next } else { member_key(members, key, importing) ?? return .None }
+    let handle = dest.base
+    let copy = renamed(source, handle, parent.handle, id, text) ?? return .None
+    if !members.add(move Member { key: id.to_i32(), handle, name: text.clone() }) || !members.store(mut parent, false) { return .None }
+    let plan = StyleCopy { base: handle, importing, parent: move parent, owner: to }
     plan.remap.insert(style, handle)
     plan.records.push(move copy)
-    if !owned_copies(objects.aec.view_of(), tree, source, name, mut plan) { return .None }
+    if !owned_copies(items, tree, target, dest, source, text, mut plan) { return .None }
+    .Some(move plan)
+}
+
+priv fn install_style(mut objects: dwg.writer_ac32.NamedObjects, move plan: StyleCopy) -> Option<u64> {
     let i = 0u64
     while i < plan.records.len() {
-        if !remap_refs(mut plan.records[i], plan.remap) { return .None }
+        if !remap_refs(mut plan.records[i], plan.remap, plan.importing) { return .None }
         i = i + 1u64
     }
     if plan.markers is .Some(markers) {
-        if owner == plan.marker_index || !markers.store(mut objects.aec[plan.marker_index], false) { return .None }
+        if plan.owner == plan.marker_index || !markers.store(mut objects.aec[plan.marker_index], false) { return .None }
     }
-    objects.aec[owner] = move parent
+    objects.aec[plan.owner] = move plan.parent
     for b in move plan.records { objects.aec.push(move b) }
-    .Some(handle)
+    .Some(plan.base)
+}
+
+pub fn duplicate_style(mut objects: dwg.writer_ac32.NamedObjects, style: u64, name: str) -> Option<u64> {
+    if style == 0u64 || std.text.trim(name) == "" { return .None }
+    let items = objects.aec.view_of()
+    let tree = style_tree(items) ?? return .None
+    let plan = stage_style(items, tree, items, tree, style, name) ?? return .None
+    install_style(mut objects, move plan)
+}
+
+pub fn copy_style_from(mut target: dwg.writer_ac32.NamedObjects, source: dwg.writer_ac32.NamedObjects, style: u64) -> Option<u64> {
+    if style == 0u64 { return .None }
+    let items = source.aec.view_of()
+    let out = target.aec.view_of()
+    let tree = style_tree(items) ?? return .None
+    let dest = style_tree(out) ?? return .None
+    let plan = stage_style(items, tree, out, dest, style, "") ?? return .None
+    install_style(mut target, move plan)
 }
