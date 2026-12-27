@@ -1,0 +1,183 @@
+namespace dwg.profile
+
+const SECTION_VIEW_STYLES_KEY: i32 = 0x33i32
+const GROUP_PLOT_STYLES_KEY: i32 = 0x96i32
+
+priv fn first_style(s: dwg.aec.Stored, key: i32) -> Option<u64> {
+    let node = s.node(s.root_entry(key)?) ?? return .None
+    for child in node.children { if child.handle != 0u64 { return .Some(child.handle) } }
+    .None
+}
+
+priv fn line_of(s: dwg.aec.Stored, handle: u64) -> model.aec.profile.SampleLine fails { dwg.aec.Error } {
+    for line in s.scan.profiles.sample_lines {
+        if line.handle != handle { continue }
+        for section in s.scan.profiles.sections {
+            if section.line == handle && section.points.len() != 0u64 { fail dwg.aec.Error { msg: "Views of a sampled section are not written" } }
+        }
+        return line.clone()
+    }
+    fail dwg.aec.Error { msg: "The sample line is not one this library writes" }
+}
+
+priv fn list_view(mut s: dwg.aec.Stored, line: u64, view: u64) -> bool {
+    let body = s.body(line) ?? return false
+    let held = dwg.aec.materialize(body.main)
+    let data = held.view_of()
+    let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+    r.set_end_bit(body.main.bit_position())
+    if !head(mut r, data) || sample(mut r, data, line) is .None { return false }
+    let _ = bl(mut r, data)
+    let at = r.bit_position()
+    let views = bl(mut r, data)
+    let after = r.bit_position()
+    if r.has_error || views < 0i32 { return false }
+    let main = bits.stream.BitWriter.new(.AC1032)
+    dwg.delta.copy_bit_range(mut main, data, 0u64, at)
+    main.write_bit_long(views + 1i32)
+    dwg.delta.copy_bit_range(mut main, data, after, body.main.bit_position())
+    body.main = move main
+    body.references.write_handle(4u8, view)
+    s.put(move body)
+}
+
+pub fn add_section_view(data: [u8], line: u64, name: str, origin: model.types.Vec2, layer: str) -> dwg.aec.Added fails { dwg.aec.Error } {
+    if name == "" { fail dwg.aec.Error { msg: "A section view needs a name" } }
+    if !std.f64.is_finite(origin.x) || !std.f64.is_finite(origin.y) { fail dwg.aec.Error { msg: "A section view needs a finite origin" } }
+    let s = dwg.aec.open_stored(data)?
+    if s.class_of(line) != "AECC_SAMPLE_LINE" { fail dwg.aec.Error { msg: "The sample line is not one this library writes" } }
+    let held = line_of(s, line)?
+    let style = first_style(s, SECTION_VIEW_STYLES_KEY) ?? fail dwg.aec.Error { msg: "The drawing has no section view styles" }
+    let on = s.layer_named(layer)?
+    let handle = s.allocate()
+    let (lo, hi) = held.range()
+    let view = model.aec.profile.SectionView { handle, name: name.clone(), origin, style }
+    let body = view_body(line, lo, hi, held.sections.view_of(), view, 0u32)
+    if !s.add_entity(move body, on) || !list_view(mut s, line, handle) { fail dwg.aec.Error { msg: "The section view cannot be written" } }
+    dwg.aec.Added { drawing: s.finish()?, handle }
+}
+
+priv fn plots_marks(mut r: bits.stream.BitCursor, data: [u8]) -> Option<(u64, u64, u64)> {
+    if !head(mut r, data) || bl(mut r, data) != 0x10025F04i32 || bl(mut r, data) != 0x40000353i32 { return .None }
+    if word(mut r, data, 4u64) != 5u32 { return .None }
+    let n = r.read_byte(data).to_u64()
+    keys(mut r, data, n)
+    skip(mut r, data, 155u64)
+    let _ = bl(mut r, data)
+    let sources = count(mut r, data, 136u64)
+    let i = 0u64
+    while i < sources {
+        if bl(mut r, data) != 1i32 { return .None }
+        skip(mut r, data, 134u64)
+        i = i + 1u64
+    }
+    if bl(mut r, data) != 0i32 { return .None }
+    let counted = r.bit_position()
+    let plots = count(mut r, data, 200u64)
+    let first = r.bit_position()
+    i = 0u64
+    while i < plots && !r.has_error {
+        let _ = bl(mut r, data)
+        let _ = point3(mut r, data)
+        doubles(mut r, data, 8u64)
+        let _ = r.read_bit(data)
+        doubles(mut r, data, 2u64)
+        let _ = r.read_bit(data)
+        doubles(mut r, data, 1u64)
+        let _ = bl(mut r, data)
+        skip(mut r, data, 180u64)
+        i = i + 1u64
+    }
+    if r.has_error { return .None }
+    .Some((counted, first, r.bit_position()))
+}
+
+priv fn list_plot(mut s: dwg.aec.Stored, group: model.aec.profile.SampleGroup, plot: model.aec.profile.Plot) -> bool {
+    let body = s.body(group.handle) ?? return false
+    let held = dwg.aec.materialize(body.main)
+    let data = held.view_of()
+    let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+    r.set_end_bit(body.main.bit_position())
+    let (counted, first, last) = plots_marks(mut r, data) ?? return false
+    let main = bits.stream.BitWriter.new(.AC1032)
+    dwg.delta.copy_bit_range(mut main, data, 0u64, counted)
+    main.write_bit_long(group.plots.len().to_i32() + 1i32)
+    dwg.delta.copy_bit_range(mut main, data, first, last)
+    main.write_bit_long(plot.index)
+    for v in [plot.origin.x, plot.origin.y, plot.origin.z] { main.write_bit_double(v) }
+    for v in [0.0f64; 8] { main.write_bit_double(v) }
+    main.write_bit(false)
+    main.write_bit_double(-30.0)
+    main.write_bit_double(30.0)
+    main.write_bit(false)
+    main.write_bit_double(40.0)
+    main.write_bit_long(plot.count)
+    main.write_bytes([0u8; 16])
+    literal(mut main, "0100001001010101010100100000001011010101010101010101")
+    dwg.delta.copy_bit_range(mut main, data, last, body.main.bit_position())
+    let entries = dwg.aec.body_references(body)
+    let slot = 4u64 + group.lines.len() + 2u64 * group.sources.len() + 3u64 * group.plots.len()
+    if slot > entries.len() { return false }
+    let references = bits.stream.BitWriter.new(.AC1032)
+    let i = 0u64
+    while i <= entries.len() {
+        if i == slot {
+            references.write_handle(5u8, plot.style)
+            references.write_handle(4u8, 0u64)
+            references.write_handle(5u8, 0u64)
+        }
+        if i < entries.len() { references.write_handle(entries[i].0, entries[i].1) }
+        i = i + 1u64
+    }
+    let strings = dwg.aec.style_strings(body) ?? return false
+    let at = 4u64 + 3u64 * group.sources.len() + 3u64 * group.plots.len()
+    if at > strings.len() { return false }
+    let text = bits.stream.BitWriter.new(.AC1032)
+    i = 0u64
+    while i <= strings.len() {
+        if i == at { for blank in ["", "", ""] { text.write_variable_text(blank) } }
+        if i < strings.len() { text.write_variable_text(strings[i]) }
+        i = i + 1u64
+    }
+    body.main = move main
+    body.references = move references
+    body.text = move text
+    s.put(move body)
+}
+
+pub fn add_section_view_group(data: [u8], group: u64, at: model.types.Vec2, layer: str) -> (Vec<u8>, Vec<u64>) fails { dwg.aec.Error } {
+    if !std.f64.is_finite(at.x) || !std.f64.is_finite(at.y) { fail dwg.aec.Error { msg: "A group plot needs a finite point" } }
+    let s = dwg.aec.open_stored(data)?
+    if s.class_of(group) != "AECC_SAMPLE_LINE_GROUP" { fail dwg.aec.Error { msg: "The group is not one this library writes" } }
+    let found: Option<u64> = .None
+    let i = 0u64
+    while i < s.scan.profiles.groups.len() {
+        if s.scan.profiles.groups[i].handle == group { found = .Some(i) }
+        i = i + 1u64
+    }
+    let row = found ?? fail dwg.aec.Error { msg: "The group is not one this library writes" }
+    let held = s.scan.profiles.groups[row].clone()
+    if held.lines.len() == 0u64 { fail dwg.aec.Error { msg: "The group has no lines" } }
+    let lines = Vec.new<model.aec.profile.SampleLine>()
+    for h in held.lines { lines.push(line_of(s, h)?) }
+    let style = first_style(s, SECTION_VIEW_STYLES_KEY) ?? fail dwg.aec.Error { msg: "The drawing has no section view styles" }
+    let plot_style = first_style(s, GROUP_PLOT_STYLES_KEY) ?? fail dwg.aec.Error { msg: "The drawing has no group plot styles" }
+    let on = s.layer_named(layer)?
+    let first = s.allocate()
+    for _ in 1u64..lines.len() { let _ = s.allocate() }
+    let plots = Vec.new<model.aec.profile.Plot>()
+    for p in held.plots { plots.push(p) }
+    let sampling = model.aec.profile.Sampling { plots: move plots, handle: group, name: held.name.clone(), lines: move lines, sources: Vec.new<model.aec.profile.Source>() }
+    if !sampling.add_plot(at, first, style, plot_style) { fail dwg.aec.Error { msg: "The group plot cannot be laid out" } }
+    let views = Vec.new<u64>()
+    for line in sampling.lines {
+        let view = line.drawings[line.drawings.len() - 1u64].clone()
+        let (lo, hi) = line.range()
+        let body = view_body(line.handle, lo, hi, line.sections.view_of(), view, 0u32)
+        if !s.add_entity(move body, on) || !list_view(mut s, line.handle, view.handle) { fail dwg.aec.Error { msg: "A section view cannot be written" } }
+        views.push(view.handle)
+    }
+    let plot = sampling.plots[sampling.plots.len() - 1u64]
+    if !list_plot(mut s, held, plot) { fail dwg.aec.Error { msg: "The group record cannot be written" } }
+    (s.finish()?, move views)
+}

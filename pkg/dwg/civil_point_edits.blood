@@ -1,0 +1,201 @@
+namespace dwg.aec
+
+pub struct NewPoint {
+    pub number: Option<u32> = .None
+    pub position: model.types.Vec3
+    pub description: Option<str> = .None
+}
+
+pub struct AddedPoints {
+    pub drawing: Vec<u8>
+    pub handles: Vec<u64>
+}
+
+priv fn stored_database(s: Stored) -> model.cogo.Database fails { Error } {
+    let db = s.scan.civil.database ?? fail Error { msg: "The drawing has no point database" }
+    let out = model.cogo.Database.new(db.handle, db.root)
+    out.class_node = db.class_node
+    for column in db.columns {
+        let values = Vec.new<(u32, model.cogo.Value)>()
+        for item in column.values { values.push((item.0, point_value(item.1))) }
+        out.columns.push(move model.cogo.Column { key: column.key, name: column.name.clone(), values: move values })
+    }
+    for p in db.points {
+        if !out.add(copied_point(p)) { fail Error { msg: "The point database cannot be read" } }
+    }
+    move out
+}
+
+priv fn point_value(v: model.cogo.Value) -> model.cogo.Value {
+    match v {
+        .Integer(x) => .Integer(x),
+        .Double(x) => .Double(x),
+        .Boolean(x) => .Boolean(x),
+        .Text(x) => .Text(x.clone()),
+        .Choice(x) => .Choice(x),
+    }
+}
+
+priv fn copied_text(t: Option<str>) -> Option<str> { if t is .Some(text) { .Some(text.clone()) } else { .None } }
+
+priv fn copied_point(p: model.cogo.Point) -> model.cogo.Point {
+    let q = model.cogo.Point.new(p.handle, p.number, p.position)
+    q.style = p.style
+    q.label_style = p.label_style
+    q.description = copied_text(p.description)
+    q.name = copied_text(p.name)
+    q.format = copied_text(p.format)
+    q.builtin = p.builtin
+    q.flags = p.flags
+    q.xy_scale = p.xy_scale
+    q.z_scale = p.z_scale
+    q.rotation = p.rotation
+    q.label_rotation = p.label_rotation
+    q.leader = p.leader
+    for offset in p.offsets { q.offsets.push((offset.0, offset.1)) }
+    for label in p.labels { q.labels.push(move model.cogo.Label { component: label.component, justification: label.justification, text: label.text.clone() }) }
+    move q
+}
+
+priv fn bounds_of(db: model.cogo.Database, numbers: [u32]) -> [f64; 6] {
+    let bounds: [f64; 6] = [1.0e20, 1.0e20, 1.0e20, -1.0e20, -1.0e20, -1.0e20]
+    let first = true
+    for n in numbers {
+        if db.index(n) is .Some(i) {
+            let p = db.points[i].position
+            if first { bounds = [p.x, p.y, p.z, p.x, p.y, p.z]; first = false }
+            else {
+                bounds = [std.f64.min(bounds[0u64], p.x), std.f64.min(bounds[1u64], p.y), std.f64.min(bounds[2u64], p.z), std.f64.max(bounds[3u64], p.x), std.f64.max(bounds[4u64], p.y), std.f64.max(bounds[5u64], p.z)]
+            }
+        }
+    }
+    bounds
+}
+
+priv fn store_database(mut s: Stored, node: PointNode, db: model.cogo.Database) fails { Error } {
+    let body = dwg.cogo.database(db) ?? fail Error { msg: "The point database cannot be written" }
+    if !s.put(move body) { fail Error { msg: "The point database cannot be written" } }
+    let all = node_all(s, node) ?? fail Error { msg: "The point group node has no group of all points" }
+    let numbers = Vec.new<u32>()
+    for p in db.points { numbers.push(p.number) }
+    numbers.sort()
+    all.serial = 0i32
+    all.numbers = numbers.clone()
+    all.bounds = [1.0e20, 1.0e20, 1.0e20, -1.0e20, -1.0e20, -1.0e20]
+    if all.refs[1u64] == 0u64 { all.refs[1u64] = node.point_style }
+    all.refs[3u64] = db.handle
+    all.refs[4u64] = node.handle
+    let everything = all.handle
+    let made = group_record_body(all, node.handle)
+    if !s.put(move made) { fail Error { msg: "The group of all points cannot be written" } }
+    let held = Map.new<u64, Vec<u32>>()
+    for e in node.entries {
+        if s.body(e.handle) is .Some(body) {
+            if parse_group(body) is .Some(g) { held.insert(e.handle, g.numbers.clone()) }
+        }
+    }
+    held.insert(everything, move numbers)
+    for e in node.entries {
+        if e.handle == everything || group_serial(s, e.handle) is .None { continue }
+        let body = s.body(e.handle) ?? continue
+        let g = parse_group(body) ?? continue
+        let query = dwg.cogo.query_at(s.scan, g.refs[2u64]) ?? continue
+        let taken = Map.new<u32, bool>()
+        for name in query.groups {
+            for other in node.entries {
+                if other.name == name { if held.lookup(other.handle) is .Some(list) { for n in list { taken.insert(n, true) } } }
+            }
+        }
+        let members = query.members_with(db, taken)
+        g.bounds = bounds_of(db, members.view_of())
+        g.numbers = members.clone()
+        g.name = e.name.clone()
+        held.insert(e.handle, move members)
+        let made = group_record_body(g, node.handle)
+        if !s.put(move made) { fail Error { msg: "A point group cannot be written" } }
+    }
+}
+
+priv fn point_entity(handle: u64, number: u32) -> Body {
+    let b = Body.new("AECC_COGO_POINT", handle)
+    b.main.write_bit_short(0x04BEi16)
+    b.main.write_bit_long(number.to_i32())
+    b.main.write_3bits(1u8)
+    b.main.write_3bits(2u8)
+    b
+}
+
+priv fn insert_points(data: [u8], points: [NewPoint], style: Option<u64>, layer: str, strict: bool) -> AddedPoints fails { Error } {
+    for p in points {
+        if !std.f64.is_finite(p.position.x) || !std.f64.is_finite(p.position.y) || !std.f64.is_finite(p.position.z) { fail Error { msg: "A point position must be finite" } }
+    }
+    let s = open_stored(data)?
+    let layer_id = s.layer_named(layer)?
+    let handles = Vec.new<u64>()
+    if points.len() == 0u64 { return AddedPoints { drawing: s.finish()?, handles: move handles } }
+    let node = point_node(s) ?? fail Error { msg: "The drawing has no point groups" }
+    let db = stored_database(s)?
+    let highest = 0u32
+    for p in db.points { highest = std.num.max(highest, p.number) }
+    let numbers = Vec.new<u32>()
+    for p in points {
+        let number = highest + 1u32
+        if p.number is .Some(n) {
+            let used = db.index(n) is .Some(_)
+            if strict && (n == 0u32 || used) { fail Error { msg: "The point number is zero or already used" } }
+            if n != 0u32 && !used { number = n }
+        }
+        if number > 2147483647u32 { fail Error { msg: "The point number is too large" } }
+        highest = std.num.max(highest, number)
+        let q = model.cogo.Point.new(0u64, number, p.position)
+        q.style = style ?? node.point_style
+        q.label_style = node.label_style
+        q.description = copied_text(p.description)
+        if !db.add(move q) { fail Error { msg: "The point cannot be added" } }
+        numbers.push(number)
+    }
+    for number in numbers {
+        let handle = s.allocate()
+        let at = db.index(number) ?? fail Error { msg: "The point cannot be added" }
+        db.points[at].handle = handle
+        if !s.add_entity(point_entity(handle, number), layer_id) { fail Error { msg: "The point cannot be added" } }
+        handles.push(handle)
+    }
+    store_database(mut s, node, db)?
+    AddedPoints { drawing: s.finish()?, handles: move handles }
+}
+
+pub fn add_cogo_points(data: [u8], points: [NewPoint], layer: str) -> AddedPoints fails { Error } {
+    insert_points(data, points, .None, layer, false)?
+}
+
+pub fn add_cogo_point(data: [u8], move point: NewPoint, style: Option<u64>, layer: str) -> Added fails { Error } {
+    let one = Vec.new<NewPoint>()
+    one.push(move point)
+    let made = insert_points(data, one.view_of(), style, layer, true)?
+    if made.handles.len() != 1u64 { fail Error { msg: "The point cannot be added" } }
+    let handle = made.handles[0u64]
+    Added { drawing: made.drawing.clone(), handle }
+}
+
+pub fn remove_cogo_point(data: [u8], point: u64) -> Vec<u8> fails { Error } {
+    let s = open_stored(data)?
+    let node = point_node(s) ?? fail Error { msg: "The drawing has no point groups" }
+    let old = stored_database(s)?
+    let db = model.cogo.Database.new(old.handle, old.root)
+    db.class_node = old.class_node
+    let number = 0u32
+    for p in old.points { if p.handle == point { number = p.number } }
+    if point == 0u64 || number == 0u32 { fail Error { msg: "Not a COGO point" } }
+    for p in old.points {
+        if p.number != number { if !db.add(copied_point(p)) { fail Error { msg: "The point database cannot be read" } } }
+    }
+    for column in old.columns {
+        let values = Vec.new<(u32, model.cogo.Value)>()
+        for item in column.values { if item.0 != number { values.push((item.0, point_value(item.1))) } }
+        if values.len() > 0u64 { db.columns.push(move model.cogo.Column { key: column.key, name: column.name.clone(), values: move values }) }
+    }
+    if !s.remove(point) { fail Error { msg: "The point cannot be removed" } }
+    store_database(mut s, node, db)?
+    s.finish()?
+}
