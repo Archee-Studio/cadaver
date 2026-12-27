@@ -1,6 +1,6 @@
 # Plotting
 
-`render-png`, `convert` to SVG, PDF or PNG, and `Drawing.open_plot` decode extended records. Plots are flat projections with no hidden-line removal or depth buffer. See [known limits](release.md#known-limits).
+`render-png`, `convert` to SVG, PDF or PNG, and `Drawing.open_plot` decode extended records. Plots are flat projections without a depth buffer. Sheet viewports remove hidden lines. See [known limits](release.md#known-limits).
 
 ## What is drawn
 
@@ -33,7 +33,7 @@ Viewports are numbered per layout. The first in the layout list owns the paper b
 
 Each orthographic window projects along its view direction and places the result by target, display center, view height and twist. Set `scene.collect_representations` before compiling your own model for a sheet, which keeps elevations; the sheet compiler does so itself. Clipped inserts, image stamps and flat symbol overlays still use the plan view. Solid faces and wires stay in world coordinates until the window: front faces are selected, edges that project to a point are dropped and coincident edges are drawn once per body. Outlines of untrimmed spheres and tori use the plan direction.
 
-A layout uses each viewport's saved render mode. Wireframe modes draw solid edges, Flat and Gouraud fill front faces (with edges for modes 5 and 6), and Hidden uses background fills and edges. A mixed sheet compiles one model and selects geometry per window. There is no per-pixel lighting. Saved visual style handles win over render modes when the display settings are available; the extended reader indexes them in `visual_styles` and DXF keeps the source VISUALSTYLE record. `plot.sheet.VisualStylePreset.from_name` knows the 14 standard styles and their spellings, `VisualStyleConfig.from_preset` and `from_fields` resolve them, and export formats support different subsets. Model-space SVG, PNG and PDF use the active VPORT; set `scene.use_active_style` for the same with `Drawing.compile_into`.
+A layout uses each viewport's saved render mode. Wireframe modes draw solid edges, Flat and Gouraud fill front faces (with edges for modes 5 and 6), and Hidden uses background fills and edges. In a Hidden or shaded viewport, lines behind the faces of solids, meshes and 3D faces are cut away and faces are painted from far to near. A mixed sheet compiles one model and selects geometry per window. There is no per-pixel lighting. Saved visual style handles win over render modes when the display settings are available; the extended reader indexes them in `visual_styles` and DXF keeps the source VISUALSTYLE record. `plot.sheet.VisualStylePreset.from_name` knows the 14 standard styles and their spellings, `VisualStyleConfig.from_preset` and `from_fields` resolve them, and export formats support different subsets. Model-space SVG, PNG and PDF use the active VPORT; set `scene.use_active_style` for the same with `Drawing.compile_into`.
 
 ## Wipeouts
 
