@@ -12,6 +12,12 @@
 - A broken drawing opens as far as it can, with a list of what was lost.
 - When a file and its written specification disagree, the file made by the original program wins, and the reason goes in this folder.
 
+## File dependencies
+
+The DWG reader exposes `AcDb:FileDepList` as `CadDocument.file_dependencies`. R2004, R2007 and R2018 saves keep the feature name, filename, stored path, identifiers, timestamp in seconds since 1980, byte count, graphics flag and reference count. An empty identifier means the file did not supply one. Paths are metadata. Opening the drawing does not open the files they name.
+
+A malformed dependency section leaves the list empty. Expanded feature names have a 64 MiB budget per drawing. Use `dwg.dependencies.read` on the section bytes to distinguish an invalid list from an empty one.
+
 ## Editing and inspection
 
 The R10 DWG reader accepts AC1006 drawings with 158 or 160 header variables. It follows relocation records and assigns handles when the file omits them. Converting these drawings to DXF uses R12. An unknown numeric DWG signature returns an error.
@@ -336,6 +342,10 @@ For older files, call `solid.acis_brep.for_version(mut body, target)` before wri
 ### Plotting modeler data
 
 `Drawing.open_plot` loads inline SAT and binary solid bodies. The default top view follows face boundaries. It removes repeated projected segments within each body and skips unreadable bodies. Spheres and tori without trim loops get analytic rings. Curved outlines use the drawing chord tolerance with a maximum of 128 segments per ring.
+
+`solid.acis_brep.tessellate_brep` projects planar faces onto a local basis. Loop nesting determines openings and islands regardless of winding or order. Ellipse edges follow stored sweep angles, including major arcs, before the body transform is applied. Invalid trim data can leave a face empty.
+
+For a 2D polygon, call `model.tin.triangulate_xy(points, starts)` with unclosed rings of XY points and their first indices beginning at zero. Use simple, nonintersecting rings. The result indexes the original points in counterclockwise order.
 
 Set `scene.visual_style` before `Drawing.compile_into` to request fills. The shaded view uses front-facing mesh triangles and falls back to outlines when no triangle projects. Block instances use the same placement and color rules as linework. These are planar projections. They do not resolve occlusion between bodies, and views of tilted tori use approximate rings.
 
