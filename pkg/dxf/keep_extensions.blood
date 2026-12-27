@@ -12,6 +12,7 @@ priv struct KeptGroup {
 priv struct KeptRecord {
     first: u64
     end: u64
+    stop: u64
     area: u8
     handle: u64
     dictionary: u64
@@ -72,53 +73,60 @@ priv fn kept_is(src: [u8], group: KeptGroup, word: str) -> bool {
     model.types.bytes_eq(src[group.from..group.to], word)
 }
 
-priv fn kept_file(src: [u8]) -> KeptFile {
+priv fn kept_file(src: [u8], lean: bool) -> KeptFile {
     let groups = Vec.new<KeptGroup>()
+    let records = Vec.new<KeptRecord>()
+    let area = 0u8
+    let first = 0u64
+    let open = false
     let at = 0u64
     while at < src.len() {
         let start = at
         let (a, b) = kept_line(src, mut at)
         if at >= src.len() { break }
         let (from, to) = kept_line(src, mut at)
-        groups.push(KeptGroup { code: kept_code(src, a, b), at: start, from: from, to: to })
+        let group = KeptGroup { code: kept_code(src, a, b), at: start, from: from, to: to }
+        if group.code == 0i64 {
+            if open { close_record(src, mut groups, mut records, mut area, first, start, lean) }
+            first = groups.len()
+            open = true
+        }
+        groups.push(group)
     }
-    let records = Vec.new<KeptRecord>()
-    let area = 0u8
-    let i = 0u64
-    while i < groups.len() {
-        if groups[i].code != 0i64 {
-            i = i + 1u64
-            continue
-        }
-        let end = i + 1u64
-        while end < groups.len() && groups[end].code != 0i64 { end = end + 1u64 }
-        if kept_is(src, groups[i], "SECTION") && i + 1u64 < end {
-            let name = groups[i + 1u64]
-            area = if kept_is(src, name, "ENTITIES") || kept_is(src, name, "BLOCKS") { 1u8 } else if kept_is(src, name, "OBJECTS") { 2u8 } else { 0u8 }
-        }
-        let record = KeptRecord { first: i, end: end, area: area, handle: 0u64, dictionary: 0u64, owner: 0u64 }
-        let braced = false
-        let extension = false
-        let k = i + 1u64
-        while k < end {
-            let g = groups[k]
-            if g.code == 102i64 {
-                braced = g.from < g.to && src[g.from] == 123u8
-                extension = braced && kept_is(src, g, "{ACAD_XDICTIONARY")
-            } else if braced {
-                if extension && g.code == 360i64 { record.dictionary = kept_hex(src, g.from, g.to) }
-            } else if (g.code == 5i64 || g.code == 105i64) && record.handle == 0u64 {
-                record.handle = kept_hex(src, g.from, g.to)
-            } else if g.code == 330i64 && record.owner == 0u64 {
-                record.owner = kept_hex(src, g.from, g.to)
-            }
-            k = k + 1u64
-        }
-        if kept_is(src, groups[i], "SECTION") { record.handle = 0u64 }
-        records.push(record)
-        i = end
-    }
+    if open { close_record(src, mut groups, mut records, mut area, first, src.len(), lean) }
     KeptFile { groups: groups, records: records }
+}
+
+priv fn close_record(src: [u8], mut groups: Vec<KeptGroup>, mut records: Vec<KeptRecord>, mut area: u8, first: u64, stop: u64, lean: bool) {
+    let end = groups.len()
+    let section = kept_is(src, groups[first], "SECTION")
+    if section && first + 1u64 < end {
+        let name = groups[first + 1u64]
+        area = if kept_is(src, name, "ENTITIES") || kept_is(src, name, "BLOCKS") { 1u8 } else if kept_is(src, name, "OBJECTS") { 2u8 } else { 0u8 }
+    }
+    let record = KeptRecord { first: first, end: end, stop: stop, area: area, handle: 0u64, dictionary: 0u64, owner: 0u64 }
+    let braced = false
+    let extension = false
+    let data = false
+    let k = first + 1u64
+    while k < end {
+        let g = groups[k]
+        if g.code == 1001i64 { data = true }
+        if g.code == 102i64 {
+            braced = g.from < g.to && src[g.from] == 123u8
+            extension = braced && kept_is(src, g, "{ACAD_XDICTIONARY")
+        } else if braced {
+            if extension && g.code == 360i64 { record.dictionary = kept_hex(src, g.from, g.to) }
+        } else if (g.code == 5i64 || g.code == 105i64) && record.handle == 0u64 {
+            record.handle = kept_hex(src, g.from, g.to)
+        } else if g.code == 330i64 && record.owner == 0u64 {
+            record.owner = kept_hex(src, g.from, g.to)
+        }
+        k = k + 1u64
+    }
+    if section { record.handle = 0u64 }
+    if lean && area != 2u8 && !data && record.dictionary == 0u64 { groups.truncate(first) }
+    else { records.push(record) }
 }
 
 priv fn owned_tree(src: [u8], file: KeptFile, objects: Map<u64, u64>, used: Map<u64, u64>, root: u64, entity: u64, plain: bool) -> Option<Vec<u64>> {
@@ -229,21 +237,45 @@ priv fn data_start(file: KeptFile, record: KeptRecord) -> Option<u64> {
     .None
 }
 
-priv fn record_end(src: [u8], file: KeptFile, record: KeptRecord) -> u64 {
-    if record.end < file.groups.len() { file.groups[record.end].at } else { src.len() }
-}
-
 priv fn push_hex_line(mut out: Vec<u8>, value: u64) {
     let text = std.bytes.Bytes.new()
     model.types.push_hex_upper(mut text, value)
     for c in text.view_of() { out.push(c) }
 }
 
-pub fn keep_extensions(source: [u8], move written: Vec<u8>, plain: bool) -> Vec<u8> {
+priv fn code_page(src: [u8]) -> (u64, u64) {
+    let at = 0u64
+    let next = false
+    while at < src.len() {
+        let _ = kept_line(src, mut at)
+        if at >= src.len() { break }
+        let (from, to) = kept_line(src, mut at)
+        if next { return (from, to) }
+        let value = src[from..to]
+        if model.types.bytes_eq(value, "ENDSEC") { break }
+        next = model.types.bytes_eq(value, "$$DWGCODEPAGE")
+    }
+    (0u64, 0u64)
+}
+
+priv fn same_page(source: [u8], written: [u8]) -> bool {
+    let (a, b) = code_page(source)
+    let (c, d) = code_page(written)
+    if a == b || b - a != d - c { return false }
+    let k = 0u64
+    while k < b - a {
+        if source[a + k] != written[c + k] { return false }
+        k = k + 1u64
+    }
+    true
+}
+
+pub fn keep_extensions(source: [u8], move written: Vec<u8>, narrow: bool) -> Vec<u8> {
     let start = 0u64
     let (a, b) = kept_line(source, mut start)
     if !(model.types.bytes_eq(source[a..b], "0") || model.types.bytes_eq(source[a..b], "999")) { return written }
-    let from = kept_file(source)
+    let plain = narrow && !same_page(source, written.view_of())
+    let from = kept_file(source, true)
     let wanted = Map.new<u64, u64>()
     let i = 0u64
     while i < from.records.len() {
@@ -269,7 +301,7 @@ pub fn keep_extensions(source: [u8], move written: Vec<u8>, plain: bool) -> Vec<
         }
     }
     if wanted.len() == 0u64 && named.is_empty() && tails.len() == 0u64 { return written }
-    let into = kept_file(written.view_of())
+    let into = kept_file(written.view_of(), false)
     let used = Map.new<u64, u64>()
     i = 0u64
     while i < into.records.len() {
@@ -294,8 +326,8 @@ pub fn keep_extensions(source: [u8], move written: Vec<u8>, plain: bool) -> Vec<
         if tails.lookup(record.handle) is .Some(source_record) && data_start(into, record) is .None {
             let original = from.records[source_record]
             let first = data_start(from, original) ?? original.first
-            if !plain || ascii(source[from.groups[first].at..record_end(source, from, original)]) {
-                let at = record_end(written.view_of(), into, record)
+            if !plain || ascii(source[from.groups[first].at..original.stop]) {
+                let at = record.stop
                 trailing.push(Insertion { at: at, until: at, handle: 0u64, tail: source_record + 1u64 })
             }
         }
@@ -367,7 +399,7 @@ pub fn keep_extensions(source: [u8], move written: Vec<u8>, plain: bool) -> Vec<
             added.push(10u8)
         }
         if !added.is_empty() {
-            let at = record_end(written.view_of(), into, target)
+            let at = target.stop
             edits.push(Insertion { at: at, until: at, handle: 0u64, tail: 0u64 })
         }
     }
@@ -414,7 +446,7 @@ pub fn keep_extensions(source: [u8], move written: Vec<u8>, plain: bool) -> Vec<
             let original = from.records[edit.tail - 1u64]
             let first = data_start(from, original) ?? original.first
             let at = from.groups[first].at
-            let end = record_end(source, from, original)
+            let end = original.stop
             while at < end {
                 if source[at] != 13u8 { out.push(source[at]) }
                 at = at + 1u64
@@ -437,7 +469,7 @@ pub fn keep_extensions(source: [u8], move written: Vec<u8>, plain: bool) -> Vec<
     for index in copied {
         let record = from.records[index]
         let at = from.groups[record.first].at
-        let end = record_end(source, from, record)
+        let end = record.stop
         let owner = moved.lookup(index) ?? 0u64
         let k = record.first
         while at < end {
