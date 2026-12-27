@@ -318,6 +318,12 @@ Use `solid.split.check_mesh(positions)` on consecutive triples of double-precisi
 
 `solid.split.heal_cracks(positions, normals, tolerance)` welds corners within one hundredth of the tolerance, drops degenerate and needle triangles and splits open edges at nearby boundary vertices. Missing corner normals use the original face normal. The result gives the number of inserted vertices and the repaired surface. Use a positive tolerance in drawing units. The operation stops after eight passes or when a pass inserts nothing. Check the result before treating it as a closed volume.
 
+### Separating fused members
+
+Call `solid.split.partition(positions, normals, planes, tolerance)` with closed, outward-facing triangle shells. Each `AxisPlane` gives an axis (0 for X, 1 for Y, 2 for Z) and a coordinate. Supply up to 64 planes. A corner within the tolerance snaps to the plane. Cuts preserve holes and interpolate normals. Inspect `stray_edges` and `failed_caps` before using the pieces.
+
+The partition lists connected pieces by their minimum and maximum coordinates. Each piece has bounds, signed volume and triangle count. Pass one zero-based member index per piece to `partition.join(assignments, count)`. The count must be positive. Indices beyond the last member map to that member. Opposite copies of the same triangle cancel within a member. The result gives the number of cancelled pairs and each member's positions and normals.
+
 ## Plotting and editing
 
 `Drawing.open_plot` also decodes extended records for SVG, PDF and PNG output. When a DIMENSION references a populated drawing block, Vellum uses its stored lines, arrowheads and labels at the group 12 offset. Dimensions without a usable block use approximate geometry. [DXF](dxf.md#tables) and [DWG tables](objects.md#table-entities) use their saved row heights, column widths and merged borders. Unsupported hatch edges and large solid fills can appear as outlines. Use `plot.viewport.project` for a single viewport. For a full layout, select any viewport on it by zero-based index.
