@@ -266,6 +266,8 @@ Each `LwPolylineRow` stores an object plane. The vertices live in that plane at 
 
 Plotting and explosion use the object plane for arcs and map straight edges into world coordinates. Moving or reflecting a path updates its plane and vertices together. Queries use the world bounds of the vertex rectangle, which can omit a bulge or stroke width extending beyond it.
 
+Each path caches its world bounds. Adding the path through `CadDocument.push_lwpolyline` and using the edit functions keeps the cache current. After a direct edit to vertex coordinates, elevation or normal, call `model.entities.refresh_polyline_bounds(mut doc.lwpolylines, doc.lw_verts, index)` before querying the drawing. The two Z columns cost 16 bytes per path.
+
 All four modern DWG writers share a single vertex encoder. The reader checks that each optional array fits the vertex count and that the record has enough bits before reading any vertices.
 
 ### Polyline vertex identifiers
