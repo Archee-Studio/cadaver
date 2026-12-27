@@ -219,6 +219,18 @@ let bytes = dwg.writer_ac32.write_dwg_ac32_objects(doc, a)?
 
 The writer creates the five base type descriptors once. It checks table names without regard to ASCII case and rejects missing hosts, missing table indexes and values that disagree with the schema. Attachments can share an extension dictionary with text fields or insert clipping. Hosts must belong to the document's entity order. Separately supplied raster and AEC objects cannot host these rows.
 
+## Annotative text and dimension styles
+
+Set `TextStyle.annotative` or `DimStyle.annotative` to enable annotation scaling. Writers register `AcadAnnotative` once and store the flag after the marker version. The same text style can carry both this marker and its ACAD font. After reading, `annotation()` distinguishes an absent marker from an explicit false value. Clearing `annotative` on a marked style preserves a false marker. Clear `has_annotation_marker` as well to omit it.
+
+Named dimension styles are available on R2018 DWG and modern DXF saves. Older DWG writers emit only the Standard dimension style.
+
+## Text style fonts
+
+Set `TextStyle.true_type_font` to a face name such as `宋体`. The separate `font` and `big_font` fields hold file names. `true_type_font_flags` defaults to 34. DWG and DXF readers take the face and its flags from the ACAD application on the STYLE entry. Writers omit that application when the face is blank and use 2.5 for a nonpositive last height.
+
+Use `dwg.eed.encode_legacy(values, names, page)` to encode an extended data block for R2000 or R2004 with the drawing's numeric code page. Strings longer than 255 encoded bytes fail before writing. The R2000 and R2004 drawing writers return an empty byte vector on this error. R2007 and later use UTF-16.
+
 ## Extended entity data
 
 For DXF, `read_dxf_extended` collects application records in `xdata_by_handle`. Text uses the source code page. Group 1000 keeps leading and trailing spaces and decodes escaped line breaks.

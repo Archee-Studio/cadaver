@@ -1,0 +1,173 @@
+namespace model.pkt
+
+@derive(Copy, Eq)
+priv enum Token { Name, String, Number, Operator, End }
+
+priv struct Cursor {
+    source: str
+    offset: u64 = 0u64
+    token: Token = .End
+    text: str = ""
+}
+
+priv fn digit(c: u8) -> bool { c >= 48u8 && c <= 57u8 }
+
+priv fn letter(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c >= 128u8
+}
+
+priv fn advance(mut p: Cursor) -> bool {
+    let i = p.offset
+    while i < p.source.len() && p.source.byte(i) <= 32u8 { i = i + 1u64 }
+    if i == p.source.len() {
+        p.token = .End
+        p.text = ""
+        return true
+    }
+    let start = i
+    let c = p.source.byte(i)
+    i = i + 1u64
+    if c == 34u8 {
+        while i < p.source.len() && p.source.byte(i) != 34u8 { i = i + 1u64 }
+        if i == p.source.len() { return false }
+        p.token = .String
+        p.text = p.source[start + 1u64..i].clone()
+        p.offset = i + 1u64
+        return true
+    }
+    if digit(c) || (c == 46u8 && i < p.source.len() && digit(p.source.byte(i))) {
+        while i < p.source.len() && (digit(p.source.byte(i)) || p.source.byte(i) == 46u8) { i = i + 1u64 }
+        if i < p.source.len() && (p.source.byte(i) == 69u8 || p.source.byte(i) == 101u8) {
+            i = i + 1u64
+            if i < p.source.len() && (p.source.byte(i) == 43u8 || p.source.byte(i) == 45u8) { i = i + 1u64 }
+            if i == p.source.len() || !digit(p.source.byte(i)) { return false }
+            while i < p.source.len() && digit(p.source.byte(i)) { i = i + 1u64 }
+        }
+        p.token = .Number
+    } else if letter(c) {
+        while i < p.source.len() && (letter(p.source.byte(i)) || digit(p.source.byte(i))) { i = i + 1u64 }
+        p.token = .Name
+    } else {
+        if i < p.source.len() {
+            let next = p.source.byte(i)
+            if (c == 60u8 && (next == 61u8 || next == 62u8)) || (c == 62u8 && next == 61u8) { i = i + 1u64 }
+        }
+        p.token = .Operator
+    }
+    p.text = if p.token == .Name { std.text.lower(p.source[start..i]) } else { p.source[start..i].clone() }
+    p.offset = i
+    true
+}
+
+priv fn op(p: Cursor, name: str) -> bool { p.token == .Operator && p.text == name }
+
+priv fn precedence(p: Cursor) -> u8 {
+    if p.token == .Name {
+        if p.text == "or" || p.text == "orelse" { return 1u8 }
+        if p.text == "and" || p.text == "andalso" { return 2u8 }
+    }
+    if p.token != .Operator { return 0u8 }
+    if p.text == "<" || p.text == ">" || p.text == "<=" || p.text == ">=" || p.text == "<>" || p.text == "=" { return 3u8 }
+    if p.text == "+" || p.text == "-" || p.text == "&" { return 4u8 }
+    if p.text == "*" || p.text == "/" { return 5u8 }
+    if p.text == "^" { return 6u8 }
+    0u8
+}
+
+priv fn invoke(mut p: Cursor, mut s: Scope, name: str, conditional: bool, depth: u32) -> Option<Datum> {
+    if !op(p, "(") || !advance(mut p) { return .None }
+    let args = Vec.new<Datum>()
+    loop {
+        if args.len() == 3u64 { return .None }
+        let arg = expression(mut p, mut s, 1u8, depth + 1u32) ?? return .None
+        args.push(move arg)
+        if op(p, ")") { break }
+        if !op(p, ",") || !advance(mut p) { return .None }
+    }
+    if !advance(mut p) { return .None }
+    if !conditional { return math_call(name, args.view_of()) }
+    if args.len() != 3u64 { return .None }
+    if args[0u64] is .Boolean(condition) {
+        if condition { return .Some(args[1u64].clone()) }
+        return .Some(args[2u64].clone())
+    }
+    .None
+}
+
+priv fn primary(mut p: Cursor, mut s: Scope, depth: u32) -> Option<Datum> {
+    let kind = p.token
+    let text = p.text.clone()
+    if !advance(mut p) { return .None }
+    if kind == .Number { return .Some(.Number(std.num.parse_f64(text) ?? return .None)) }
+    if kind == .String { return .Some(.Text(move text)) }
+    if kind == .Operator && text == "(" {
+        let v = expression(mut p, mut s, 1u8, depth + 1u32) ?? return .None
+        if !op(p, ")") || !advance(mut p) { return .None }
+        return .Some(move v)
+    }
+    if kind == .Operator && (text == "-" || text == "+") {
+        let x = as_number(expression(mut p, mut s, 6u8, depth + 1u32) ?? return .None) ?? return .None
+        return .Some(.Number(if text == "-" { 0.0 - x } else { x }))
+    }
+    if kind != .Name { return .None }
+    if text == "true" || text == "false" { return .Some(.Boolean(text == "true")) }
+    if text == "not" {
+        let v = expression(mut p, mut s, 3u8, depth + 1u32) ?? return .None
+        if v is .Boolean(b) { return .Some(.Boolean(!b)) }
+        return .None
+    }
+    if text == "if" && op(p, "(") { return invoke(mut p, mut s, text, true, depth) }
+    if text == "math" || text == "sa" {
+        if !op(p, ".") || !advance(mut p) || p.token != .Name { return .None }
+        let name = p.text.clone()
+        if !advance(mut p) { return .None }
+        if text == "math" { return invoke(mut p, mut s, name, false, depth) }
+        if name == "islayout" { return .Some(.Boolean(true)) }
+        return .None
+    }
+    let v = s.values.lookup(text) ?? (s.points.lookup(text) ?? return .None)
+    if v is .Text(t) {
+        if t.len() > s.remaining { return .None }
+        s.remaining = s.remaining - t.len()
+    }
+    while op(p, ".") {
+        if !advance(mut p) || p.token != .Name { return .None }
+        v = property(v, p.text) ?? return .None
+        if !advance(mut p) { return .None }
+    }
+    .Some(move v)
+}
+
+priv fn expression(mut p: Cursor, mut s: Scope, minimum: u8, depth: u32) -> Option<Datum> {
+    if depth > 128u32 { return .None }
+    let value = primary(mut p, mut s, depth) ?? return .None
+    let compared = false
+    loop {
+        let rank = precedence(p)
+        if rank < minimum { break }
+        if rank == 3u8 {
+            if compared { return .None }
+            compared = true
+        }
+        let operator = p.text.clone()
+        if !advance(mut p) { return .None }
+        let rhs = expression(mut p, mut s, if rank == 6u8 { rank } else { rank + 1u8 }, depth + 1u32) ?? return .None
+        value = calculate(mut s, operator, value, rhs) ?? return .None
+    }
+    .Some(move value)
+}
+
+fn evaluate(mut scope: Scope, input: str) -> Option<Datum> {
+    if input.len() > scope.remaining { return .None }
+    scope.remaining = scope.remaining - input.len()
+    let text = std.text.trim(input)
+    if !text.starts_with("[") || !text.ends_with("]") {
+        let n = std.num.parse_f64(text) ?? return .Some(.Text(text.clone()))
+        return .Some(.Number(n))
+    }
+    let p = Cursor { source: text[1u64..text.len() - 1u64].clone() }
+    if !advance(mut p) { return .None }
+    let result = expression(mut p, mut scope, 1u8, 0u32) ?? return .None
+    if p.token != .End { return .None }
+    .Some(move result)
+}

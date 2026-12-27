@@ -1651,17 +1651,6 @@ fn decode_appid_entry(
     }
 }
 
-fn decode_dimstyle_entry(
-    mut mr: bits.stream.MergedBitCursor,
-    data: [u8],
-    ver: model.types.DxfVersion,
-    mut doc: model.doc.CadDocument,
-) {
-    let common: NonEntityCommon = read_common_non_entity_data(mut mr, data, ver)
-    let style = dwg.reader.dimension_style(mut mr, data, ver, common.handle)
-    if !mr.main.has_error { let _ = doc.tables.dim_styles.alloc(move style) }
-}
-
 @inline
 fn lookup_i16_i16(keys: [i16], vals: [i16], k: i16) -> i16 {
     let i: u64 = 0u64
@@ -1866,33 +1855,11 @@ fn decode_entity_into_shard(
     }
 
     if resolved_tc == OBJ_LWPOLYLINE {
-        let lw_flag: i16 = bits.stream.MergedBitCursor.read_bit_short(mut mr, objects)
-        let has_const_w: bool = (lw_flag & 0x04i16) != 0i16
-        let has_elev: bool = (lw_flag & 0x08i16) != 0i16
-        let has_thick: bool = (lw_flag & 0x02i16) != 0i16
-        let has_norm: bool = (lw_flag & 0x01i16) != 0i16
-        let has_bulges: bool = (lw_flag & 0x10i16) != 0i16
-        let has_widths: bool = (lw_flag & 0x20i16) != 0i16
-        let has_vids: bool = (lw_flag & 0x400i16) != 0i16
-
-        let const_w: f64 = if has_const_w { bits.stream.MergedBitCursor.read_bit_double(mut mr, objects) } else { 0.0 }
-        let elev: f64 = if has_elev { bits.stream.MergedBitCursor.read_bit_double(mut mr, objects) } else { 0.0 }
-        let _thick: f64 = if has_thick { bits.stream.MergedBitCursor.read_bit_double(mut mr, objects) } else { 0.0 }
-        if has_norm {
-            let _norm: model.types.Vec3 = dwg.convert.to_vec3(bits.stream.MergedBitCursor.read_3bit_double(mut mr, objects))
-        }
-
-        let num_pts: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, objects), mr)
-        let num_bulges: u64 = if has_bulges {
-            safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, objects), mr)
-        } else { 0u64 }
-        let num_vids: u64 = if has_vids {
-            safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, objects), mr)
-        } else { 0u64 }
-        let num_widths: u64 = if has_widths {
-            safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, objects), mr)
-        } else { 0u64 }
-
+        let header = dwg.lightweight.read(mut mr, objects, is_r13_14(ver)) ?? return
+        let num_pts = header.vertices
+        let num_bulges = header.bulges
+        let num_vids = header.ids
+        let num_widths = header.widths
         let vstart: u64 = shard.lw_verts.len()
         let min_x: f64 = 0.0
         let min_y: f64 = 0.0
@@ -1953,6 +1920,7 @@ fn decode_entity_into_shard(
             lw_scratch.ewidths.push(bits.stream.MergedBitCursor.read_bit_double(mut mr, objects))
             i = i + 1u64
         }
+        if mr.main.has_error { return }
         let nb: u64 = lw_scratch.bulges.len()
         let nsw: u64 = lw_scratch.swidths.len()
         let new_: u64 = lw_scratch.ewidths.len()
@@ -1968,7 +1936,6 @@ fn decode_entity_into_shard(
             i = i + 1u64
         }
 
-        let poly_flags: u16 = if (lw_flag & 0x200i16) != 0i16 { 1u16 } else { 0u16 }
         ShardEntities.push_lwpolyline(
             mut shard,
             model.entities.LwPolylineRow {
@@ -1980,9 +1947,11 @@ fn decode_entity_into_shard(
                 color_rgb: ec.color_rgb,
                 line_weight: ec.line_weight,
                 flags: ec.flags,
-                poly_flags: poly_flags,
-                elevation: elev,
-                const_width: const_w,
+                poly_flags: header.flags,
+                elevation: header.elevation,
+                const_width: header.width,
+                thickness: header.thickness,
+                nx: header.normal.x, ny: header.normal.y, nz: header.normal.z,
                 vert_start: vstart.to_u32(),
                 vert_len: actual_pts.to_u32(),
                 min_x: min_x,
@@ -2756,6 +2725,7 @@ pub fn read_dwg_parallel(
     let default_layer_id: u32 = model.tables.Tables.intern_layer_name(mut doc.tables, "0").id
 
     let layer_handle_map: Map<u64, u32> = Map.new<u64, u32>()
+    let style_data = Vec.new<dwg.reader.StyleData>()
     let style_handle_map: Map<u64, str> = Map.new<u64, str>()
     let objects_slice: [u8] = objects_vec.view_of()
 
@@ -2797,7 +2767,7 @@ pub fn read_dwg_parallel(
             } else if tc == OBJ_STYLE {
                 let rec: ObjectRecord = read_record_page(objects_slice, off, sec.version, sec.code_page)
                 if rec.ok {
-                    dwg.reader.decode_style_entry(mut rec.mr, objects_slice, sec.version, mut doc, mut style_handle_map)
+                    dwg.reader.decode_style_entry(mut rec.mr, objects_slice, sec.version, mut doc, mut style_handle_map, mut style_data)
                 }
             } else if tc == OBJ_LTYPE {
                 let rec: ObjectRecord = read_record_page(objects_slice, off, sec.version, sec.code_page)
@@ -2812,12 +2782,13 @@ pub fn read_dwg_parallel(
             } else if tc == OBJ_DIMSTYLE {
                 let rec: ObjectRecord = read_record_page(objects_slice, off, sec.version, sec.code_page)
                 if rec.ok {
-                    decode_dimstyle_entry(mut rec.mr, objects_slice, sec.version, mut doc)
+                    dwg.reader.decode_dimstyle_entry(mut rec.mr, objects_slice, sec.version, mut doc, mut style_data)
                 }
             }
         }
     }
 
+    dwg.reader.bind_style_data(mut doc.tables, style_data.view_of(), objects_slice, sec.version)
     dwg.reader.bind_patterns(mut doc.tables)
     let spaces = dwg.reader.bind_control(mut doc.tables, entries, control)
     let (layer_keys, layer_vals): (Vec<u64>, Vec<u32>) = collect_map_u64_u32(layer_handle_map)
