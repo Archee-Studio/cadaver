@@ -101,6 +101,12 @@ Call `scan.site_gradings(index)` on an `AECC_FEATURE_STYLE` container to pair ea
 
 Use `dwg.aec.patch_grading_styles` with the drawing bytes, container, grading, cut and fill handles to replace existing style links. The number of styles stays fixed. Pass zero for fill if the grading has only a cut style.
 
+### Read a grading design
+
+Call `scan.grade_to_distance_of(grading_handle)` for the source feature line, group, parent criteria, cut and fill styles, layer handle, one or two anchors and the daylight points in drawing order. A partial grading includes a distance range along its footprint. For multiple faces, Vellum joins the daylight pieces, clipping shared edges to the nodes reached by this grading. Arcs contribute their endpoints.
+
+`GradeTarget` uses rise over run for slopes. `Distance(distance, slope)` allows a negative slope. `Relative(height, slope)` uses a signed height and a positive slope. `Elevation(height, cut, fill)` and `Surface(handle, cut, fill)` use positive cut and fill slopes. Use `target.valid()` to check the values before use.
+
 ## Survey figures
 
 Use `scan.survey_network_name(index)`, `scan.survey_figure(index)` and `scan.survey_cache(index)` with indices into `scan.records`. A figure identifies its site by name and its display, style and parcel face by handle. The `vertices` array follows the stored traverse, including its closing repeat. If the geometry layout is unknown, the name and site can still be read. A missing `elevations` means the preview did not contain a supported box.
