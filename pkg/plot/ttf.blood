@@ -27,6 +27,8 @@ pub struct Font {
     pub loca_len: u32
     pub glyf_off: u32
     pub glyf_len: u32
+    pub cff_off: u32
+    pub cff_len: u32
     pub data: Vec<u8>
 }
 
@@ -40,6 +42,9 @@ const TAG_HMTX: u32 = 0x686D7478u32
 const TAG_CMAP: u32 = 0x636D6170u32
 const TAG_LOCA: u32 = 0x6C6F6361u32
 const TAG_GLYF: u32 = 0x676C7966u32
+const TAG_CFF: u32 = 0x43464620u32
+const SFNT_OPEN_TYPE: u32 = 0x4F54544Fu32
+const SFNT_COLLECTION: u32 = 0x74746366u32
 
 const ON_CURVE_POINT: u8 = 0x01u8
 const X_SHORT_VECTOR: u8 = 0x02u8
@@ -108,12 +113,23 @@ pub fn parse_ttf(move data: Vec<u8>) -> Font fails { Error } {
         fail Error { msg: "ttf data shorter than SFNT header" }
     }
     let bytes: [u8] = data.view_of()
+    let base: u64 = 0u64
     let sfnt_ver: u32 = read_u32_be(bytes, 0u64)
-    if sfnt_ver != SFNT_TRUE_TYPE && sfnt_ver != SFNT_TRUE_TAG {
+    if sfnt_ver == SFNT_COLLECTION {
+        if total < 16u64 || read_u32_be(bytes, 8u64) == 0u32 {
+            fail Error { msg: "empty font collection" }
+        }
+        base = read_u32_be(bytes, 12u64).to_u64()
+        if !span_in_bounds(base, 12u64, total) {
+            fail Error { msg: "font collection entry extends past end of data" }
+        }
+        sfnt_ver = read_u32_be(bytes, base)
+    }
+    if sfnt_ver != SFNT_TRUE_TYPE && sfnt_ver != SFNT_TRUE_TAG && sfnt_ver != SFNT_OPEN_TYPE {
         fail Error { msg: "unsupported SFNT version" }
     }
-    let num_tables: u64 = read_u16_be(bytes, 4u64).to_u64()
-    if !span_in_bounds(12u64, num_tables * 16u64, total) {
+    let num_tables: u64 = read_u16_be(bytes, base + 4u64).to_u64()
+    if !span_in_bounds(base + 12u64, num_tables * 16u64, total) {
         fail Error { msg: "truncated SFNT table directory" }
     }
 
@@ -138,10 +154,12 @@ pub fn parse_ttf(move data: Vec<u8>) -> Font fails { Error } {
     let has_glyf: bool = false
     let glyf_off: u32 = 0u32
     let glyf_len: u32 = 0u32
+    let cff_off: u32 = 0u32
+    let cff_len: u32 = 0u32
 
     let i: u64 = 0u64
     while i < num_tables {
-        let rec: u64 = 12u64 + i * 16u64
+        let rec: u64 = base + 12u64 + i * 16u64
         let tag: u32 = read_u32_be(bytes, rec)
         let off: u32 = read_u32_be(bytes, rec + 8u64)
         let len: u32 = read_u32_be(bytes, rec + 12u64)
@@ -176,6 +194,9 @@ pub fn parse_ttf(move data: Vec<u8>) -> Font fails { Error } {
             has_glyf = true
             glyf_off = off
             glyf_len = len
+        } else if tag == TAG_CFF {
+            cff_off = off
+            cff_len = len
         }
         i = i + 1u64
     }
@@ -195,10 +216,11 @@ pub fn parse_ttf(move data: Vec<u8>) -> Font fails { Error } {
     if !has_cmap || cmap_len < 4u32 {
         fail Error { msg: "missing or truncated cmap table" }
     }
-    if !has_loca {
+    let outlined: bool = cff_len > 0u32 && !has_glyf
+    if !has_loca && !outlined {
         fail Error { msg: "missing loca table" }
     }
-    if !has_glyf {
+    if !has_glyf && !outlined {
         fail Error { msg: "missing glyf table" }
     }
 
@@ -207,7 +229,7 @@ pub fn parse_ttf(move data: Vec<u8>) -> Font fails { Error } {
         fail Error { msg: "invalid unitsPerEm of zero" }
     }
     let index_to_loc_format: i16 = read_i16_be(bytes, head_off.to_u64() + 50u64)
-    if index_to_loc_format != 0i16 && index_to_loc_format != 1i16 {
+    if !outlined && index_to_loc_format != 0i16 && index_to_loc_format != 1i16 {
         fail Error { msg: "unsupported indexToLocFormat" }
     }
 
@@ -221,7 +243,7 @@ pub fn parse_ttf(move data: Vec<u8>) -> Font fails { Error } {
 
     let num_glyphs: u16 = read_u16_be(bytes, maxp_off.to_u64() + 4u64)
     let loca_entry_size: u64 = if index_to_loc_format == 0i16 { 2u64 } else { 4u64 }
-    if (num_glyphs.to_u64() + 1u64) * loca_entry_size > loca_len.to_u64() {
+    if !outlined && (num_glyphs.to_u64() + 1u64) * loca_entry_size > loca_len.to_u64() {
         fail Error { msg: "truncated loca table" }
     }
 
@@ -247,6 +269,8 @@ pub fn parse_ttf(move data: Vec<u8>) -> Font fails { Error } {
         loca_len,
         glyf_off,
         glyf_len,
+        cff_off,
+        cff_len: if outlined { cff_len } else { 0u32 },
         data,
     }
 }
@@ -736,6 +760,12 @@ fn stroke_glyph_id(
         return
     }
     let bytes: [u8] = f.data.view_of()
+    if f.cff_len > 0u32 {
+        if gid < f.num_glyphs {
+            stroke_cff_glyph(bytes, f.cff_off.to_u64(), f.cff_len.to_u64(), gid, pa, pb, pc, pd, ptx, pty, tol, rgba, mut scene)
+        }
+        return
+    }
     let (ok, g_start, g_end): (bool, u64, u64) = glyph_byte_range(bytes, f, gid)
     if !ok {
         return

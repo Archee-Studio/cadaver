@@ -1,0 +1,188 @@
+namespace dwg.aec
+
+pub struct Added {
+    pub drawing: Vec<u8>
+    pub handle: u64
+}
+
+priv fn filetime(unix_seconds: f64) -> u64 { std.f64.to_u64((unix_seconds + 11644473600.0) * 10000000.0 + 0.5) }
+
+priv fn copied_style(kind: str) -> bool {
+    kind == "AECC_PARCEL_STYLE" || kind == "AECC_ROADWAYMARKER_STYLE" || kind == "AECC_GRADING_STYLE"
+}
+
+priv fn display_of(data: [u8], handle: u64) -> DisplayStyle fails { Error } {
+    let scan = scan_dwg_aec(data)?
+    let row = record_index(scan, handle) ?? fail Error { msg: "Missing Civil style" }
+    scan.display_style(row) ?? fail Error { msg: "Unsupported style layout" }
+}
+
+pub fn add_parcel_style(data: [u8], source: u64, name: str, description: str, created_by: str, user: str, unix_seconds: f64) -> Added fails { Error } {
+    let s = open_stored(data)?
+    let kind = s.class_of(source)
+    if !copied_style(kind) { fail Error { msg: "Not a parcel style that can be copied" } }
+    if std.text.trim(name) == "" { fail Error { msg: "A style needs a name" } }
+    let body = s.body(source) ?? fail Error { msg: "The style cannot be read" }
+    let owner = body.owner
+    let node = s.node(owner) ?? fail Error { msg: "The style collection cannot be read" }
+    if s.named(node, name, 0u64) { fail Error { msg: "A style of that name exists" } }
+    let strings = style_strings(body) ?? fail Error { msg: "The style texts cannot be read" }
+    if strings.len() < 5u64 || !std.f64.is_finite(unix_seconds) { fail Error { msg: "Not a parcel style that can be copied" } }
+    let modifier = if kind == "AECC_PARCEL_STYLE" { 4u64 } else { 3u64 }
+    let original = style_id(body) ?? fail Error { msg: "The style key cannot be read" }
+    let range = original & 0xFFFF0000u32
+    let last = 0u32
+    let found = false
+    for child in node.children {
+        let key = child.key.to_u32()
+        if (key & 0xFFFF0000u32) == range && (!found || key > last) { last = key; found = true }
+    }
+    if !found { last = original }
+    if last == 0xFFFFFFFFu32 { fail Error { msg: "The style collection is full" } }
+    let handle = s.allocate()
+    let raw = materialize(body.main)
+    let fields = bits.stream.BitCursor.slice(0u64, raw.len(), .AC1032)
+    fields.set_end_bit(body.main.bit_position())
+    let _ = fields.read_bit_short(raw.view_of())
+    let _ = fields.read_bit_long(raw.view_of())
+    let copy = body.clone()
+    copy.handle = handle
+    copy.main = bits.stream.BitWriter.new(.AC1032)
+    copy.main.write_bit_short(0x04BEi16)
+    copy.main.write_bit_long((last + 1u32).to_i32())
+    dwg.delta.copy_bit_range(mut copy.main, raw.view_of(), fields.bit_position(), body.main.bit_position())
+    copy.text = bits.stream.BitWriter.new(.AC1032)
+    let i = 0u64
+    for text in strings {
+        copy.text.write_variable_text(if i == 0u64 { name } else if i == 1u64 { description } else if i == 2u64 { created_by } else if i == modifier { user } else { text.clone() })
+        i = i + 1u64
+    }
+    if !s.add(move copy, s.reactors_of(source)) || !s.node_add(owner, last + 1u32, handle, name) { fail Error { msg: "The style cannot be added" } }
+    let made = s.finish()?
+    let style = display_of(made.view_of(), handle)?
+    let stamp = filetime(unix_seconds)
+    let _ = style.set(0x1600101Fu32, .Stamp(stamp))
+    let _ = style.set(0x1600101Eu32, .Stamp(stamp))
+    Added { drawing: patch_display_style(made.view_of(), style)?, handle }
+}
+
+priv fn write_settings(data: [u8], mut style: DisplayStyle, user: str, unix_seconds: f64) -> Vec<u8> fails { Error } {
+    if !std.f64.is_finite(unix_seconds) { fail Error { msg: "Invalid time" } }
+    let _ = style.set(0x04001010u32, .Text(user.clone()))
+    let _ = style.set(0x1600101Fu32, .Stamp(filetime(unix_seconds)))
+    patch_display_style(data, style)?
+}
+
+priv fn expect_class(data: [u8], handle: u64, class: str) fails { Error } {
+    let scan = scan_dwg_aec(data)?
+    let row = record_index(scan, handle) ?? fail Error { msg: "Missing Civil style" }
+    if scan.records[row].dxf_name != class { fail Error { msg: "Wrong kind of style" } }
+}
+
+pub fn set_parcel_style_settings(data: [u8], mut style: DisplayStyle, user: str, unix_seconds: f64) -> Vec<u8> fails { Error } {
+    expect_class(data, style.handle, "AECC_PARCEL_STYLE")?
+    if style.get(0x0200900Eu32) is .Some(.Number(v)) && !(v >= 0.0 && std.f64.is_finite(v)) { fail Error { msg: "The fill distance must be a number from 0" } }
+    write_settings(data, mut style, user, unix_seconds)?
+}
+
+pub fn set_marker_style_settings(data: [u8], mut style: DisplayStyle, user: str, unix_seconds: f64) -> Vec<u8> fails { Error } {
+    expect_class(data, style.handle, "AECC_ROADWAYMARKER_STYLE")?
+    write_settings(data, mut style, user, unix_seconds)?
+}
+
+priv struct DrawingTables {
+    layer: u64 = 0u64
+    by_block: u64 = 0u64
+    by_layer: u64 = 0u64
+}
+
+priv fn drawing_tables(data: [u8]) -> DrawingTables fails { Error } {
+    let doc = try { dwg.reader.read_dwg_bytes(data)? }
+    catch { dwg.reader.DwgReadError { msg } => fail Error { msg } }
+    let out = DrawingTables {}
+    for i in 0u64..doc.tables.layers.len() {
+        if doc.tables.layers.get_view(model.tables.LayerId { id: i.to_u32() }) is .Some(row) {
+            if row.name == "0" { out.layer = row.handle }
+        }
+    }
+    for i in 0u64..doc.tables.line_types.len() {
+        if doc.tables.line_types.get_view(model.tables.LineTypeId { id: i.to_u32() }) is .Some(row) {
+            let name = model.blocks.block_key(row.name)
+            if name == "BYBLOCK" { out.by_block = row.handle }
+            if name == "BYLAYER" { out.by_layer = row.handle }
+        }
+    }
+    move out
+}
+
+pub fn add_new_marker_style(data: [u8], source: u64, name: str, user: str, unix_seconds: f64) -> Added fails { Error } {
+    let added = add_parcel_style(data, source, name, "", user, user, unix_seconds)?
+    let tables = drawing_tables(data)?
+    let style = display_of(added.drawing.view_of(), added.handle)?
+    if style.marker is .None { fail Error { msg: "Not a marker style" } }
+    style.marker = .Some(MarkerShape { kind: 33i16, rotation: 0.0, size: 0.00254, size_type: 0u8, marker_type: 1u8, fixed_scale: [1.0, 1.0, 1.0], orientation: 1u8, symbol: 0u64 })
+    let _ = style.set(0x0300520Fu32, .Byte(0u8))
+    let i = 0u64
+    while i < style.components.len() {
+        style.components[i].visible = true
+        style.components[i].color = 0xC3000006u32
+        style.components[i].layer = tables.layer
+        style.components[i].linetype = tables.by_layer
+        style.components[i].lineweight = -1i16
+        style.components[i].scale = 1.0
+        i = i + 1u64
+    }
+    Added { drawing: set_marker_style_settings(added.drawing.view_of(), mut style, user, unix_seconds)?, handle: added.handle }
+}
+
+pub fn add_new_parcel_style(data: [u8], source: u64, name: str, user: str, unix_seconds: f64) -> Added fails { Error } {
+    let added = add_parcel_style(data, source, name, "", user, user, unix_seconds)?
+    let tables = drawing_tables(data)?
+    let style = display_of(added.drawing.view_of(), added.handle)?
+    if style.get(0x0400900Au32) is .None { fail Error { msg: "Not a parcel style" } }
+    let _ = style.set(0x0300900Du32, .Byte(1u8))
+    let _ = style.set(0x0200900Eu32, .Number(5.0))
+    let _ = style.set(0x0400900Au32, .Text("<[167804933(2449)]> : <[16809985(2593|2803|2817)]>"))
+    let _ = style.set(0x1000900Fu32, .Reference(0u64))
+    let i = 0u64
+    let held = 0u64
+    let list = 255u8
+    while i < style.components.len() {
+        if style.components[i].list != list { list = style.components[i].list; held = 0u64 }
+        let hatch = style.components[i].hatch is .Some(_)
+        let section = style.components[i].list == 3u8
+        style.components[i].visible = hatch || section || held == 0u64
+        style.components[i].color = if hatch || section { 0xC1000000u32 } else { 0xC0000000u32 }
+        style.components[i].layer = tables.layer
+        style.components[i].linetype = if !hatch && section { tables.by_layer } else { tables.by_block }
+        style.components[i].lineweight = if hatch { -2i16 } else { -1i16 }
+        style.components[i].scale = 1.0
+        held = held + 1u64
+        i = i + 1u64
+    }
+    let made = set_parcel_style_settings(added.drawing.view_of(), mut style, user, unix_seconds)?
+    Added { drawing: template_style(made.view_of(), added.handle, source)?, handle: added.handle }
+}
+
+priv fn template_style(data: [u8], style: u64, source: u64) -> Vec<u8> fails { Error } {
+    let s = open_stored(data)?
+    let row = s.rows.lookup(style) ?? fail Error { msg: "Missing Civil style" }
+    let record = s.scan.records[row]
+    let r = grading_record(s.scan, row, record.dxf_name) ?? fail Error { msg: "Unsupported style layout" }
+    let layout = style_layout(mut r, s.scan.object_bytes.view_of(), record) ?? fail Error { msg: "Unsupported style layout" }
+    if layout.first == 0u64 { fail Error { msg: "The style has no reference template" } }
+    let body = s.body(style) ?? fail Error { msg: "The style cannot be read" }
+    let raw = body.references.buffer.view_of()
+    let refs = bits.stream.BitCursor.slice(0u64, raw.len(), .AC1032)
+    let w = bits.stream.BitWriter.new(.AC1032)
+    let i = 0u64
+    while refs.remaining_bits() >= 8u64 {
+        let (code, handle) = refs.read_handle(raw)
+        if refs.has_error { fail Error { msg: "The style references cannot be read" } }
+        w.write_handle(code, if i == layout.first - 1u64 { source } else { handle })
+        i = i + 1u64
+    }
+    body.references = move w
+    if !s.put(move body) { fail Error { msg: "The style cannot be changed" } }
+    s.finish()?
+}
