@@ -1,0 +1,134 @@
+namespace solid.acis_brep
+
+priv fn square(mut pts: Vec<model.types.Vec3>, lo: f64, hi: f64, reverse: bool) {
+    pts.push(xyz(lo, lo, 0.0))
+    pts.push(if reverse { xyz(lo, hi, 0.0) } else { xyz(hi, lo, 0.0) })
+    pts.push(xyz(hi, hi, 0.0))
+    pts.push(if reverse { xyz(hi, lo, 0.0) } else { xyz(lo, hi, 0.0) })
+}
+
+priv fn ring_area(id: u8) -> bool {
+    let p = Vec.new<model.types.Vec3>()
+    let i = 0u8
+    while i < 3u8 {
+        let k = if (id & 8u8) == 0u8 { i } else { 2u8 - i }
+        let inset = 2.0 * k.to_f64()
+        square(mut p, inset, 10.0 - inset, (id & (1u8 << k)) != 0u8)
+        i = i + 1u8
+    }
+    let faces = model.tin.triangulate_xy(p.view_of(), [0u64, 4u64, 8u64]) ?? return false
+    let total = 0.0f64
+    for tri in faces {
+        let a = p[tri[0u64]]
+        let b = p[tri[1u64]]
+        let c = p[tri[2u64]]
+        let area = v3_cross(v3_sub(b, a), v3_sub(c, a)).z
+        if area <= 0.0 { return false }
+        let x = (a.x + b.x + c.x) / 3.0
+        let y = (a.y + b.y + c.y) / 3.0
+        if x > 2.0 && x < 8.0 && y > 2.0 && y < 8.0 && (x < 4.0 || x > 6.0 || y < 4.0 || y > 6.0) { return false }
+        total = total + area
+    }
+    faces.len() == 10u64 && total == 136.0
+}
+
+@derive(Copy)
+pub struct RingOrder {}
+
+impl verify.Model<u8, u8> for RingOrder {
+    fn init(_m: RingOrder, mut out: Vec<u8>) { out.push(0u8) }
+    fn actions(_m: RingOrder, s: u8, mut out: Vec<u8>) {
+        for bit in [1u8, 2u8, 4u8, 8u8] { if (s & bit) == 0u8 { out.push(bit) } }
+    }
+    fn step(_m: RingOrder, s: u8, a: u8) -> Option<u8> { .Some(s | a) }
+    fn check(_m: RingOrder, s: u8, mut broken: Vec<verify.FailureId>) {
+        if !ring_area(s) { broken.push(verify.FailureId.invariant("face", .Custom("area or winding"))) }
+    }
+}
+
+test "Planar face triangulation preserves an island across ring orders and windings" {
+    let explored = verify.spec<RingOrder, u8, u8>(RingOrder {}).try_explore(verify.ExploreOptions { name: "planar face" })
+    explored.verdict.assert_proved()
+    assert match explored.verdict {
+        .Proved { stats } => match stats {
+            .Graph { states, edges, depth: _, folded: _, sccs: _, fair: _ } => states == 16u64 && edges == 32u64
+            _ => false
+        }
+        _ => false
+    }
+}
+
+test "Planar face samples both trim circles and keeps a tilted opening" {
+    let b = extract_brep(build_cylinder(model.types.Vec3.zero(), 5.0, 2.0))
+    b.curves[1u64].origin = b.curves[0u64].origin
+    b.curves[1u64].major_axis = v3_scale(b.curves[0u64].major_axis, 0.4)
+    b.faces[0u64].loops.push(1i64)
+    let tf = identity_transform()
+    tf.r20 = 0.75
+    let mesh = solid.mesh.Buffer.new()
+    tessellate_plane_face(mut mesh, b, b.faces[0u64], b.surfaces[0u64], tf, 32u32)
+    assert mesh.triangle_count() == 64u64
+    let v = mesh.verts.view_of()
+    let area = 0.0f64
+    let i = 0u64
+    while i < mesh.indices.len() {
+        let a = mesh.indices[i].to_u64()
+        let c = mesh.indices[i + 1u64].to_u64()
+        let d = mesh.indices[i + 2u64].to_u64()
+        let cross = (v.x[c] - v.x[a]) * (v.y[d] - v.y[a]) - (v.x[d] - v.x[a]) * (v.y[c] - v.y[a])
+        area = area + std.f64.abs(cross.to_f64()) * 0.5
+        assert std.f64.abs(v.nx[a].to_f64() + 0.75 * v.nz[a].to_f64()) < 0.00001
+        i = i + 3u64
+    }
+    assert std.f64.abs(area - 16.0 * 21.0 * std.f64.sin(TAU / 32.0)) < 0.0001
+}
+
+test "Planar face rejects incomplete ring boundaries and zero areas" {
+    let p = [xyz(0.0, 0.0, 0.0), xyz(1.0, 0.0, 0.0), xyz(2.0, 0.0, 0.0)]
+    assert model.tin.triangulate_xy(p, [0u64]) is .None
+    assert model.tin.triangulate_xy(p, [1u64]) is .None
+    assert model.tin.triangulate_xy(p, [0u64, 4u64]) is .None
+}
+
+test "Planar face arcs keep major sweeps and shared samples in reverse order" {
+    let b = extract_brep(build_cylinder(model.types.Vec3.zero(), 5.0, 2.0))
+    let c = b.curves[0u64]
+    let e = b.edges[0u64]
+    e.start_vertex = 0i64
+    e.end_vertex = 1i64
+    e.sense = true
+    e.start_param = 0.0
+    e.end_param = TAU * 0.75
+    let minor = v3_cross(c.dir, c.major_axis)
+    b.vertices[0u64].position = edge_point(c, minor, e.start_param)
+    b.vertices[1u64].position = edge_point(c, minor, e.end_param)
+    let tf = identity_transform()
+    tf.scale = 2.0
+    let forward = Vec.new<model.types.Vec3>()
+    let reverse = Vec.new<model.types.Vec3>()
+    assert sample_ellipse(mut forward, b, e, true, c, tf, 16u32)
+    assert sample_ellipse(mut reverse, b, e, false, c, tf, 16u32)
+    assert forward.len() == 12u64 && reverse.len() == 12u64
+    let i = 1u64
+    while i < 12u64 {
+        assert v3_len(v3_sub(forward[i], reverse[12u64 - i])) == 0.0
+        i = i + 1u64
+    }
+    e.end_param = 0.0
+    let inferred = Vec.new<model.types.Vec3>()
+    assert sample_ellipse(mut inferred, b, e, true, c, tf, 16u32)
+    assert inferred.len() == 12u64
+    e.sense = false
+    let minor_arc = Vec.new<model.types.Vec3>()
+    assert sample_ellipse(mut minor_arc, b, e, true, c, tf, 16u32)
+    assert minor_arc.len() == 4u64
+}
+
+test "Planar face rings remain stable at a large translation" {
+    let p = Vec.new<model.types.Vec3>()
+    square(mut p, 10000000000.0, 10000000010.0, false)
+    square(mut p, 10000000001.0, 10000000002.0, false)
+    square(mut p, 10000000003.0, 10000000004.0, false)
+    let t = model.tin.triangulate_xy(p.view_of(), [0u64, 4u64, 8u64]) ?? { assert false; return }
+    assert t.len() == 14u64
+}
