@@ -359,6 +359,8 @@ SAT and SAB store the placement matrix for row vectors. The reader transposes it
 
 A cylinder or cone can have openings across its angular seam. The tessellator sweeps sampled loops in angle and height, then evaluates the analytic radius and normal for each strip. A collapsed loop, an inconsistent sweep or a face with over 524,288 strips falls back to the angular and height bounds. Curves without a sampler use endpoint chords.
 
+For spherical trims, a stereographic projection moves the longitude seam and poles out of the triangulation. Oriented circular boundaries distinguish a cap from its complement. The tessellator keeps the sampled edge chords fixed and shares new interior midpoints between neighboring triangles. Refinement stops at the chord error for the requested angular resolution, 16 passes or 16,384 vertices.
+
 For a 2D polygon, call `model.tin.triangulate_xy(points, starts)` with unclosed rings of XY points and their first indices beginning at zero. Use simple, nonintersecting rings. The result indexes the original points in counterclockwise order.
 
 Set `scene.visual_style` before `Drawing.compile_into` to request fills. The shaded view uses front-facing mesh triangles and falls back to outlines when no triangle projects. Block instances use the same placement and color rules as linework. These are planar projections. They do not resolve occlusion between bodies, and views of tilted tori use approximate rings.
