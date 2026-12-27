@@ -1,5 +1,91 @@
 namespace plot.render
 
+@derive(Copy)
+enum Annotation {
+    Text(u64),
+    Paragraph(u64),
+    Tolerance(u64, f64, f64),
+    Leader(u64, f64),
+    Hatch(u64),
+}
+
+fn annotation_rows(d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities) -> Map<u64,Annotation> {
+    let rows = Map.new<u64,Annotation>()
+    let hosts = e.annotations.hosts
+    if hosts.is_empty() { return rows }
+    let i = 0u64
+    for h in d.texts.view_of().handle {
+        if hosts.contains(h) { rows.insert(h, .Text(i)) }
+        i = i + 1u64
+    }
+    i = 0u64
+    for h in d.mtexts.view_of().handle {
+        if hosts.contains(h) { rows.insert(h, .Paragraph(i)) }
+        i = i + 1u64
+    }
+    i = 0u64
+    for h in e.hatches.view_of().handle {
+        if hosts.contains(h) { rows.insert(h, .Hatch(i)) }
+        i = i + 1u64
+    }
+    if e.leaders.len() == 0u64 && e.tolerances.len() == 0u64 { return rows }
+    let sizes = annotation_sizes(d)
+    let t = e.tolerances.view_of()
+    i = 0u64
+    while i < e.tolerances.len() {
+        if hosts.contains(t.handle[i]) {
+            let size = sizes.lookup(model.blocks.block_key(t.dimstyle_name[i])) ?? (0.18, 0.09, 0.18)
+            rows.insert(t.handle[i], .Tolerance(i,size.0,size.1))
+        }
+        i = i + 1u64
+    }
+    let l = e.leaders.view_of()
+    i = 0u64
+    while i < e.leaders.len() {
+        if hosts.contains(l.handle[i]) {
+            let size = sizes.lookup(model.blocks.block_key(l.dimstyle[i])) ?? (0.0,0.0,-1.0)
+            rows.insert(l.handle[i], .Leader(i,size.2))
+        }
+        i = i + 1u64
+    }
+    rows
+}
+
+priv fn leader_at(
+    e: model.entities_ext.ExtendedEntities, i: u64, points: model.entities_ext.Point3Row.SoA,
+    first: u64, count: u64, arrow: f64, color: u32, mut out: Scene,
+) {
+    if count < 2u64 || first > points.len() || count > points.len() - first { return }
+    let p = points.view_of()
+    let x = p.x[first + 1u64] - p.x[first]
+    let y = p.y[first + 1u64] - p.y[first]
+    let z = p.z[first + 1u64] - p.z[first]
+    let show = e.leaders.view_of().arrow_enabled[i] && x*x + y*y + z*z >= 4.0*arrow*arrow
+    let line = model.entities_ext.LeaderLine { first, count, arrow_size: if show { arrow } else { 0.0 } }
+    let hook = model.entities_ext.leader_hook(e, i, points, count, first + count, arrow)
+    leader_path(points, line, 0.0, .None, hook, color, mut out)
+}
+
+fn transform_annotation(mut s: Scene, m: model.transform.Mat4) {
+    let i = 0u64
+    while i < s.segment_count() {
+        let (ax, ay) = project_point(m, s.seg_x0[i], s.seg_y0[i])
+        let (bx, by) = project_point(m, s.seg_x1[i], s.seg_y1[i])
+        s.seg_x0[i] = ax.to_f32()
+        s.seg_y0[i] = ay.to_f32()
+        s.seg_x1[i] = bx.to_f32()
+        s.seg_y1[i] = by.to_f32()
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < s.tri_x.len() {
+        let (x, y) = project_point(m, s.tri_x[i], s.tri_y[i])
+        s.tri_x[i] = x.to_f32()
+        s.tri_y[i] = y.to_f32()
+        i = i + 1u64
+    }
+}
+
 priv fn annotated_text(
     d: model.doc.CadDocument, i: u64, label: model.context.Label, factor: f64, angle: f64,
     original: bool, color: u32, mut out: Scene,
@@ -35,18 +121,41 @@ priv fn annotated_text(
 }
 
 fn draw_annotation(
-    d: model.doc.CadDocument, index: model.context.Index, choice: model.context.Choice,
-    row: (bool,u64), placed: f64, color: u32, mut out: Scene,
+    d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities, choice: model.context.Choice,
+    row: Annotation, placed: f64, tol: f64, color: u32, mut out: Scene,
 ) -> bool {
-    let leaf = index.sets[choice.set].leaves[choice.leaf]
+    let set = e.annotations.sets[choice.set]
+    let leaf = set.leaves[choice.leaf]
+    if row is .Leader(i, size) && leaf.placement is .Leader(l) {
+        let v = e.leaders.view_of()
+        let arrow = if size >= 0.0 { (set.paper_arrow ?? size) * choice.ratio } else { v.arrow_size[i] }
+        if !leaf.is_default && l.points.len() >= 2u64 {
+            let points = model.entities_ext.Point3Row.SoA.new()
+            for p in l.points { points.push(move model.entities_ext.Point3Row { x: p.x, y: p.y, z: p.z }) }
+            leader_at(e, i, points, 0u64, points.len(), arrow, color, mut out)
+        } else {
+            leader_at(e, i, e.leader_verts, v.vert_start[i].to_u64(), v.vert_len[i].to_u64(), arrow, color, mut out)
+        }
+        return true
+    }
+    if row is .Hatch(i) && leaf.placement is .Hatch(h) && !h.lines.is_empty() {
+        if e.hatches.view_of().is_solid[i] { return false }
+        let path = Scene.new()
+        let rings = hatch_rings(e, i, tol, mut path)
+        stroke_pattern(plot.patterns.context_pattern(h), 1.0, 0.0, rings, color, mut out)
+        return true
+    }
+    if row is .Tolerance(i, height, gap) && !leaf.is_default && leaf.placement is .FeatureControlFrame(p,v) {
+        tolerance_at(e, i, (height,gap), p.x, p.y, model.types.Vec3 { x:v.x, y:v.y, z:v.z }, color, mut out)
+        return true
+    }
     if leaf.is_default && !choice.level { return false }
-    let i = row.1
-    if !row.0 && leaf.placement is .Text(label) {
+    if row is .Text(i) && leaf.placement is .Text(label) {
         let angle = if choice.level { 0.0 - placed } else { label.rotation }
         annotated_text(d, i, label, choice.factor, angle, leaf.is_default, color, mut out)
         return true
     }
-    if row.0 && leaf.placement is .MText(p) {
+    if row is .Paragraph(i) && leaf.placement is .MText(p) {
         let t = d.mtexts.view_of()
         let angle = if choice.level { 0.0 - placed } else { std.f64.atan2(p.x_axis.y, p.x_axis.x) }
         let factor = if leaf.is_default { 1.0 } else { choice.factor }
