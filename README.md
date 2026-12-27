@@ -2,9 +2,9 @@
 
 ## Why do you need a window to open a drawing?
 
-**[Cadaver 0.0.1 Research Preview](https://github.com/Archee-Studio/cadaver/releases/tag/v0.0.1)** is available for Linux x86-64. Expect bugs. Work on copies and check the result in a second reader before relying on it.
+**[Cadaver 0.0.1 Research Preview](https://github.com/Archee-Studio/cadaver/releases/tag/v0.0.1)** is out. Expect bugs. Work on copies and check the result in a second reader before relying on it.
 
-To run the current version, build it with Blood 0.0.24 from the repository root:
+Build it with Blood 0.0.24 from the repository root:
 
 ```sh
 blood pkg fetch
