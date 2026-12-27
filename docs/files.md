@@ -441,7 +441,9 @@ The DWG reader numbers viewports independently on each layout. The first viewpor
 
 DXF group 68 preserves stacking order and off-screen windows alongside group 90. Sheets skip zero and negative display states. When converting to DWG, a zero state without the always-enabled flag sets the viewport off bit. A parked window can be visible again on a different display.
 
-Each orthographic window projects geometry along its view direction. The target, display center, view height and twist position the result on paper. Set `scene.collect_representations` before compiling your own model for a sheet. This keeps elevations for strokes, faces, curves, meshes, text and block members. The sheet compiler does this automatically. Solid modeler geometry, clipped inserts, image stamps and flat symbol overlays still use the plan view.
+Each orthographic window projects geometry along its view direction. The target, display center, view height and twist position the result on paper. Set `scene.collect_representations` before compiling your own model for a sheet. This keeps elevations for strokes, faces, curves, meshes, text and block members. The sheet compiler does this automatically. Clipped inserts, image stamps and flat symbol overlays still use the plan view.
+
+Solid modeler faces and wires retain their world coordinates until they reach the paper window. The renderer selects front faces there, drops edges that project to a point and draws coincident edges once per body. This also works with mirrored blocks and cached wireframes. Analytic outlines on untrimmed spheres and tori still use the plan direction.
 
 A layout uses each viewport’s saved render mode. Wireframe modes draw the solid edges. Flat and Gouraud modes select projected front faces, with edges for modes 5 and 6. Hidden mode uses background fills and edges. Mixed sheets compile one shared model and select the geometry per window. The planar renderer does not compute per-pixel lighting or a depth buffer.
 
