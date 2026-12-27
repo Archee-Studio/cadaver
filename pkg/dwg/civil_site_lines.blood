@@ -565,3 +565,233 @@ pub fn feature_line_closed(data: [u8], feature_line: u64) -> bool fails { Error 
     for e in read.graph.edges { if e.id == found_line.1 { return (e.flags & 1i32) != 0i32 } }
     fail Error { msg: "The feature line's edge cannot be read" }
 }
+
+priv fn lone(members: [SiteMember], next: SiteState, i: u64) -> bool {
+    if i >= next.edge_ids.len() { return false }
+    let edge = next.edge_ids[i]
+    for item in next.closing {
+        if item.0 != edge { continue }
+        for list in item.1 { if !list.is_empty() { return false } }
+    }
+    let nodes = Vec.new<i32>()
+    for x in members[i].ids {
+        if x.0 == 0i32 { return false }
+        nodes.push(x.0)
+    }
+    if members[i].read is .Some(r) { if !r.inserted.is_empty() { return false } }
+    for k in 0u64..members.len() {
+        if k == i { continue }
+        for x in members[k].ids { if held(nodes.view_of(), x.0) { return false } }
+        if members[k].read is .Some(r) { for x in r.inserted { if held(nodes.view_of(), x.1) { return false } } }
+    }
+    true
+}
+
+priv fn edited_ids(old: SiteMember, vertices: [FeatureVertex]) -> Vec<(i32, i32)> {
+    let ids = Vec.new<(i32, i32)>()
+    let same_count = old.path.len() == vertices.len()
+    for i in 0u64..vertices.len() {
+        let v = vertices[i]
+        let at = Option<u64>.None
+        if same_count { at = .Some(i) }
+        else {
+            for k in 0u64..old.path.len() {
+                if old.path[k].x == v.point.x && old.path[k].y == v.point.y { at = .Some(k); break }
+            }
+        }
+        let pair = (0i32, 0i32)
+        if at is .Some(k) {
+            if k < old.ids.len() {
+                let kept_key = if v.elevation_point && k < old.elevation_points.len() && old.elevation_points[k] { old.ids[k].1 } else { 0i32 }
+                pair = (old.ids[k].0, kept_key)
+            }
+        }
+        ids.push(pair)
+    }
+    move ids
+}
+
+priv fn reelevation(old: SiteMember, line: SiteMember) -> bool {
+    if old.path.len() != line.path.len() { return false }
+    for i in 0u64..old.path.len() {
+        if old.path[i].x != line.path[i].x || old.path[i].y != line.path[i].y { return false }
+    }
+    for i in 0u64..std.num.min(old.elevation_points.len(), line.elevation_points.len()) {
+        if old.elevation_points[i] != line.elevation_points[i] { return false }
+    }
+    true
+}
+
+priv fn replaced_member(old: SiteMember, vertices: [FeatureVertex]) -> (SiteMember, bool) {
+    let line = feature_member(old.handle, vertices, old.closed)
+    line.ids = edited_ids(old, vertices)
+    let reelevated = reelevation(old, line)
+    let plain = Vec.new<u64>()
+    let k = 0u64
+    while k + 1u64 < old.path.len() {
+        let kept = false
+        for p in line.path { if p.x == old.path[k].x && p.y == old.path[k].y { kept = true } }
+        if !kept {
+            for at in 0u64..line.path.len() {
+                if line.path[at].x == old.path[k + 1u64].x && line.path[at].y == old.path[k + 1u64].y { plain.push(at); break }
+            }
+        }
+        k = k + 1u64
+    }
+    if old.read is .Some(r) {
+        line.read = .Some(ReadEdge {
+            flags: r.flags,
+            plain: if reelevated { Vec.new<u64>() } else { move plain },
+            points: Vec.new(),
+            inserted: if reelevated { Vec.new() } else { r.inserted.clone() },
+            inserted_z: if reelevated { Vec.new() } else { r.inserted_z.clone() },
+            shape: Vec.new(),
+        })
+    }
+    (move line, reelevated)
+}
+
+priv fn newest(members: [SiteMember], mut next: SiteState, i: u64) -> Vec<SiteMember> {
+    let out = copy_members(members, i)
+    out.push(copy_member(members[i]))
+    if i < next.edge_ids.len() {
+        let ids = Vec.new<i32>()
+        for k in 0u64..next.edge_ids.len() { if k != i { ids.push(next.edge_ids[k]) } }
+        ids.push(next.edge_ids[i])
+        next.edge_ids = move ids
+    }
+    next.actor = .Some(out.len() - 1u64)
+    move out
+}
+
+priv fn keep_whole_faces(members: [SiteMember], mut next: SiteState, parcels: [u64], old: Arranged, after: Arranged) -> Option<bool> {
+    let parted = Vec.new<i32>()
+    parted.push(0i32)
+    for f in 1u64..after.faces.len() { parted.push(old.face_at(after.faces[f].label, 0i32) ?? 0i32) }
+    let kept = Vec.new<(u64, i32)>()
+    for f in 1u64..after.faces.len() {
+        if old.face_number(after.face_ids[f]) is .Some(_) { continue }
+        let b = parted[f]
+        if b <= 1i32 || b.to_u64() - 2u64 >= parcels.len() || parcels[b.to_u64() - 2u64] == 0u64 { continue }
+        if parts_in_all(parted[1u64..parted.len()], b) != 1u64 { continue }
+        let id = old.face_id(b)
+        if !held(after.face_ids.view_of(), id) { kept.push((f, id)) }
+    }
+    if kept.is_empty() { return .Some(false) }
+    let raw = arranged_of(members, next.outside) ?? return .None
+    let free = old.next_face
+    let map = Vec.new<(i32, i32)>()
+    for f in 1u64..after.faces.len() {
+        if old.face_number(after.face_ids[f]) is .Some(_) { continue }
+        let chosen = Option<i32>.None
+        for item in kept { if item.0 == f { chosen = .Some(item.1); break } }
+        let id = 0i32
+        if chosen is .Some(x) { id = x }
+        else {
+            id = free
+            free = free + 1i32
+        }
+        map.push((raw.face_ids[f], id))
+    }
+    let ordered = Vec.new<(i32, i32)>()
+    let i = map.len()
+    while i > 0u64 {
+        i = i - 1u64
+        ordered.push(map[i])
+    }
+    for item in next.face_map { ordered.push(item) }
+    next.face_map = move ordered
+    .Some(true)
+}
+
+priv fn bounds_lot_line(a: Arranged, members: [SiteMember], face: i32) -> bool {
+    for k in 0u64..std.num.min(a.edges.len(), members.len()) {
+        if !members[k].lot_line() { continue }
+        for v in a.edges[k].vertices { if v.left == face || v.right == face { return true } }
+    }
+    false
+}
+
+priv fn Stored.closed_gradings(mut s: Stored, mut next: SiteState, members: [SiteMember], parcels: [u64], old: Arranged, after: Arranged) fails { Error } {
+    let gradings = Vec.new<(i32, u64)>()
+    for g in next.gradings {
+        let f = old.face_number(g.0) ?? continue
+        if after.face_at(old.faces[f.to_u64() - 1u64].label, 0i32) is .Some(now) { gradings.push((after.face_id(now), g.1)) }
+    }
+    for f in 1u64..after.faces.len() {
+        if old.face_number(after.face_ids[f]) is .Some(_) { continue }
+        let b = old.face_at(after.faces[f].label, 0i32) ?? continue
+        if b >= 2i32 && b.to_u64() - 2u64 < parcels.len() && parcels[b.to_u64() - 2u64] != 0u64 {
+            fail Error { msg: "The feature line splits a parcel of the site" }
+        }
+    }
+    for f in 1u64..after.faces.len() {
+        let id = after.face_ids[f]
+        if f - 1u64 < parcels.len() && parcels[f - 1u64] != 0u64 { continue }
+        let graded = false
+        for g in gradings { if g.0 == id { graded = true } }
+        if graded { continue }
+        if old.face_at(after.faces[f].label, 0i32) is .Some(b) { if b > 1i32 { continue } }
+        if bounds_lot_line(after, members, f.to_i32() + 1i32) { continue }
+        let label = after.faces[f].label
+        let added = s.face_grading(model.types.Vec3 { x: label.x, y: label.y, z: face_z(after, f.to_i32() + 1i32) })?
+        gradings.push((id, added))
+    }
+    next.gradings = move gradings
+}
+
+pub fn set_feature_line_vertices(data: [u8], feature_line: u64, vertices: [FeatureVertex]) -> Added fails { Error } {
+    check_feature_line(vertices)?
+    let s = open_stored(data)?
+    if !s.has(feature_line) { fail Error { msg: "The feature line is not found" } }
+    let found_line = s.feature_line_edge(feature_line) ?? fail Error { msg: "The record is not a feature line" }
+    let holder = s.body(found_line.0) ?? fail Error { msg: "The feature line's container is missing" }
+    let site = holder.owner
+    let record = s.members_of(site)?
+    let place = Option<u64>.None
+    for k in 0u64..record.members.len() { if record.members[k].handle == feature_line { place = .Some(k); break } }
+    let i = place ?? fail Error { msg: "The site does not list the feature line" }
+    let n = vertices.len()
+    let count = n
+    if record.members[i].closed && vertices[0u64].point.x == vertices[n - 1u64].point.x && vertices[0u64].point.y == vertices[n - 1u64].point.y {
+        count = n - 1u64
+    }
+    let before = Option<Arranged>.None
+    if arranged_of(record.members.view_of(), record.state.outside) is .Some(a) {
+        let numbered_faces = a
+        record.state.number_faces(mut numbered_faces)
+        before = .Some(move numbered_faces)
+    }
+    let replaced = replaced_member(record.members[i], vertices[0u64..count])
+    let (line, reelevated) = replaced
+    if record.state.elements is .Some(_) && !(reelevated && lone(record.members.view_of(), record.state, i)) {
+        ungraded(record.state)?
+    }
+    let crossings = Vec.new<model.types.Vec2>()
+    if record.members[i].read is .Some(r) { for x in r.inserted { crossings.push(x.0) } }
+    let members = copy_members(record.members.view_of(), 0xFFFFFFFFu64)
+    members[i] = move line
+    record.state.edited = true
+    record.state.marks = if reelevated { Marking.Reelevated } else { Marking.Moved }
+    record.state.actor = .Some(i)
+    if reelevated {
+        drop_inserted(mut members, crossings.view_of())
+        if record.state.elements is .None { members = newest(members.view_of(), mut record.state, i) }
+    }
+    let after = numbered_of(members.view_of(), record.state) ?? fail unarranged()
+    if before is .Some(old) {
+        let again = keep_whole_faces(members.view_of(), mut record.state, record.parcels.view_of(), old, after) ?? fail unarranged()
+        if again { after = numbered_of(members.view_of(), record.state) ?? fail unarranged() }
+        if record.state.elements is .None {
+            s.closed_gradings(mut record.state, members.view_of(), record.parcels.view_of(), old, after)?
+        }
+    }
+    let _ = s.put_container(record.container, site, members.view_of(), record.parcels.view_of(), record.style, record.state) ?? fail refused_write()
+    Added { drawing: s.finish()?, handle: feature_line }
+}
+
+priv fn numbered_of(members: [SiteMember], next: SiteState) -> Option<Arranged> {
+    let a = arranged_of(members, next.outside) ?? return .None
+    next.number_faces(mut a)
+    .Some(move a)
+}
