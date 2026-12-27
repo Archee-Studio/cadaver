@@ -364,6 +364,10 @@ The top view expands nested INSERT and MINSERT references. Each array cell start
 
 `edit.spatial.rotate3d` and `mirror3d` take a selection of handles and return the number processed. They support lines, points, circles, arcs, solids, 3D faces, rays and construction lines. Angles are in radians. Use `reference_angle` to measure a signed turn about an axis. Circles and arcs keep their centers in object coordinates. DXF output includes the extrusion direction for tilted planes.
 
+`edit.spatial.rotate_drawing` and `mirror_drawing` also take the extended entities. They turn or mirror both kinds of record in one call, and a block reference carries its attributes. They change nothing and list the handles in `refused` when any selected entity is unsupported: 3DSOLID, REGION, BODY, SURFACE, raw and proxy records, embedded-MTEXT attributes and unknown handles. `mirror3d` refuses a selection with an unsupported base entity the same way.
+
+The results follow acadrust 0.6.9. Positions, directions and sizes match bit for bit under a fixed matrix. Values that go through sine, cosine or arctangent can differ in the last digits, because Blood and the system math library round them differently.
+
 `edit.region.combine` takes two simple polygon rings. It returns oriented boundaries with ring offsets. Self-crossing input is rejected. `edit.nurbs` accepts clamped knots and positive weights. XY intersections use a supplied tolerance.
 
 ## Architecture and Civil 3D
