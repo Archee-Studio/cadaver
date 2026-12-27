@@ -80,6 +80,8 @@ A read that folds the copies of an annotative object back into one keeps their l
 
 A solid history kept from a source drawing is written as it was stored, so one without an evaluation graph stays without one, where acadrust adds a graph before it writes. A history opened for editing and written by Vellum has the graph.
 
+A custom entity that no reader decodes is written back only into the DWG version it came from, with its handles mapped to the new drawing, and a handle that names no written record becomes null, where acadrust copies the record bytes. A group lists the members that were written, where acadrust keeps every handle. A format record read from DXF has no binary body, so a DWG write of it is refused, where acadrust writes an empty one.
+
 Vellum does not build a stored AEC or Civil record again from its parts. An edit patches the stored bits, which keeps the reference forms and padding, a write at the source version carries an unchanged object record as stored, and no writer carries one to another DWG version.
 
 A DWG written from another version builds associative and dynamic block records again, where acadrust writes every one it has read. Vellum leaves out a record that refers to an object the output does not have under the same handle, such as a region an older version cannot hold, and the records that depend on it. It also carries none from a DXF or from an R13 or R14 DWG. `vellum convert` names what it left out under `not_written`.
