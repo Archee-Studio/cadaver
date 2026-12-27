@@ -61,6 +61,17 @@ fn sanitize_r12_name(name: str) -> str {
     b.finish()
 }
 
+fn block_name_r12(name: str) -> str {
+    if name.len() > 1u64 && name.byte(0u64) == 42u8 && !is_layout_block(name) {
+        let out = std.bytes.Bytes.new()
+        out.push_byte(42u8)
+        let rest = sanitize_r12_name(name)
+        for i in 1u64..rest.len() { out.push_byte(rest.byte(i)) }
+        return (out.into_vec().view_of().to_str() ?? "_").clone()
+    }
+    sanitize_r12_name(name)
+}
+
 fn is_pseudo_linetype(name: str) -> bool {
     std.text.eq_ignore_ascii_case(name, "BYLAYER") || std.text.eq_ignore_ascii_case(name, "BYBLOCK")
 }
@@ -466,8 +477,11 @@ fn write_r12_block_stub(mut out: std.bytes.Bytes, name: str) {
     push_code_str(mut out, 8i64, "0")
 }
 
-priv fn write_r12_block(d: model.doc.CadDocument, plan: model.blocks.Plan, index: u64, mut out: std.bytes.Bytes, reach: f64) {
-    let name = sanitize_r12_name(plan.records[index].name)
+priv fn write_r12_block(
+    d: model.doc.CadDocument, ext: model.entities_ext.ExtendedEntities, held: Held, plan: model.blocks.Plan, index: u64,
+    mut out: std.bytes.Bytes, reach: f64,
+) {
+    let name = block_name_r12(plan.records[index].name)
     let base = plan.records[index].base_point
     push_code_str(mut out, 0i64, "BLOCK")
     push_code_str(mut out, 8i64, "0")
@@ -475,12 +489,19 @@ priv fn write_r12_block(d: model.doc.CadDocument, plan: model.blocks.Plan, index
     push_code_i64(mut out, 70i64, plan.records[index].flags.to_i64())
     push_pt3(mut out, 10i64, base.x, base.y, base.z)
     push_code_str(mut out, 3i64, name)
-    for ord in plan.members[index] { write_r12_entity(d, ord, mut out, reach) }
+    for ord in plan.members[index] { write_r12_stamped(d, ext, held, ord, mut out, reach, false) }
+    let handle = plan.records[index].handle
+    if handle != 0u64 && held.definitions.get_view(handle) is .Some(list) {
+        for row in list { write_r12_definition(mut out, d, ext, row) }
+    }
     push_code_str(mut out, 0i64, "ENDBLK")
     push_code_str(mut out, 8i64, "0")
 }
 
-fn write_r12_blocks(mut out: std.bytes.Bytes, d: model.doc.CadDocument, plan: model.blocks.Plan, block_names: [str], reach: f64) {
+fn write_r12_blocks(
+    mut out: std.bytes.Bytes, d: model.doc.CadDocument, ext: model.entities_ext.ExtendedEntities, held: Held,
+    plan: model.blocks.Plan, block_names: [str], reach: f64,
+) {
     push_code_str(mut out, 0i64, "SECTION")
     push_code_str(mut out, 2i64, "BLOCKS")
     write_r12_block_stub(mut out, "$$MODEL_SPACE")
@@ -492,8 +513,8 @@ fn write_r12_blocks(mut out: std.bytes.Bytes, d: model.doc.CadDocument, plan: mo
             n = n + 1u64
             continue
         }
-        written.insert(sanitize_r12_name(plan.records[n].name), true)
-        write_r12_block(d, plan, n, mut out, reach)
+        written.insert(block_name_r12(plan.records[n].name), true)
+        write_r12_block(d, ext, held, plan, n, mut out, reach)
         n = n + 1u64
     }
     let i: u64 = 0u64
@@ -618,10 +639,51 @@ fn write_r12_ellipse(
     push_code_str(mut out, 8i64, layer_name)
 }
 
-priv fn write_r12_paper_entity(d: model.doc.CadDocument, ord: u64, mut out: std.bytes.Bytes, reach: f64) {
-    let one = std.bytes.Bytes.new()
-    write_r12_entity(d, ord, mut one, reach)
-    let src = one.view_of()
+struct Held {
+    targets: Map<u64, model.entities_ext.Target> = Map.new<u64, model.entities_ext.Target>()
+    attributes: Map<u64, Vec<u64>> = Map.new<u64, Vec<u64>>()
+    definitions: Map<u64, Vec<u64>> = Map.new<u64, Vec<u64>>()
+}
+
+priv fn held_of(d: model.doc.CadDocument, ext: model.entities_ext.ExtendedEntities) -> Held {
+    let held = Held {}
+    let wanted = Map.new<u64, u8>()
+    for row in d.raw_entities { if row.handle != 0u64 { wanted.insert(row.handle, 1u8) } }
+    held.targets = ext.targets(wanted)
+    for i in 0u64..ext.attribs.len() {
+        let owner = ext.attribs.view_of().owner[i]
+        let list = held.attributes.remove(owner) ?? Vec.new<u64>()
+        list.push(i)
+        held.attributes.insert(owner, move list)
+    }
+    let plan = model.blocks.Plan.build(d)
+    for i in 0u64..ext.attdefs.len() {
+        let owner = ext.attdefs.view_of().owner[i]
+        let scope = 0u64
+        if plan.by_handle.lookup(owner) is .Some(index) {
+            if !model.blocks.is_paper_name(plan.records[index].name) { scope = owner }
+        }
+        let list = held.definitions.remove(scope) ?? Vec.new<u64>()
+        list.push(i)
+        held.definitions.insert(scope, move list)
+    }
+    held
+}
+
+priv fn linetype_of(d: model.doc.CadDocument, ext: model.entities_ext.ExtendedEntities, handle: u64) -> str {
+    if handle == 0u64 || d.appearance.styles.len() == 0u64 && ext.appearance.styles.len() == 0u64 { return "" }
+    let name = ""
+    if d.appearance.styles.lookup(handle) is .Some(style) {
+        if style.linetype != model.appearance.BYLAYER { name = d.appearance.linetype_name(style) }
+    } else if ext.appearance.styles.lookup(handle) is .Some(style) {
+        if style.linetype != model.appearance.BYLAYER { name = ext.appearance.linetype_name(style) }
+    }
+    if name == "" { return "" }
+    if std.text.eq_ignore_ascii_case(name, "BYBLOCK") { return "BYBLOCK" }
+    sanitize_r12_name(name)
+}
+
+priv fn push_stamped(mut out: std.bytes.Bytes, src: [u8], linetype: str, paper: bool) {
     let i = 0u64
     let value = false
     let entity = false
@@ -631,18 +693,230 @@ priv fn write_r12_paper_entity(d: model.doc.CadDocument, ord: u64, mut out: std.
         let line = model.types.trim_ascii(src[i..end])
         out.push_bytes(src[i..end])
         out.push_byte(10u8)
-        if value && entity { out.push_str("67\n1\n") }
+        if value && entity {
+            if linetype != "" { push_code_str(mut out, 6i64, linetype) }
+            if paper { out.push_str("67\n1\n") }
+        }
         if !value { entity = line.len() == 1u64 && line[0u64] == 48u8 }
         value = !value
         i = end + 1u64
     }
 }
 
+priv fn write_r12_stamped(
+    d: model.doc.CadDocument, ext: model.entities_ext.ExtendedEntities, held: Held, ord: u64, mut out: std.bytes.Bytes,
+    reach: f64, paper: bool,
+) {
+    let handle = d.entity_handle_at(ord)
+    let linetype = linetype_of(d, ext, handle)
+    let kind = d.order_kind[ord]
+    let idx = d.order_index[ord].to_u64()
+    if linetype == "" && !paper && kind != model.entities.KIND_RAW && kind != model.entities.KIND_INSERT {
+        write_r12_entity(d, ord, mut out, reach, false)
+        return
+    }
+    let one = std.bytes.Bytes.new()
+    let extended = false
+    if kind == model.entities.KIND_RAW {
+        if held.targets.lookup(handle) is .Some(t) {
+            extended = true
+            if t.kind == model.entities_ext.KIND_POLYLINE { write_r12_polyline(mut one, d, ext, t.row) }
+            else if t.kind == model.entities_ext.KIND_DIMENSION { write_r12_dimension(mut one, d, ext, t.row) }
+            else if t.kind == model.entities_ext.KIND_VIEWPORT { write_r12_viewport(mut one, d, ext, t.row) }
+            else { extended = false }
+        }
+    }
+    if !extended {
+        write_r12_entity(d, ord, mut one, reach, kind == model.entities.KIND_INSERT && held.attributes.contains(handle))
+    }
+    if linetype == "" && !paper { out.push_bytes(one.view_of()) }
+    else { push_stamped(mut out, one.view_of(), linetype, paper) }
+    if kind == model.entities.KIND_INSERT {
+        let attrs = dxf.reader.attributes(d.raw_source.view_of(), d, idx)
+        if attrs.start >= attrs.end && handle != 0u64 && held.attributes.get_view(handle) is .Some(list) {
+            for row in list {
+                let part = std.bytes.Bytes.new()
+                write_r12_attribute(mut part, d, ext, row)
+                push_stamped(mut out, part.view_of(), linetype_of(d, ext, ext.attribs.view_of().handle[row]), paper)
+            }
+            push_code_str(mut out, 0i64, "SEQEND")
+            push_code_str(mut out, 8i64, sanitize_r12_name(d.tables.layer_name(d.inserts.view_of().layer[idx])))
+            if paper { out.push_str("67\n1\n") }
+        }
+    }
+}
+
+priv fn push_optional(mut out: std.bytes.Bytes, code: i64, value: f64, plain: f64) {
+    if value != plain { push_code_f64(mut out, code, value) }
+}
+
+priv fn write_r12_attribute(mut out: std.bytes.Bytes, d: model.doc.CadDocument, ext: model.entities_ext.ExtendedEntities, i: u64) {
+    let a = ext.attribs.view_of()
+    push_code_str(mut out, 0i64, "ATTRIB")
+    write_r12_common(mut out, sanitize_r12_name(d.tables.layer_name(a.layer[i])), a.color_aci[i])
+    push_pt3(mut out, 10i64, a.x[i], a.y[i], a.z[i])
+    push_code_f64(mut out, 40i64, if a.height[i] > 0.0 { a.height[i] } else { 1.0 })
+    push_code_str(mut out, 1i64, dxf.codepage.encode_cif_escapes(a.value[i]))
+    push_code_str(mut out, 2i64, dxf.codepage.encode_cif_escapes(a.tag[i]))
+    push_code_i64(mut out, 70i64, a.att_flags[i].to_i64())
+    push_optional(mut out, 50i64, a.rotation[i], 0.0)
+    if a.width_factor[i] > 0.0 { push_optional(mut out, 41i64, a.width_factor[i], 1.0) }
+    push_optional(mut out, 51i64, a.oblique[i], 0.0)
+    if a.style[i] != "" { push_code_str(mut out, 7i64, sanitize_r12_name(a.style[i])) }
+    if a.text_gen_flags[i] != 0i16 { push_code_i64(mut out, 71i64, a.text_gen_flags[i].to_i64()) }
+    if a.halign[i] != 0i16 { push_code_i64(mut out, 72i64, a.halign[i].to_i64()) }
+    if a.valign[i] != 0i16 { push_code_i64(mut out, 74i64, a.valign[i].to_i64()) }
+    if a.halign[i] != 0i16 || a.valign[i] != 0i16 { push_pt3(mut out, 11i64, a.ax[i], a.ay[i], a.az[i]) }
+    dxf.writer.push_extrusion(mut out, a.nx[i], a.ny[i], a.nz[i])
+}
+
+priv fn write_r12_definition(mut out: std.bytes.Bytes, d: model.doc.CadDocument, ext: model.entities_ext.ExtendedEntities, i: u64) {
+    let a = ext.attdefs.view_of()
+    push_code_str(mut out, 0i64, "ATTDEF")
+    write_r12_common(mut out, sanitize_r12_name(d.tables.layer_name(a.layer[i])), a.color_aci[i])
+    push_pt3(mut out, 10i64, a.x[i], a.y[i], a.z[i])
+    push_code_f64(mut out, 40i64, if a.height[i] > 0.0 { a.height[i] } else { 1.0 })
+    push_code_str(mut out, 1i64, dxf.codepage.encode_cif_escapes(a.default_value[i]))
+    push_code_str(mut out, 3i64, dxf.codepage.encode_cif_escapes(a.prompt[i]))
+    push_code_str(mut out, 2i64, dxf.codepage.encode_cif_escapes(a.tag[i]))
+    push_code_i64(mut out, 70i64, a.att_flags[i].to_i64())
+    push_optional(mut out, 50i64, a.rotation[i], 0.0)
+    if a.width_factor[i] > 0.0 { push_optional(mut out, 41i64, a.width_factor[i], 1.0) }
+    push_optional(mut out, 51i64, a.oblique[i], 0.0)
+    if a.style[i] != "" { push_code_str(mut out, 7i64, sanitize_r12_name(a.style[i])) }
+    if a.text_gen_flags[i] != 0i16 { push_code_i64(mut out, 71i64, a.text_gen_flags[i].to_i64()) }
+    if a.halign[i] != 0i16 { push_code_i64(mut out, 72i64, a.halign[i].to_i64()) }
+    if a.valign[i] != 0i16 { push_code_i64(mut out, 74i64, a.valign[i].to_i64()) }
+    if a.halign[i] != 0i16 || a.valign[i] != 0i16 { push_pt3(mut out, 11i64, a.ax[i], a.ay[i], a.az[i]) }
+    dxf.writer.push_extrusion(mut out, a.nx[i], a.ny[i], a.nz[i])
+}
+
+priv fn write_r12_vertex(mut out: std.bytes.Bytes, layer: str, x: f64, y: f64, z: f64, flags: u16) {
+    push_code_str(mut out, 0i64, "VERTEX")
+    push_code_str(mut out, 8i64, layer)
+    push_pt3(mut out, 10i64, x, y, z)
+    push_code_i64(mut out, 70i64, flags.to_i64())
+}
+
+priv fn write_r12_polyline(mut out: std.bytes.Bytes, d: model.doc.CadDocument, ext: model.entities_ext.ExtendedEntities, i: u64) {
+    let p = ext.polylines.view_of()
+    let layer = sanitize_r12_name(d.tables.layer_name(p.layer[i]))
+    let first = p.vert_start[i].to_u64()
+    let count = p.vert_len[i].to_u64()
+    let face = p.face_start[i].to_u64()
+    let faces = p.face_len[i].to_u64()
+    if first + count > ext.poly_verts.len() || face + faces > ext.poly_faces.len() { return }
+    let form = p.poly_kind[i]
+    let required: u16 = if form == model.entities_ext.POLY_3D { 8u16 }
+        else if form == model.entities_ext.POLY_POLYGON_MESH { 16u16 }
+        else if form == model.entities_ext.POLY_POLYFACE { 64u16 }
+        else { 0u16 }
+    let base: u16 = if form == model.entities_ext.POLY_3D { 32u16 }
+        else if form == model.entities_ext.POLY_POLYGON_MESH { 64u16 }
+        else if form == model.entities_ext.POLY_POLYFACE { 192u16 }
+        else { 0u16 }
+    push_code_str(mut out, 0i64, "POLYLINE")
+    write_r12_common(mut out, layer, p.color_aci[i])
+    push_code_i64(mut out, 66i64, 1i64)
+    push_pt3(mut out, 10i64, 0.0, 0.0, p.elevation[i])
+    if p.thickness[i] != 0.0 { push_code_f64(mut out, 39i64, p.thickness[i]) }
+    push_code_i64(mut out, 70i64, (p.poly_flags[i] | required).to_i64())
+    push_optional(mut out, 40i64, p.start_width[i], 0.0)
+    push_optional(mut out, 41i64, p.end_width[i], 0.0)
+    if p.m_count[i] != 0u16 { push_code_i64(mut out, 71i64, p.m_count[i].to_i64()) }
+    if p.n_count[i] != 0u16 { push_code_i64(mut out, 72i64, p.n_count[i].to_i64()) }
+    if p.m_smooth[i] != 0u16 { push_code_i64(mut out, 73i64, p.m_smooth[i].to_i64()) }
+    if p.n_smooth[i] != 0u16 { push_code_i64(mut out, 74i64, p.n_smooth[i].to_i64()) }
+    if p.smooth_type[i] != 0u8 { push_code_i64(mut out, 75i64, p.smooth_type[i].to_i64()) }
+    dxf.writer.push_extrusion(mut out, p.nx[i], p.ny[i], p.nz[i])
+    let v = ext.poly_verts.view_of()
+    for k in first..first + count {
+        write_r12_vertex(mut out, layer, v.x[k], v.y[k], if form == model.entities_ext.POLY_2D { p.elevation[i] } else { v.z[k] }, v.vert_flags[k] | base)
+        push_optional(mut out, 40i64, v.start_width[k], 0.0)
+        push_optional(mut out, 41i64, v.end_width[k], 0.0)
+        push_optional(mut out, 42i64, v.bulge[k], 0.0)
+        push_optional(mut out, 50i64, v.curve_tangent[k], 0.0)
+    }
+    let f = ext.poly_faces.view_of()
+    for k in face..face + faces {
+        write_r12_vertex(mut out, layer, 0.0, 0.0, 0.0, 128u16)
+        if f.color_aci[k] != 256i16 && f.color_aci[k] >= 0i16 { push_code_i64(mut out, 62i64, f.color_aci[k].to_i64()) }
+        push_code_i64(mut out, 71i64, f.index1[k].to_i64())
+        push_code_i64(mut out, 72i64, f.index2[k].to_i64())
+        push_code_i64(mut out, 73i64, f.index3[k].to_i64())
+        if f.index4[k] != 0i16 { push_code_i64(mut out, 74i64, f.index4[k].to_i64()) }
+    }
+    push_code_str(mut out, 0i64, "SEQEND")
+    push_code_str(mut out, 8i64, layer)
+}
+
+priv fn push_point_if(mut out: std.bytes.Bytes, code: i64, x: f64, y: f64, z: f64) {
+    if x != 0.0 || y != 0.0 || z != 0.0 { push_pt3(mut out, code, x, y, z) }
+}
+
+priv fn write_r12_dimension(mut out: std.bytes.Bytes, d: model.doc.CadDocument, ext: model.entities_ext.ExtendedEntities, i: u64) {
+    let v = ext.dimensions.view_of()
+    push_code_str(mut out, 0i64, "DIMENSION")
+    write_r12_common(mut out, sanitize_r12_name(d.tables.layer_name(v.layer[i])), v.color_aci[i])
+    push_code_str(mut out, 2i64, block_name_r12(v.block_name[i]))
+    push_pt3(mut out, 10i64, v.d1x[i], v.d1y[i], v.d1z[i])
+    push_pt3(mut out, 11i64, v.text_x[i], v.text_y[i], v.text_z[i])
+    push_point_if(mut out, 12i64, v.ins_x[i], v.ins_y[i], v.ins_z[i])
+    push_code_i64(mut out, 70i64, (v.dim_type[i] | (v.dim_flags[i] & 192u8)).to_i64())
+    if v.text_override[i] != "" { push_code_str(mut out, 1i64, dxf.codepage.encode_cif_escapes(v.text_override[i])) }
+    push_code_str(mut out, 3i64, sanitize_r12_name(v.style_name[i]))
+    push_point_if(mut out, 13i64, v.d2x[i], v.d2y[i], v.d2z[i])
+    push_point_if(mut out, 14i64, v.d3x[i], v.d3y[i], v.d3z[i])
+    push_point_if(mut out, 15i64, v.d4x[i], v.d4y[i], v.d4z[i])
+    push_point_if(mut out, 16i64, v.d5x[i], v.d5y[i], v.d5z[i])
+    push_optional(mut out, 40i64, v.leader_length[i], 0.0)
+    push_optional(mut out, 50i64, v.rotation[i], 0.0)
+    push_optional(mut out, 52i64, v.oblique[i], 0.0)
+    push_optional(mut out, 53i64, v.text_rotation[i], 0.0)
+    dxf.writer.push_extrusion(mut out, v.nx[i], v.ny[i], v.nz[i])
+}
+
+priv fn xpoint(mut out: std.bytes.Bytes, x: f64, y: f64, z: f64) { push_pt3(mut out, 1010i64, x, y, z) }
+
+priv fn write_r12_viewport(mut out: std.bytes.Bytes, d: model.doc.CadDocument, ext: model.entities_ext.ExtendedEntities, i: u64) {
+    let v = ext.viewports.view_of()
+    push_code_str(mut out, 0i64, "VIEWPORT")
+    write_r12_common(mut out, sanitize_r12_name(d.tables.layer_name(v.layer[i])), v.color_aci[i])
+    push_pt3(mut out, 10i64, v.cx[i], v.cy[i], v.cz[i])
+    push_code_f64(mut out, 40i64, v.width[i])
+    push_code_f64(mut out, 41i64, v.height[i])
+    push_code_i64(mut out, 68i64, (v.dxf_status[i] ?? v.vp_id[i]).to_i64())
+    push_code_i64(mut out, 69i64, v.vp_id[i].to_i64())
+    let status = v.status_flags[i]
+    push_code_str(mut out, 1001i64, "ACAD")
+    push_code_str(mut out, 1000i64, "MVIEW")
+    push_code_str(mut out, 1002i64, "{")
+    push_code_i64(mut out, 1070i64, 16i64)
+    xpoint(mut out, v.target_x[i], v.target_y[i], v.target_z[i])
+    xpoint(mut out, v.dir_x[i], v.dir_y[i], v.dir_z[i])
+    for value in [v.twist_angle[i] * DEG_TO_RAD, v.view_height[i], v.view_cx[i], v.view_cy[i], v.lens_length[i], v.front_clip_z[i], v.back_clip_z[i]] {
+        push_code_f64(mut out, 1040i64, value)
+    }
+    let pair: i64 = if (status & 0x2000u32) != 0u32 { 2i64 } else if (status & 0x1000u32) != 0u32 { 1i64 } else { 0i64 }
+    let icon: i64 = (if (status & 0x20u32) != 0u32 { 1i64 } else { 0i64 }) | (if (status & 0x40u32) != 0u32 { 2i64 } else { 0i64 })
+    for value in [(status & 0x1Fu32).to_i64(), 100i64, flag_of(status, 0x80u32), icon, flag_of(status, 0x100u32), flag_of(status, 0x200u32), flag_of(status, 0x400u32), pair] {
+        push_code_i64(mut out, 1070i64, value)
+    }
+    for value in [v.snap_angle[i] * DEG_TO_RAD, 0.0, 0.0, 0.5, 0.5, 0.5, 0.5] { push_code_f64(mut out, 1040i64, value) }
+    push_code_i64(mut out, 1070i64, flag_of(status, 0x800u32))
+    push_code_str(mut out, 1002i64, "{")
+    push_code_str(mut out, 1002i64, "}")
+    push_code_str(mut out, 1002i64, "}")
+}
+
+priv fn flag_of(status: u32, bit: u32) -> i64 { if (status & bit) != 0u32 { 1i64 } else { 0i64 } }
+
 fn write_r12_entity(
     d: model.doc.CadDocument,
     ord: u64,
     mut out: std.bytes.Bytes,
     reach: f64,
+    attributed: bool,
 ) {
     let kind: u8 = d.order_kind[ord]
     let idx: u64 = d.order_index[ord].to_u64()
@@ -774,11 +1048,11 @@ fn write_r12_entity(
 
     if kind == model.entities.KIND_INSERT {
         let layer: str = sanitize_r12_name(model.tables.Tables.layer_name(d.tables, d.inserts.view_of().layer[idx]))
-        let bname: str = sanitize_r12_name(d.inserts.view_of().block_name[idx])
+        let bname: str = block_name_r12(d.inserts.view_of().block_name[idx])
         push_code_str(mut out, 0i64, "INSERT")
         write_r12_common(mut out, layer, d.inserts.view_of().color_aci[idx])
         let attrs = dxf.reader.attributes(d.raw_source.view_of(), d, idx)
-        if attrs.start < attrs.end { push_code_i64(mut out, 66i64, 1i64) }
+        if attrs.start < attrs.end || attributed { push_code_i64(mut out, 66i64, 1i64) }
         push_code_str(mut out, 2i64, bname)
         push_pt3(mut out, 10i64, d.inserts.view_of().x[idx], d.inserts.view_of().y[idx], d.inserts.view_of().z[idx])
         let sx: f64 = d.inserts.view_of().sx[idx]
@@ -841,6 +1115,10 @@ fn write_r12_entity(
 }
 
 pub fn write_dxf_r12(d: model.doc.CadDocument) -> Vec<u8> {
+    write_dxf_r12_ext(d, model.entities_ext.ExtendedEntities.new())
+}
+
+pub fn write_dxf_r12_ext(d: model.doc.CadDocument, ext: model.entities_ext.ExtendedEntities) -> Vec<u8> {
     let n_ents: u64 = d.entity_count()
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n_ents * 220u64 + 2048u64)
 
@@ -907,7 +1185,11 @@ pub fn write_dxf_r12(d: model.doc.CadDocument) -> Vec<u8> {
         let bid: model.tables.BlockId = model.tables.BlockId { id: bi.to_u32() }
         if d.tables.block_records.get_view(bid) is .Some(br) {
             if br.name.len() > 0u64 && !is_layout_block(br.name) {
-                let _ = push_unique_name(mut block_names, mut block_seen, br.name)
+                let cname = block_name_r12(br.name)
+                if !block_seen.contains(cname) {
+                    block_seen.insert(cname.clone(), true)
+                    block_names.push(cname)
+                }
             }
         }
         bi = bi + 1u64
@@ -915,7 +1197,11 @@ pub fn write_dxf_r12(d: model.doc.CadDocument) -> Vec<u8> {
     let ii: u64 = 0u64
     while ii < d.inserts.len() {
         if d.inserts.view_of().block_name[ii].len() > 0u64 {
-            let _ = push_unique_name(mut block_names, mut block_seen, d.inserts.view_of().block_name[ii])
+            let cname = block_name_r12(d.inserts.view_of().block_name[ii])
+            if !block_seen.contains(cname) {
+                block_seen.insert(cname.clone(), true)
+                block_names.push(cname)
+            }
         }
         ii = ii + 1u64
     }
@@ -928,12 +1214,15 @@ pub fn write_dxf_r12(d: model.doc.CadDocument) -> Vec<u8> {
     while member < n_ents {
         let owner = model.blocks.entity_owner(d, d.order_kind[member], d.order_index[member].to_u64())
         if plan.by_handle.lookup(owner) is .Some(index) {
-            if !model.blocks.is_paper_name(plan.records[index].name) { plan.members[index].push(member) }
-            members[member] = true
+            if !model.blocks.is_paper_name(plan.records[index].name) {
+                plan.members[index].push(member)
+                members[member] = true
+            }
         }
         member = member + 1u64
     }
-    write_r12_blocks(mut out, d, plan, block_names, reach)
+    let held = held_of(d, ext)
+    write_r12_blocks(mut out, d, ext, held, plan, block_names, reach)
 
     push_code_str(mut out, 0i64, "SECTION")
     push_code_str(mut out, 2i64, "ENTITIES")
@@ -942,10 +1231,17 @@ pub fn write_dxf_r12(d: model.doc.CadDocument) -> Vec<u8> {
     while i < n_ents {
         if !members[i] {
             let owner = model.blocks.entity_owner(d, d.order_kind[i], d.order_index[i].to_u64())
-            if model.blocks.in_paper_space(sheet, owner) { write_r12_paper_entity(d, i, mut out, reach) }
-            else { write_r12_entity(d, i, mut out, reach) }
+            write_r12_stamped(d, ext, held, i, mut out, reach, model.blocks.in_paper_space(sheet, owner))
         }
         i = i + 1u64
+    }
+    if held.definitions.get_view(0u64) is .Some(list) {
+        for row in list {
+            let part = std.bytes.Bytes.new()
+            write_r12_definition(mut part, d, ext, row)
+            let paper = model.blocks.in_paper_space(sheet, ext.attdefs.view_of().owner[row])
+            push_stamped(mut out, part.view_of(), linetype_of(d, ext, ext.attdefs.view_of().handle[row]), paper)
+        }
     }
     push_code_str(mut out, 0i64, "ENDSEC")
     push_code_str(mut out, 0i64, "EOF")
