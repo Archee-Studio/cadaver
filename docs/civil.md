@@ -554,3 +554,13 @@ Call `model.pkt.layout(w, meta.groups.view_of(), .Left, [("Width", model.pkt.Inp
 The result has named points with offset and elevation, links between point indices, shapes referencing link indices and codes in point, link and shape order. Auxiliary geometry can position later points without appearing in the output. The preview evaluates local assignments and follows decisions and switches. Output assignments have no effect on geometry.
 
 The evaluator recognizes bracketed arithmetic, comparisons, Boolean expressions, text concatenation, `IF`, selected `Math` functions, point properties and preview targets. It never runs a script or loads a library. Unsupported expressions, unknown or mistyped inputs, unresolved geometry, nonfinite coordinates and resource limits return no layout. The limits include 100,000 flowchart steps, 128 expression nesting levels and a cumulative budget for expression text and generated geometry.
+
+## Author a subassembly package
+
+Start with `model.pkt.new_package("Lane", model.pkt.part_name("Lane"))`. A seed gives a stable 32-digit part identifier. Reuse an existing identifier to retain the tool identity. New packages identify Vellum as the creator and include the workflow namespaces, built-in variables and preview settings.
+
+Add inputs to `pkg.flow.parameters` with `parameter_side`, `parameter_double`, `parameter_grade` or `parameter_slope`. Build geometry with `point_delta`, `point_slope`, `join_points` and `shape`. Give the first point an empty start name. Call `connect` on a later point to create the link from its start point. Pass the actions in order to `pkg.flow.chain` to replace the flowchart with a linear sequence.
+
+Call `pkg.parts()` and then `write_parts` to serialize the archive. Tool inputs and enumeration choices come from the workflow and its metadata. If you set an image or help filename, include the corresponding bytes in `pkg.assets`.
+
+For an existing package, pass the result of `read_parts` to `read_package` to check the workflow against the catalog, content types, empty code data and named assets. Use this path to change declarations and regenerate the matching tool inputs. An installed package can retain a compiled library as opaque data. Its workflow must stay unchanged.
