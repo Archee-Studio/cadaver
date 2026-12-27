@@ -67,6 +67,8 @@ Support varies by object and version. External terrain files and arbitrary corri
 
 Names are unique in a collection ignoring ASCII case; a refused copy returns `None` and changes nothing.
 
+A stored drawing that lacks a style tree an add function needs gets the default one first, the records the reference library writes: the point tree (style tree, point styles, COGO class node, settings and the default label styles) for point support, then the alignment collection with the node of siteless alignments, the surface collection and the profile collection with its extension. A tree that exists is never rewritten, and a drawing with a Civil tree that has no style tree is refused.
+
 ## Alignments
 
 `civil.designs` keeps element IDs, links, anchors, station equations and design speeds; match to solved alignments by handle. `AlignmentDesign.display_station` applies the last station equation; `station_to_xy` and `station_offset` take raw stations. `model.aec.civil.station_of_point(segments, start, point)` finds the nearest station.
