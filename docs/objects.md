@@ -6,6 +6,16 @@ For a catalog handle, `records.lookup(handle)` gives its owner, extension dictio
 
 `decode(handle)` reads additional classes on demand. The result distinguishes wipeout and raster settings, image reactors, underlay definitions, block representations, ID buffers, index timestamps, layer indexes, sun settings, geodata, spatial filters and typed data tables. Unsupported schemas and damaged payloads return `.None`. The source bytes stay available. A record without a supported typed body can still have valid ownership and reactor information.
 
+## Drafting defaults
+
+Use `CadDocument.drafting` to set drawing units, precision, scales, current indexed color and lineweight, point display, text height and drafting modes. Model and paper space have separate drawing limits and coordinate origins. Each space keeps its X and Y axes and elevation. These settings leave existing geometry in place.
+
+DWG saves from R2000 and text and binary DXF saves use the same fields. R12 DXF omits insertion units and current lineweight. When working with a separate DXF header, use `header.drafting()` to copy its settings to a new document. A current lineweight outside the DXF table saves as ByLayer.
+
+The five integer and real user variables sit in `drafting.useri` and `drafting.userr`. Index 0 stores USERI1 or USERR1. Set `angbase` in radians. DXF uses degrees on disk. The drafting settings also carry chamfer values, default widths, thickness, fillet radius and sketch increment.
+
+Use `CadDocument.fingerprint_guid` for drawing identity and `version_guid` for revision identity. Vellum preserves supplied identifiers without generating replacements. Checked saves reject control characters, non-ASCII text and identifiers longer than 32,767 bytes. R12 omits both identifiers.
+
 ## Drawing templates
 
 `CadDocument.measurement` selects imperial (0) or metric (1) hatch and linetype resources. It does not scale geometry. DXF and DWG also preserve the insertion base (`insbase`) and external reference visibility setting (`visretain`). For R2000 and later DWG saves, `template_description` holds the accompanying text. R2000 and R2004 use the drawing code page. Newer releases use UTF-16. A description longer than 32,767 encoded units or a measurement outside 0 and 1 fails a DWG save. A damaged template section leaves the default values in place.
@@ -321,20 +331,6 @@ Use `dxf.ext.patch_objects` for the selected handles. The extended writer also p
 `NamedObjects.model_layout` and `paper_layout` configure the two tabs in a fresh R2018 drawing. Set the paper tab name, coordinate system, limits and extents on the layout. Its `settings` hold the embedded page setup, including paper size, margins, plot window, scale factor and paper image origin. The layout's existing `plot_flags` field holds the layout flags. `settings.plot_flags` holds the separate plot settings flags. Use `NamedObjects.plots` for named page setups.
 
 `DwgObjectsResult.decode(handle)` returns an owned `.Layout` or `.Plot` for editing with `ObjectEdit.Layout` or `ObjectEdit.Plot`. The editor keeps tab order, names, model-space identity, viewport lists, UCS and plot references fixed. Set the paper size through `settings.paper_size` or the equivalent `Layout.paper_size`. Conflicting changes fail. A fresh drawing rejects external viewport, UCS, view and visual style references it cannot bind.
-
-## Drawing templates
-
-`CadDocument.measurement` selects imperial (0) or metric (1) hatch and linetype resources. It does not scale geometry. DXF and DWG also preserve the insertion base (`insbase`) and external reference visibility setting (`visretain`). For R2000 and later DWG saves, `template_description` holds the accompanying text. R2000 and R2004 use the drawing code page. Newer releases use UTF-16. A description longer than 32,767 encoded units or a measurement outside 0 and 1 fails a DWG save. A damaged template section leaves the default values in place.
-
-## Drawing times
-
-`CadDocument.times` holds creation and update dates as Julian days. DXF keeps local dates and, from R2000, UTC dates. DWG headers and auxiliary headers use the UTC date when present and otherwise the local date. A DWG read supplies that same value for both dates. Editing and user timer durations are in days. DWG saves round to the nearest millisecond and leave unset times at zero. The 24 time bytes in the DWG summary section remain independent in `summary_info.time_data`.
-
-## Handle sections
-
-Pass the decompressed `AcDb:Handles` bytes to `dwg.sections.read_checked_handles` for a structural check and a separate `crc_valid` flag. On damage, inspect the recovered `entries` even if `complete` is false. The ordinary reader skips checksums. Both stop an incomplete pair before the next checksum. Binary delta edits require a complete map with valid checksums.
-
-`dwg.sections.write_handles_section(entries, section_offset)` sorts pairs by handle without changing the input. Pass the object section file offset for R2000 absolute addresses or zero for relative addresses in later files.
 
 ## Dictionary members and display order
 
