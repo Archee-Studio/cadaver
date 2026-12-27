@@ -428,6 +428,10 @@ Call `doc.set_xrecord_value(handle, index, value)` to replace an entry by its ze
 
 ### DXF proxy objects and registered classes
 
+Call `toolset()` on a DWG class or proxy class, or `doc.object_toolset(handle)` on an extended DXF document. The C++ class and registering application distinguish toolsets that share a DXF name. `model.classes.toolset_of(dxf, cpp, app)` also accepts a name alone when both metadata fields are empty. An unknown class returns `.None`.
+
+DXF Map 3D display maps, styles and feature source records use the declared class when present. `model.classes.map_object(name)` supplies the fallback registration. Use `registered_object(handle)` to inspect the ordered groups.
+
 Use `doc.proxy_object(handle)` on an extended DXF document to inspect an `ACAD_PROXY_OBJECT`. Its `streams()` method returns the binary payload and string stream in separate buffers. Each keeps its declared bit length. To change the payload, call `set_streams(data_bits, data, text_bits, text)` on the record, then `doc.replace_proxy(record)`. Objects carrying their own DXF groups reject binary replacement. The writer updates class numbers when the class list changes.
 
 `doc.registered_object(handle)` reads ordered properties from a registered-class envelope or a direct wrapper, refedit tracker, xref panel, nonpersistent collection or McDbContainer2 record. Use `doc.set_registered_property(handle, index, value)` to replace a value of the same type. Handles are read-only. The index is zero-based and distinguishes repeated codes in a subclass.
