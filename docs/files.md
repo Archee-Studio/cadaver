@@ -322,6 +322,10 @@ Use `read_gltf_assembly(data, resources)` or `read_glb_assembly(data)` for stati
 
 `solid.gltf.write_assembly` takes meshes and instances in parent-first order. Multiple instances can share a mesh. It removes zero-area triangles, welds corners that have identical positions and normals, and flips triangles that face away from their supplied normals. Each primitive uses at most 65,535 vertices.
 
+For drawing geometry use `solid.gltf.Builder` with `Settings`. Each call to `fill` takes triangle corners in drawing coordinates, one normal per corner or an empty slice for planar faces, and a `Paint`. The writer subtracts the insertion base before rounding to single precision. It converts drawing units to metres with Y up. Unknown units default to millimetres. The reported bounds use drawing axes in millimetres relative to the base.
+
+`finish` produces a GLB and counts for triangles, vertices, materials, degenerate triangles and rejected fills. An optional gap limit applies to fills with normals in drawing units. Materials group by layer, RGB and opacity or by application and material tag. Each primitive shares vertices only where position, normal and projected texture coordinates agree. Index width grows to 32 bits after 65,535 vertices.
+
 ### Mesh seams
 
 Use `solid.split.check_mesh(positions)` on consecutive triples of double-precision corners. It reports the bounding box, signed volume, triangle count and three edge counts. One incident face leaves an open edge. Two faces traversing an edge in the same direction have inconsistent winding. More than two faces make an edge nonmanifold. `solid.split.open_edges` returns directed endpoint pairs in coordinate order.
