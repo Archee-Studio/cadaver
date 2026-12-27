@@ -20,6 +20,7 @@ priv struct Carry {
     patches: Vec<Patch> = Vec.new<Patch>()
     patched: Map<u64, u64> = Map.new<u64, u64>()
     keep: Map<u64, bool> = Map.new<u64, bool>()
+    columned: Map<u64, bool> = Map.new<u64, bool>()
     seed: u64
     raw: bool = false
 }
@@ -369,12 +370,76 @@ priv fn proxy_round_trip(app: model.xdata.AppXData) -> bool {
     false
 }
 
+priv fn column_values(layout: model.entities.MTextLayout, heights: [f64]) -> Vec<model.xdata.Value> {
+    let manual = layout.column_type == 2i16 && !layout.auto_height
+    let stated = if layout.column_count > 0i16 { layout.column_count.to_i32() } else { 0i32 }
+    let count = if manual { std.num.min(heights.len(), 32767u64).to_i32().to_i16() } else { stated.to_i16() }
+    let values = Vec.new<model.xdata.Value>()
+    values.push(.Str("ACAD_MTEXT_COLUMN_INFO_BEGIN"))
+    let shorts = [(75i16, layout.column_type), (79i16, if layout.auto_height { 1i16 } else { 0i16 }), (76i16, count), (78i16, if layout.flow_reversed { 1i16 } else { 0i16 })]
+    for pair in shorts {
+        values.push(.Int16(pair.0))
+        values.push(.Int16(pair.1))
+    }
+    values.push(.Int16(48i16))
+    values.push(.Real(layout.column_width))
+    values.push(.Int16(49i16))
+    values.push(.Real(layout.column_gutter))
+    values.push(.Int16(50i16))
+    values.push(.Int16(if manual { count } else { 0i16 }))
+    let i = 0u64
+    while manual && i < count.to_i32().to_u64() {
+        values.push(.Real(heights[i]))
+        i = i + 1u64
+    }
+    values.push(.Str("ACAD_MTEXT_COLUMN_INFO_END"))
+    values
+}
+
+priv fn holds_columns(values: [model.xdata.Value]) -> bool {
+    for value in values {
+        if value is .Str(s) && s == "ACAD_MTEXT_COLUMN_INFO_BEGIN" { return true }
+    }
+    false
+}
+
+priv fn Carry.columns(mut c: Carry, d: model.doc.CadDocument, version: bits.version.Version, page: u16, ordinals: [u64], names: [u64]) {
+    if version < .AC1021 || version >= .AC1032 { return }
+    let v = d.mtexts.view_of()
+    let i = 0u64
+    while i < ordinals.len() {
+        let ord = i
+        i = i + 1u64
+        if ordinals[ord] == 0u64 || d.order_kind[ord] != model.entities.KIND_MTEXT { continue }
+        let row = d.order_index[ord].to_u64()
+        if v.layout[row].column_type == 0i16 { continue }
+        let values = Vec.new<model.xdata.Value>()
+        let source = d.entity_handle_at(ord)
+        if source != 0u64 && d.attached.find(source) is .Some(at) {
+            for app in d.attached.items[at].apps {
+                if std.text.upper(app.app_name) != "ACAD" { continue }
+                for value in app.values { values.push(value.clone()) }
+            }
+        }
+        if holds_columns(values.view_of()) { continue }
+        for value in column_values(v.layout[row], v.heights[row].view_of()) { values.push(value.clone()) }
+        let app = model.xdata.AppXData { app_name: "ACAD", values: move values }
+        let bytes = c.encoded(app, version, page) ?? continue
+        let h = named(names, ordinals[ord])
+        c.entities.insert(h, true)
+        let patch = c.patch(h)
+        c.patches[patch].eed.push((named(names, H_APPID_ACAD), move bytes, true))
+        c.columned.insert(h, true)
+    }
+}
+
 priv fn Carry.decorate(mut c: Carry, item: model.attached.Item, h: u64, version: bits.version.Version, page: u16, same: bool) {
     if item.body is .Stored(_) { return }
     for app in item.apps {
         let key = std.text.upper(app.app_name)
         let target = c.apps.lookup(key) ?? continue
         if !same && key == "ACAD" && proxy_round_trip(app) { continue }
+        if key == "ACAD" && c.columned.contains(h) { continue }
         let bytes = c.encoded(app, version, page) ?? continue
         let at = c.patch(h)
         c.patches[at].eed.push((target, move bytes, key != "ACAD"))
@@ -393,7 +458,7 @@ priv fn carry_attached(
     mut extra: Vec<model.attached.Stored>,
 ) -> u64 {
     let a = d.attached
-    if a.items.is_empty() { return seed }
+    if a.items.is_empty() && (d.mtexts.len() == 0u64 || version < .AC1021 || version >= .AC1032) { return seed }
     let c = Carry { seed, raw: version >= .AC1018 && version == dwg.convert.to_bits_ver(d.version) }
     let i = 0u64
     while i < entries.len() {
@@ -600,6 +665,7 @@ priv fn carry_attached(
         entries[merge.0].offset = data.len() + start
     }
 
+    c.columns(d, version, page, ordinals, names)
     for item in a.items {
         let h = c.moved.lookup(item.handle) ?? continue
         c.decorate(item, h, version, page, version == dwg.convert.to_bits_ver(d.version))
