@@ -248,7 +248,13 @@ Each baseline names its alignment, profile and feature line by handle. Its regio
 
 The corridor's `codes` list is the catalog. Match a baseline feature by `code`, since different baselines can use different subsets. Each piece holds stations and world coordinates. `Feature.position_at` interpolates inside one piece and leaves gaps empty. Surface outlines use the boundary's `group` as an index into `outline_surfaces`.
 
-A main-stream body alone contains geometry in local coordinates and lacks names and object links. Use the full DWG scanner for linked sections. Corridor rebuilding and authoring are outside this reader.
+A main-stream body alone contains geometry in local coordinates and lacks names and object links. Use the full DWG scanner for linked sections. The reader does not rebuild sections.
+
+### Writing a corridor
+
+Use `model.aec.profile.CorridorHeader.new`, `Baseline.new` and `Region.new` to create an unbuilt corridor. Supply each baseline's alignment and profile handles and one to 63 named regions in station order. A region selects an assembly and can target a surface, an offset or an elevation by subassembly handle. Additional stations keep their labels when sorted. A surface pairs each link or feature code with a flag. Boundaries can follow the corridor extents or a supplied polygon. The writer closes open polygons.
+
+For geometry locks, set `geometry_lock` and call `dwg.civil_surface.corridor_anchors(mut design, corridor)` once per participating alignment before `add_profiles`. Each endpoint receives a station anchor on the alignment. Keep the region order unchanged after this call. Then append `dwg.profile.corridor_body(corridor, assemblies, styles)` to the drawing's AEC records. Pass the same assemblies used to write the drawing and the styles from `roadway_styles`. The caller supplies the linked records and any surface style and material handles. The body writer checks local target and boundary references. It rejects built sections and feature caches.
 
 ## Architecture
 
