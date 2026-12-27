@@ -624,7 +624,7 @@ An R2004, R2010, R2013 or R2018 DWG input can be written back as DWG with `move`
 
 Lines, circles, arcs, points, ellipses, lightweight polylines, TEXT, MTEXT, inserts with their attributes, solids, traces, 3D faces, rays, construction lines and splines can be rewritten. Any entity can be deleted. `explode` writes DWG for lightweight polylines, solids and 3D faces. Their parts keep the common properties of the source. The result is read back and every entity has to match the DXF result of the same edit, or nothing is written. R2007, drawings older than R2004 and the other explosions need a DXF output.
 
-Anything that cannot be changed faithfully is refused with its handle before a file is touched. That includes dimensions and tables, whose drawn pictures would not follow, a layout viewport for anything but `move` and `delete`, text with its own extrusion or thickness, MTEXT in columns, and annotative objects that keep a second position for each scale.
+Anything that cannot be changed faithfully is refused with its handle before a file is touched. That includes dimensions and tables, whose drawn pictures would not follow, a layout viewport for anything but `move` and `delete`, text with its own extrusion or thickness, MTEXT in columns, and annotative objects, which keep a position for each scale. An annotative object can still be deleted.
 
 A spline given only by fit points, as many programs write it, turns with its fit points and tangents and is not given control points.
 
