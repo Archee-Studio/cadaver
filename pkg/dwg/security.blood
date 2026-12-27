@@ -1,0 +1,188 @@
+namespace dwg.security
+
+const SECTION: str = "AcDb:Security"
+const MAGIC: u32 = 0xABCDABCDu32
+const PROOF: str = "SamirBajajSamirB"
+const MAX_SECTION: u64 = 65536u64
+const DESCRIPTOR: u64 = 96u64
+const ENCRYPTED: i32 = 1i32
+const PAGE_ENTRY: u64 = 16u64
+
+priv fn refuse(msg: str) -> dwg.headers.DwgHeaderError {
+    dwg.headers.DwgHeaderError { msg: msg.clone() }
+}
+
+priv fn word(data: [u8], pos: u64) -> u32 fails { dwg.headers.DwgHeaderError } {
+    if data.len() < 4u64 || pos > data.len() - 4u64 { fail refuse("The security section is damaged") }
+    dwg.headers.read_u32_le(data, pos)
+}
+
+fn directory(data: [u8]) -> Vec<dwg.headers.Ac18SectionDesc> fails { dwg.headers.DwgHeaderError } {
+    let limits = dwg.headers.Limits {}
+    let (_, map): (Map<i32, u64>, Vec<u8>) = dwg.headers.read_ac18_directory(data, mut limits)?
+    if map.len() < 20u64 { fail refuse("The section map is damaged") }
+    let count = dwg.headers.read_u32_le(map.view_of(), 0u64).to_u64()
+    if count > (map.len() - 20u64) / DESCRIPTOR { fail refuse("The section map is damaged") }
+    let out = Vec.new<dwg.headers.Ac18SectionDesc>()
+    let at = 20u64
+    let i = 0u64
+    while i < count {
+        if at > map.len() || map.len() - at < DESCRIPTOR { fail refuse("The section map is damaged") }
+        let total_size = dwg.headers.read_u64_le(map.view_of(), at)
+        let pages = dwg.headers.read_u32_le(map.view_of(), at + 8u64).to_u64()
+        let max_page_size = dwg.headers.read_u32_le(map.view_of(), at + 12u64).to_u64()
+        let compressed_code = dwg.headers.read_i32_le(map.view_of(), at + 20u64)
+        let encrypted = dwg.headers.read_i32_le(map.view_of(), at + 28u64)
+        let name = dwg.headers.decode_cstr_64(map.view_of(), at + 32u64)
+        at = at + DESCRIPTOR
+        if pages > (map.len() - at) / PAGE_ENTRY { fail refuse("The section map is damaged") }
+        let refs = Vec.new<dwg.headers.Ac18PageRef>()
+        let j = 0u64
+        while j < pages {
+            refs.push(dwg.headers.Ac18PageRef {
+                page_number: dwg.headers.read_i32_le(map.view_of(), at),
+                offset: dwg.headers.read_u64_le(map.view_of(), at + 8u64),
+            })
+            at = at + PAGE_ENTRY
+            j = j + 1u64
+        }
+        out.push(move dwg.headers.Ac18SectionDesc {
+            name, total_size, max_page_size, compressed_code, encrypted, pages: move refs,
+        })
+        i = i + 1u64
+    }
+    move out
+}
+
+priv fn key_of(section: [u8], password: str) -> Vec<u8> fails { dwg.headers.DwgHeaderError } {
+    if word(section, 8u64)? != MAGIC { fail refuse("The security section is damaged") }
+    let name = word(section, 16u64)?.to_u64()
+    if name > section.len() { fail refuse("The security section is damaged") }
+    let at = 20u64 + name
+    let width = word(section, at + 4u64)?
+    let length = word(section, at + 8u64)?.to_u64()
+    let proof = std.bytes.of_str(PROOF)
+    if length != proof.len() || section.len() - (at + 12u64) < length {
+        fail refuse("The security section cannot confirm a password")
+    }
+    let size = (width / 8u32).to_u64()
+    if size == 0u64 || size > 16u64 { fail refuse("This drawing uses an unsupported encryption key length") }
+    let upper = std.text.upper(password)
+    let wide = Vec.new<u8>()
+    dwg.security.push_utf16(mut wide, upper)
+    let digest = bits.cipher.md5(wide.view_of())
+    let key = Vec.new<u8>()
+    let i = 0u64
+    while i < size {
+        key.push(digest[i])
+        i = i + 1u64
+    }
+    let sealed = Vec.new<u8>()
+    i = 0u64
+    while i < length {
+        sealed.push(section[at + 12u64 + i])
+        i = i + 1u64
+    }
+    bits.cipher.rc4(key.view_of(), mut sealed, 0u64, length)
+    i = 0u64
+    while i < length {
+        if sealed[i] != proof[i] { fail refuse("Wrong password for this drawing") }
+        i = i + 1u64
+    }
+    move key
+}
+
+fn push_utf16(mut out: Vec<u8>, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let i = 0u64
+    while i < bytes.len() {
+        let first = bytes[i].to_u32()
+        let count = if first < 0x80u32 { 1u64 } else if first < 0xE0u32 { 2u64 } else if first < 0xF0u32 { 3u64 } else { 4u64 }
+        let code = if count == 1u64 { first } else if count == 2u64 { first & 0x1Fu32 } else if count == 3u64 { first & 0x0Fu32 } else { first & 0x07u32 }
+        let j = 1u64
+        while j < count && i + j < bytes.len() {
+            code = (code << 6u32) | (bytes[i + j].to_u32() & 0x3Fu32)
+            j = j + 1u64
+        }
+        i = i + count
+        if code < 0x10000u32 {
+            push_unit(mut out, code)
+        } else {
+            let rest = code - 0x10000u32
+            push_unit(mut out, 0xD800u32 | (rest >> 10u32))
+            push_unit(mut out, 0xDC00u32 | (rest & 0x3FFu32))
+        }
+    }
+}
+
+priv fn push_unit(mut out: Vec<u8>, unit: u32) {
+    out.push((unit & 0xFFu32).to_u8())
+    out.push(((unit >> 8u32) & 0xFFu32).to_u8())
+}
+
+pub fn is_protected(data: [u8]) -> bool {
+    let version = dwg.headers.detect_version(data)
+    if version != .AC1018 && version != .AC1024 && version != .AC1027 && version != .AC1032 { return false }
+    try {
+        for desc in directory(data)? {
+            let needed = desc.name == dwg.headers.SEC_HEADER || desc.name == dwg.headers.SEC_CLASSES
+                || desc.name == dwg.headers.SEC_HANDLES || desc.name == dwg.headers.SEC_OBJECTS
+            if needed && desc.encrypted == ENCRYPTED { return true }
+        }
+        false
+    } catch {
+        dwg.headers.DwgHeaderError { .. } => false
+    }
+}
+
+pub fn unlock(data: [u8], password: str) -> Vec<u8> fails { dwg.headers.DwgHeaderError } {
+    let out = Vec.with_capacity<u8>(data.len())
+    for byte in data { out.push(byte) }
+    let version = dwg.headers.detect_version(data)
+    if version == .AC1021 { let _ = dwg.headers.extract_sections(data)? }
+    if version != .AC1018 && version != .AC1024 && version != .AC1027 && version != .AC1032 { return move out }
+    let sections = directory(data)?
+    let security: Option<u64> = .None
+    let i = 0u64
+    while i < sections.len() {
+        if sections[i].name == SECTION { security = .Some(i) }
+        i = i + 1u64
+    }
+    let found = security ?? return move out
+    let desc = sections[found]
+    if desc.encrypted != 0i32 || desc.total_size > MAX_SECTION || desc.max_page_size > MAX_SECTION || desc.pages.len() > 16u64 {
+        fail refuse("The security section is damaged")
+    }
+    let limits = dwg.headers.Limits {}
+    let (offsets, _): (Map<i32, u64>, Vec<u8>) = dwg.headers.read_ac18_directory(data, mut limits)?
+    let section = dwg.headers.extract_ac18_section(data, offsets, desc)?
+    let key = key_of(section.view_of(), password)?
+    let done = Map.new<i32, bool>()
+    let spent = 0u64
+    i = 0u64
+    while i < sections.len() {
+        let target = sections[i]
+        i = i + 1u64
+        if target.encrypted != ENCRYPTED || target.name == SECTION { continue }
+        for page in target.pages {
+            if done.lookup(page.page_number) is .Some(_) { fail refuse("Two sections share an encrypted page") }
+            done.insert(page.page_number, true)
+            let at = offsets.lookup(page.page_number) ?? fail refuse("An encrypted page is missing")
+            if at > data.len() || data.len() - at < dwg.headers.AC18_DATA_HEADER_LEN { fail refuse("An encrypted page is out of bounds") }
+            let header = dwg.headers.clone_range(data, at, dwg.headers.AC18_DATA_HEADER_LEN)
+            dwg.pages.apply_page_mask(mut header, at)
+            let size = dwg.headers.read_u32_le(header.view_of(), 8u64).to_u64()
+            let start = at + dwg.headers.AC18_DATA_HEADER_LEN
+            if size > data.len() - start || size > data.len() - spent { fail refuse("An encrypted page is out of bounds") }
+            spent = spent + size
+            bits.cipher.rc4(key.view_of(), mut out, start, size)
+        }
+    }
+    let marker = dwg.headers.UNLOCKED
+    i = 0u64
+    while i < 4u64 {
+        out[dwg.headers.SECURITY_FLAGS + i] = ((marker >> (i.to_u32() * 8u32)) & 0xFFu32).to_u8()
+        i = i + 1u64
+    }
+    move out
+}

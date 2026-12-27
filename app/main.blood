@@ -696,8 +696,24 @@ priv fn run_roundtrip(in_path: str, out_path: str) -> u8 needs { std.sys.Fs } fa
     0u8
 }
 
-priv fn run_audit(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, vellum.engine.Error } {
-    let raw: Vec<u8> = std.sys.Fs.read(path)?
+priv fn read_password(source: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, vellum.engine.Error } {
+    let bytes = Vec.new<u8>()
+    if source == "-" {
+        let typed = std.sys.Stdio.read_all_bytes(65536u64)?
+        for byte in typed.view_of() { bytes.push(byte) }
+    } else {
+        bytes = std.sys.Fs.read(source)?
+    }
+    let start = if bytes.len() >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 { 3u64 } else { 0u64 }
+    let end = start
+    while end < bytes.len() && bytes[end] != 10u8 && bytes[end] != 13u8 { end = end + 1u64 }
+    if end == start { fail vellum.engine.Error { msg: "The password is empty" } }
+    if end - start > 1024u64 { fail vellum.engine.Error { msg: "The password is longer than 1024 bytes" } }
+    std.text.from_utf8_slice(bytes[start..end]) ?? fail vellum.engine.Error { msg: "The password is not valid UTF-8 text" }
+}
+
+priv fn run_audit(path: str, password: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, vellum.engine.Error } {
+    let raw: Vec<u8> = vellum.engine.unlock(std.sys.Fs.read(path)?, password)?
     let drw: vellum.engine.Drawing = vellum.engine.Drawing.open_vec(move raw)?
     let rep: edit.audit.Report = drw.audit()
     let errs: u64 = edit.audit.Report.error_count(rep)
@@ -725,10 +741,11 @@ priv fn run_query(
     min_y: f64,
     max_x: f64,
     max_y: f64,
+    password: str,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, vellum.engine.Error } {
     let drw: vellum.engine.Drawing = vellum.engine.Drawing.new()
     if path != "-" {
-        let raw: Vec<u8> = std.sys.Fs.read(path)?
+        let raw: Vec<u8> = vellum.engine.unlock(std.sys.Fs.read(path)?, password)?
         drw = vellum.engine.Drawing.open_vec(move raw)?
     }
     let q: model.types.BBox3 = model.types.BBox3.from_bounds(min_x, min_y, -1000000000.0, max_x, max_y, 1000000000.0)
@@ -751,8 +768,11 @@ priv fn run_convert(
     underlays: [str],
     selected: [u64],
     ctb: str,
+    password: str,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, vellum.engine.Error } {
     let raw: Vec<u8> = std.sys.Fs.read(in_path)?
+    let protected = password != "" && vellum.engine.dwg_signature(raw.view_of()) && dwg.security.is_protected(raw.view_of())
+    raw = vellum.engine.unlock(move raw, password)?
     let kind = model_kind(in_path)
     if kind != "" && fmt != "dxf" && fmt != "dxf-binary" && fmt != "dwg-ac32" && fmt != "svg" && fmt != "pdf" && fmt != "png" && !export_kind(fmt) {
         fail vellum.engine.Error { msg: "A mesh file converts to dxf, dxf-binary, dwg-ac32, svg, pdf, png, glb, gltf, stl, obj, dae or fbx" }
@@ -778,13 +798,13 @@ priv fn run_convert(
     let unheld = if older { drw.unheld(fmt) } else { vellum.engine.Inventory {} }
     let copies = if older && fmt != "dxf-r12" { drw.annotation_copies() } else { vellum.engine.Inventory {} }
     expected.total = expected.total - copies.total
-    let attributes = if drawing_out && !keeps_attributes && drw.format == .Dwg { dwg_attributes(in_path)? }
+    let attributes = if drawing_out && !keeps_attributes && drw.format == .Dwg { dwg_attributes(in_path, password)? }
         else if older && drw.format != .Dwg && !drw.doc.version.is_pre_r13() {
             let source = std.sys.Fs.read(in_path)?
             vellum.engine.dxf_attributes(source.view_of())
         } else { 0u64 }
     if fmt == "dxf" || fmt == "dxf-binary" || fmt == "dxf-delta" || fmt == "dwg-ac32" {
-        let source = std.sys.Fs.read(in_path)?
+        let source = vellum.engine.unlock(std.sys.Fs.read(in_path)?, password)?
         drw.keep_layouts(source.view_of())
     }
     for file in fonts {
@@ -869,6 +889,7 @@ priv fn run_convert(
         lost.counts.push(attributes)
     }
     std.sys.Fs.write(out_path, out_bytes)?
+    if protected { std.sys.Stdio.eprintln("warning: the output is not password protected") }
     report_written(out_path, fmt, n, lost)?
 }
 
@@ -907,8 +928,8 @@ priv fn report_written(out_path: str, fmt: str, n: u64, lost: vellum.engine.Inve
     0u8
 }
 
-priv fn dwg_attributes(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    let raw: Vec<u8> = std.sys.Fs.read(path)?
+priv fn dwg_attributes(path: str, password: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, vellum.engine.Error } {
+    let raw: Vec<u8> = vellum.engine.unlock(std.sys.Fs.read(path)?, password)?
     try {
         dwg.ext_entities.read_with_mesh_budget(raw.view_of(), dwg.ext_entities.MeshFaceBudget.unlimited())?.attribs.len()
     } catch {
@@ -1280,16 +1301,22 @@ priv fn run_patch_dwg(
     0u8
 }
 
-priv fn run_edit(input: str, output: str, move request: vellum.command.Request) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, vellum.engine.Error } {
-    let dwg = is_dwg_path(output)
-    if !dwg && !std.text.ascii_upper_str(output).ends_with(".DXF") {
+priv fn run_edit(input: str, output: str, move request: vellum.command.Request, password: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, vellum.engine.Error } {
+    let to_dwg = is_dwg_path(output)
+    if !to_dwg && !std.text.ascii_upper_str(output).ends_with(".DXF") {
         std.sys.Stdio.eprintln("the output name must end in .dxf or .dwg")
         return 2u8
     }
     let raw: Vec<u8> = std.sys.Fs.read(input)?
-    let done = vellum.command.run(raw.view_of(), request, vellum.command.Target { path: output.clone(), dwg })?
+    let protected = password != "" && vellum.engine.dwg_signature(raw.view_of()) && dwg.security.is_protected(raw.view_of())
+    if protected && to_dwg {
+        fail vellum.engine.Error { msg: "Writing an edit of a password protected drawing as DWG is not supported; give the output a .dxf name; nothing was written" }
+    }
+    raw = vellum.engine.unlock(move raw, password)?
+    let done = vellum.command.run(raw.view_of(), request, vellum.command.Target { path: output.clone(), dwg: to_dwg })?
     std.sys.Fs.write(output, done.data)?
     std.sys.Stdio.write_out(done.report.view_of())?
+    if protected { std.sys.Stdio.eprintln("warning: the output is not password protected") }
     0u8
 }
 
@@ -1298,8 +1325,9 @@ priv fn run_render_png(
     out_path: str,
     width: u32,
     height: u32,
+    password: str,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, vellum.engine.Error } {
-    let raw: Vec<u8> = std.sys.Fs.read(in_path)?
+    let raw: Vec<u8> = vellum.engine.unlock(std.sys.Fs.read(in_path)?, password)?
     let drawing = open_for_plot(move raw)?
     let scene = plot.render.Scene.new()
     drawing.compile_into(drawing.output_tolerance(width, height), mut scene)
@@ -1377,9 +1405,39 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("usage: vellum <edit|parity|properties|thumbnail|aec|audit|query|convert|bench|bench-dwg|bench-simd|patch-dwg|render|render-png|export-glb|diff|roundtrip> <path.dxf|path.dwg> [args...]")
             return 2u8
         }
+        let source = ""
+        let at = 0u64
+        while at < args.len() {
+            if args[at] == "--password-file" {
+                let known = args[0u64] == "convert" || args[0u64] == "render-png" || args[0u64] == "query" || args[0u64] == "audit" || args[0u64] == "edit"
+                if !known || source != "" || at + 1u64 >= args.len() || args[at + 1u64] == "" {
+                    std.sys.Stdio.eprintln("usage: vellum <convert|render-png|query|audit|edit> <path> [args...] --password-file <file|->")
+                    return 2u8
+                }
+                source = args[at + 1u64].clone()
+                let rest = Vec.new<str>()
+                let i = 0u64
+                while i < args.len() {
+                    if i != at && i != at + 1u64 { rest.push(args[i].clone()) }
+                    i = i + 1u64
+                }
+                args = move rest
+            } else {
+                at = at + 1u64
+            }
+        }
+        if args.len() < 2u64 {
+            std.sys.Stdio.eprintln("usage: vellum <convert|render-png|query|audit|edit> <path> [args...] --password-file <file|->")
+            return 2u8
+        }
         let cmd: str = args[0]
         let path: str = args[1]
+        if source == "-" && path == "-" {
+            std.sys.Stdio.eprintln("Standard input cannot carry both the drawing and the password.")
+            return 2u8
+        }
         try {
+            let password = if source == "" { "" } else { read_password(source)? }
             if cmd == "parity" {
                 run_parity(path)?
             } else if cmd == "thumbnail" {
@@ -1398,7 +1456,7 @@ pub fn main() -> u8 {
             } else if cmd == "aec" {
                 run_aec(path)?
             } else if cmd == "audit" {
-                run_audit(path)?
+                run_audit(path, password)?
             } else if cmd == "query" {
                 if args.len() < 6u64 {
                     std.sys.Stdio.eprintln("usage: vellum query <path.dxf|path.dwg|-> <min_x> <min_y> <max_x> <max_y>")
@@ -1410,6 +1468,7 @@ pub fn main() -> u8 {
                     parse_f64_str(args[3]),
                     parse_f64_str(args[4]),
                     parse_f64_str(args[5]),
+                    password,
                 )?
             } else if cmd == "convert" {
                 if args.len() < 4u64 || args.len() % 2u64 != 0u64 {
@@ -1461,7 +1520,7 @@ pub fn main() -> u8 {
                     }
                     k = k + 2u64
                 }
-                run_convert(path, args[2], args[3], viewport, fonts.view_of(), xrefs.view_of(), underlays.view_of(), selected.view_of(), ctb)?
+                run_convert(path, args[2], args[3], viewport, fonts.view_of(), xrefs.view_of(), underlays.view_of(), selected.view_of(), ctb, password)?
             } else if cmd == "bench" {
                 let iters: u64 = if args.len() >= 3u64 {
                     std.num.parse_u64(args[2]) ?? 10u64
@@ -1496,7 +1555,7 @@ pub fn main() -> u8 {
                     std.sys.Stdio.eprintln("$msg\n${vellum.command.USAGE}")
                     return 2u8
                 } }
-                run_edit(path, args[2], move request)?
+                run_edit(path, args[2], move request, password)?
             } else if cmd == "diff" {
                 if args.len() < 3u64 {
                     std.sys.Stdio.eprintln("usage: vellum diff <a.dxf|a.dwg> <b.dxf|b.dwg>")
@@ -1549,7 +1608,7 @@ pub fn main() -> u8 {
                 } else {
                     768u32
                 }
-                run_render_png(path, args[2], width, height)?
+                run_render_png(path, args[2], width, height, password)?
             } else if cmd == "export-glb" {
                 if args.len() < 3u64 {
                     std.sys.Stdio.eprintln("usage: vellum export-glb <in.dxf|in.dwg> <out.glb>")
