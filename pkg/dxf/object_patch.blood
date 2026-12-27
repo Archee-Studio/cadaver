@@ -20,7 +20,7 @@ priv struct ObjectCursor {
     text: ExtCursor = ExtCursor {}
 }
 
-priv fn ObjectCursor.next(mut cursor: ObjectCursor, src: [u8]) -> ExtPair fails { dxf.writer.DeltaError } {
+priv fn object_pair(mut cursor: ObjectCursor, src: [u8]) -> ExtPair fails { dxf.writer.DeltaError } {
     if cursor.bin.len == 0u64 { return next_pair(src,mut cursor.text) }
     let p = try { dxf.binary.read_pair(src,mut cursor.bin)? }
         catch { dxf.binary.BinaryDxfError { msg } => fail dxf.writer.DeltaError { msg } }
@@ -62,6 +62,8 @@ pub fn patch_objects(src: [u8], doc: ExtendedDxfDoc, handles: [u64]) -> Vec<u8> 
         if !doc.record_sources.contains(linked) { fail dxf.writer.DeltaError { msg:"Missing ADVMATERIAL record" } }
         pending.insert(linked,records.len())
     }
+    let members = member_changes(doc,handles)?
+    let geometry = false
     let cur = ObjectCursor { text:ExtCursor { len:src.len() } }
     if dxf.binary.is_binary_dxf(src) {
         cur.bin = try { dxf.binary.open_binary_cursor(src)? }
@@ -74,14 +76,23 @@ pub fn patch_objects(src: [u8], doc: ExtendedDxfDoc, handles: [u64]) -> Vec<u8> 
     let lo = 0u64
     let id: Option<u64> = .None
     while true {
-        let p = cur.next(src)?
+        let p = object_pair(mut cur,src)?
         if !p.valid { fail dxf.writer.DeltaError { msg:"Truncated DXF object stream" } }
         if p.code != 0i64 {
-            if inside && p.code == 5i64 && id is .None { id = .Some(pair_handle(src,p)) }
+            if (inside || geometry) && p.code == 5i64 && id is .None { id = .Some(pair_handle(src,p)) }
             continue
         }
         if id is .Some(h) {
-            if pending.lookup(h) is .Some(idx) {
+            if geometry {
+                if members.index.lookup(h) is .Some(i) {
+                    if i >= members.rows.len() { fail dxf.writer.DeltaError { msg:"Duplicate group member handle" } }
+                    out.push_bytes(src[start..lo])
+                    member_header(src,lo,p.pair_start,cur,members.rows[i],mut out)?
+                    start = p.pair_start
+                    members.index.insert(h,members.rows.len())
+                    members.count = members.count + 1u64
+                }
+            } else if pending.lookup(h) is .Some(idx) {
                 if idx > records.len() { fail dxf.writer.DeltaError { msg:"Duplicate source object" } }
                 out.push_bytes(src[start..lo])
                 if idx == records.len() {
@@ -102,11 +113,13 @@ pub fn patch_objects(src: [u8], doc: ExtendedDxfDoc, handles: [u64]) -> Vec<u8> 
         let kw = pair_bytes(src,p)
         if eq_kw(kw,"EOF") { break }
         if eq_kw(kw,"SECTION") {
-            let q = cur.next(src)?
+            let q = object_pair(mut cur,src)?
             inside = q.valid && q.code == 2i64 && eq_kw(pair_bytes(src,q),"OBJECTS")
-        } else if eq_kw(kw,"ENDSEC") { inside = false }
+            geometry = members.rows.len() > 0u64 && q.valid && q.code == 2i64 && (eq_kw(pair_bytes(src,q),"ENTITIES") || eq_kw(pair_bytes(src,q),"BLOCKS"))
+        } else if eq_kw(kw,"ENDSEC") { inside = false; geometry = false }
         lo = p.pair_start
     }
+    if geometry || members.count != members.rows.len() { fail dxf.writer.DeltaError { msg:"Missing group member" } }
     if inside || count != pending.len() { fail dxf.writer.DeltaError { msg:"Incomplete DXF object selection" } }
     out.push_bytes(src[start..src.len()])
     out.into_vec()

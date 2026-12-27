@@ -382,7 +382,7 @@ Changing a display string replaces that cell’s old contents and cached field i
 
 ### Save selected DXF object edits
 
-Read the original bytes with `dxf.ext.read_dxf_extended`, make edits on that document, then call `dxf.ext.patch_objects(original, doc, handles)`. Pass each changed application object or XRecord handle once, in any order. The result keeps all unselected bytes, including geometry, class numbers and unknown objects. Binary input keeps its original group code width.
+Read the original bytes with `dxf.ext.read_dxf_extended`, make edits on that document, then call `dxf.ext.patch_objects(original, doc, handles)`. Pass each changed application object or XRecord handle once, in any order. The result keeps unselected bytes, including geometry, class numbers and unknown objects. A change to group membership also selects the corresponding reactor links. Binary input keeps its original group code width.
 
 The patch checks each selected source record against the version first read. A missing, stale or repeated record rejects the whole patch. Reopen the result before starting the next transaction. Use `patch_fields` for fields and `patch_map_data` for Map rows. If `replace_material` changes an `ADVMATERIAL` XRecord, selecting the material also patches that record.
 
@@ -390,7 +390,9 @@ The patch checks each selected source record against the version first read. A m
 
 Use `doc.objects.get_sortentstable(handle)` to read `(sort_key, entity_handle)` pairs. To change the stacking order, pass the table handle and a list of its entity handles to `doc.set_draw_order(handle, members)`. List every member once, from back to front. The method redistributes the existing sort keys. Entities outside the list keep their positions. Repeated members or ambiguous keys reject the change.
 
-Call `doc.replace_group(move group)` to set the description, unnamed flag or selectable flag on an existing group. Keep its name, owner and ordered member handles unchanged. Save both edits in one call to `dxf.ext.patch_objects` with the table and group handles. The patch retains the original dictionary links, reactor groups and other drawing records.
+Call `doc.replace_group(move group)` to set the description, unnamed flag, selectable flag or members of an existing group. Keep its name and owner. Use `group.add_entity(handle)` and `group.remove_entity(handle)` before replacing it.
+
+Pass the group handle to `dxf.ext.patch_objects`. A membership change adds or removes the corresponding group reference under `ACAD_REACTORS` on each affected entity. Multiple groups can change the same entity in one patch. Missing or ambiguous entity handles reject the transaction. Geometry and unrelated links are preserved.
 
 A new sort table in `write_dxf_extended` takes explicit keys. Choose unique keys and provide the owner dictionary, block record and entity references.
 
@@ -433,3 +435,11 @@ Use `doc.scene_object(handle)` to inspect a sun or sun study, a light list, the 
 ### DXF rendering presets
 
 `doc.scene_object(handle)` also reads standard render settings, Mental Ray and RapidRT presets, and graphics device properties. The standard preset stores its predefined flag from R2013 onward. RapidRT stores it after the filter size. Mental Ray has no such flag. `doc.replace_scene_object` rejects a flag the record cannot store. Graphics device highlights and shader settings retain all 64 bits.
+
+## Semantic inventory
+
+Use `model.inventory.Index.from_document(doc)` for the current in-memory tables and entities. For the native DWG records, call `objects.inventory(doc)` with the results of `dwg.objects_reader.read_dwg_objects` and `dwg.reader.read_dwg_bytes` on the same input. The DWG pass also sees block delimiters, native object records, class names and non-entity extended data. The document provides the header, summary and preview payloads.
+
+Resolve a handle with `index.resolve(h)`. Zero identifies the document. A missing target returns `None`. A node has a kind and an index in its source. Use `index.type_name(node)` to read the shared type name. In a document the source index is the table row or entity order. In a DWG it is the handle entry. Rebuild after editing.
+
+`index.outgoing(h)` borrows a contiguous slice of ownership, extension dictionary and reactor links without copying it. To include links from unresolved table controls, scan `index.links`. Both endpoints are handles. An undecodable application payload has absent values. The skipped count reports damaged records detected during indexing. A zero count alone does not prove file fidelity.
