@@ -512,3 +512,9 @@ On a scan, `paste_members` expands nested composites in source order. `paste_ord
 Supply `model.tin.GridSampler.Columns` to `dwg.civil_surface.add_grid_volume`. Set `Overlay.keep` to `.Difference` and pass the base and comparison handles in that order. Supply positive X and Y spacings in drawing units, a rotation in radians about the drawing origin and a node budget. The budget bounds the rectangular overlap in grid coordinates before sampling.
 
 The sampler accepts independent triangulations. It visits the vertical spans of visible triangles in grid coordinates and stores comparison elevation minus base elevation at nodes covered by both sources. Missing elevations stay empty, including gaps inside a column. Cut and fill factors belong to the saved definition and leave the measured elevations unchanged.
+
+### Profile bands
+
+Call `dwg.aec.band_styles(mut objects)` before `dwg.civil_surface.add_profile_views` to install six band collections and their label styles. A band with a zero style then uses its kind’s default. Choose an explicit staged handle with `styles.style(kind)` or inspect a saved drawing with `scan.styles(.Band(kind))`. When only the first profile is specified, both profile slots read that chain.
+
+Use `dwg.aec.edit_profile_view(bytes, handle, edits, name)` for an R2018 view. Supply one `BandEdit` per row in the desired order. Its `row` is the original zero-based index in `frame.bands`. Supply an empty list to rename the view alone. A replacement style must match the existing band class. The profiles must belong to the view’s alignment. Changes to the gap and major or minor intervals keep the row’s flags, identifier, label links and private fields. The edit leaves existing label geometry in place.
