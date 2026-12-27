@@ -312,6 +312,7 @@ fn ObjBuilder32.finish_three_stream(move b: ObjBuilder32) -> (Vec<u8>, u64) {
 
 struct ObjectStream32 {
     annotation: u64 = 0u64
+    spaces: Map<u64, u64> = Map.new<u64, u64>()
     defer_bindings: bool = false
     pending: Vec<(u64, ObjBuilder32)> = Vec.new<(u64, ObjBuilder32)>()
     bindings: Map<u64, model.appearance.Binding> = Map.new<u64, model.appearance.Binding>()
@@ -1978,6 +1979,41 @@ fn write_geometry(d: model.doc.CadDocument, ext: model.entities_ext.ExtendedEnti
     encode_geometry(d, objects, Map.new<u64, u64>(), move model.blocks.Plan.build(d), ext, move MapPlan {}, move DynamicPlan {}, move Associations {}) ?? Vec.new<u8>()
 }
 
+fn ObjectStream32.space(os: ObjectStream32, owner: u64) -> u64 {
+    os.spaces.lookup(owner) ?? H_MODEL_SPACE_BR
+}
+
+fn space_mode(space: u64) -> u8 {
+    if space == H_MODEL_SPACE_BR { 2u8 } else { 0u8 }
+}
+
+fn block_slot(blocks: model.blocks.Plan, owner: u64) -> Option<u64> {
+    let slot = blocks.by_handle.lookup(owner) ?? return .None
+    if (blocks.records[slot].flags & 12u16) != 0u16 { return .None }
+    .Some(slot)
+}
+
+fn place(mut blocks: model.blocks.Plan, mut model_owned: Vec<u64>, owner: u64, h: u64) {
+    if block_slot(blocks, owner) is .Some(slot) { blocks.members[slot].push(h) }
+    else { model_owned.push(h) }
+}
+
+priv fn owns_any(blocks: model.blocks.Plan, owners: [u64]) -> bool {
+    for owner in owners {
+        if block_slot(blocks, owner) is .Some(_) { return true }
+    }
+    false
+}
+
+priv fn nested_geometry(ext: model.entities_ext.ExtendedEntities, blocks: model.blocks.Plan) -> bool {
+    owns_any(blocks, ext.splines.view_of().owner) || owns_any(blocks, ext.hatches.view_of().owner)
+        || owns_any(blocks, ext.leaders.view_of().owner) || owns_any(blocks, ext.polylines.view_of().owner)
+        || owns_any(blocks, ext.shapes.view_of().owner) || owns_any(blocks, ext.tolerances.view_of().owner)
+        || owns_any(blocks, ext.dimensions.view_of().owner) || owns_any(blocks, ext.mlines.view_of().owner)
+        || owns_any(blocks, ext.meshes.view_of().owner) || owns_any(blocks, ext.helixes.view_of().owner)
+        || owns_any(blocks, ext.lights.view_of().owner) || owns_any(blocks, ext.multileaders.view_of().owner)
+}
+
 priv fn encode_geometry(
     d: model.doc.CadDocument,
     a: NamedObjects,
@@ -2120,12 +2156,22 @@ priv fn encode_geometry(
     let vports = plan_vports(d.tables, mut next_h, mut references)
     let multiline_styles = mline_plan(ext, mut next_h)
     let classes = geometry_classes(aec_classes(a).last + associations.active, ext)
+    let early = next_h
+    let nested = nested_geometry(ext, blocks)
+    if nested {
+        let i = 0u64
+        while i < blocks.records.len() {
+            if block_slot(blocks, blocks.records[i].handle) is .Some(slot) { geometry.spaces.insert(blocks.records[i].handle, early + 3u64 * slot) }
+            i = i + 1u64
+        }
+        next_h = next_h + 3u64 * (blocks.records.len() + ext.tables.len() + ext.dimensions.len())
+    }
     let modeler = append_geometry(mut map, mut geometry, ext, a, mut blocks, dimension_styles, text_styles, mut references, layer_handle_by_id, layer0_handle, mut owned_ent_handles, mut paper, mut next_h)?
     let mli = 0u64
     while mli < ext.mlines.len() {
         let layer = layer_handle_by_id.lookup(ext.mlines.view_of().layer[mli]) ?? layer0_handle
         emit_mline(mut geometry, ext, mli, multiline_styles.handles, next_h, layer)
-        owned_ent_handles.push(next_h)
+        place(mut blocks, mut owned_ent_handles, ext.mlines.view_of().owner[mli], next_h)
         let previous = ext.mlines.view_of().handle[mli]
         if previous != 0u64 { references.insert(previous, next_h) }
         next_h = next_h + 1u64
@@ -2227,7 +2273,7 @@ priv fn encode_geometry(
     while li < ext.lights.len() {
         let layer = layer_handle_by_id.lookup(ext.lights.view_of().layer[li]) ?? layer0_handle
         emit_light(mut geometry, ext, li, classes.light, next_h, layer, units == "2")
-        owned_ent_handles.push(next_h)
+        place(mut blocks, mut owned_ent_handles, ext.lights.view_of().owner[li], next_h)
         let previous = ext.lights.view_of().handle[li]
         if previous != 0u64 { references.insert(previous, next_h) }
         next_h = next_h + 1u64
@@ -2237,7 +2283,7 @@ priv fn encode_geometry(
     while hi < ext.helixes.len() {
         let layer = layer_handle_by_id.lookup(ext.helixes.view_of().layer[hi]) ?? layer0_handle
         emit_helix(mut geometry, ext, hi, classes.helix, next_h, layer)
-        owned_ent_handles.push(next_h)
+        place(mut blocks, mut owned_ent_handles, ext.helixes.view_of().owner[hi], next_h)
         let previous = ext.helixes.view_of().handle[hi]
         if previous != 0u64 { references.insert(previous, next_h) }
         next_h = next_h + 1u64
@@ -2251,7 +2297,7 @@ priv fn encode_geometry(
         let previous = ext.meshes.view_of().handle[mi]
         let dict = property_extension(mut map,previous,h,mut next_h)
         emit_mesh(mut geometry, ext, mi, classes.mesh, h, layer, dict)
-        owned_ent_handles.push(h)
+        place(mut blocks, mut owned_ent_handles, ext.meshes.view_of().owner[mi], h)
         if previous != 0u64 { references.insert(previous, h) }
         mi = mi + 1u64
     }
@@ -2283,7 +2329,7 @@ priv fn encode_geometry(
     ti = 0u64
     while ti < ext.multileaders.len() {
         if ext.multileaders.view_of().handle[ti] != 0u64 { references.insert(ext.multileaders.view_of().handle[ti], next_h) }
-        owned_ent_handles.push(next_h)
+        place(mut blocks, mut owned_ent_handles, ext.multileaders.view_of().owner[ti], next_h)
         next_h = next_h + 1u64
         ti = ti + 1u64
     }
@@ -2336,7 +2382,7 @@ priv fn encode_geometry(
     let template_first = data_start + a.data_tables.len() + a.table_contents.len()
     let asset_first = template_first + a.table_templates.len()
     let assets = plan_assets(a,materials,asset_first)?
-    let block_first = assets.end
+    let block_first = if nested { early } else { assets.end }
     let sab = emit_modeler(mut geometry, modeler, ext, classes, material_ids, layer_handle_by_id, layer0_handle, blocks, block_first)?
     let di = 0u64
     if !ext.dimension_xdata.is_empty() { geometry.defer_bindings = true }
@@ -2352,7 +2398,7 @@ priv fn encode_geometry(
         di = di + 1u64
     }
     emit_attributes(mut geometry, ext, children, inserts, blocks, block_first, layer_handle_by_id, layer0_handle, text_styles)
-    let filter_first = block_first + blocks.records.len() * 3u64
+    let filter_first = if nested { assets.end } else { block_first + blocks.records.len() * 3u64 }
     let extensions = Map.new<u64, u64>()
     let directory_first = filter_first
     for filter in a.spatial_filters {
@@ -2560,7 +2606,7 @@ priv fn encode_geometry(
     for index in multiline_styles.entries {
         emit_mline_style(mut os, ext.mline_styles[index], multiline_styles.handles[index], line_types)?
     }
-    let reorder = map.properties
+    let reorder = map.properties || nested
     if geometry.data.len() > 0u64 {
         let start = os.data.len()
         let previous = if os.handle_map.is_empty() { 0u64 } else { os.handle_map[os.handle_map.len() - 1u64].handle }
@@ -2585,7 +2631,7 @@ priv fn encode_geometry(
     let after_catalog = emit_objects(mut os, next_h, raster_first, a, ext.embedded, classes.embedded, ids, leader_links.view_of(), move definitions, move cell_styles)
     if after_catalog != asset_first { fail Error { msg: "Inconsistent material handle allocation" } }
     emit_assets(mut os,assets,ids)
-    let after_blocks = emit_blocks(mut os, block_first, blocks, a, inserts, layer0_handle, map, dynamic)
+    let after_blocks = emit_blocks(mut os, block_first, filter_first, blocks, a, inserts, layer0_handle, map, dynamic)
     let after_directories = emit_directories(mut os, directories, after_blocks)
     let after_states = emit_states(mut os,after_directories,a.layer_states,d.tables,layer_handle_by_id)
     let handseed = if ext.tables.len() > 0u64 && a.fields.len() > 0u64 {
