@@ -56,4 +56,12 @@ Extended data distances are scaled by a correctly rounded cube root of the volum
 
 `model.geometry` gives an exact box for an ellipse and follows the bulges of a polyline, where acadrust takes a square of the longer axis and the vertices alone. A ray or construction line has no box there, where acadrust returns one 2e10 long. Text and shape boxes stay ordered for a negative height, and a zero normal reads as +Z.
 
+A Civil record that holds a number which is not finite is refused, where acadrust keeps the number.
+
 A move keeps the stored angles of an arc, where acadrust brings them into one turn. An image definition with no pixel height has no aspect ratio, where acadrust answers 1.
+
+## Escapes in text
+
+Before R2007, `\U+XXXX` in a drawing stands for a character its code page cannot hold, and Vellum decodes it. From R2007 on text is Unicode, so the same letters are what a person typed and Vellum keeps them as text, as acadrust does.
+
+In a DXF, `\U+` escapes in names are decoded in every version, a byte that is not UTF-8 in a drawing with no code page reads as Windows-1252, ANSI_1361 is Johab, a code page counts without `$ACADVER` and in binary files, and names lose their outer spaces. A damaged value that starts with a number is read where acadrust drops it, and a point keeps its readable coordinates.
