@@ -17,6 +17,7 @@ priv struct Visual {
     url: str
     transform: [f64; 16]
     bindings: Map<str, str>
+    ancestors: Vec<str>
 }
 
 priv struct Surface {
@@ -28,7 +29,10 @@ priv struct Collada {
     geometries: Vec<Geometry>
     visuals: Vec<Visual>
     surfaces: Map<str, Surface>
-    effects: Map<str, (f32, f32, f32)>
+    surface_ids: Vec<str>
+    effects: Map<str, (f32, f32, f32, f32)>
+    unit_meter: Option<f64>
+    up_axis: str
 }
 
 priv fn numbers(source: str) -> Vec<f64> {
@@ -217,11 +221,12 @@ priv fn geometry(data: [u8], mut xml: Markup, start: Tag) -> Geometry fails { Er
     out
 }
 
-priv fn effect(data: [u8], mut xml: Markup) -> (f32, f32, f32) fails { Error } {
+priv fn effect(data: [u8], mut xml: Markup) -> (f32, f32, f32, f32) fails { Error } {
     let depth = xml.open.len()
     let red = 0.8f32
     let green = 0.8f32
     let blue = 0.8f32
+    let alpha = 1.0f32
     let inside = false
     while true {
         let tag = next(data, mut xml)?
@@ -244,11 +249,12 @@ priv fn effect(data: [u8], mut xml: Markup) -> (f32, f32, f32) fails { Error } {
                 red = parts[0u64]
                 green = parts[1u64]
                 blue = parts[2u64]
+                if parts.len() >= 4u64 { alpha = parts[3u64] }
             }
             inside = false
         }
     }
-    (red, green, blue)
+    (red, green, blue, alpha)
 }
 
 priv fn effect_url(data: [u8], mut xml: Markup) -> Option<str> fails { Error } {
@@ -322,7 +328,7 @@ priv fn label(data: [u8], tag: Tag) -> str {
     attribute(data, tag, "name") ?? fallback
 }
 
-priv fn visual(data: [u8], mut xml: Markup, name: str, parent: [f64; 16], mut out: Vec<Visual>) fails { Error } {
+priv fn visual(data: [u8], mut xml: Markup, name: str, parent: [f64; 16], mut ancestors: Vec<str>, mut out: Vec<Visual>) fails { Error } {
     let depth = xml.open.len()
     let local = identity()
     let url = ""
@@ -339,7 +345,9 @@ priv fn visual(data: [u8], mut xml: Markup, name: str, parent: [f64; 16], mut ou
             url = attribute(data, tag, "url") ?? ""
             bindings(data, mut xml, mut bound)?
         } else if named(data, tag, "node") {
-            visual(data, mut xml, label(data, tag), multiply(parent, local), mut out)?
+            ancestors.push(name.clone())
+            visual(data, mut xml, label(data, tag), multiply(parent, local), mut ancestors, mut out)?
+            ancestors.truncate(ancestors.len() - 1u64)
         } else {
             let inner = xml.open.len()
             while xml.open.len() >= inner {
@@ -347,17 +355,30 @@ priv fn visual(data: [u8], mut xml: Markup, name: str, parent: [f64; 16], mut ou
             }
         }
     }
-    if url != "" { out.push(Visual { name: name.clone(), url, transform: multiply(parent, local), bindings: move bound }) }
+    if url != "" {
+        let above = Vec.new<str>()
+        for a in ancestors { above.push(a.clone()) }
+        out.push(Visual { name: name.clone(), url, transform: multiply(parent, local), bindings: move bound, ancestors: move above })
+    }
 }
 
 priv fn collada(data: [u8]) -> Collada fails { Error } {
-    let out = Collada { geometries: Vec.new<Geometry>(), visuals: Vec.new<Visual>(), surfaces: Map.new<str, Surface>(), effects: Map.new<str, (f32, f32, f32)>() }
+    let out = Collada { geometries: Vec.new<Geometry>(), visuals: Vec.new<Visual>(), surfaces: Map.new<str, Surface>(), surface_ids: Vec.new<str>(), effects: Map.new<str, (f32, f32, f32, f32)>(), unit_meter: .None, up_axis: "" }
     let xml = Markup { open: Vec.new<(u64, u64)>() }
     while true {
         let tag = next(data, mut xml)?
         if tag.kind == 0u8 { break }
+        if (tag.kind == 1u8 || tag.kind == 2u8) && named(data, tag, "unit") {
+            let written = std.bytes.of_str(attribute(data, tag, "meter") ?? "")
+            let (a, b) = trim(written.view_of(), 0u64, written.len())
+            out.unit_meter = number(written.view_of()[a..b])
+        }
         if tag.kind != 1u8 { continue }
-        if named(data, tag, "geometry") {
+        if named(data, tag, "up_axis") {
+            let written = std.bytes.of_str(content(data, mut xml)?)
+            let (a, b) = trim(written.view_of(), 0u64, written.len())
+            out.up_axis = text(written.view_of()[a..b])
+        } else if named(data, tag, "geometry") {
             out.geometries.push(geometry(data, mut xml, tag)?)
         } else if named(data, tag, "effect") {
             let id = attribute(data, tag, "id")
@@ -369,21 +390,27 @@ priv fn collada(data: [u8]) -> Collada fails { Error } {
             let name = attribute(data, tag, "name") ?? fallback
             let url = effect_url(data, mut xml)?
             if id is .Some(key) {
-                if url is .Some(reference) { out.surfaces.insert(key, Surface { name, effect: strip_hash(reference) }) }
+                if url is .Some(reference) {
+                    if out.surfaces.get_view(key) is .None { out.surface_ids.push(key.clone()) }
+                    out.surfaces.insert(key, Surface { name, effect: strip_hash(reference) })
+                }
             }
         } else if named(data, tag, "visual_scene") {
             let depth = xml.open.len()
             while true {
                 let child = next(data, mut xml)?
                 if child.kind == 0u8 || (child.kind == 3u8 && xml.open.len() < depth) { break }
-                if child.kind == 1u8 && named(data, child, "node") { visual(data, mut xml, label(data, child), identity(), mut out.visuals)? }
+                if child.kind == 1u8 && named(data, child, "node") {
+                    let ancestors = Vec.new<str>()
+                    visual(data, mut xml, label(data, child), identity(), mut ancestors, mut out.visuals)?
+                }
             }
         }
     }
     if !xml.seen { fail Error { msg: "Not an XML document" } }
     if out.visuals.len() == 0u64 {
         for g in out.geometries {
-            out.visuals.push(Visual { name: g.name.clone(), url: g.id.clone(), transform: identity(), bindings: Map.new<str, str>() })
+            out.visuals.push(Visual { name: g.name.clone(), url: g.id.clone(), transform: identity(), bindings: Map.new<str, str>(), ancestors: Vec.new<str>() })
         }
     }
     out
