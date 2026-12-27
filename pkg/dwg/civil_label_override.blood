@@ -59,6 +59,16 @@ priv fn kind_holds(scan: DwgScan, key: u32, style: u64) -> bool {
     false
 }
 
+priv fn names_text_style(scan: DwgScan, e: LabelEntity) -> bool {
+    for (code, h) in e.references {
+        if code != 5u8 || h == 0u64 { continue }
+        if record_index(scan, h) is .Some(index) {
+            if scan.records[index].dxf_name == "AECC_LABEL_TEXT_STYLE" { return true }
+        }
+    }
+    false
+}
+
 priv fn text_position(scan: DwgScan, e: LabelEntity, i: u64) -> Option<LabelRevision> {
     let segment = e.class == "AECC_PARCEL_SEGMENT_LABEL" || e.class == "AECC_GENERAL_SEGMENT_LABEL"
     if segment && e.group.labels.len() != 1u64 { return .None }
@@ -71,14 +81,9 @@ priv fn text_position(scan: DwgScan, e: LabelEntity, i: u64) -> Option<LabelRevi
     }
     let network = e.network_anchor()
     if !segment && network is .None { return .None }
+    if names_text_style(scan, e) { return .Some(.Text) }
     let last = 0u64
-    for (code, h) in e.references {
-        if code != 5u8 || h == 0u64 { continue }
-        last = h
-        if record_index(scan, h) is .Some(index) {
-            if scan.records[index].dxf_name == "AECC_LABEL_TEXT_STYLE" { return .Some(.Text) }
-        }
-    }
+    for (code, h) in e.references { if code == 5u8 && h != 0u64 { last = h } }
     if segment {
         let target = collector_text(scan, last) ?? return .None
         return .Some(.Insert(e.references.len(), false, target))
@@ -156,6 +161,67 @@ priv fn edit_label(data: [u8], handle: u64, i: u64, position: Option<model.types
 
 pub fn drag_label(data: [u8], handle: u64, index: u64, point: model.types.Vec3) -> Vec<u8> fails { Error } {
     edit_label(data, handle, index, .Some(point), "")?
+}
+
+priv fn override_kind(value: StyleValue) -> Option<u8> {
+    match value {
+        .Number(_) => .Some(2u8)
+        .Byte(_) => .Some(3u8)
+        .Vector(_) => .Some(9u8)
+        .Integer(_) => .Some(13u8)
+        .Reference(held) => if held == 0u64 { Option<u8>.Some(16u8) } else { .None }
+        .Text(_) => .Some(24u8)
+        _ => .None
+    }
+}
+
+priv fn carried_property(label: GroupLabel, p: LabelProperty) -> bool {
+    for blocks in label.overrides {
+        for block in blocks {
+            for held in block.properties {
+                if held.id == p.id && held.set == p.set && held.value == p.value { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn network_overrides(label: GroupLabel, overrides: [Vec<Vec<LabelProperty>>]) -> Option<Vec<Vec<LabelBlock>>> {
+    let out = Vec.new<Vec<LabelBlock>>()
+    for override_blocks in overrides {
+        let blocks = Vec.new<LabelBlock>()
+        for list in override_blocks {
+            if list.len() == 0u64 || list.len() > 31u64 { return .None }
+            let properties = Vec.new<LabelProperty>()
+            for p in list {
+                if p.id != 44u8 && p.id != 42u8 && !carried_property(label, p) { return .None }
+                properties.push(LabelProperty { id: p.id, set: p.set, kind: override_kind(p.value) ?? return .None, value: p.value.clone() })
+            }
+            blocks.push(LabelBlock { words: (0i32, 0i32), bits: 0u8, code: (list.len() * 8u64).to_u8(), properties: move properties })
+        }
+        if blocks.len() > 0u64 { out.push(move blocks) }
+    }
+    .Some(move out)
+}
+
+pub fn set_network_label(data: [u8], handle: u64, overrides: [Vec<Vec<LabelProperty>>]) -> Vec<u8> fails { Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail Error { msg: "Label edits require R2018" } }
+    let scan = scan_dwg_aec(data)?
+    let index = record_index(scan, handle) ?? fail Error { msg: "Missing label group" }
+    let e = scan.label_entity(index) ?? fail Error { msg: "Invalid label group" }
+    if !network_label(e.class) || e.group.labels.len() != 1u64 { fail Error { msg: "Expected one network label" } }
+    let text = false
+    for override_blocks in overrides {
+        for list in override_blocks {
+            for p in list { if p.id == 44u8 { text = true } }
+        }
+    }
+    let edit = LabelRevision.Text
+    if text && !names_text_style(scan, e) { edit = text_position(scan, e, 0u64) ?? fail Error { msg: "No text style for the override" } }
+    let held = network_overrides(e.group.labels[0u64], overrides) ?? fail Error { msg: "Unsupported override property" }
+    e.group.labels[0u64].overrides = move held
+    let record = revised_labels(scan, index, e.group, edit) ?? fail Error { msg: "Unsupported override layout" }
+    write_grade(data, handle, move record)?
 }
 
 pub fn set_label_text(data: [u8], handle: u64, index: u64, text: str) -> Vec<u8> fails { Error } {
