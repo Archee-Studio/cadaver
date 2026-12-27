@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { source, versionSource } from "./version";
 
 const root = join(import.meta.dir, "..");
 const read = (path: string) => readFileSync(join(root, path), "utf8");
@@ -20,7 +21,7 @@ for (const name of new Set(files.map((path) => path.split("/")[0] ?? path))) {
 }
 
 const version = read("VERSION").trim();
-if (!/^\d+\.\d+\.\d+$/.test(version)) problems.push(`VERSION says ${version}, which is not a version`);
+if (read(source) !== versionSource(version)) problems.push(`Run just version ${version} to sync the DWG product version`);
 
 for (const path of files.filter((name) => name.endsWith(".md"))) {
   for (const [, link = ""] of read(path).matchAll(/(?:\]\(|(?:src|srcset|href)=")([^)"\s]+)/g)) {

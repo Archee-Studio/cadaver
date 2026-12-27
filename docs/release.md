@@ -5,7 +5,7 @@
 - `0.0.0` is the port in progress.
 - `0.0.1` is the first release: the full engine in Blood, passing every check.
 
-1. Change `VERSION` in a pull request.
+1. Run `just version 0.0.1` with the intended version. Include `VERSION` and `pkg/model/release.blood` in the pull request. The latter supplies the product version embedded in DWG files. `just check` verifies they agree.
 2. After it merges, tag that commit `v` and the version, for example `v0.0.1`.
 3. The release workflow checks the tag against `VERSION` and drafts the release.
 4. A person reads the draft and publishes it.

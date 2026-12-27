@@ -6,6 +6,10 @@ For a catalog handle, `records.lookup(handle)` gives its owner, extension dictio
 
 `decode(handle)` reads additional classes on demand. The result distinguishes wipeout and raster settings, image reactors, underlay definitions, block representations, ID buffers, index timestamps, layer indexes, sun settings, geodata, spatial filters and typed data tables. Unsupported schemas and damaged payloads return `.None`. The source bytes stay available. A record without a supported typed body can still have valid ownership and reactor information.
 
+## Drawing times
+
+`CadDocument.times` holds creation and update dates as Julian days. DXF keeps local dates and, from R2000, UTC dates. DWG headers and auxiliary headers use the UTC date when present and otherwise the local date. A DWG read supplies that same value for both dates. Editing and user timer durations are in days. DWG saves round to the nearest millisecond and leave unset times at zero. The 24 time bytes in the DWG summary section remain independent in `summary_info.time_data`.
+
 ## Handle sections
 
 Pass the decompressed `AcDb:Handles` bytes to `dwg.sections.read_checked_handles` for a structural check and a separate `crc_valid` flag. On damage, inspect the recovered `entries` even if `complete` is false. The ordinary reader skips checksums. Both stop an incomplete pair before the next checksum. Binary delta edits require a complete map with valid checksums.
@@ -314,6 +318,10 @@ Use `dxf.ext.patch_objects` for the selected handles. The extended writer also p
 
 `DwgObjectsResult.decode(handle)` returns an owned `.Layout` or `.Plot` for editing with `ObjectEdit.Layout` or `ObjectEdit.Plot`. The editor keeps tab order, names, model-space identity, viewport lists, UCS and plot references fixed. Set the paper size through `settings.paper_size` or the equivalent `Layout.paper_size`. Conflicting changes fail. A fresh drawing rejects external viewport, UCS, view and visual style references it cannot bind.
 
+## Drawing times
+
+`CadDocument.times` holds creation and update dates as Julian days. DXF keeps local dates and, from R2000, UTC dates. DWG headers and auxiliary headers use the UTC date when present and otherwise the local date. A DWG read supplies that same value for both dates. Editing and user timer durations are in days. DWG saves round to the nearest millisecond and leave unset times at zero. The 24 time bytes in the DWG summary section remain independent in `summary_info.time_data`.
+
 ## Handle sections
 
 Pass the decompressed `AcDb:Handles` bytes to `dwg.sections.read_checked_handles` for a structural check and a separate `crc_valid` flag. On damage, inspect the recovered `entries` even if `complete` is false. The ordinary reader skips checksums. Both stop an incomplete pair before the next checksum. Binary delta edits require a complete map with valid checksums.
@@ -437,6 +445,8 @@ The extended DWG reader keeps placements in `raster_images`. Its `embedded` fiel
 Use `model.cells.TableStyle.from_settings` to build a table style with title, header and data rows. Call `create_cell_style(name, source)` with an existing cell name to copy its formatting, or an empty string to start with default formatting. The method returns a new ID. Find a row in `overrides` by `cell_index(name)` or `cell_index_by_id(id)`. The second item in each pair holds the named cell. The three built-in row names cannot be renamed or deleted.
 
 Use `set_edge_hidden` on the named cell for a grid edge and `set_merge_all` or `set_margins` on its style. Push the finished style into `NamedObjects.native_table_styles`. Fresh R2018 files list basic `table_styles` first, then native styles. Nonzero text style and linetype handles must identify symbols in the input drawing. Template references and legacy cell maps require the source drawing.
+
+Set `settings.annotative` on a native table style or a member of `ExtendedDxfDoc.named_table_styles`. Basic DWG styles expose `annotative` directly. The marker follows the same absent, enabled and disabled states as text styles. Extended DXF saves update the stored object while preserving other applications. R2018 DWG saves register `AcadAnnotative`. A DWG object patch can change the marker alongside cell edits if that application is already registered.
 
 Use `ObjectEdit.TableStyle` with a decoded modern style to append cells, rename custom cells and add grid edges in an existing drawing. A new cell with no font uses the drawing’s Standard text style or its first available text style. A copied cell keeps its source font. Existing cell IDs, row names, font references and border linetypes stay fixed. Removing cells from a source drawing is rejected because tables may reference them by ID.
 

@@ -4,11 +4,11 @@ A single hatch covers a square panel with a grid of square holes. One horizontal
 
 | Holes | Parts | Rust ms | Blood ms | Rust time / Blood time | Rust MiB | Blood MiB |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 64 | 3,392 | 0.7446 | 0.2746 | 2.71× | 4.97 | 2.74 |
-| 256 | 13,440 | 3.9032 | 0.9540 | 4.09× | 10.99 | 3.83 |
-| 1,024 | 53,504 | 30.9710 | 4.0894 | 7.57× | 35.46 | 8.18 |
-| 4,096 | 213,504 | 327.4020 | 18.9671 | 17.26× | 133.18 | 25.34 |
-| 16,384 | 852,992 | 4,646.9957 | 87.3798 | 53.18× | 523.70 | 94.54 |
+| 64 | 3,392 | 0.7666 | 0.3250 | 2.36× | 4.88 | 2.93 |
+| 256 | 13,440 | 3.8751 | 1.1225 | 3.45× | 11.00 | 4.37 |
+| 1,024 | 53,504 | 31.0381 | 4.8046 | 6.46× | 35.29 | 10.41 |
+| 4,096 | 213,504 | 327.5857 | 22.4277 | 14.61× | 133.14 | 34.87 |
+| 16,384 | 852,992 | 4,576.4729 | 101.7298 | 44.99× | 523.59 | 127.74 |
 
 [All 80 samples](linux.csv) include eight fresh processes per implementation and size on a four-vCPU AMD EPYC Linux VM. The order reversed each round. Times are medians for explosion alone, with input setup, output inspection and destruction outside the timer. Memory is median peak resident size for the whole process.
 
