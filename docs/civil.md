@@ -79,6 +79,12 @@ Use `model.arrangement.build(paths)` to number the faces on the left and right o
 
 Call `arrangement.topology(container, site)` with distinct nonzero handles to obtain a fresh site graph. `graph.boundary(face_ids)` follows the perimeter of the selected faces and measures circular segments directly. Pass the graph to `dwg.civil_network.write_topology` with member handles in path order and parcel handles in face order. The in-memory closing point repeats the first point. Closed edges store it once in the drawing. This path builds a new lot and feature line network. It does not recover the editing history of an existing site.
 
+### Locate a parcel and place its label
+
+Use `arrangement.face_at(point, preferred_id)` to select a bounded face. A preferred face wins when the point lies in that face or on its boundary. Pass zero to choose the smallest containing face. `arrangement.label_point(face_id)` returns a candidate XY location for a parcel label. It tests clearance along both axes through the center of the extents and uses angle bisectors for triangles. Arc samples start at the stored node so rounding at a shared endpoint cannot open a gap during the containment test.
+
+Use `model.arrangement.drawn_rings(paths)` to keep independently drawn closed parcels intact where they overlap. To add a final path while keeping existing face IDs, pass `build_keeping(paths, keep, read)` the full ordered set of paths, a list of face IDs paired with a vertex on the side to retain and the earlier face records. Either list can be empty. Set `path.alignment` instead of `path.feature` for a solved alignment path that should have priority when assigning a divided face.
+
 ## Grading
 
 Use `scan.grading(index)` to read the parcel and label style of an `AECC_GRADING` entity. `scan.grading_group(index)` returns either the tree of name tags and group handles or a named group with its parcel, members, creator and optional tessellation settings. The longer settings layout leaves the automatic surface and volume flags unknown.
