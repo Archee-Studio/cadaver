@@ -96,6 +96,12 @@ External references are data only. The reader never opens a linked file, connect
 
 Use `replace_data_object` to change an `INDEX` timestamp, the names in a `LAYERFILTER`, bounds in a `PARTIAL_VIEWING_INDEX` or points in a `BREAKDATA` record. Keep the original object references and version. Layer and spatial caches are read-only. Saving preserves their source records without rebuilding the caches.
 
+## DXF cloud schemes and context data
+
+Use `data_object` to read both sets of point cloud color ramps, the three default scheme names, geographic map display settings and named context entries. `replace_data_object` accepts new ramp colors and visibility, display settings or context labels. Keep the object version and the ordered context handles.
+
+`VbaProject` returns storage bytes only when the hexadecimal chunks match the declared length. These bytes are read-only and never run. The command history, scope, state manager and document options variants identify records whose original bodies pass through unchanged.
+
 ## DXF section settings and detail views
 
 `ExtendedDxfDoc.section_object(handle)` returns the live section manager, generation settings or detail view style. A generation type selects source objects and a destination block or file. Its geometry settings include layer, linetype, plot style, transparency and hatch options.
@@ -174,7 +180,9 @@ For a standalone payload, `table.descriptor()` encodes the schema and `table.rec
 
 ## Writing Map 3D attributes
 
-Add each `model.map_data.Table` to `NamedObjects.map_tables`. Add one `model.map_data.Row` to `map_records` for each attachment. Set `entity` to the source entity handle and `table` to the zero-based index in `map_tables`. Supply `values` in field order. Use `write_dwg_ac32_objects` to assign the final handles.
+For a fresh DXF, call `dxf.writer.write_dxf_map_data(document, tables, rows)`. Supply a list of `model.map_data.Table` definitions and a list of `model.map_data.Row` attachments. Set each row's `entity` to a nonzero handle of a typed entity in the document and `table` to the zero-based table index. The writer shares the host dictionary with insert clipping and legacy polyline vertex IDs. Use `patch_map_data` to edit rows in an existing drawing.
+
+For DWG, add each `model.map_data.Table` to `NamedObjects.map_tables`. Add one `model.map_data.Row` to `map_records` for each attachment. Set `entity` to the source entity handle and `table` to the zero-based index in `map_tables`. Supply `values` in field order. Use `write_dwg_ac32_objects` to assign the final handles.
 
 ```blood
 let a = dwg.writer_ac32.NamedObjects.new()
