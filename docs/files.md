@@ -310,6 +310,12 @@ Use `read_gltf_assembly(data, resources)` or `read_glb_assembly(data)` for stati
 
 `solid.gltf.write_assembly` takes meshes and instances in parent-first order. Multiple instances can share a mesh. It removes zero-area triangles, welds corners that have identical positions and normals, and flips triangles that face away from their supplied normals. Each primitive uses at most 65,535 vertices.
 
+### Mesh seams
+
+Use `solid.split.check_mesh(positions)` on consecutive triples of double-precision corners. It reports the bounding box, signed volume, triangle count and three edge counts. One incident face leaves an open edge. Two faces traversing an edge in the same direction have inconsistent winding. More than two faces make an edge nonmanifold. `solid.split.open_edges` returns directed endpoint pairs in coordinate order.
+
+`solid.split.heal_cracks(positions, normals, tolerance)` welds corners within one hundredth of the tolerance, drops degenerate and needle triangles and splits open edges at nearby boundary vertices. Missing corner normals use the original face normal. The result gives the number of inserted vertices and the repaired surface. Use a positive tolerance in drawing units. The operation stops after eight passes or when a pass inserts nothing. Check the result before treating it as a closed volume.
+
 ## Plotting and editing
 
 `Drawing.open_plot` also decodes extended records for SVG, PDF and PNG output. When a DIMENSION references a populated drawing block, Vellum uses its stored lines, arrowheads and labels at the group 12 offset. Dimensions without a usable block use approximate geometry. [DXF](dxf.md#tables) and [DWG tables](objects.md#table-entities) use their saved row heights, column widths and merged borders. Unsupported hatch edges and large solid fills can appear as outlines. Use `plot.viewport.project` for a single viewport. For a full layout, select any viewport on it by zero-based index.
