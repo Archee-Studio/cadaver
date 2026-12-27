@@ -1,5 +1,28 @@
 namespace bits.lz
 
+const HASH_SIZE: u64 = 32768u64
+
+pub struct Encoder {
+    head: Vec<i32> = Vec.new<i32>()
+    prev: Vec<i32> = Vec.new<i32>()
+    order: Vec<u8> = Vec.new<u8>()
+    next: u64 = 0u64
+}
+
+pub fn Encoder.new() -> Encoder {
+    Encoder {}
+}
+
+priv fn Encoder.start(mut e: Encoder, size: u64) -> i32 {
+    if e.head.is_empty() || size > 0x7FFFFFFFu64 - e.next {
+        e.head = Vec.filled<i32>(HASH_SIZE,-1i32)
+        e.next = 0u64
+    }
+    let base = e.next
+    e.next = if size > 0x7FFFFFFFu64 { 0x7FFFFFFFu64 } else { base + size }
+    base.to_i32()
+}
+
 const AC18_MAX_PREALLOC: u64 = 65536u64
 
 fn read_ext_length(src: [u8], mut si: u64) -> u64 {
@@ -18,44 +41,58 @@ fn read_ext_length(src: [u8], mut si: u64) -> u64 {
     total
 }
 
-fn copy_literals_ac18(src: [u8], mut si: u64, mut output: Vec<u8>, count: u64, max_size: u64) {
-    let src_rem: u64 = if src.len() > si { src.len() - si } else { 0u64 }
-    let out_rem: u64 = if max_size > output.len() { max_size - output.len() } else { 0u64 }
-    let n: u64 = if count < src_rem { count } else { src_rem }
-    if out_rem < n { n = out_rem }
-    let i: u64 = 0u64
-    while i < n {
-        output.push(src[si + i])
-        i = i + 1u64
+@inline
+fn copy_literals_ac18(src: [u8], mut si: u64, mut output: Vec<u8>, mut written: u64, count: u64, max_size: u64) {
+    if count == 0u64 || si >= src.len() || written >= max_size { return }
+    let n = if count < src.len()-si { count } else { src.len()-si }
+    if n > max_size-written { n = max_size-written }
+    if written+n > output.len() { output.resize_u8(written+n,0u8) }
+    if n <= 3u64 {
+        output[written] = src[si]
+        if n >= 2u64 { output[written+1u64] = src[si+1u64] }
+        if n == 3u64 { output[written+2u64] = src[si+2u64] }
+    } else {
+        std.Vec.copy_from_slice(mut output,written,src,si,n)
     }
-    si = si + n
+    si = si+n
+    written = written+n
 }
 
-fn copy_match_ac18(mut output: Vec<u8>, offset: u64, length: u64, max_size: u64) {
-    let out_rem: u64 = if max_size > output.len() { max_size - output.len() } else { 0u64 }
-    let n: u64 = if length < out_rem { length } else { out_rem }
-    if n == 0u64 { return }
-    let cur_len: u64 = output.len()
-    let from: u64 = if cur_len > offset { cur_len - offset } else { 0u64 }
-    if from == cur_len {
-        output.resize_u8(cur_len+n,0u8)
-        return
+priv fn repeat_match(mut dst: Vec<u8>, start: u64, distance: u64, length: u64) {
+    let source = start - distance
+    let filled = 0u64
+    while filled < length {
+        let available = distance + filled
+        let count = if available < length - filled { available } else { length - filled }
+        dst.copy_within(start + filled,source,count)
+        filled = filled + count
     }
-    let end = from+n
-    while from < end {
-        let b = output[from]
-        output.push(b)
-        from = from+1u64
+}
+
+@inline
+fn copy_match_ac18(mut output: Vec<u8>, mut written: u64, offset: u64, length: u64, max_size: u64) {
+    if written >= max_size || length == 0u64 { return }
+    let n = if length < max_size-written { length } else { max_size-written }
+    let distance = if offset < written { offset } else { written }
+    if written+n > output.len() { output.resize_u8(written+n,0u8) }
+    if distance > 0u64 {
+        if n >= 16u64 { repeat_match(mut output,written,distance,n) }
+        else {
+            let i = written
+            while i < written+n { output[i] = output[i-distance]; i = i+1u64 }
+        }
     }
+    written = written+n
 }
 
 pub fn decompress_ac18(src: [u8], expected_len: u64) -> Vec<u8> {
     let cap: u64 = if expected_len < AC18_MAX_PREALLOC { expected_len } else { AC18_MAX_PREALLOC }
-    let output: Vec<u8> = Vec.with_capacity<u8>(cap)
+    let written = 0u64
     let src_len: u64 = src.len()
     if src_len == 0u64 || expected_len == 0u64 {
-        return output
+        return Vec.new<u8>()
     }
+    let output = Vec.filled<u8>(cap,0u8)
     let si: u64 = 0u64
     let first: u8 = src[si]
     si = si + 1u64
@@ -69,9 +106,9 @@ pub fn decompress_ac18(src: [u8], expected_len: u64) -> Vec<u8> {
         si = si - 1u64
         0u64
     }
-    copy_literals_ac18(src, mut si, mut output, lit_count, expected_len)
+    copy_literals_ac18(src, mut si, mut output, mut written, lit_count, expected_len)
 
-    while si < src_len && output.len() < expected_len {
+    while si < src_len && written < expected_len {
         let opcode: u8 = src[si]
         si = si + 1u64
         if opcode >= 0x40u8 {
@@ -82,8 +119,8 @@ pub fn decompress_ac18(src: [u8], expected_len: u64) -> Vec<u8> {
             let op_u: u64 = opcode.to_u64()
             let offset: u64 = (((op_u & 0x0Cu64) >> 2u64) | (b1 << 2u64)) + 1u64
             let trailing: u64 = op_u & 0x03u64
-            copy_match_ac18(mut output, offset, length, expected_len)
-            copy_literals_ac18(src, mut si, mut output, trailing, expected_len)
+            copy_match_ac18(mut output, mut written, offset, length, expected_len)
+            copy_literals_ac18(src, mut si, mut output, mut written, trailing, expected_len)
         } else if opcode >= 0x21u8 {
             let length: u64 = (opcode & 0x1Fu8).to_u64() + 2u64
             if si + 1u64 >= src_len { break }
@@ -93,8 +130,8 @@ pub fn decompress_ac18(src: [u8], expected_len: u64) -> Vec<u8> {
             si = si + 1u64
             let offset: u64 = ((b1 >> 2u64) | (b2 << 6u64)) + 1u64
             let trailing: u64 = b1 & 0x03u64
-            copy_match_ac18(mut output, offset, length, expected_len)
-            copy_literals_ac18(src, mut si, mut output, trailing, expected_len)
+            copy_match_ac18(mut output, mut written, offset, length, expected_len)
+            copy_literals_ac18(src, mut si, mut output, mut written, trailing, expected_len)
         } else if opcode == 0x20u8 {
             let length: u64 = read_ext_length(src, mut si) + 0x21u64
             if si + 1u64 >= src_len { break }
@@ -104,8 +141,8 @@ pub fn decompress_ac18(src: [u8], expected_len: u64) -> Vec<u8> {
             si = si + 1u64
             let offset: u64 = ((b1 >> 2u64) | (b2 << 6u64)) + 1u64
             let trailing: u64 = b1 & 0x03u64
-            copy_match_ac18(mut output, offset, length, expected_len)
-            copy_literals_ac18(src, mut si, mut output, trailing, expected_len)
+            copy_match_ac18(mut output, mut written, offset, length, expected_len)
+            copy_literals_ac18(src, mut si, mut output, mut written, trailing, expected_len)
         } else if opcode == 0x11u8 {
             break
         } else if opcode >= 0x10u8 {
@@ -123,17 +160,18 @@ pub fn decompress_ac18(src: [u8], expected_len: u64) -> Vec<u8> {
             si = si + 1u64
             let offset: u64 = ((b1 >> 2u64) | (b2 << 6u64) | ((op_u & 0x08u64) << 11u64)) + 0x4000u64
             let trailing: u64 = b1 & 0x03u64
-            copy_match_ac18(mut output, offset, length, expected_len)
-            copy_literals_ac18(src, mut si, mut output, trailing, expected_len)
+            copy_match_ac18(mut output, mut written, offset, length, expected_len)
+            copy_literals_ac18(src, mut si, mut output, mut written, trailing, expected_len)
         } else {
             let count: u64 = if opcode == 0x00u8 {
                 read_ext_length(src, mut si) + 0x0Fu64 + 3u64
             } else {
                 opcode.to_u64() + 3u64
             }
-            copy_literals_ac18(src, mut si, mut output, count, expected_len)
+            copy_literals_ac18(src, mut si, mut output, mut written, count, expected_len)
         }
     }
+    if output.len() != written { output.resize_u8(written,0u8) }
     output
 }
 
@@ -160,11 +198,9 @@ fn ac18_write_literal_length(mut dest: Vec<u8>, source: [u8], start: u64, length
     if length > 3u64 {
         ac18_write_opcode(mut dest, 0u8, length - 1u64, 0x11u64)
     }
-    let i: u64 = 0u64
-    while i < length {
-        dest.push(source[start + i])
-        i = i + 1u64
-    }
+    let at = dest.len()
+    dest.resize_u8(at + length,0u8)
+    std.Vec.copy_from_slice(mut dest,at,source,start,length)
 }
 
 fn ac18_apply_mask(mut dest: Vec<u8>, match_pos_in: u64, compression_offset: u64, mask: u64) {
@@ -210,6 +246,11 @@ fn ac18_hash(source: [u8], pos: u64) -> u64 {
 }
 
 pub fn compress_ac18(src: [u8]) -> Vec<u8> {
+    let e = Encoder.new()
+    e.compress_ac18(src)
+}
+
+pub fn Encoder.compress_ac18(mut e: Encoder, src: [u8]) -> Vec<u8> {
     let total_size: u64 = src.len()
     let dest: Vec<u8> = Vec.with_capacity<u8>(total_size + 16u64)
     if total_size == 0u64 {
@@ -230,14 +271,7 @@ pub fn compress_ac18(src: [u8]) -> Vec<u8> {
         dest.push(0x00u8)
         return dest
     }
-    let block: Vec<i32> = Vec.with_capacity<i32>(0x8000u64)
-    let bi: u64 = 0u64
-    while bi < 0x8000u64 {
-        block.push(-1i32)
-        bi = bi + 1u64
-    }
-
-    let initial_offset: u64 = 0u64
+    let base = if total_size >= 24u64 { e.start(total_size) } else { 0i32 }
     let total_offset: u64 = total_size
     let curr_offset: u64 = 0u64
     let curr_position: u64 = 4u64
@@ -247,22 +281,22 @@ pub fn compress_ac18(src: [u8]) -> Vec<u8> {
 
     while curr_position < loop_limit {
         let value_index: u64 = ac18_hash(src, curr_position)
-        let value: i32 = block[value_index]
+        let value: i32 = e.head[value_index] - base
         let found: bool = false
         let chunk_offset: u64 = 0u64
         let chunk_match_pos: u64 = 0u64
-        let valid: bool = value >= initial_offset.to_i32()
+        let valid: bool = value >= 0i32
         let mp: u64 = if valid { curr_position - value.to_u64() } else { 0xFFFFFFFFu64 }
 
         if valid && mp <= 0xBFFFu64 {
             let v: u64 = value.to_u64()
             if mp > 0x400u64 && src[curr_position + 3u64] != src[v + 3u64] {
                 value_index = (value_index & 0x7FFu64) ^ 0x401Fu64
-                value = block[value_index]
-                valid = value >= initial_offset.to_i32()
+                value = e.head[value_index] - base
+                valid = value >= 0i32
                 mp = if valid { curr_position - value.to_u64() } else { 0xFFFFFFFFu64 }
                 if !valid || mp > 0xBFFFu64 || (mp > 0x400u64 && src[curr_position + 3u64] != src[value.to_u64() + 3u64]) {
-                    block[value_index] = curr_position.to_i32()
+                    e.head[value_index] = base + curr_position.to_i32()
                     curr_position = curr_position + 1u64
                     continue
                 }
@@ -284,7 +318,7 @@ pub fn compress_ac18(src: [u8]) -> Vec<u8> {
                 }
             }
         }
-        block[value_index] = curr_position.to_i32()
+        e.head[value_index] = base + curr_position.to_i32()
         if !found {
             curr_position = curr_position + 1u64
             continue
@@ -537,14 +571,8 @@ fn ac21_copy_literal(src: [u8], mut si: u64, mut dst: Vec<u8>, mut di: u64, leng
     if avail_src < remaining { remaining = avail_src }
     if avail_dst < remaining { remaining = avail_dst }
     while remaining >= 32u64 {
-        ac21_copy_4b(src, si + 24u64, mut dst, di)
-        ac21_copy_4b(src, si + 28u64, mut dst, di + 4u64)
-        ac21_copy_4b(src, si + 16u64, mut dst, di + 8u64)
-        ac21_copy_4b(src, si + 20u64, mut dst, di + 12u64)
-        ac21_copy_4b(src, si + 8u64, mut dst, di + 16u64)
-        ac21_copy_4b(src, si + 12u64, mut dst, di + 20u64)
-        ac21_copy_4b(src, si, mut dst, di + 24u64)
-        ac21_copy_4b(src, si + 4u64, mut dst, di + 28u64)
+        ac21_copy_16b(src,si+16u64,mut dst,di)
+        ac21_copy_16b(src,si,mut dst,di+16u64)
         si = si + 32u64
         di = di + 32u64
         remaining = remaining - 32u64
@@ -613,7 +641,12 @@ fn ac21_read_instructions(src: [u8], mut si: u64, mut op_code: u32, mut length: 
 
 fn ac21_copy_back_ref(mut dst: Vec<u8>, dst_index: u64, length: u32, src_offset: u32) {
     let off: u64 = src_offset.to_u64()
-    if off > dst_index || length == 0u32 { return }
+    if off == 0u64 || off > dst_index || length == 0u32 || dst_index >= dst.len() { return }
+    if length >= 16u32 {
+        let n = if length.to_u64() < dst.len()-dst_index { length.to_u64() } else { dst.len()-dst_index }
+        repeat_match(mut dst,dst_index,off,n)
+        return
+    }
     let initial_index: u64 = dst_index - off
     let max_index: u64 = initial_index + length.to_u64()
     let di: u64 = dst_index
@@ -677,202 +710,28 @@ pub fn decompress_ac21(src: [u8], expected_len: u64) -> Vec<u8> {
         return Vec.new<u8>()
     }
     let work_len: u64 = if expected_len < 32u64 { 32u64 } else { expected_len }
-    let buf: Vec<u8> = Vec.with_capacity<u8>(work_len)
-    let i: u64 = 0u64
-    while i < work_len {
-        buf.push(0u8)
-        i = i + 1u64
-    }
-    ac21_decompress_inner(src, mut buf)
-    if expected_len < 32u64 {
-        let out: Vec<u8> = Vec.with_capacity<u8>(expected_len)
-        i = 0u64
-        while i < expected_len {
-            out.push(buf[i])
-            i = i + 1u64
-        }
-        out
-    } else {
-        buf
-    }
+    let buf = Vec.filled<u8>(work_len,0u8)
+    ac21_decompress_inner(src,mut buf)
+    if expected_len < work_len { buf.resize_u8(expected_len,0u8) }
+    buf
 }
 
-const AC21_HASH_SIZE: u64 = 32768u64
 const AC21_HASH_MASK: u64 = 32767u64
 const AC21_MAX_OFFSET: u64 = 65536u64
 const AC21_WINDOW_MASK: u64 = 65535u64
 const AC21_MIN_MATCH: u32 = 3u32
 const AC21_MAX_CHAIN: u64 = 64u64
 
-@inline
-fn ac21_assign_1(mut fwd: Vec<u8>, base: u64, si: u64, di: u64) {
-    fwd[base + di] = si.to_u8()
-}
-
-@inline
-fn ac21_assign_2(mut fwd: Vec<u8>, base: u64, si: u64, di: u64) {
-    fwd[base + di] = (si + 1u64).to_u8()
-    fwd[base + di + 1u64] = si.to_u8()
-}
-
-@inline
-fn ac21_assign_3(mut fwd: Vec<u8>, base: u64, si: u64, di: u64) {
-    fwd[base + di] = (si + 2u64).to_u8()
-    fwd[base + di + 1u64] = (si + 1u64).to_u8()
-    fwd[base + di + 2u64] = si.to_u8()
-}
-
-@inline
-fn ac21_assign_4(mut fwd: Vec<u8>, base: u64, si: u64, di: u64) {
-    let i: u64 = 0u64
-    while i < 4u64 {
-        fwd[base + di + i] = (si + i).to_u8()
-        i = i + 1u64
-    }
-}
-
-@inline
-fn ac21_assign_8(mut fwd: Vec<u8>, base: u64, si: u64, di: u64) {
-    ac21_assign_4(mut fwd, base, si, di)
-    ac21_assign_4(mut fwd, base, si + 4u64, di + 4u64)
-}
-
-@inline
-fn ac21_assign_16(mut fwd: Vec<u8>, base: u64, si: u64, di: u64) {
-    ac21_assign_8(mut fwd, base, si + 8u64, di)
-    ac21_assign_8(mut fwd, base, si, di + 8u64)
-}
-
 fn ac21_build_reorder_tables() -> Vec<u8> {
-    let tbl: Vec<u8> = Vec.with_capacity<u8>(1024u64)
-    let i: u64 = 0u64
-    while i < 1024u64 {
-        tbl.push(0u8)
-        i = i + 1u64
-    }
-    let n: u64 = 1u64
+    let input = Vec.with_capacity<u8>(32u64)
+    let table = Vec.filled<u8>(1024u64,0u8)
+    let n = 1u64
     while n < 32u64 {
-        let base: u64 = n * 32u64
-        if n == 1u64 { ac21_assign_1(mut tbl, base, 0u64, 0u64) }
-        else if n == 2u64 { ac21_assign_2(mut tbl, base, 0u64, 0u64) }
-        else if n == 3u64 { ac21_assign_3(mut tbl, base, 0u64, 0u64) }
-        else if n == 4u64 { ac21_assign_4(mut tbl, base, 0u64, 0u64) }
-        else if n == 5u64 {
-            ac21_assign_1(mut tbl, base, 4u64, 0u64)
-            ac21_assign_4(mut tbl, base, 0u64, 1u64)
-        } else if n == 6u64 {
-            ac21_assign_1(mut tbl, base, 5u64, 0u64)
-            ac21_assign_4(mut tbl, base, 1u64, 1u64)
-            ac21_assign_1(mut tbl, base, 0u64, 5u64)
-        } else if n == 7u64 {
-            ac21_assign_2(mut tbl, base, 5u64, 0u64)
-            ac21_assign_4(mut tbl, base, 1u64, 2u64)
-            ac21_assign_1(mut tbl, base, 0u64, 6u64)
-        } else if n == 8u64 { ac21_assign_8(mut tbl, base, 0u64, 0u64) }
-        else if n == 9u64 {
-            ac21_assign_1(mut tbl, base, 8u64, 0u64)
-            ac21_assign_8(mut tbl, base, 0u64, 1u64)
-        } else if n == 10u64 {
-            ac21_assign_1(mut tbl, base, 9u64, 0u64)
-            ac21_assign_8(mut tbl, base, 1u64, 1u64)
-            ac21_assign_1(mut tbl, base, 0u64, 9u64)
-        } else if n == 11u64 {
-            ac21_assign_2(mut tbl, base, 9u64, 0u64)
-            ac21_assign_8(mut tbl, base, 1u64, 2u64)
-            ac21_assign_1(mut tbl, base, 0u64, 10u64)
-        } else if n == 12u64 {
-            ac21_assign_4(mut tbl, base, 8u64, 0u64)
-            ac21_assign_8(mut tbl, base, 0u64, 4u64)
-        } else if n == 13u64 {
-            ac21_assign_1(mut tbl, base, 12u64, 0u64)
-            ac21_assign_4(mut tbl, base, 8u64, 1u64)
-            ac21_assign_8(mut tbl, base, 0u64, 5u64)
-        } else if n == 14u64 {
-            ac21_assign_1(mut tbl, base, 13u64, 0u64)
-            ac21_assign_4(mut tbl, base, 9u64, 1u64)
-            ac21_assign_8(mut tbl, base, 1u64, 5u64)
-            ac21_assign_1(mut tbl, base, 0u64, 13u64)
-        } else if n == 15u64 {
-            ac21_assign_2(mut tbl, base, 13u64, 0u64)
-            ac21_assign_4(mut tbl, base, 9u64, 2u64)
-            ac21_assign_8(mut tbl, base, 1u64, 6u64)
-            ac21_assign_1(mut tbl, base, 0u64, 14u64)
-        } else if n == 16u64 { ac21_assign_16(mut tbl, base, 0u64, 0u64) }
-        else if n == 17u64 {
-            ac21_assign_8(mut tbl, base, 9u64, 0u64)
-            ac21_assign_1(mut tbl, base, 8u64, 8u64)
-            ac21_assign_8(mut tbl, base, 0u64, 9u64)
-        } else if n == 18u64 {
-            ac21_assign_1(mut tbl, base, 17u64, 0u64)
-            ac21_assign_16(mut tbl, base, 1u64, 1u64)
-            ac21_assign_1(mut tbl, base, 0u64, 17u64)
-        } else if n == 19u64 {
-            ac21_assign_3(mut tbl, base, 16u64, 0u64)
-            ac21_assign_16(mut tbl, base, 0u64, 3u64)
-        } else if n == 20u64 {
-            ac21_assign_4(mut tbl, base, 16u64, 0u64)
-            ac21_assign_8(mut tbl, base, 8u64, 4u64)
-            ac21_assign_8(mut tbl, base, 0u64, 12u64)
-        } else if n == 21u64 {
-            ac21_assign_1(mut tbl, base, 20u64, 0u64)
-            ac21_assign_4(mut tbl, base, 16u64, 1u64)
-            ac21_assign_8(mut tbl, base, 8u64, 5u64)
-            ac21_assign_8(mut tbl, base, 0u64, 13u64)
-        } else if n == 22u64 {
-            ac21_assign_2(mut tbl, base, 20u64, 0u64)
-            ac21_assign_4(mut tbl, base, 16u64, 2u64)
-            ac21_assign_8(mut tbl, base, 8u64, 6u64)
-            ac21_assign_8(mut tbl, base, 0u64, 14u64)
-        } else if n == 23u64 {
-            ac21_assign_3(mut tbl, base, 20u64, 0u64)
-            ac21_assign_4(mut tbl, base, 16u64, 3u64)
-            ac21_assign_8(mut tbl, base, 8u64, 7u64)
-            ac21_assign_8(mut tbl, base, 0u64, 15u64)
-        } else if n == 24u64 {
-            ac21_assign_8(mut tbl, base, 16u64, 0u64)
-            ac21_assign_16(mut tbl, base, 0u64, 8u64)
-        } else if n == 25u64 {
-            ac21_assign_8(mut tbl, base, 17u64, 0u64)
-            ac21_assign_1(mut tbl, base, 16u64, 8u64)
-            ac21_assign_16(mut tbl, base, 0u64, 9u64)
-        } else if n == 26u64 {
-            ac21_assign_1(mut tbl, base, 25u64, 0u64)
-            ac21_assign_8(mut tbl, base, 17u64, 1u64)
-            ac21_assign_1(mut tbl, base, 16u64, 9u64)
-            ac21_assign_16(mut tbl, base, 0u64, 10u64)
-        } else if n == 27u64 {
-            ac21_assign_2(mut tbl, base, 25u64, 0u64)
-            ac21_assign_8(mut tbl, base, 17u64, 2u64)
-            ac21_assign_1(mut tbl, base, 16u64, 10u64)
-            ac21_assign_16(mut tbl, base, 0u64, 11u64)
-        } else if n == 28u64 {
-            ac21_assign_4(mut tbl, base, 24u64, 0u64)
-            ac21_assign_8(mut tbl, base, 16u64, 4u64)
-            ac21_assign_8(mut tbl, base, 8u64, 12u64)
-            ac21_assign_8(mut tbl, base, 0u64, 20u64)
-        } else if n == 29u64 {
-            ac21_assign_1(mut tbl, base, 28u64, 0u64)
-            ac21_assign_4(mut tbl, base, 24u64, 1u64)
-            ac21_assign_8(mut tbl, base, 16u64, 5u64)
-            ac21_assign_8(mut tbl, base, 8u64, 13u64)
-            ac21_assign_8(mut tbl, base, 0u64, 21u64)
-        } else if n == 30u64 {
-            ac21_assign_2(mut tbl, base, 28u64, 0u64)
-            ac21_assign_4(mut tbl, base, 24u64, 2u64)
-            ac21_assign_8(mut tbl, base, 16u64, 6u64)
-            ac21_assign_8(mut tbl, base, 8u64, 14u64)
-            ac21_assign_8(mut tbl, base, 0u64, 22u64)
-        } else {
-            ac21_assign_1(mut tbl, base, 30u64, 0u64)
-            ac21_assign_4(mut tbl, base, 26u64, 1u64)
-            ac21_assign_8(mut tbl, base, 18u64, 5u64)
-            ac21_assign_8(mut tbl, base, 10u64, 13u64)
-            ac21_assign_8(mut tbl, base, 2u64, 21u64)
-            ac21_assign_2(mut tbl, base, 0u64, 29u64)
-        }
+        input.push((n - 1u64).to_u8())
+        ac21_copy_n_reordered(input,0u64,mut table,n * 32u64,n)
         n = n + 1u64
     }
-    tbl
+    table
 }
 
 @overflow(wrap)
@@ -986,27 +845,13 @@ fn ac21_emit_match(mut dest: Vec<u8>, length: u32, offset: u32, chained: bool) {
 
 fn ac21_emit_literals(mut dest: Vec<u8>, src: [u8], reorder: [u8], start: u64, count: u64) {
     let base: u64 = dest.len()
-    let i: u64 = 0u64
-    while i < count {
-        dest.push(0u8)
-        i = i + 1u64
-    }
+    dest.resize_u8(base + count,0u8)
     let off: u64 = 0u64
     while off + 32u64 <= count {
         let si: u64 = start + off
         let co: u64 = base + off
-        let k: u64 = 0u64
-        while k < 4u64 {
-            dest[co + k] = src[si + 24u64 + k]
-            dest[co + 4u64 + k] = src[si + 28u64 + k]
-            dest[co + 8u64 + k] = src[si + 16u64 + k]
-            dest[co + 12u64 + k] = src[si + 20u64 + k]
-            dest[co + 16u64 + k] = src[si + 8u64 + k]
-            dest[co + 20u64 + k] = src[si + 12u64 + k]
-            dest[co + 24u64 + k] = src[si + k]
-            dest[co + 28u64 + k] = src[si + 4u64 + k]
-            k = k + 1u64
-        }
+        ac21_copy_16b(src,si+16u64,mut dest,co)
+        ac21_copy_16b(src,si,mut dest,co+16u64)
         off = off + 32u64
     }
     let rem: u64 = count - off
@@ -1021,11 +866,12 @@ fn ac21_emit_literals(mut dest: Vec<u8>, src: [u8], reorder: [u8], start: u64, c
     }
 }
 
-fn ac21_insert_hash(src: [u8], pos: u64, mut head: Vec<i32>, mut prev: Vec<i32>) {
+@inline
+fn ac21_insert_hash(src: [u8], pos: u64, mut e: Encoder, base: i32) {
     if pos + 2u64 >= src.len() { return }
     let h: u64 = ac21_hash3(src, pos)
-    prev[pos & AC21_WINDOW_MASK] = head[h]
-    head[h] = pos.to_i32()
+    e.prev[pos & AC21_WINDOW_MASK] = e.head[h] - base
+    e.head[h] = base + pos.to_i32()
 }
 
 @derive(Copy)
@@ -1034,11 +880,11 @@ struct Ac21Match {
     offset: u32 = 0u32
 }
 
-fn ac21_find_match(src: [u8], pos: u64, head: [i32], prev: [i32]) -> Ac21Match {
+fn ac21_find_match(src: [u8], pos: u64, e: Encoder, base: i32) -> Ac21Match {
     let src_len: u64 = src.len()
     if pos + 2u64 >= src_len { return Ac21Match {} }
     let h: u64 = ac21_hash3(src, pos)
-    let chain_pos: i32 = head[h]
+    let chain_pos: i32 = e.head[h] - base
     let best_len: u32 = 0u32
     let best_offset: u32 = 0u32
     let chain_count: u64 = 0u64
@@ -1049,13 +895,13 @@ fn ac21_find_match(src: [u8], pos: u64, head: [i32], prev: [i32]) -> Ac21Match {
         let cand: u64 = chain_pos.to_u64()
         let off: u64 = pos - cand
         if off >= AC21_MAX_OFFSET || off == 0u64 {
-            chain_pos = prev[cand & AC21_WINDOW_MASK]
+            chain_pos = e.prev[cand & AC21_WINDOW_MASK]
             chain_count = chain_count + 1u64
             continue
         }
         let bl: u64 = best_len.to_u64()
         if best_len >= AC21_MIN_MATCH && pos + bl < src_len && src[cand + bl] != src[pos + bl] {
-            chain_pos = prev[cand & AC21_WINDOW_MASK]
+            chain_pos = e.prev[cand & AC21_WINDOW_MASK]
             chain_count = chain_count + 1u64
             continue
         }
@@ -1068,7 +914,7 @@ fn ac21_find_match(src: [u8], pos: u64, head: [i32], prev: [i32]) -> Ac21Match {
             best_offset = off.to_u32()
             if ml == max_match { break }
         }
-        chain_pos = prev[cand & AC21_WINDOW_MASK]
+        chain_pos = e.prev[cand & AC21_WINDOW_MASK]
         chain_count = chain_count + 1u64
     }
     if best_len < AC21_MIN_MATCH {
@@ -1085,6 +931,11 @@ fn ac21_patch_trailing(mut dest: Vec<u8>, count: u32) {
 }
 
 pub fn compress_ac21(src: [u8]) -> Vec<u8> {
+    let e = Encoder.new()
+    e.compress_ac21(src)
+}
+
+pub fn Encoder.compress_ac21(mut e: Encoder, src: [u8]) -> Vec<u8> {
     let src_len: u64 = src.len()
     let output: Vec<u8> = Vec.with_capacity<u8>(src_len + 16u64)
     if src_len == 0u64 {
@@ -1105,32 +956,21 @@ pub fn compress_ac21(src: [u8]) -> Vec<u8> {
         return output
     }
 
-    let reorder: Vec<u8> = ac21_build_reorder_tables()
-    let head: Vec<i32> = Vec.with_capacity<i32>(AC21_HASH_SIZE)
-    let i: u64 = 0u64
-    while i < AC21_HASH_SIZE {
-        head.push(-1i32)
-        i = i + 1u64
-    }
-    let prev: Vec<i32> = Vec.with_capacity<i32>(AC21_MAX_OFFSET)
-    i = 0u64
-    while i < AC21_MAX_OFFSET {
-        prev.push(-1i32)
-        i = i + 1u64
-    }
-
+    if e.order.is_empty() { e.order = ac21_build_reorder_tables() }
+    if e.prev.is_empty() { e.prev = Vec.filled<i32>(AC21_MAX_OFFSET,-1i32) }
+    let base = e.start(src_len)
     let first_lit_end: u64 = src_len
     if src_len > 8u64 {
         let init_end: u64 = 8u64
-        i = 0u64
+        let i = 0u64
         while i < init_end {
-            ac21_insert_hash(src, i, mut head, mut prev)
+            ac21_insert_hash(src, i, mut e, base)
             i = i + 1u64
         }
         let scan: u64 = 8u64
         while scan + 2u64 < src_len {
-            ac21_insert_hash(src, scan, mut head, mut prev)
-            let m: Ac21Match = ac21_find_match(src, scan, head, prev)
+            ac21_insert_hash(src, scan, mut e, base)
+            let m: Ac21Match = ac21_find_match(src, scan, e, base)
             if m.len >= AC21_MIN_MATCH {
                 first_lit_end = scan
                 break
@@ -1140,33 +980,33 @@ pub fn compress_ac21(src: [u8]) -> Vec<u8> {
     }
 
     ac21_encode_literal_length(mut output, first_lit_end.to_u32())
-    ac21_emit_literals(mut output, src, reorder, 0u64, first_lit_end)
+    ac21_emit_literals(mut output, src, e.order, 0u64, first_lit_end)
 
     let pos: u64 = first_lit_end
     let last_was_match: bool = false
 
     while pos < src_len {
-        let m: Ac21Match = ac21_find_match(src, pos, head, prev)
+        let m: Ac21Match = ac21_find_match(src, pos, e, base)
         if m.len < AC21_MIN_MATCH || pos + m.len.to_u64() > src_len {
             let lit_start: u64 = pos
-            ac21_insert_hash(src, pos, mut head, mut prev)
+            ac21_insert_hash(src, pos, mut e, base)
             pos = pos + 1u64
             while pos < src_len {
-                let pm: Ac21Match = ac21_find_match(src, pos, head, prev)
+                let pm: Ac21Match = ac21_find_match(src, pos, e, base)
                 if pm.len >= AC21_MIN_MATCH && (pos - lit_start) >= 8u64 {
                     break
                 }
-                ac21_insert_hash(src, pos, mut head, mut prev)
+                ac21_insert_hash(src, pos, mut e, base)
                 pos = pos + 1u64
             }
             let lit_len: u64 = pos - lit_start
             if lit_len >= 8u64 {
                 ac21_encode_literal_length(mut output, lit_len.to_u32())
-                ac21_emit_literals(mut output, src, reorder, lit_start, lit_len)
+                ac21_emit_literals(mut output, src, e.order, lit_start, lit_len)
                 last_was_match = false
             } else if pos >= src_len && last_was_match && lit_len <= 7u64 {
                 ac21_patch_trailing(mut output, lit_len.to_u32())
-                ac21_emit_literals(mut output, src, reorder, lit_start, lit_len)
+                ac21_emit_literals(mut output, src, e.order, lit_start, lit_len)
             } else if pos >= src_len {
                 let padded_len: u64 = if lit_len < 8u64 { 8u64 } else { lit_len }
                 ac21_encode_literal_length(mut output, padded_len.to_u32())
@@ -1180,7 +1020,7 @@ pub fn compress_ac21(src: [u8]) -> Vec<u8> {
                     padded.push(0u8)
                     k = k + 1u64
                 }
-                ac21_emit_literals(mut output, padded, reorder, 0u64, padded_len)
+                ac21_emit_literals(mut output, padded, e.order, 0u64, padded_len)
                 last_was_match = false
             }
             continue
@@ -1191,19 +1031,19 @@ pub fn compress_ac21(src: [u8]) -> Vec<u8> {
         let mend: u64 = pos + m.len.to_u64()
         let hi: u64 = pos
         while hi < mend {
-            ac21_insert_hash(src, hi, mut head, mut prev)
+            ac21_insert_hash(src, hi, mut e, base)
             hi = hi + 1u64
         }
         pos = mend
 
         while pos < src_len {
-            let nm: Ac21Match = ac21_find_match(src, pos, head, prev)
+            let nm: Ac21Match = ac21_find_match(src, pos, e, base)
             if nm.len >= AC21_MIN_MATCH {
                 ac21_emit_match(mut output, nm.len, nm.offset, true)
                 let nend: u64 = pos + nm.len.to_u64()
                 hi = pos
                 while hi < nend {
-                    ac21_insert_hash(src, hi, mut head, mut prev)
+                    ac21_insert_hash(src, hi, mut e, base)
                     hi = hi + 1u64
                 }
                 pos = nend
@@ -1212,13 +1052,13 @@ pub fn compress_ac21(src: [u8]) -> Vec<u8> {
             let gap: u64 = 1u64
             let found_after_gap: bool = false
             while gap <= 7u64 && pos + gap < src_len {
-                let gm: Ac21Match = ac21_find_match(src, pos + gap, head, prev)
+                let gm: Ac21Match = ac21_find_match(src, pos + gap, e, base)
                 if gm.len >= AC21_MIN_MATCH {
                     ac21_patch_trailing(mut output, gap.to_u32())
-                    ac21_emit_literals(mut output, src, reorder, pos, gap)
+                    ac21_emit_literals(mut output, src, e.order, pos, gap)
                     hi = pos
                     while hi < pos + gap {
-                        ac21_insert_hash(src, hi, mut head, mut prev)
+                        ac21_insert_hash(src, hi, mut e, base)
                         hi = hi + 1u64
                     }
                     pos = pos + gap
@@ -1226,7 +1066,7 @@ pub fn compress_ac21(src: [u8]) -> Vec<u8> {
                     let gend: u64 = pos + gm.len.to_u64()
                     hi = pos
                     while hi < gend {
-                        ac21_insert_hash(src, hi, mut head, mut prev)
+                        ac21_insert_hash(src, hi, mut e, base)
                         hi = hi + 1u64
                     }
                     pos = gend
@@ -1239,10 +1079,10 @@ pub fn compress_ac21(src: [u8]) -> Vec<u8> {
                 let rem: u64 = src_len - pos
                 if rem > 0u64 && rem <= 7u64 {
                     ac21_patch_trailing(mut output, rem.to_u32())
-                    ac21_emit_literals(mut output, src, reorder, pos, rem)
+                    ac21_emit_literals(mut output, src, e.order, pos, rem)
                     hi = pos
                     while hi < src_len {
-                        ac21_insert_hash(src, hi, mut head, mut prev)
+                        ac21_insert_hash(src, hi, mut e, base)
                         hi = hi + 1u64
                     }
                     pos = src_len
