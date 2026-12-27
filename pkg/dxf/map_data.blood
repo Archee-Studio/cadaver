@@ -1,0 +1,99 @@
+namespace dxf.ext
+
+priv struct MapPayload {
+    bytes: Vec<u8>
+    start: u64
+    end: u64
+}
+
+priv fn map_payload(raw: [u8], mut r: ExtCursor, row: bool) -> MapPayload fails { InvalidTable } {
+    if scene_short(raw,mut r,1070i64)? != 516i16 || native_flag(raw,mut r,1071i64)? != row { fail InvalidTable {} }
+    let start = r.at
+    let bytes = std.bytes.Bytes.new()
+    while native_code(raw,r) == 1004i64 {
+        let text = pair_bytes(raw,table_pair(raw,mut r,1004i64)?)
+        if text.len() > 510u64 { fail InvalidTable {} }
+        let chunk = try { dxf.binary.decode_hex_strict(text)? } catch { dxf.binary.BinaryDxfError { .. } => fail InvalidTable {} }
+        bytes.push_bytes(chunk.view_of())
+    }
+    let end = r.at
+    table_tag(raw,mut r,100i64,if row { "CIrdObjRecord" } else { "CIrdDscRecord" })?
+    MapPayload { bytes:bytes.into_vec(),start,end }
+}
+
+pub fn ExtendedDxfDoc.map_table(d: ExtendedDxfDoc, descriptor: u64) -> Option<model.map_data.Table> {
+    let (i,r) = native_object(d,descriptor,"IRD_DSC_RECORD") ?? return .None
+    let raw = d.app_objects.records[i].body.view_of()
+    try {
+        let p = map_payload(raw,mut r,false)?
+        if table_int(raw,mut r,1071i64)? != model.map_data.TABLE_KIND { return .None }
+        model.map_data.read_table(p.bytes.view_of())
+    } catch { InvalidTable { .. } => .None }
+}
+
+priv fn map_descriptors(d: ExtendedDxfDoc, root: u64) -> Vec<u64> fails { InvalidTable } {
+    let (i,r) = native_object(d,root,"IRD_DSC_DICT") ?? fail InvalidTable {}
+    let raw = d.app_objects.records[i].body.view_of()
+    if native_code(raw,r) == 280i64 { let _ = table_int(raw,mut r,280i64)? }
+    if native_code(raw,r) == 281i64 { let _ = table_int(raw,mut r,281i64)? }
+    let ids = Vec.new<u64>()
+    while native_code(raw,r) == 3i64 {
+        let _ = table_pair(raw,mut r,3i64)?
+        let c = native_code(raw,r)
+        if c != 350i64 && c != 360i64 { fail InvalidTable {} }
+        ids.push(table_handle(raw,mut r,c)?)
+    }
+    table_tag(raw,mut r,100i64,"CIrdDscDict")?
+    ids
+}
+
+pub fn ExtendedDxfDoc.map_tables(d: ExtendedDxfDoc) -> Vec<(u64,model.map_data.Table)> {
+    let out = Vec.new<(u64,model.map_data.Table)>()
+    let seen = Map.new<u64,bool>()
+    for dict in d.objects.dictionaries.values_view() {
+        if dict.owner != 0u64 { continue }
+        let root = dict.get(model.map_data.DICTIONARY) ?? continue
+        let ids = try { map_descriptors(d,root)? } catch { InvalidTable { .. } => continue }
+        for h in ids {
+            if seen.contains(h) { continue }
+            seen.insert(h,true)
+            if d.map_table(h) is .Some(t) { out.push((h,move t)) }
+        }
+    }
+    out
+}
+
+priv fn map_row(d: ExtendedDxfDoc, h: u64) -> Option<(u64,MapPayload)> {
+    let (i,r) = native_object(d,h,"IRD_OBJ_RECORD") ?? return .None
+    let raw = d.app_objects.records[i].body.view_of()
+    try {
+        let p = map_payload(raw,mut r,true)?
+        let table = table_handle(raw,mut r,330i64)?
+        .Some((table,move p))
+    } catch { InvalidTable { .. } => .None }
+}
+
+pub fn ExtendedDxfDoc.map_data(d: ExtendedDxfDoc, entity: u64) -> Vec<model.map_data.Attachment> {
+    let out = Vec.new<model.map_data.Attachment>()
+    let owner = d.extensions.lookup(entity) ?? return out
+    let dict = d.objects.get_dictionary(owner) ?? return out
+    if dict.owner != entity { return out }
+    let tables = Map.new<u64,model.map_data.Table>()
+    let seen = Map.new<u64,bool>()
+    for entry in dict.entries {
+        let h = entry.1
+        if seen.contains(h) { continue }
+        seen.insert(h,true)
+        let obj = d.objects.get_unknown(h) ?? continue
+        if obj.owner != owner { continue }
+        let (table,p) = map_row(d,h) ?? continue
+        if !tables.contains(table) {
+            let t = d.map_table(table) ?? continue
+            tables.insert(table,move t)
+        }
+        let schema = tables.lookup(table) ?? continue
+        let values = schema.values(p.bytes.view_of()) ?? continue
+        out.push(model.map_data.Attachment { record:h,table,values:move values })
+    }
+    out
+}
