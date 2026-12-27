@@ -1,0 +1,196 @@
+namespace model.civil_catalog
+
+@derive(Eq)
+pub enum Value {
+    Text(str),
+    Number(f64),
+    Flag(bool),
+}
+
+@derive(Copy, Eq)
+pub enum Role { Unique, Cell, Constant, Choices, Range, Calc }
+
+pub struct Column {
+    pub name: str
+    pub id: str
+    pub description: str
+    pub data_type: str
+    pub unit: str
+    pub context: str
+    pub index: u32
+    pub visible: bool
+    pub role: Role
+    pub values: Vec<Value> = Vec.new<Value>()
+    pub range_vals: Vec<str> = Vec.new<str>()
+    pub expression: str = ""
+    stride: u64 = 1u64
+}
+
+pub struct Family {
+    pub name: str = ""
+    pub recipe: str = ""
+    pub columns: Vec<Column> = Vec.new<Column>()
+    pub row_ids: Vec<str> = Vec.new<str>()
+    count: u64 = 1u64
+    names: Map<str, u64> = Map.new<str, u64>()
+}
+
+priv fn parse_value(kind: str, text: str) -> Option<Value> {
+    if model.objects.eq_ignore_ascii_case(kind, "string") { return .Some(.Text(text.clone())) }
+    if model.objects.eq_ignore_ascii_case(kind, "float") { return .Some(.Number(std.num.parse_f64(text) ?? return .None)) }
+    if model.objects.eq_ignore_ascii_case(kind, "int") { return .Some(.Number((std.num.parse_i64(text) ?? return .None).to_f64())) }
+    if model.objects.eq_ignore_ascii_case(kind, "bool") {
+        if text == "0" || model.objects.eq_ignore_ascii_case(text, "false") { return .Some(.Flag(false)) }
+        if text == "1" || model.objects.eq_ignore_ascii_case(text, "true") { return .Some(.Flag(true)) }
+    }
+    .None
+}
+
+priv fn role(tag: str) -> Option<Role> {
+    if tag == "ColumnUnique" { return .Some(.Unique) }
+    if tag == "Column" { return .Some(.Cell) }
+    if tag == "ColumnConst" { return .Some(.Constant) }
+    if tag == "ColumnConstList" { return .Some(.Choices) }
+    if tag == "ColumnRangeList" { return .Some(.Range) }
+    if tag == "ColumnCalc" { return .Some(.Calc) }
+    .None
+}
+
+priv fn cells(d: model.civil_xml.Document, i: u64, keys: Map<str, u64>, mut c: Column) -> bool {
+    let ids = d.elements(i)
+    if keys.len() == 0u64 || ids.len() < keys.len() { return false }
+    let rows = Vec.filled<u64>(keys.len(), 0u64)
+    for j in ids {
+        if d.nodes[j].name != "Row" { continue }
+        let id = d.nodes[j].attrs.lookup("id") ?? return false
+        let row = keys.lookup(id) ?? return false
+        if rows[row] != 0u64 { return false }
+        rows[row] = j
+    }
+    for j in rows {
+        if j == 0u64 { return false }
+        let v = parse_value(c.data_type, d.inner(j)) ?? return false
+        c.values.push(move v)
+    }
+    true
+}
+
+priv fn column(d: model.civil_xml.Document, i: u64, keys: Map<str, u64>) -> Option<Column> {
+    let r = role(d.nodes[i].name) ?? return .None
+    let index = std.num.parse_i64(attr(d, i, "index")) ?? 0i64
+    let c = Column {
+        name: attr(d, i, "name"), id: attr(d, i, "id"), description: attr(d, i, "desc"),
+        data_type: d.nodes[i].attrs.lookup("dataType") ?? attr(d, i, "datatype"),
+        unit: attr(d, i, "unit"), context: attr(d, i, "context"),
+        index: if index > 0i64 && index <= 4294967295i64 { index.to_u32() } else { 0u32 },
+        visible: attr(d, i, "visible") == "1", role: r,
+    }
+    if c.name == "" { return .None }
+    if r == .Cell {
+        if !cells(d, i, keys, mut c) { return .None }
+    } else if r == .Constant {
+        let v = parse_value(c.data_type, d.inner(i)) ?? return .None
+        c.values.push(move v)
+    } else if r == .Choices || r == .Range {
+        for j in d.elements(i) {
+            let v = parse_value(c.data_type, d.inner(j)) ?? return .None
+            c.values.push(move v)
+            if r == .Range { c.range_vals.push(move attr(d, j, "rangeVal")) }
+        }
+    } else if r == .Calc { c.expression = d.inner(i) }
+    .Some(move c)
+}
+
+pub fn parse_family(bytes: [u8]) -> Option<Family> {
+    let d = model.civil_xml.parse(bytes) ?? return .None
+    if d.nodes[0u64].name != "LandPart" { return .None }
+    let f = Family {}
+    let keys = Map.new<str, u64>()
+    let items = d.elements(0u64)
+    if d.first(0u64, "ColumnUnique") is .Some(i) {
+        for j in d.elements(i) {
+            if d.nodes[j].name != "RowUnique" { continue }
+            let id = d.nodes[j].attrs.lookup("id") ?? return .None
+            if keys.contains(id) { return .None }
+            keys.insert(move id, f.row_ids.len())
+            f.row_ids.push(move d.inner(j))
+        }
+    }
+    for i in items {
+        let tag = d.nodes[i].name
+        if tag == "Desc" || tag == "Images" { continue }
+        if tag == "ColumnConstView" {
+            if d.first(i, "Recipe") is .Some(k) { f.recipe = d.inner(k) }
+            continue
+        }
+        if tag == "ColumnUnique" && d.first(0u64, tag) != .Some(i) { return .None }
+        let c = column(d, i, keys) ?? return .None
+        if f.names.contains(c.name) { return .None }
+        if c.name == "PrtNm" && c.role == .Constant {
+            if c.values[0u64] is .Text(name) { f.name = name.clone() }
+        }
+        f.names.insert(move c.name.clone(), f.columns.len())
+        f.columns.push(move c)
+    }
+    if f.row_ids.len() > 0u64 { f.count = f.row_ids.len() }
+    else {
+        let i = f.columns.len()
+        while i > 0u64 {
+            i = i - 1u64
+            if f.columns[i].role == .Choices {
+                let n = f.columns[i].values.len()
+                if n == 0u64 || f.count > 18446744073709551615u64 / n { return .None }
+                f.columns[i].stride = f.count
+                f.count = f.count * n
+            }
+        }
+    }
+    .Some(move f)
+}
+
+pub fn Family.row_count(f: Family) -> u64 { f.count }
+
+pub fn Family.row_by_id(f: Family, id: str) -> Option<u64> {
+    let i = 0u64
+    for key in f.row_ids {
+        if model.objects.eq_ignore_ascii_case(key, id) { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn Family.row_by_picks(f: Family, picks: [u64]) -> Option<u64> {
+    if f.row_ids.len() != 0u64 { return .None }
+    let i = 0u64
+    let row = 0u64
+    for c in f.columns {
+        if c.role != .Choices { continue }
+        if i >= picks.len() || picks[i] >= c.values.len() { return .None }
+        row = row + picks[i] * c.stride
+        i = i + 1u64
+    }
+    if picks.len() != i { return .None }
+    .Some(row)
+}
+
+pub fn Family.column(f: Family, name: str) -> Option<u64> { f.names.lookup(name) }
+
+pub fn Family.column_by_context(f: Family, context: str) -> Option<u64> {
+    let i = 0u64
+    for c in f.columns {
+        if c.context == context { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn Family.context_value(f: Family, row: u64, context: str) -> Option<Value> {
+    let i = f.column_by_context(context) ?? return .None
+    f.value(row, f.columns[i].name)
+}
+
+pub fn Family.size_name(f: Family, row: u64) -> Option<str> {
+    let v = f.context_value(row, "Catalog_PartSizeName") ?? return .None
+    if v is .Text(name) { return .Some(move name) }
+    .None
+}
