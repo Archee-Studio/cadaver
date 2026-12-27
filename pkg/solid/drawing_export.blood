@@ -1,0 +1,282 @@
+namespace solid.drawing
+
+priv struct Material {
+    name: str
+    color: [f64; 16]
+    metallic: f32
+    roughness: f32
+}
+
+priv struct Piece {
+    material: u64
+    points: Vec<model.types.Vec3>
+    corners: Vec<u64>
+}
+
+priv struct Baked {
+    materials: Vec<Material>
+    pieces: Vec<Piece>
+}
+
+priv fn z_up() -> [f64; 16] {
+    [1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1000.0, 0.0, 0.0, -1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+priv fn flips(m: [f64; 16]) -> bool {
+    m[0u64] * (m[5u64] * m[10u64] - m[9u64] * m[6u64]) - m[4u64] * (m[1u64] * m[10u64] - m[9u64] * m[2u64]) + m[8u64] * (m[1u64] * m[6u64] - m[5u64] * m[2u64]) < 0.0
+}
+
+priv fn factor(obj: view std.json.Value, key: str, fallback: f64) -> f64 {
+    if std.json.Value.get_view(obj, key) is .Some(v) { return real(v) ?? fallback }
+    fallback
+}
+
+priv fn palette(root: view std.json.Value) -> Vec<Material> fails { Error } {
+    let out = Vec.new<Material>()
+    let i = 0u64
+    while i < item_count(root, "materials") {
+        let item = entry(root, "materials", i)?
+        let color = [0.8f64; 16]
+        color[3u64] = 1.0
+        let metallic = 1.0
+        let roughness = 1.0
+        if std.json.Value.get_view(item, "pbrMetallicRoughness") is .Some(pbr) {
+            color = vector(pbr, "baseColorFactor", 4u64, color)
+            metallic = factor(pbr, "metallicFactor", 1.0)
+            roughness = factor(pbr, "roughnessFactor", 1.0)
+        }
+        let name = name_of(item)
+        if name == "" { name = "material_${i}" }
+        out.push(Material { name, color, metallic: metallic.to_f32(), roughness: roughness.to_f32() })
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn bake(glb: [u8]) -> Baked fails { Error } {
+    let file = container(glb)?
+    let out = Baked { materials: palette(file.root)?, pieces: Vec.new<Piece>() }
+    if item_count(file.root, "meshes") == 0u64 { fail Error { msg: "Drawing has no mesh geometry to export" } }
+    let buffers = load(file, [])?
+    let budget = 4000000u64
+    for instance in placed(file.root)? {
+        let shape = entry(file.root, "meshes", instance.mesh)?
+        let axes = z_up()
+        let mirrored = flips(instance.world)
+        let i = 0u64
+        while i < item_count(shape, "primitives") {
+            let primitive = entry(shape, "primitives", i)?
+            i = i + 1u64
+            if std.json.Value.get_view(primitive, "attributes") is .Some(attributes) {
+                if field(attributes, "POSITION") is .Some(position) {
+                    let local = positions(file.root, position, buffers.view_of())?
+                    let world = place(local.view_of(), instance.world)
+                    let points = place(world.view_of(), axes)
+                    let indices = Vec.new<u64>()
+                    if field(primitive, "indices") is .Some(index) {
+                        indices = scalars(file.root, index, buffers.view_of())?
+                    } else {
+                        let k = 0u64
+                        while k < points.len() {
+                            indices.push(k)
+                            k = k + 1u64
+                        }
+                    }
+                    let found = triangles(indices.view_of(), field(primitive, "mode") ?? 4u64)
+                    if found.len() / 3u64 > budget { fail Error { msg: "Export exceeds the triangle budget" } }
+                    budget = budget - found.len() / 3u64
+                    let corners = Vec.with_capacity<u64>(found.len())
+                    let t = 0u64
+                    while t + 3u64 <= found.len() {
+                        let a = found[t]
+                        let b = found[t + 1u64]
+                        let c = found[t + 2u64]
+                        if a >= points.len() || b >= points.len() || c >= points.len() { fail Error { msg: "Face cites a vertex that does not exist" } }
+                        if a != b && b != c && a != c {
+                            corners.push(a)
+                            corners.push(if mirrored { c } else { b })
+                            corners.push(if mirrored { b } else { c })
+                        }
+                        t = t + 3u64
+                    }
+                    if corners.len() > 0u64 {
+                        out.pieces.push(Piece { material: field(primitive, "material") ?? 0xFFFFFFFFu64, points: move points, corners: move corners })
+                    }
+                }
+            }
+        }
+    }
+    if out.pieces.len() == 0u64 { fail Error { msg: "Drawing has no mesh geometry to export" } }
+    out
+}
+
+priv fn push_single(mut out: Vec<u8>, value: f64) {
+    let v = if std.f64.is_finite(value) { value.to_f32() } else { 0.0f32 }
+    let bits = std.f32.to_bits(v)
+    out.push((bits & 255u32).to_u8())
+    out.push(((bits >> 8u32) & 255u32).to_u8())
+    out.push(((bits >> 16u32) & 255u32).to_u8())
+    out.push(((bits >> 24u32) & 255u32).to_u8())
+}
+
+priv fn normal(a: model.types.Vec3, b: model.types.Vec3, c: model.types.Vec3) -> model.types.Vec3 {
+    let ux = b.x - a.x
+    let uy = b.y - a.y
+    let uz = b.z - a.z
+    let vx = c.x - a.x
+    let vy = c.y - a.y
+    let vz = c.z - a.z
+    let x = uy * vz - uz * vy
+    let y = uz * vx - ux * vz
+    let z = ux * vy - uy * vx
+    let length = std.f64.sqrt(x * x + y * y + z * z)
+    if length > 0.0 && std.f64.is_finite(length) { return model.types.Vec3 { x: x / length, y: y / length, z: z / length } }
+    model.types.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+}
+
+pub fn write_stl(glb: [u8]) -> Vec<u8> fails { Error } {
+    let scene = bake(glb)?
+    let count = 0u64
+    for piece in scene.pieces { count = count + piece.corners.len() / 3u64 }
+    let out = Vec.with_capacity<u8>(84u64 + count * 50u64)
+    let title = std.bytes.of_str("vellum binary STL, millimetres")
+    let i = 0u64
+    while i < 80u64 {
+        out.push(if i < title.len() { title.view_of()[i] } else { 32u8 })
+        i = i + 1u64
+    }
+    let k = 0u64
+    while k < 4u64 {
+        out.push(((count >> (k * 8u64).to_u32()) & 255u64).to_u8())
+        k = k + 1u64
+    }
+    for piece in scene.pieces {
+        let t = 0u64
+        while t < piece.corners.len() {
+            let a = piece.points[piece.corners[t]]
+            let b = piece.points[piece.corners[t + 1u64]]
+            let c = piece.points[piece.corners[t + 2u64]]
+            let n = normal(a, b, c)
+            push_single(mut out, n.x)
+            push_single(mut out, n.y)
+            push_single(mut out, n.z)
+            push_single(mut out, a.x)
+            push_single(mut out, a.y)
+            push_single(mut out, a.z)
+            push_single(mut out, b.x)
+            push_single(mut out, b.y)
+            push_single(mut out, b.z)
+            push_single(mut out, c.x)
+            push_single(mut out, c.y)
+            push_single(mut out, c.z)
+            out.push(0u8)
+            out.push(0u8)
+            t = t + 3u64
+        }
+    }
+    out
+}
+
+priv fn one_line(source: str) -> str {
+    let raw = std.bytes.of_str(source)
+    let clean = std.bytes.Bytes.with_capacity(raw.len())
+    for c in raw.view_of() { clean.push_byte(if c < 32u8 || c == 127u8 { 95u8 } else { c }) }
+    let (a, b) = trim(clean.view_of(), 0u64, clean.len())
+    if a == b { return "unnamed" }
+    text(clean.view_of()[a..b])
+}
+
+pub struct Wavefronts {
+    pub obj: Vec<u8>
+    pub mtl: Vec<u8>
+}
+
+priv fn row(mut out: std.bytes.Bytes, key: str, values: [f64]) {
+    out.push_str(key)
+    for value in values {
+        out.push_byte(32u8)
+        let shown = if std.f64.is_finite(value) { "${value}" } else { "0.0" }
+        out.push_str(shown)
+    }
+    out.push_byte(10u8)
+}
+
+pub fn write_obj(glb: [u8], library_name: str) -> Wavefronts fails { Error } {
+    let scene = bake(glb)?
+    let names = Vec.new<str>()
+    let used = Map.new<str, u64>()
+    for material in scene.materials {
+        let base = one_line(material.name)
+        let candidate = base.clone()
+        let n = 2u64
+        while used.lookup(candidate) is .Some(_) {
+            candidate = "${base}_${n}"
+            n = n + 1u64
+        }
+        used.insert(candidate.clone(), names.len())
+        names.push(move candidate)
+    }
+    let fallback = "default"
+    while used.lookup(fallback) is .Some(_) { fallback = "${fallback}_" }
+    let mtl = std.bytes.Bytes.new()
+    mtl.push_str("# vellum\n")
+    let i = 0u64
+    while i < scene.materials.len() {
+        mtl.push_str("newmtl ")
+        mtl.push_str(names[i])
+        mtl.push_byte(10u8)
+        let color = scene.materials[i].color
+        row(mut mtl, "Kd", [color[0u64].to_f32().to_f64(), color[1u64].to_f32().to_f64(), color[2u64].to_f32().to_f64()])
+        row(mut mtl, "d", [color[3u64].to_f32().to_f64()])
+        row(mut mtl, "Pm", [scene.materials[i].metallic.to_f64()])
+        row(mut mtl, "Pr", [scene.materials[i].roughness.to_f64()])
+        mtl.push_byte(10u8)
+        i = i + 1u64
+    }
+    let obj = std.bytes.Bytes.new()
+    obj.push_str("# vellum, millimetres, Z up\nmtllib ")
+    obj.push_str(one_line(library_name))
+    obj.push_byte(10u8)
+    let base = 1u64
+    let plain = false
+    let p = 0u64
+    for piece in scene.pieces {
+        let name: str = if piece.material < names.len() { names[piece.material].clone() } else {
+            plain = true
+            fallback.clone()
+        }
+        obj.push_str("o ")
+        obj.push_str(name)
+        obj.push_byte(95u8)
+        obj.push_u64(p)
+        obj.push_byte(10u8)
+        for point in piece.points { row(mut obj, "v", [point.x, point.y, point.z]) }
+        obj.push_str("usemtl ")
+        obj.push_str(name)
+        obj.push_byte(10u8)
+        let t = 0u64
+        while t < piece.corners.len() {
+            obj.push_byte(102u8)
+            let k = 0u64
+            while k < 3u64 {
+                obj.push_byte(32u8)
+                obj.push_u64(base + piece.corners[t + k])
+                k = k + 1u64
+            }
+            obj.push_byte(10u8)
+            t = t + 3u64
+        }
+        base = base + piece.points.len()
+        p = p + 1u64
+    }
+    if plain {
+        mtl.push_str("newmtl ")
+        mtl.push_str(fallback)
+        mtl.push_str("\nKd 0.8 0.8 0.8\nd 1.0\n\n")
+    }
+    let out_obj = Vec.with_capacity<u8>(obj.len())
+    for c in obj.view_of() { out_obj.push(c) }
+    let out_mtl = Vec.with_capacity<u8>(mtl.len())
+    for c in mtl.view_of() { out_mtl.push(c) }
+    Wavefronts { obj: move out_obj, mtl: move out_mtl }
+}

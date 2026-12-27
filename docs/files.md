@@ -338,6 +338,8 @@ The result follows acadrust's importers. Corners closer than 1e-9 are welded, ea
 
 Vellum refuses a file that acadrust reads in part: a face that names a missing vertex, a cyclic or out-of-range glTF node, a buffer that ends early, or XML that is cut off or nested past 256 elements. An import stops at four million triangles. A COLLADA `polygons` element keeps every `p` polygon, and unknown elements inside a `node` are skipped whole. A COLLADA `rotate` can differ from acadrust in the last bit, because sine differs between math libraries. FBX is not read by `convert`.
 
+`vellum convert input.dwg part.stl stl` and `... part.obj obj` write the faces of the GLB model export as binary STL, or as OBJ with a material library beside it, in millimetres with Z up. A mesh file converts the same way. Its coordinates are then read as millimetres, because the reader applies no units or up axis. A drawing with no faces is refused. STL triangles follow acadrust's interchange writer. OBJ objects are one per material, where acadrust makes one per layer or block. In Blood, call `solid.drawing.write_stl` or `write_obj` with the GLB bytes.
+
 ### Mesh seams
 
 Use `solid.split.check_mesh(positions)` on consecutive triples of double-precision corners. It reports the bounding box, signed volume, triangle count and three edge counts. One incident face leaves an open edge. Two faces traversing an edge in the same direction have inconsistent winding. More than two faces make an edge nonmanifold. `solid.split.open_edges` returns directed endpoint pairs in coordinate order.
