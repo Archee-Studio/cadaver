@@ -19,8 +19,21 @@ priv fn limit_stream(mut bytes: Vec<u8>, mut n: u64) {
     }
 }
 
+fn registered_index(kw: [u8]) -> u64 {
+    if eq_kw(kw, "ACAD_PROXY_ENTITY_WRAPPER") { return 0u64 }
+    if eq_kw(kw, "WALL") { return 1u64 }
+    if eq_kw(kw, "MCSDBOBJECT") { return 2u64 }
+    if eq_kw(kw, "NOTEPOSITION") { return 3u64 }
+    if eq_kw(kw, "SPDSLEVELMARK") { return 4u64 }
+    if eq_kw(kw, "SPDSRELATIONMARK") { return 5u64 }
+    6u64
+}
+
 fn parse_proxy(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, start: u64, kw: [u8]) {
     let s = model.entities_ext.ProxyEntity { span_start: start.to_u32() }
+    let index = registered_index(kw)
+    let subclass = ""
+    let props = Vec.new<model.registered.Property>()
     let layout = eq_kw(kw, "LAYOUTPRINTCONFIG")
     let format = eq_kw(kw, "FORMAT")
     if layout { s.native = .Some(.LayoutPrintConfig { class_version: 0i16, flag: 0i16 }) }
@@ -41,6 +54,22 @@ fn parse_proxy(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, start: u6
         if !p.valid { s.span_end = cur.len.to_u32(); break }
         let c = p.code
         if c == 0i64 { s.span_end = p.pair_start.to_u32(); unread_pair(mut cur, p); break }
+        if index < 6u64 {
+            if c == 100i64 {
+                subclass = pair_str(src, p)
+                body = subclass != "AcDbEntity"
+                continue
+            }
+            if body && c != 8i64 && c != 62i64 && c != 370i64 {
+                let v = classify_xrecord_val(c, pair_bytes(src, p))
+                if v is .Str(_) { v = .Str(pair_raw_str(src, p)) }
+                props.push(model.registered.Property { subclass: subclass.clone(), code: c.to_i32(), value: move v })
+                continue
+            }
+            if c == 8i64 { s.layer = intern_layer(mut doc, pair_str(src, p)); continue }
+            if c == 62i64 { s.color_aci = pair_i64(src, p).to_i16(); continue }
+            if c == 370i64 { s.line_weight = pair_i64(src, p).to_i16(); continue }
+        }
         if layout && c == 93i64 {
             s.native = .Some(.LayoutPrintConfig { class_version: 0i16, flag: pair_i64(src, p).to_i16() })
             continue
@@ -104,6 +133,12 @@ fn parse_proxy(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, start: u6
     }
     limit_stream(mut s.data, mut s.data_bits)
     limit_stream(mut s.text, mut s.text_bits)
+    if index < 6u64 {
+        let cls = model.entities_ext.registered_class(index)
+        let _ = s.set_registered(model.registered.Data { dxf_name: cls.dxf, cpp_name: cls.cpp, properties: move props })
+    } else if s.native is .None && s.registered() is .Some(_) {
+        s.native = .Some(.Registered)
+    }
     flush_xdata(mut doc, s.handle, has_xd, move xd)
     doc.ext_entities.proxy_entities.push(move s)
 }
@@ -122,15 +157,40 @@ priv fn proxy_graphics(mut out: std.bytes.Bytes, wide: bool, data: [u8]) {
     proxy_chunks(mut out, 310i64, data)
 }
 
+priv fn proxy_refs(s: model.entities_ext.ProxyEntity, mut out: std.bytes.Bytes) {
+    for item in s.references {
+        let c = if item.code == 5u8 { 340i64 } else if item.code == 2u8 { 350i64 } else if item.code == 3u8 { 360i64 } else { 330i64 }
+        w_hex(mut out, c, item.handle)
+    }
+}
+
 fn write_proxies(ext: ExtendedDxfDoc, reactors: Reactors, mut out: std.bytes.Bytes) {
     let version = ext.header.version
     let wide = version >= .AC1024
     for s in ext.ext_entities.proxy_entities {
+        if s.native is .Some(.Registered) {
+            if s.registered() is .Some(data) && data.bits == 0u64 {
+                w_entity_common(ext, reactors, mut out, data.dxf_name, s.handle, s.owner, s.layer, s.color_aci, s.color_rgb, s.line_weight, if s.invisible { 1u16 } else { 0u16 })
+                if s.paper { w_i64(mut out, 67i64, 1i64) }
+                if !s.graphics.is_empty() { proxy_graphics(mut out, wide, s.graphics.view_of()) }
+                let subclass = ""
+                for prop in data.properties {
+                    if prop.subclass != subclass {
+                        subclass = prop.subclass.clone()
+                        if subclass != "" { w_str(mut out, 100i64, subclass) }
+                    }
+                    write_record_value(mut out, prop.code.to_i64(), prop.value)
+                }
+                proxy_refs(s, mut out)
+                w_xdata(ext, s.handle, mut out)
+                continue
+            }
+        }
         let name = if s.native is .Some(.Format { source: _ }) { "Format" }
-            else if s.native is .Some(_) { "LAYOUTPRINTCONFIG" } else { "ACAD_PROXY_ENTITY" }
+            else if s.native is .Some(.LayoutPrintConfig { class_version: _, flag: _ }) { "LAYOUTPRINTCONFIG" } else { "ACAD_PROXY_ENTITY" }
         w_entity_common(ext, reactors, mut out, name, s.handle, s.owner, s.layer, s.color_aci, s.color_rgb, s.line_weight, if s.invisible { 1u16 } else { 0u16 })
         if s.paper { w_i64(mut out, 67i64, 1i64) }
-        if s.native is .Some(kind) {
+        if s.native is .Some(kind) && !(kind is .Registered) {
             if !s.graphics.is_empty() { proxy_graphics(mut out, wide, s.graphics.view_of()) }
             if kind is .LayoutPrintConfig { class_version: _, flag } {
                 w_str(mut out, 100i64, "CAcLayoutPrintConfig")
@@ -145,7 +205,7 @@ fn write_proxies(ext: ExtendedDxfDoc, reactors: Reactors, mut out: std.bytes.Byt
         }
         w_str(mut out, 100i64, "AcDbProxyEntity")
         w_i64(mut out, 90i64, 498i64)
-        w_i64(mut out, 91i64, s.class_id.to_i64())
+        w_i64(mut out, 91i64, if s.native is .Some(.Registered) { 499i64 } else { s.class_id.to_i64() })
         let custom = s.from_dxf && !s.dxf_data.is_empty()
         if custom && !s.graphics.is_empty() { proxy_graphics(mut out, wide, s.graphics.view_of()) }
         if version >= .AC1032 {
@@ -169,10 +229,7 @@ fn write_proxies(ext: ExtendedDxfDoc, reactors: Reactors, mut out: std.bytes.Byt
         w_i64(mut out, if wide { 161i64 } else { 93i64 }, s.data_bits.to_i64())
         proxy_chunks(mut out, 310i64, s.data.view_of())
         if !split { proxy_chunks(mut out, 310i64, s.text.view_of()) }
-        for item in s.references {
-            let c = if item.code == 5u8 { 340i64 } else if item.code == 2u8 { 350i64 } else if item.code == 3u8 { 360i64 } else { 330i64 }
-            w_hex(mut out, c, item.handle)
-        }
+        proxy_refs(s, mut out)
         w_i64(mut out, 94i64, 0i64)
         w_xdata(ext, s.handle, mut out)
     }
@@ -200,28 +257,30 @@ fn parse_classes(src: [u8], mut cur: ExtCursor, mut classes: Map<i32, model.enti
 }
 
 fn bind_classes(mut e: model.entities_ext.ExtendedEntities, mut classes: Map<i32, model.entities_ext.ProxyClass>) {
-    let layout = 0i32
-    let format = 0i32
+    let names = Map.new<str, i32>()
     for id in classes.keys_view() {
-        if classes.get_view(id) is .Some(c) {
-            if c.cpp == "CAcLayoutPrintConfig" { layout = id }
-            if c.cpp == "mcsDbObjectFormat" { format = id }
-        }
+        if classes.get_view(id) is .Some(c) { names.insert(c.cpp.clone(), id) }
     }
     let i = 0u64
     while i < e.proxy_entities.len() {
-        if e.proxy_entities[i].native is .Some(.Format { source: _ }) {
-            if format == 0i32 {
-                format = 500i32 + classes.len().to_i32()
-                classes.insert(format, model.entities_ext.ProxyClass { dxf: "Format", cpp: "mcsDbObjectFormat", app: "NanoSPDS" })
+        let item = e.proxy_entities[i]
+        if item.native is .Some(kind) {
+            let cls = if kind is .Format { source: _ } {
+                model.entities_ext.ProxyClass { dxf: "Format", cpp: "mcsDbObjectFormat", app: "NanoSPDS" }
+            } else if kind is .Registered {
+                let data = item.registered() ?? { i = i + 1u64; continue }
+                let app = if data.dxf_name == "ACAD_PROXY_ENTITY_WRAPPER" { "ObjectDBX Classes" } else { "NanoSPDS" }
+                model.entities_ext.ProxyClass { dxf: data.dxf_name, cpp: data.cpp_name, app }
+            } else {
+                model.entities_ext.ProxyClass { dxf: "LAYOUTPRINTCONFIG", cpp: "CAcLayoutPrintConfig" }
             }
-            e.proxy_entities[i].class_id = format
-        } else if e.proxy_entities[i].native is .Some(_) {
-            if layout == 0i32 {
-                layout = 500i32 + classes.len().to_i32()
-                classes.insert(layout, model.entities_ext.ProxyClass { dxf: "LAYOUTPRINTCONFIG", cpp: "CAcLayoutPrintConfig" })
+            let id = names.lookup(cls.cpp) ?? 0i32
+            if id == 0i32 {
+                id = 500i32 + classes.len().to_i32()
+                names.insert(cls.cpp.clone(), id)
+                classes.insert(id, move cls)
             }
-            e.proxy_entities[i].class_id = layout
+            e.proxy_entities[i].class_id = id
         }
         i = i + 1u64
     }
