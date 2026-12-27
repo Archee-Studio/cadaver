@@ -48,6 +48,109 @@ pub fn DwgScan.opening_geometry(scan: DwgScan, index: u64) -> Option<OpeningGeom
     })
 }
 
+pub struct LayoutGeometry {
+    pub origin: bits.version.Pt3
+    pub along: bits.version.Pt3
+    pub across: bits.version.Pt3
+    pub length: f64
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub spacing: f64 = 0.0
+}
+
+priv fn plan_axis(a: bits.version.Pt3) -> Option<bits.version.Pt3> {
+    let length = std.f64.sqrt(a.x * a.x + a.y * a.y)
+    if !positive(length) { return .None }
+    let scale = 1.0 / length
+    .Some(bits.version.Pt3 { x: a.x * scale, y: a.y * scale, z: 0.0 })
+}
+
+priv fn profile_extent(lines: [Vec<model.types.Vec3>], axis: bits.version.Pt3) -> Option<f64> {
+    let low = std.f64.from_bits(0x7FF0000000000000u64)
+    let high = std.f64.from_bits(0xFFF0000000000000u64)
+    let found = false
+    for line in lines {
+        for p in line {
+            let v = p.x * axis.x + p.y * axis.y + p.z * axis.z
+            if v < low { low = v }
+            if v > high { high = v }
+            found = true
+        }
+    }
+    if !found || !std.f64.is_finite(high - low) { return .None }
+    .Some(high - low)
+}
+
+priv fn profile_lines(preview: bits.stream.BitCursor, data: [u8]) -> Vec<Vec<model.types.Vec3>> {
+    let r = preview
+    let bytes = Vec.new<u8>()
+    while r.remaining_bits() >= 8u64 { bytes.push(r.read_byte(data)) }
+    model.preview.decode_profiles(bytes.view_of())
+}
+
+pub fn DwgScan.layout_geometry(scan: DwgScan, index: u64) -> Option<LayoutGeometry> {
+    if index >= scan.records.len() { return .None }
+    let row = scan.records[index]
+    let kind = row.kind
+    if row.is_object || (kind != .Stair && kind != .Railing && kind != .CurtainWall && kind != .ColumnGrid && kind != .CeilingGrid) { return .None }
+    let data = scan.object_bytes.view_of()
+    let preview = bits.stream.BitCursor.empty(.AC1032)
+    let r = class_record(scan, index, row.dxf_name, mut preview) ?? return .None
+    let p = placement(mut r, data, row.handle) ?? return .None
+    if !p.rigid || !pt3_finite(p.origin.x, p.origin.y, p.origin.z) { return .None }
+    let along = plan_axis(p.x_axis) ?? return .None
+    let across = plan_axis(p.y_axis) ?? return .None
+    if kind == .Stair {
+        if scan.version != .AC1032 || read_graphics(preview, data) is .None { return .None }
+        let s = stair(r.main, data, preview.end_bit, p, 0.0) ?? return .None
+        return .Some(LayoutGeometry { origin: p.origin, along, across, length: s.run, width: s.width, height: s.height })
+    }
+    let lines = profile_lines(preview, data)
+    let length = profile_extent(lines.view_of(), along) ?? return .None
+    if kind == .Railing {
+        if !positive(length) || read_graphics(preview, data) is .None { return .None }
+        if p.marker < 60i16 { let _ = r.read_variable_text(data) }
+        if r.read_variable_text(data).len() != 0u64 { return .None }
+        let _ = r.read_handle_resolved(data)
+        if r.read_bit_short(data) != p.marker { return .None }
+        let x = r.read_bit_double(data)
+        let y = r.read_bit_double(data)
+        let z = r.read_bit_double(data)
+        if r.main.has_error || r.handle.has_error || r.text.has_error || !positive(x) || !positive(y) || !positive(z) { return .None }
+        let top = if x > y { x } else { y }
+        let low = if x < y { x } else { y }
+        let middle = if z > top { top } else if z < low { low } else { z }
+        let spacing = if middle < length { middle } else { length }
+        return .Some(LayoutGeometry { origin: p.origin, along, across, length, height: if z > top { z } else { top }, spacing: if spacing < 1.0 { 1.0 } else { spacing } })
+    }
+    if kind == .CurtainWall {
+        let depth = profile_extent(lines.view_of(), across) ?? 0.0
+        if !positive(length) { return .None }
+        let tall = profile_extent(lines.view_of(), bits.version.Pt3.z_axis()) ?? 0.0
+        return .Some(LayoutGeometry {
+            origin: p.origin, along, across, length,
+            width: if depth < 1.0 { 1.0 } else { depth }, height: if positive(tall) { tall } else { 2500.0 },
+        })
+    }
+    let width = profile_extent(lines.view_of(), across) ?? return .None
+    if !positive(length) || !positive(width) { return .None }
+    let span = if width > length { width } else { length }
+    let step = if kind == .ColumnGrid { 6000.0 } else { 600.0 }
+    let spacing = if span < step { span } else { step }
+    .Some(LayoutGeometry { origin: p.origin, along, across, length, width, spacing: if spacing < 1.0 { 1.0 } else { spacing } })
+}
+
+pub fn DwgScan.member_geometry(scan: DwgScan, index: u64) -> Option<model.aec.arch.Member> {
+    if index >= scan.records.len() || scan.version != .AC1032 { return .None }
+    let row = scan.records[index]
+    if row.is_object || row.kind != .StructuralMember { return .None }
+    let data = scan.object_bytes.view_of()
+    let preview = bits.stream.BitCursor.empty(.AC1032)
+    let r = class_record(scan, index, row.dxf_name, mut preview) ?? return .None
+    if preview.end_bit == 0u64 || read_graphics(preview, data) is .None { return .None }
+    structural_member(r.main, data, preview.end_bit, row.handle)
+}
+
 pub fn DwgScan.architecture_numbers(scan: DwgScan, index: u64) -> Vec<StoredNumber> {
     let numbers = Vec.new<StoredNumber>()
     if index >= scan.records.len() || scan.records[index].is_object { return numbers }
