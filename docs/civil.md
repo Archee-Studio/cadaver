@@ -8,6 +8,14 @@ For a grid stored beside a drawing, give `dwg.civil_surface.read_grid_file` the 
 
 `Grid.stats` counts nodes with elevations and complete cells. `Grid.is_cell` requires four elevations. `Grid.to_tin` splits each complete cell from lower left to upper right, sharing vertices and neighbours across cells. The result is a mesh for terrain queries. It lacks the four bounding corners required by a native TIN record.
 
+## Surface history
+
+Call `scan.surface_history(index)` on a TIN or grid record to inspect its build steps. An empty history means the surface stores no steps. A missing result means the parser could not verify the layout or associate its texts and references.
+
+`history.definitions` keeps each step's original order, 16-byte ID, numeric kind, flags, texts and source handles. Match `definition.operation` to read its payload. For example, `.VerticesElevation(vertices, elevation, delta)` gives a height change when `delta` is true and an absolute elevation otherwise. A volume operation refers to the comparison surface first and the base second. `history.auto_rebuild` reports the stored build setting.
+
+`history.ranges` holds the stored elevation analysis. Each range gives the lower and upper elevation, plan and surface areas, plan extents, triangle count, volume, color word, label and hatch. Reading the history leaves the stored mesh unchanged.
+
 ## Writing
 
 `dwg.civil_surface.write_tin` and `write_grid` append the native main-stream body to a bit writer. Pass a second mesh index to include a TIN snapshot. For grids with a million or more stored nodes, set the external flag and obtain the separate uncompressed member from `grid_file_member`.
