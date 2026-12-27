@@ -223,7 +223,7 @@ The writer creates the five base type descriptors once. It checks table names wi
 
 Set `TextStyle.annotative` or `DimStyle.annotative` to enable annotation scaling. Writers register `AcadAnnotative` once and store the flag after the marker version. The same text style can carry both this marker and its ACAD font. After reading, `annotation()` distinguishes an absent marker from an explicit false value. Clearing `annotative` on a marked style preserves a false marker. Clear `has_annotation_marker` as well to omit it.
 
-Named dimension styles are available on R2018 DWG and modern DXF saves. Older DWG writers emit only the Standard dimension style.
+R2000, R2004, R2007 and R2018 DWG saves write the Standard dimension style and named styles from `tables.dim_styles`. Text style references follow their new handles. R2000 uses indexed colors. R2004 and later also support true colors. R2007 and later write fixed extension lengths and remap extension and dimension line types. Custom arrow blocks require the R2018 block writer.
 
 ## Text style fonts
 
