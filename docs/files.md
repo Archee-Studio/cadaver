@@ -324,6 +324,10 @@ Use `read_gltf_assembly(data, resources)` or `read_glb_assembly(data)` for stati
 
 For drawing geometry use `solid.gltf.Builder` with `Settings`. Each call to `fill` takes triangle corners in drawing coordinates, one normal per corner or an empty slice for planar faces, and a `Paint`. The writer subtracts the insertion base before rounding to single precision. It converts drawing units to metres with Y up. Unknown units default to millimetres. The reported bounds use drawing axes in millimetres relative to the base.
 
+`vellum export-glb input.dwg model.glb` and `vellum convert input.dxf model.glb glb` export model-space 3DFACE, MESH, polyface and polygon grids, and supported modeler faces. Block placement uses the insertion base, array spacing and parent transforms. Material colors follow the effective layer and ByBlock inheritance. Paper geometry and 2D SOLID and TRACE fills are omitted. Empty models produce a JSON-only GLB. The command reports dropped geometry separately from degenerate triangles.
+
+Call `Drawing.open_plot` and `Drawing.export_model` for the same result in Blood. For the earlier raw solid-table export including 2D fills, use `vellum convert input.dxf model.glb glb-raw` or `Drawing.export_glb`. Spatial clipping, material names from drawing XDATA and external references are outside this export path.
+
 `finish` produces a GLB and counts for triangles, vertices, materials, degenerate triangles and rejected fills. An optional gap limit applies to fills with normals in drawing units. Materials group by layer, RGB and opacity or by application and material tag. Each primitive shares vertices only where position, normal and projected texture coordinates agree. Index width grows to 32 bits after 65,535 vertices.
 
 ### Mesh seams
