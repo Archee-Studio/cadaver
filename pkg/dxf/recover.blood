@@ -530,3 +530,87 @@ pub fn repair_dxf(data: [u8]) -> Repaired fails { Error } {
     }
     found
 }
+
+priv fn carries(src: [u8], line: Line) -> bool {
+    for name in ["TABLES", "BLOCKS", "ENTITIES", "OBJECTS", "ACDSDATA"] {
+        if is_word(src, line, name) { return true }
+    }
+    false
+}
+
+priv fn count(src: [u8], mut stats: model.doc.ReadStats) {
+    let lines = split_lines(src)
+    let damage = model.damage.Damage {}
+    let (records, ended): (Vec<Record>, bool) = split_records(src, lines.view_of(), mut damage)
+    let counted = false
+    for r in records {
+        if is_word(src, r.name, "EOF") { break }
+        if is_word(src, r.name, "SECTION") {
+            let named = pair_value(src, lines.view_of(), r, 2i64)
+            if named is .Some(name) {
+                counted = carries(src, name)
+                if counted {
+                    stats.source_sections = stats.source_sections + 1u64
+                    stats.record_stream_read = true
+                }
+            } else {
+                counted = false
+                stats.note("section-name-missing", .Section, "Drawing stream ended before the section name", 0u64, "")
+            }
+            continue
+        }
+        if is_word(src, r.name, "ENDSEC") {
+            counted = false
+            continue
+        }
+        if !counted || is_word(src, r.name, "TABLE") || is_word(src, r.name, "ENDTAB") { continue }
+        stats.source_records = stats.source_records + 1u64
+        if r.bad {
+            let t = trimmed(src, r.name)
+            let kind = if name_like(src, r.name) { std.text.from_utf8_slice(src[t.start..t.end]) ?? "" } else { "" }
+            let line = r.first + 1u64
+            let entry = model.doc.ReadDiagnostic.new("record-read-failed", .RecordStream, "Error reading drawing record at line $line")
+            entry.source_line = .Some(line)
+            entry.source_offset = .Some(lines[r.first].start)
+            entry.source_offset_basis = "file-byte"
+            entry.record_type = kind.clone()
+            model.doc.push_read_diagnostic(mut stats.diagnostics, move entry)
+            stats.skipped_source_records = stats.skipped_source_records + 1u64
+            stats.recovered_errors = stats.recovered_errors + 1u64
+        }
+    }
+    stats.stream_completed = ended
+    if !ended {
+        stats.note("stream-ended-early", .RecordStream, "Drawing stream ended before the EOF marker", 0u64, "")
+        stats.recovered_errors = stats.recovered_errors + 1u64
+    }
+    stats.decoded_source_records = stats.source_records - stats.skipped_source_records
+}
+
+pub fn read_outcome(data: [u8]) -> (model.doc.CadDocument, model.doc.ReadStats) {
+    let doc = dxf.reader.read_dxf_bytes(data)
+    let version = doc.version
+    let stats = model.doc.ReadStats { source_format: "DXF", source_version: "$version" }
+    if dxf.reader.is_binary_dxf(data) {
+        if readable(data) is .Some(text) { count(text.view_of(), mut stats) }
+        else { stats.note("stream-read-failed", .RecordStream, "Error reading drawing stream", 0u64, "") }
+    } else {
+        count(data, mut stats)
+    }
+    stats.count_output(doc)
+    (move doc, move stats)
+}
+
+pub fn recover_outcome(data: [u8]) -> (model.doc.CadDocument, model.doc.ReadStats) fails { Error } {
+    let found = repair_dxf(data)?
+    let source = if found.intact { data.to_vec() } else { found.bytes.clone() }
+    let (doc, stats) = read_outcome(source.view_of())
+    stats.recovery_mode = true
+    for problem in found.damage.problems {
+        stats.note("section-read-failed", .Section, problem, 0u64, "")
+        stats.recovered_errors = stats.recovered_errors + 1u64
+    }
+    stats.skipped_source_records = stats.skipped_source_records + found.damage.lost()
+    stats.source_records = stats.source_records + found.damage.lost()
+    (move doc, move stats)
+}
