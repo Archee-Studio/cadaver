@@ -1,0 +1,123 @@
+namespace dwg.acds
+
+@derive(Copy)
+priv struct Directory {
+    start: u64
+    count: u64
+}
+
+@inline
+priv fn word(bytes: [u8], at: u64) -> u64 {
+    dwg.headers.read_u32_le(bytes, at).to_u64()
+}
+
+priv fn named(bytes: [u8], at: u64, name: str) -> bool {
+    if at + name.len() > bytes.len() { return false }
+    let i = 0u64
+    while i < name.len() {
+        if bytes[at + i] != name.byte(i) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn segment(bytes: [u8], d: Directory, id: u64, name: str) -> Option<[u8]> {
+    if id >= d.count { return .None }
+    let entry = d.start + id * 12u64
+    let offset = dwg.headers.read_u64_le(bytes, entry)
+    let size = word(bytes, entry + 8u64)
+    if size < 48u64 || offset > bytes.len() || size > bytes.len() - offset { return .None }
+    let part = bytes[offset..offset + size]
+    if part[0u64] != 0xACu8 || part[1u64] != 0xD5u8 || word(part, 8u64) != id || !named(part, 2u64, name) { return .None }
+    .Some(part)
+}
+
+priv fn modeler_schema(index: [u8]) -> Option<u64> {
+    let at = word(index, 32u64) * 16u64
+    if at + 4u64 > index.len() { return .None }
+    let count = word(index, at)
+    at = at + 4u64
+    let id = 0u64
+    while id < count && at < index.len() {
+        let start = at
+        while at < index.len() && index[at] != 0u8 { at = at + 1u64 }
+        if at == index.len() { return .None }
+        if at - start == "AcDb3DSolid_ASM_Data".len() && named(index, start, "AcDb3DSolid_ASM_Data") {
+            return .Some(id)
+        }
+        at = at + 1u64
+        id = id + 1u64
+    }
+    .None
+}
+
+priv fn paged(bytes: [u8], d: Directory, ref: [u8], limit: u64) -> Option<Vec<u8>> {
+    if ref.len() < 36u64 { return .None }
+    let total = dwg.headers.read_u64_le(ref, 4u64)
+    let count = word(ref, 12u64)
+    if total > limit || count == 0u64 || count > (ref.len() - 36u64) / 8u64 || word(ref, 16u64) != 32u64 + count * 8u64 { return .None }
+    let body = Vec.new<u8>()
+    let i = 0u64
+    while i < count {
+        let id = word(ref, 36u64 + 8u64 * i)
+        let size = word(ref, 40u64 + 8u64 * i)
+        let page = segment(bytes, d, id, "blob01") ?? return .None
+        if size > total - body.len() || size + 80u64 > page.len() || word(page, 12u64) != 1u64
+            || dwg.headers.read_u64_le(page, 48u64) != total || dwg.headers.read_u64_le(page, 56u64) != body.len()
+            || word(page, 64u64) != i || word(page, 68u64) != count || dwg.headers.read_u64_le(page, 72u64) != size { return .None }
+        for b in page[80u64..80u64 + size] { body.push(b) }
+        i = i + 1u64
+    }
+    if body.len() != total { return .None }
+    .Some(move body)
+}
+
+fn attach(bytes: [u8], mut ext: model.entities_ext.ExtendedEntities) -> u64 {
+    if bytes.len() < 44u64 || !named(bytes, 0u64, "jard") { return 0u64 }
+    let at = word(bytes, 24u64)
+    let d = Directory { start: at + 48u64, count: word(bytes, 32u64) }
+    if d.start + 12u64 * d.count > bytes.len() || !named(bytes, at + 2u64, "segidx") { return 0u64 }
+    let schema = segment(bytes, d, word(bytes, 36u64), "schidx") ?? return 0u64
+    let kind = modeler_schema(schema) ?? return 0u64
+    let index = segment(bytes, d, word(bytes, 40u64), "datidx") ?? return 0u64
+    if index.len() < 56u64 { return 0u64 }
+    let n = word(index, 48u64)
+    if n > (index.len() - 56u64) / 12u64 { return 0u64 }
+    let solids = Map.new<u64, u64>()
+    let row = 0u64
+    for handle in ext.solid3ds.view_of().handle {
+        if handle != 0u64 { solids.insert(handle, row) }
+        row = row + 1u64
+    }
+    let attached = 0u64
+    let remaining = bytes.len()
+    while n > 0u64 {
+        n = n - 1u64
+        let entry = 56u64 + n * 12u64
+        let id = word(index, entry)
+        if id == 0u64 || word(index, entry + 8u64) != kind { continue }
+        let data = segment(bytes, d, id, "_data_") ?? continue
+        let pos = 48u64 + word(index, entry + 4u64)
+        if pos + 20u64 > data.len() || word(data, pos) != 20u64 { continue }
+        let target = dwg.headers.read_u64_le(data, pos + 8u64)
+        let i = solids.lookup(target) ?? continue
+        if i >= ext.solid3ds.len() { continue }
+        let offset = word(data, 36u64) * 16u64 + word(data, pos + 16u64)
+        if offset + 4u64 > data.len() { continue }
+        let size = word(data, offset)
+        if ext.acis_bytes.len() > 0xFFFFFFFFu64 { return attached }
+        let limit = 0xFFFFFFFFu64 - ext.acis_bytes.len()
+        if limit > remaining { limit = remaining }
+        let copied = if size == 0xBB106BB1u64 {
+            let body = paged(bytes, d, data[offset..data.len()], limit) ?? continue
+            ext.set_sab(i, body.view_of())
+        } else {
+            if size > limit || offset + 4u64 + size > data.len() { continue }
+            ext.set_sab(i, data[offset + 4u64..offset + 4u64 + size])
+        }
+        remaining = remaining - copied
+        solids.insert(target, ext.solid3ds.len())
+        attached = attached + 1u64
+    }
+    attached
+}
