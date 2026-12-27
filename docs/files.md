@@ -86,6 +86,10 @@ Plots dash each curve with the entity's linetype and scale. ByBlock content take
 
 A text DXF written from a text DXF keeps the extended data and the extension dictionary of each entity, with the dictionaries and records it owns. The full writer builds its records from the model, so these are copied from the source. A reference that cannot be kept is removed, so no entity names a missing dictionary. Entries of the named object dictionary whose names do not start with `ACAD`, `ACDB` or `AEC` are kept when they hold only dictionaries and records.
 
+## Imported R12 layouts
+
+A drawing read from R12 or older DWG gets the page defaults for its Model and Layout1 layouts. DXF and R2018 DWG output carry them; R2000 to R2007 DWG output does not yet.
+
 ## Text styles
 
 A STYLE record carries the primary and big font filenames, text generation flags, fixed and last-used heights, width factor and oblique angle. The in-memory angle uses degrees. The R2018 writer remaps references from TEXT, MTEXT, ATTRIB, ATTDEF, MULTILEADER and DIMSTYLE to the new style handles. It keeps unnamed shape files as distinct records.
