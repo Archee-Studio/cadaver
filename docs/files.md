@@ -76,20 +76,6 @@ The DWG readers from R2000 on, the R10 to R12 reader for linetypes, and both DXF
 
 Reading a book colour from DWG keeps the nearest index colour, not the true colour or the name. Plot style names on single entities are not kept. Edits that copy an entity do not copy these overrides yet.
 
-## Editing from the command line
-
-`vellum edit in.dwg out.dxf move 10 0 --layer WALL` changes a selection and leaves the rest alone. Operations are `move`, `copy`, `rotate`, `rotate3d`, `mirror`, `scale`, `explode` and `delete`. The selection is a list of `--handle` values, or everything matching `--layer` and `--kind`. The answer is JSON with each old handle and the handles that now hold its geometry. `explode` takes lightweight and 2D or 3D polylines, solids, 3D faces, MTEXT, inserts without attributes or arrays, multilines, wipeouts and helixes, which become their spline.
-
-A DXF is edited as text. Only the groups an operation changes are rewritten, so linetypes, extended data and records Vellum does not model stay byte for byte, and new handles move `$HANDSEED` forward. Changed numbers are written with every digit they need. A DWG input is first converted to DXF exactly as `convert` does, and is refused when that conversion would lose a record.
-
-An R2004, R2010, R2013 or R2018 DWG input can be written back as DWG with `move`, `copy`, `rotate`, `rotate3d`, `mirror`, `scale`, `delete` and `explode`. The drawing is not written again from the model. Vellum changes the object records of the selection, the block records that list copied or deleted entities, the handle map and, for a copy, `$HANDSEED`. A changed record keeps its handle. A copy takes a new handle after the last one, without the reactors and extension dictionary of its source. Every other record keeps its bytes. A record that grew is appended to the object section and its old bytes are cleared, so only the pages that changed are compressed again.
-
-Lines, circles, arcs, points, ellipses, lightweight polylines, TEXT, MTEXT, inserts with their attributes, solids, traces, 3D faces, rays, construction lines and splines can be rewritten. Any entity can be deleted. `explode` writes DWG for lightweight polylines, solids and 3D faces. Their parts keep the common properties of the source. The result is read back and every entity has to match the DXF result of the same edit, or nothing is written. R2007, drawings older than R2004 and the other explosions need a DXF output.
-
-Anything that cannot be changed faithfully is refused with its handle before a file is touched. That includes dimensions and tables, whose drawn pictures would not follow, a layout viewport for anything but `move` and `delete`, text with its own extrusion or thickness, MTEXT in columns, and annotative objects, which keep a position for each scale. An annotative object can still be deleted.
-
-A spline given only by fit points, as many programs write it, turns with its fit points and tangents and is not given control points.
-
 ## Thumbnails and drawing information
 
 `vellum thumbnail plan.dwg image.bin` reads the header and preview container without decoding entities. It writes the stored payload and reports `dib`, `png` or `wmf` and the byte count. DIB data has no BMP file header. A missing or invalid preview returns a nonzero exit code and writes nothing. In Blood use `dwg.preview.read` or `CadDocument.preview`. R2000, R2004, R2007 and R2018 saves keep the image. Editing does not regenerate it; clear the field to remove a stale one.
@@ -160,3 +146,17 @@ A mesh file keeps its node names, hierarchy, materials, normals and texture coor
 A drawing gives the faces of the GLB model export as one object per block name used by a model-space insert, and one per layer for the rest, with layer colors and normals. acadrust makes one object per insert. A drawing with more than 128 such block names gets objects per layer only, with a warning. Each block name costs one more pass over the drawing. A drawing with no faces is refused.
 
 In Blood, build a `solid.drawing.Scene` with a mesh reader or with `scene_drawing`, then call `write_scene_glb`, `write_scene_gltf`, `write_scene_fbx_binary`, `write_scene_fbx` (ASCII), `write_scene_obj`, `write_scene_collada` or `write_scene_stl`.
+
+## Editing from the command line
+
+`vellum edit in.dwg out.dxf move 10 0 --layer WALL` changes a selection and leaves the rest alone. Operations are `move`, `copy`, `rotate`, `rotate3d`, `mirror`, `scale`, `explode` and `delete`. The selection is a list of `--handle` values, or everything matching `--layer` and `--kind`. The answer is JSON with each old handle and the handles that now hold its geometry. `explode` takes lightweight and 2D or 3D polylines, solids, 3D faces, MTEXT, inserts without attributes or arrays, multilines, wipeouts and helixes, which become their spline.
+
+A DXF is edited as text. Only the groups an operation changes are rewritten, so linetypes, extended data and records Vellum does not model stay byte for byte, and new handles move `$HANDSEED` forward. Changed numbers are written with every digit they need. A DWG input is first converted to DXF exactly as `convert` does, and is refused when that conversion would lose a record.
+
+An R2004, R2010, R2013 or R2018 DWG input can be written back as DWG with `move`, `copy`, `rotate`, `rotate3d`, `mirror`, `scale`, `delete` and `explode`. The drawing is not written again from the model. Vellum changes the object records of the selection, the block records that list copied or deleted entities, the handle map and, for a copy, `$HANDSEED`. A changed record keeps its handle. A copy takes a new handle after the last one, without the reactors and extension dictionary of its source. Every other record keeps its bytes. A record that grew is appended to the object section and its old bytes are cleared, so only the pages that changed are compressed again.
+
+Lines, circles, arcs, points, ellipses, lightweight polylines, TEXT, MTEXT, inserts with their attributes, solids, traces, 3D faces, rays, construction lines and splines can be rewritten. Any entity can be deleted. `explode` writes DWG for lightweight polylines, solids and 3D faces. Their parts keep the common properties of the source. The result is read back and every entity has to match the DXF result of the same edit, or nothing is written. R2007, drawings older than R2004 and the other explosions need a DXF output.
+
+Anything that cannot be changed faithfully is refused with its handle before a file is touched. That includes dimensions and tables, whose drawn pictures would not follow, a layout viewport for anything but `move` and `delete`, text with its own extrusion or thickness, MTEXT in columns, and annotative objects, which keep a position for each scale. An annotative object can still be deleted.
+
+A spline given only by fit points, as many programs write it, turns with its fit points and tangents and is not given control points.
