@@ -152,7 +152,9 @@ Use `dwg.civil_surface.add_curb_returns` to connect straight stretches of two ex
 
 Each draft supplies a handle, name, two road handles, signed offsets, radius and overlap lengths. A negative offset lies to the left of its road's increasing stations. The incoming road runs forward. Set `forward` to false to leave against the outgoing road's station order. Both overlaps must fit on the selected straight stretches. The writer rejects a batch if a turn cannot fit or a stored connection value is exactly zero or one, which would change the block length.
 
-Read `design.curb` for the two road references, station intervals, turn direction, radius and corner pick point. Circular returns carry a tangent, a free arc and a second tangent. Compound returns, intersection actions and attached profiles are outside this operation.
+The default `approach` is `.Tangent`, a circular return between two tangents. Use `.Arcs(entry_radius, entry_length, exit_radius, exit_length)` for a three-centered turn. The draft radius sets its middle arc. Use `.Spirals(entry_length, exit_length, shape)` for a spiral on each side of the arc. Shape codes 256 through 262 select clothoid, sine half-wave, Japanese cubic, Bloss, cubic parabola, sinusoidal and biquadratic. Both approach types must leave a positive sweep for the central arc.
+
+Read `design.curb` for the road references, station intervals, turn direction, approach, radius and corner pick point. The companion path samples each spiral while the alignment keeps the exact curve definitions. Intersection actions and attached profiles remain outside this operation.
 
 ## Pipe networks
 
