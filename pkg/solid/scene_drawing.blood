@@ -1,0 +1,118 @@
+namespace solid.drawing
+
+priv fn layer_of(material: SceneMaterial) -> str {
+    if material.extras != "" {
+        let raw = std.bytes.of_str(material.extras)
+        let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse_bytes(raw.view_of())?) } catch { std.json.Bad { .. } => .None }
+        if parsed is .Some(root) {
+            if std.json.Value.get_view(root, "layer") is .Some(value) {
+                if std.json.Value.as_str(value) is .Some(name) { return name }
+            }
+        }
+    }
+    material.name.clone()
+}
+
+pub struct BlockView {
+    pub name: str
+    pub glb: Vec<u8>
+}
+
+priv fn paint_key(material: SceneMaterial) -> str {
+    let extras = material.extras.clone()
+    let color = material.color
+    let r = std.f32.to_bits(color[0u64])
+    let g = std.f32.to_bits(color[1u64])
+    let b = std.f32.to_bits(color[2u64])
+    let a = std.f32.to_bits(color[3u64])
+    let sides = material.double_sided
+    "$r $g $b $a $sides $extras"
+}
+
+struct Gather {
+    scene: Scene
+    materials: Map<str, u64> = Map.new<str, u64>()
+    nodes: Map<str, u64> = Map.new<str, u64>()
+    loose: Map<str, u64> = Map.new<str, u64>()
+    budget: u64 = 4000000u64
+}
+
+fn Gather.material(mut g: Gather, source: SceneMaterial) -> i64 {
+    let key = paint_key(source)
+    if g.materials.lookup(key) is .Some(found) { return found.to_i64() }
+    let index = g.scene.materials.len()
+    g.materials.insert(key, index)
+    g.scene.materials.push(SceneMaterial {
+        name: source.name.clone(), color: source.color, metallic: source.metallic,
+        roughness: source.roughness, double_sided: source.double_sided, extras: source.extras.clone(),
+    })
+    index.to_i64()
+}
+
+fn Gather.part(mut g: Gather, glb: [u8], block: str) fails { Error } {
+    let read = scene_gltf(glb, [])?
+    for node in read.placing() {
+        let source = read.baked(node)
+        let textured = source.uvs.len() == source.positions.len()
+        let normalled = source.normals.len() == source.positions.len()
+        for group in source.groups {
+            if group.material < 0i64 { continue }
+            let paint = group.material.to_u64()
+            let key = paint_key(read.materials[paint])
+            let total = group.triangles.len()
+            let skip = 0u64
+            if block == "" { g.loose.insert(key.clone(), total) }
+            else { skip = g.loose.lookup(key) ?? 0u64 }
+            if skip >= total { continue }
+            if (total - skip) / 3u64 > g.budget { fail Error { msg: "Export exceeds the triangle budget" } }
+            g.budget = g.budget - (total - skip) / 3u64
+            let name = if block == "" { layer_of(read.materials[paint]) } else { "$block" }
+            let lookup = if block == "" { "l$name" } else { "b$name" }
+            let at = g.nodes.lookup(lookup) ?? g.scene.meshes.len()
+            if at == g.scene.meshes.len() {
+                g.nodes.insert(lookup.clone(), at)
+                g.scene.meshes.push(SceneMesh.new(name.clone()))
+                let _ = g.scene.instance(name.clone(), -1i64, identity(), at.to_i64())?
+            }
+            let material = g.material(read.materials[paint])
+            let target = g.scene.meshes[at].group(material)
+            let ids = Map.new<u32, u32>()
+            let k = skip
+            while k < total {
+                let index = group.triangles[k]
+                let found: Option<u32> = ids.lookup(index)
+                let next = found ?? g.scene.meshes[at].positions.len().to_u32()
+                if found is .None {
+                    ids.insert(index, next)
+                    g.scene.meshes[at].positions.push(source.positions[index.to_u64()])
+                    if normalled { g.scene.meshes[at].normals.push(source.normals[index.to_u64()]) }
+                    if textured { g.scene.meshes[at].uvs.push(source.uvs[index.to_u64()]) }
+                }
+                g.scene.meshes[at].groups[target].triangles.push(next)
+                k = k + 1u64
+            }
+        }
+    }
+}
+
+pub fn scene_drawing(loose: [u8], blocks: [BlockView], metres: f64, stated: bool) -> Scene fails { Error } {
+    let g = Gather { scene: Scene.new(1.0, false) }
+    g.scene.source_unit = unit_short_name(metres)
+    if !stated { g.scene.unit_source = "assumed" }
+    g.part(loose, "")?
+    let i = 0u64
+    while i < blocks.len() {
+        g.part(blocks[i].glb.view_of(), blocks[i].name)?
+        i = i + 1u64
+    }
+    let Gather { scene, materials: _, nodes: _, loose: _, budget: _ } = move g
+    if SceneMesh.count(scene) == 0u64 { fail Error { msg: "Drawing has no mesh geometry to export" } }
+    scene.sanitize()?
+    scene
+}
+
+fn SceneMesh.count(scene: Scene) -> u64 {
+    let n = 0u64
+    for mesh in scene.meshes { n = n + SceneMesh.triangle_count(mesh) }
+    n
+}
