@@ -211,6 +211,10 @@ The writer creates the five base type descriptors once. It checks table names wi
 
 Use `objects.eed(handle)` for the original DWG application handles and raw payloads. Use `objects.xdata(handle)` for named, typed `model.xdata` records. Both work on entities, table records and ordinary objects. Missing handles or damaged framing return `None`. An unknown code or truncated item keeps that entire application in the raw view only.
 
+`ExtendedData.apply_transform(matrix)` updates the typed records and reports whether any value changed. It transforms world positions with the full matrix, displacements with the linear part and directions with the linear part followed by normalization. A direction that collapses to zero stays unchanged. Distance and scale values multiply by the cube root of the absolute linear determinant. Local triples and scalar reals stay unchanged. Save the changed records with the host's XDATA patch. Geometry edits and XDATA edits remain separate operations.
+
+Use `upsert_record` to replace an application's first record in place and `remove_record` to take one out. `merge_modeled_record` matches a labeled brace group or a sequence of value types, retains unrelated values and moves the merged record to the end. `mark_object_version` inserts or clears the ACAD saved-version pair without changing other values.
+
 Modern strings use UTF-16. The reader also accepts legacy Western, UTF-8 and supported East Asian encodings, including byte-swapped code page tags. Unrecognized legacy pages containing non-ASCII text stay raw. Layer references resolve to names. Database handles and wire layer handles use big-endian order.
 
 For R2010 and newer, supply a vector of `model.xdata.AppXData` in `ObjectEdit.XData(handle, apps)` and call `dwg.delta.patch_objects`. Each update names an existing APPID. An empty value list removes that application's record. Unlisted applications retain their original bytes. The writer rejects unknown layers, duplicate updates, ambiguous repeated application records and payloads above 32,767 bytes. It divides binary data into chunks of at most 255 bytes.
