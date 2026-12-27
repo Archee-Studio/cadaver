@@ -479,3 +479,9 @@ Call `dxf.reader.unused_app_ids(bytes)` or `objects.unused_app_ids()` on a DWG o
 Use `ExtendedDxfDoc.replace_mlinestyle` to change offsets, line types, cap angles in degrees and colors on an existing style. The drawing keeps the original number of elements because MLINE vertices reference their positions. True color edits need AC1018 or later. Fresh saves to older formats choose the nearest indexed color.
 
 `replace_mleaderstyle` edits leader settings, block transforms, arrow sizes, text and colors. Both methods keep dictionary names, owners and linked handles. The source version and existing style groups determine which attachment and flag fields can be changed. A rejected replacement leaves the drawing unchanged. Pass the edited handles to `patch_objects` for a text or binary source edit. Extended saves also retain reactors, application groups and extra fields.
+
+### Relink external files in DXF
+
+Call `ExtendedDxfDoc.relink_definition` with a definition handle and a nonempty path, then include that handle in `patch_objects`. It supports raster images, PDF, DWF and DGN underlays, both point cloud definitions and coordination models. It changes the stored path without opening the external file.
+
+The typed records in `ext_entities.underlay_defs`, `cloud_defs` and `coordination_defs` also let you change pages, load state, bounds, point counts and host visibility. Keep record order, class, owner and handle intact. The patch retains reactor and extension links, other application data and unrecognized groups.
