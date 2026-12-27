@@ -71,7 +71,7 @@ priv fn object_item(o: DwgObjectsResult, h: u64) -> Option<model.attached.Item> 
         let schema = rec.mr.read_byte(data)
         let value = rec.mr.read_variable_text(data)
         if !truncated(rec.mr) { item.body = .Variable(schema, move value) }
-    } else if tc != OBJ_DICTIONARY && tc != OBJ_XRECORD && tc != OBJ_LAYOUT && o.version >= .AC1018 {
+    } else if tc != OBJ_DICTIONARY && tc != OBJ_XRECORD && tc != OBJ_LAYOUT && (o.version >= .AC1018 || (o.version == .AC1015 && tc >= 500i16)) {
         if stored_object(o, h, tc) is .Some(found) { item.body = .Stored(move found) }
     } else if tc == OBJ_DICTIONARY {
         if o.store.get_dictionary(h) is .Some(d) {
@@ -241,27 +241,15 @@ fn collect_styles(o: DwgObjectsResult, mut out: model.entities_ext.Styles) {
     }
 }
 
-priv fn fits(mut a: model.assoc.Action, older: bool) -> bool {
-    if !older || a.version <= 1i16 { return true }
-    if !a.parameters.is_empty() || !a.values.is_empty() { return false }
-    a.version = 1i16
-    true
+priv struct Opened {
+    data: Vec<u8>
+    def: dwg.dynamic.DefinitionRecord
+    mr: bits.stream.MergedBitCursor
+    start: u64
+    end: u64
 }
 
-priv fn inline_nodes(mut g: model.assoc.ConstraintGroup) {
-    g.layout = model.assoc.Layout.Inline
-    for i in 1u64..g.nodes.len() {
-        if g.nodes[i].source_class == "" { g.nodes[i].source_class = g.nodes[i].class_name.clone() }
-    }
-    let first = true
-    g.nodes.retain(|node| {
-        let keep = first || node.class_name != ""
-        first = false
-        keep
-    })
-}
-
-fn recast(found: model.attached.Stored, h: u64, from: model.types.DxfVersion, to: bits.version.Version) -> Option<(dwg.dynamic.Encoded, Vec<u8>)> {
+priv fn opened(found: model.attached.Stored, h: u64, from: model.types.DxfVersion) -> Option<Opened> {
     let kind = canonical_component(ascii_upper(found.dxf_name))
     let data = Vec.with_capacity<u8>(found.bytes.len() + 16u64)
     dwg.writer_ac32.push_modular_short(mut data, found.bytes.len())
@@ -274,42 +262,325 @@ fn recast(found: model.attached.Stored, h: u64, from: model.types.DxfVersion, to
     let common = read_common_non_entity_data(mut rec.mr, data.view_of(), from)
     if common.handle != h || truncated(rec.mr) { return .None }
     let start = rec.mr.handle.bit_position()
-    let decoded = dwg.dynamic.definition(mut rec.mr, data.view_of(), h, kind) ?? return .None
-    if decoded is .Group(g) && g.layout != .Legacy && g.layout != .Registry && to >= .AC1027 { return .None }
-    let older = to < .AC1027
-    let crossed = (from == .AC1027 || from == .AC1032) == older
-    decoded = match move decoded {
-        .Group(g) => {
-            if crossed && !fits(mut g.action, older) { return .None }
-            if g.layout == .Registry && older { inline_nodes(mut g) }
-            .Group(move g)
+    let def = if kind == "ASSOCASMBODYACTIONPARAM" || kind == "ASSOCTRIMMINGBODYACTIONPARAM" {
+        let body = dwg.dynamic.read_component(mut rec.mr, data.view_of(), kind) ?? return .None
+        dwg.dynamic.DefinitionRecord.Component(h, kind.clone(), move body)
+    } else {
+        dwg.dynamic.definition(mut rec.mr, data.view_of(), h, kind) ?? return .None
+    }
+    let end = rec.mr.handle.bit_position()
+    .Some(Opened { data: move data, def: move def, mr: move rec.mr, start, end })
+}
+
+priv fn pairs(mut o: Opened, h: u64, mut out: Vec<(u64, u8)>) {
+    o.mr.handle.set_bit_position(o.data.view_of(), o.start)
+    while o.mr.handle.bit_position() < o.end {
+        let pair = o.mr.handle.read_handle(o.data.view_of())
+        if o.mr.handle.has_error { break }
+        let code = if pair.0 >= 2u8 && pair.0 <= 5u8 { pair.0 } else { 4u8 }
+        out.push((bits.stream.resolve_handle(pair.0, pair.1, h), code))
+    }
+}
+
+priv fn held(a: model.attached.Attached, h: u64, from: model.types.DxfVersion) -> Option<Opened> {
+    let at = a.find(h) ?? return .None
+    if a.items[at].body is .Stored(found) { return opened(found, h, from) }
+    .None
+}
+
+priv fn action_of(a: model.attached.Attached, h: u64, from: model.types.DxfVersion, mut codes: Vec<(u64, u8)>) -> Option<model.assoc.Action> {
+    let o = held(a, h, from) ?? return .None
+    pairs(mut o, h, mut codes)
+    match move o.def {
+        .Associative(act) => .Some(move act),
+        _ => .None,
+    }
+}
+
+priv fn body_of(a: model.attached.Attached, h: u64, from: model.types.DxfVersion, mut codes: Vec<(u64, u8)>) -> Option<model.assoc.LegacyBody> {
+    let o = held(a, h, from) ?? return .None
+    pairs(mut o, h, mut codes)
+    match move o.def {
+        .Component(_, _, c) => match move c {
+            .Array(v) => move v.legacy,
+            .Surface(v) => move v.legacy,
+            .Annotation(v) => move v.legacy,
+            .Center(_, legacy, _) => move legacy,
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn resize(mut act: model.assoc.Action, a: model.attached.Attached, from: model.types.DxfVersion, older: bool, mut codes: Vec<(u64, u8)>) {
+    if older {
+        if act.version > 1i16 {
+            act.version = 1i16
+            act.parameters = Vec.new<u64>()
+            act.values = Vec.new<model.assoc.ValueParameter>()
         }
-        .Network(a) => {
-            if crossed && !fits(mut a, older) { return .None }
-            .Network(move a)
+        return
+    }
+    if act.version >= 2i16 { return }
+    let legacy = body_of(a, act.body, from, mut codes) ?? return
+    if legacy.values.is_empty() && legacy.dependencies.is_empty() { return }
+    act.version = 2i16
+    act.parameters = move legacy.dependencies
+    act.values = move legacy.values
+}
+
+priv fn rebody(mut version: i32, mut legacy: Option<model.assoc.LegacyBody>, a: model.attached.Attached, owner: u64, from: model.types.DxfVersion, older: bool, mut codes: Vec<(u64, u8)>) {
+    let kept = match move legacy {
+        .Some(v) => move v,
+        .None => model.assoc.LegacyBody { version: 0i32, minor: 0i32, dependencies: Vec.new<u64>(), marker: 0i32, values: Vec.new<model.assoc.ValueParameter>() },
+    }
+    match move action_of(a, owner, from, mut codes) {
+        .Some(act) => {
+            if older && act.version > 1i16 {
+                if version > 1i32 { version = 1i32 }
+                kept.dependencies = move act.parameters
+                kept.values = move act.values
+            } else if !older && act.version < 2i16 && version < 2i32 { version = 2i32 }
+        }
+        .None => {}
+    }
+    legacy = if older { .Some(move kept) } else { .None }
+}
+
+priv fn owner_of(a: model.attached.Attached, owner: u64, h: u64, from: model.types.DxfVersion, older: bool) -> u64 {
+    let codes = Vec.new<(u64, u8)>()
+    if action_of(a, owner, from, mut codes) is .Some(act) {
+        if older && act.version > 1i16 && act.body != 0u64 && act.parameters.contains(h) { return act.body }
+        return owner
+    }
+    if older { return owner }
+    let legacy = body_of(a, owner, from, mut codes) ?? return owner
+    if !legacy.dependencies.contains(h) { return owner }
+    let body = a.find(owner) ?? return owner
+    let above = a.items[body].owner
+    if action_of(a, above, from, mut codes) is .Some(act) && act.version < 2i16 { return above }
+    owner
+}
+
+priv fn regroup(mut g: model.assoc.ConstraintGroup, older: bool) {
+    if !older { g.nodes.sort_by_key(|node| node.id) }
+    for i in 1u64..g.nodes.len() {
+        if g.nodes[i].source_class != "" { continue }
+        let at = g.nodes[i].class_index
+        g.nodes[i].source_class = if at > 0i32 && at.to_u64() <= g.classes.len() { g.classes[at.to_u64() - 1u64].clone() } else { g.nodes[i].class_name.clone() }
+    }
+    g.layout = if older { model.assoc.Layout.Inline } else { model.assoc.Layout.Registry }
+    let first = true
+    g.nodes.retain(|node| {
+        let keep = first || node.class_name != ""
+        first = false
+        keep
+    })
+    let classes = Vec.new<str>()
+    let seen = Vec.new<str>()
+    for i in 1u64..g.nodes.len() {
+        g.nodes[i].source_id = g.nodes[i].id
+        g.nodes[i].registry_id = g.nodes[i].id
+        let at = 0u64
+        while at < seen.len() && seen[at] != g.nodes[i].class_name { at = at + 1u64 }
+        if at == seen.len() {
+            seen.push(g.nodes[i].class_name.clone())
+            classes.push(g.nodes[i].source_class.clone())
+        }
+        g.nodes[i].class_index = (at + 1u64).to_i32()
+    }
+    g.classes = move classes
+    if older { return }
+    if g.nodes.is_empty() {
+        g.nodes.push(move model.assoc.ConstraintNode { id: 0i32, status: 0u8, links: Vec.new<i32>(), class_name: "", registered: false, data: .Root })
+    } else if g.nodes[0].status > 1u8 { g.nodes[0].status = 1u8 }
+}
+
+priv fn take(curve: [model.assoc.CurveValue], at: u64, n: u64, mut out: Vec<model.assoc.CurveValue>) -> u64 {
+    let end = at
+    while end < curve.len() && end - at < n {
+        out.push(curve[end])
+        end = end + 1u64
+    }
+    end
+}
+
+priv fn leading(curve: [model.assoc.CurveValue], at: u64) -> i32 {
+    if at >= curve.len() { return 0i32 }
+    match curve[at] {
+        .Integer(n) => n,
+        _ => 0i32,
+    }
+}
+
+priv fn refit(kind: i32, curve: [model.assoc.CurveValue], at: u64, last: bool, mut out: Vec<model.assoc.CurveValue>, depth: u8) -> u64 {
+    if kind == 11i32 || kind == 17i32 {
+        let next = take(curve, at, if kind == 11i32 { 6u64 } else { 7u64 }, mut out)
+        let tail: model.assoc.CurveValue = .Real(0.0)
+        if next < curve.len() && curve[next] is .Real(_) {
+            tail = curve[next]
+            next = next + 1u64
+        }
+        if last { out.push(tail) }
+        return next
+    }
+    if kind == 19i32 || kind == 23i32 { return take(curve, at, 2u64, mut out) }
+    if kind == 42i32 {
+        let next = take(curve, at, 4u64, mut out)
+        for _ in 0..3 {
+            let n = leading(curve, next)
+            next = take(curve, next, 3u64, mut out)
+            next = take(curve, next, if n > 0i32 { n.to_u64() } else { 0u64 }, mut out)
+        }
+        return next
+    }
+    if kind == 47i32 && depth < 8u8 {
+        let n = leading(curve, at)
+        let next = take(curve, at, 1u64, mut out)
+        let i = 0i32
+        while i < n && next < curve.len() {
+            let part = leading(curve, next)
+            next = take(curve, next, 1u64, mut out)
+            next = refit(part, curve, next, last, mut out, depth + 1u8)
+            i = i + 1i32
+        }
+        return next
+    }
+    at
+}
+
+priv fn older_body(mut m: solid.acis_brep.AcisModel, target: model.types.DxfVersion) -> Option<Vec<u8>> {
+    let before = m.header.version
+    try {
+        solid.acis_brep.for_version(mut m, target)?
+        if m.header.version == before { .None } else { .Some(solid.acis_brep.write_sab(m, false)?) }
+    } catch { solid.acis_brep.Error { .. } => .None }
+}
+
+priv fn lower(mut p: solid.assoc.ActionParameter, to: bits.version.Version) {
+    let target: model.types.DxfVersion = match to {
+        .AC1018 => .AC1018,
+        .AC1021 => .AC1021,
+        .AC1024 => .AC1024,
+        _ => return,
+    }
+    match move p.modeler {
+        .Some(held) => {
+            if older_body(mut held, target) is .Some(bytes) { p.sab = .Some(move bytes) }
+            p.modeler = .Some(move held)
+        }
+        .None => p.modeler = .None,
+    }
+}
+
+priv fn retune(mut p: solid.assoc.ActionParameter, to: bits.version.Version) {
+    let older = to < .AC1027
+    p.marker = if older { 0i16 } else if p.marker > 1i16 { p.marker } else { 1i16 }
+    lower(mut p, to)
+    let value = match move p.value {
+        .Edge(h, code, curve) => {
+            if code is .Some(n) {
+                let made = Vec.with_capacity<model.assoc.CurveValue>(curve.len() + 1u64)
+                let next = refit(n, curve.view_of(), 0u64, !older, mut made, 0u8)
+                while next < curve.len() {
+                    made.push(curve[next])
+                    next = next + 1u64
+                }
+                curve = move made
+            }
+            model.assoc.ParameterValue.Edge(h, code, move curve)
+        }
+        other => move other,
+    }
+    p.value = move value
+}
+
+priv fn converted(move def: dwg.dynamic.DefinitionRecord, a: model.attached.Attached, owner: u64, from: model.types.DxfVersion, to: bits.version.Version, mut codes: Vec<(u64, u8)>) -> dwg.dynamic.DefinitionRecord {
+    let older = to < .AC1027
+    match move def {
+        .Associative(act) => {
+            resize(mut act, a, from, older, mut codes)
+            .Associative(move act)
+        }
+        .Network(act) => {
+            resize(mut act, a, from, older, mut codes)
+            .Network(move act)
         }
         .Variable(v) => {
-            if crossed && !fits(mut v.action, older) { return .None }
+            resize(mut v.action, a, from, older, mut codes)
             .Variable(move v)
         }
-        .Dependency(at, link) => .Dependency(at, move link),
-        other => {
-            if crossed && kind.starts_with("ASSOC") { return .None }
-            move other
+        .Group(g) => {
+            resize(mut g.action, a, from, older, mut codes)
+            regroup(mut g, older)
+            .Group(move g)
         }
+        .Component(h, name, c) => {
+            let body: dwg.dynamic.Component = match move c {
+                .Array(v) => {
+                    rebody(mut v.action_version, mut v.legacy, a, owner, from, older, mut codes)
+                    .Array(move v)
+                }
+                .Surface(v) => {
+                    rebody(mut v.action_version, mut v.legacy, a, owner, from, older, mut codes)
+                    .Surface(move v)
+                }
+                .Annotation(v) => {
+                    rebody(mut v.action_version, mut v.legacy, a, owner, from, older, mut codes)
+                    .Annotation(move v)
+                }
+                .Center(v, legacy, version) => {
+                    rebody(mut v, mut legacy, a, owner, from, older, mut codes)
+                    .Center(v, move legacy, version)
+                }
+                .Implied(v, version) => {
+                    let legacy: Option<model.assoc.LegacyBody> = .None
+                    rebody(mut v, mut legacy, a, owner, from, older, mut codes)
+                    .Implied(v, version)
+                }
+                .Parameter(p) => {
+                    retune(mut p, to)
+                    .Parameter(move p)
+                }
+                other => move other,
+            }
+            .Component(h, move name, move body)
+        }
+        other => move other,
     }
-    let encoded = dwg.dynamic.encode_definition(decoded, to) ?? return .None
-    let end = rec.mr.handle.bit_position()
-    let kinds = Vec.with_capacity<u8>(encoded.references.len())
-    rec.mr.handle.set_bit_position(data.view_of(), start)
-    while rec.mr.handle.bit_position() < end {
-        let at = kinds.len()
-        let pair = rec.mr.handle.read_handle(data.view_of())
-        if rec.mr.handle.has_error || at >= encoded.references.len() || bits.stream.resolve_handle(pair.0, pair.1, h) != encoded.references[at] { return .None }
-        kinds.push(if pair.0 >= 2u8 && pair.0 <= 5u8 { pair.0 } else { 4u8 })
+}
+
+fn recast(a: model.attached.Attached, at: u64, from: model.types.DxfVersion, to: bits.version.Version) -> Option<(dwg.dynamic.Encoded, Vec<u8>, u64)> {
+    let h = a.items[at].handle
+    let o = held(a, h, from) ?? return .None
+    let codes = Vec.new<(u64, u8)>()
+    pairs(mut o, h, mut codes)
+    let same = dwg.dynamic.encode_definition(o.def, dwg.convert.to_bits_ver(from)) ?? return .None
+    if same.references.len() != codes.len() { return .None }
+    for i in 0u64..codes.len() {
+        if codes[i].0 != same.references[i] { return .None }
     }
-    if kinds.len() != encoded.references.len() { return .None }
-    .Some((move encoded, move kinds))
+    let own = codes.len()
+    let owner = a.items[at].owner
+    let def = converted(move o.def, a, owner, from, to, mut codes)
+    let made = dwg.dynamic.encode_definition(def, to) ?? return .None
+    let aligned = made.references.len() == own
+    let i = 0u64
+    while aligned && i < own {
+        aligned = made.references[i] == codes[i].0
+        i = i + 1u64
+    }
+    let kinds = Vec.with_capacity<u8>(made.references.len())
+    for k in 0u64..made.references.len() {
+        if aligned {
+            kinds.push(codes[k].1)
+            continue
+        }
+        let j = 0u64
+        while j < codes.len() && codes[j].0 != made.references[k] { j = j + 1u64 }
+        kinds.push(if j < codes.len() { codes[j].1 } else { 4u8 })
+    }
+    .Some((move made, move kinds, owner_of(a, owner, h, from, to < .AC1027)))
 }
 
 priv fn host(tc: i16) -> bool {
