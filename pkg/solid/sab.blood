@@ -1,0 +1,222 @@
+namespace solid.acis_brep
+
+priv fn push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_i32_le(mut out: Vec<u8>, v: i32) {
+    push_u32_le(mut out, v.to_u32())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    push_u32_le(mut out, (v & 0xFFFFFFFFu64).to_u32())
+    push_u32_le(mut out, ((v >> 32u64) & 0xFFFFFFFFu64).to_u32())
+}
+
+priv fn push_f64_le(mut out: Vec<u8>, v: f64) {
+    push_u64_le(mut out, std.f64.to_bits(v))
+}
+
+priv fn push_raw_str(mut out: Vec<u8>, s: str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        out.push(s.byte(i))
+        i = i + 1u64
+    }
+}
+
+priv fn push_len1_str(mut out: Vec<u8>, tag: u8, s: str) {
+    out.push(tag)
+    out.push(s.len().to_u8())
+    push_raw_str(mut out, s)
+}
+
+priv fn sab_string(mut out: Vec<u8>, value: str) {
+    let n = value.len()
+    if n < 256u64 { push_len1_str(mut out, SAB_TAG_STRING, value); return }
+    if n < 65536u64 {
+        out.push(SAB_TAG_SHORT_STRING)
+        push_u16_le(mut out, n.to_u16())
+    } else {
+        out.push(SAB_TAG_LONG_STRING)
+        push_u32_le(mut out, n.to_u32())
+    }
+    push_raw_str(mut out, value)
+}
+
+priv fn sab_double(mut out: Vec<u8>, value: f64) {
+    out.push(SAB_TAG_DOUBLE)
+    push_f64_le(mut out, value)
+}
+
+priv fn sab_integer(mut out: Vec<u8>, tag: u8, value: i64) fails { Error } {
+    if value < -2147483648i64 || value > 2147483647i64 { fail Error { msg: "SAB integer exceeds 32 bits" } }
+    out.push(tag)
+    push_i32_le(mut out, value.to_i32())
+}
+
+priv fn sab_name(mut out: Vec<u8>, name: str) fails { Error } {
+    let begin = 0u64
+    let i = 0u64
+    while i <= name.len() {
+        if i == name.len() || name.byte(i) == 45u8 {
+            if i == begin || i - begin > 255u64 { fail Error { msg: "Invalid SAB record name" } }
+            out.push(if i == name.len() { SAB_TAG_ENTITY_TYPE } else { SAB_TAG_SUBTYPE })
+            out.push((i - begin).to_u8())
+            while begin < i { out.push(name.byte(begin)); begin = begin + 1u64 }
+            begin = i + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn sab_layout(name: str) -> str {
+    if name == "point" { return "P" }
+    if name == "straight-curve" { return "PD" }
+    if name == "plane-surface" || name == "cone-surface" || name == "ellipse-curve" || name == "plane" || name == "cone" { return "PDD" }
+    if name == "sphere-surface" || name == "sphere" { return "PSDD" }
+    if name == "torus-surface" || name == "torus" { return "PDSSD" }
+    if name == "transform" { return "DDDDS" }
+    ""
+}
+
+priv fn logical_tag(name: str, outward: bool) -> u8 {
+    if name == "in" { return if outward { SAB_TAG_FALSE } else { SAB_TAG_TRUE } }
+    if name == "out" { return if outward { SAB_TAG_TRUE } else { SAB_TAG_FALSE } }
+    if name == "forward_v" || name == "I" || name == "forward" || name == "single" || name == "no_rotate"
+        || name == "no_reflect" || name == "no_shear" || name == "surf2" { return SAB_TAG_TRUE }
+    if name == "reverse_v" || name == "reversed_v" || name == "reversed" || name == "double" || name == "F"
+        || name == "rotate" || name == "reflect" || name == "shear" || name == "surf1" { return SAB_TAG_FALSE }
+    0u8
+}
+
+priv fn sab_vector(mut out: Vec<u8>, tag: u8, x: f64, y: f64, z: f64) {
+    out.push(tag)
+    push_f64_le(mut out, x)
+    push_f64_le(mut out, y)
+    push_f64_le(mut out, z)
+}
+
+priv fn sab_record(mut out: Vec<u8>, r: AcisRecord, restore: bool) fails { Error } {
+    let name = r.entity_type
+    sab_name(mut out, name)?
+    sab_integer(mut out, SAB_TAG_POINTER, r.attribute)?
+    sab_integer(mut out, SAB_TAG_INT, r.subtype_id)?
+    let layout = sab_layout(name)
+    let base = base_entity_name(name)
+    let outward = base == "face" || base == "wire"
+    let real = layout.len() > 0u64 || name == "edge" || name == "tedge-edge" || name == "tcoedge-coedge"
+    let tokens = r.tokens.view_of()
+    let i = 0u64
+    let step = 0u64
+    let depth = 0u64
+    let words = 0u64
+    let count = 0u64
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if tok is .Terminator { break }
+        if name == "transform" && tok is .Pointer(_) { i = i + 1u64; continue }
+        if step < layout.len() && token_as_float(tok) is .Some(x) {
+            let role = layout.byte(step)
+            if role == 83u8 {
+                sab_double(mut out, x)
+                step = step + 1u64
+                count = count + 1u64
+                i = i + 1u64
+                continue
+            }
+            if i + 2u64 < tokens.len() {
+                if token_as_float(tokens[i + 1u64]) is .Some(y) {
+                    if token_as_float(tokens[i + 2u64]) is .Some(z) {
+                        sab_vector(mut out, if role == 80u8 { SAB_TAG_POSITION } else { SAB_TAG_DIRECTION }, x, y, z)
+                        step = step + 1u64
+                        count = count + 3u64
+                        i = i + 3u64
+                        continue
+                    }
+                }
+            }
+        }
+        match tok {
+            .Pointer(p) => sab_integer(mut out, SAB_TAG_POINTER, p)?,
+            .Int(v) => {
+                if real && depth == 0u64 { sab_double(mut out, v.to_f64()) }
+                else { sab_integer(mut out, SAB_TAG_INT, v)? }
+            }
+            .Float(v) => sab_double(mut out, v),
+            .Str(v) => {
+                let tag = logical_tag(v, false)
+                if tag == 0u8 { sab_string(mut out, v) } else { out.push(tag) }
+                words = words + 1u64
+            }
+            .Ident(v) => {
+                let tag = logical_tag(v, outward)
+                if tag != 0u8 { out.push(tag) }
+                else if depth > 0u64 {
+                    let inner = sab_layout(v)
+                    if inner.len() > 0u64 { layout = inner; step = 0u64 }
+                    if v.len() > 255u64 { fail Error { msg: "SAB subtype name too long" } }
+                    push_len1_str(mut out, SAB_TAG_ENTITY_TYPE, v)
+                } else { sab_string(mut out, v) }
+                words = words + 1u64
+            }
+            .Bool(v) => { out.push(if v { SAB_TAG_TRUE } else { SAB_TAG_FALSE }); words = words + 1u64 }
+            .Position(x, y, z) => { sab_vector(mut out, SAB_TAG_POSITION, x, y, z); step = step + 1u64 }
+            .Direction(x, y, z) => { sab_vector(mut out, SAB_TAG_DIRECTION, x, y, z); step = step + 1u64 }
+            .Uv(u, v) => { out.push(SAB_TAG_UV); push_f64_le(mut out, u); push_f64_le(mut out, v) }
+            .EnumVal(v) => { out.push(SAB_TAG_ENUM); push_i32_le(mut out, v) }
+            .SubtypeStart => { out.push(SAB_TAG_SUBTYPE_START); depth = depth + 1u64 }
+            .SubtypeEnd => {
+                if depth == 0u64 { fail Error { msg: "Unmatched SAB closing brace" } }
+                out.push(SAB_TAG_SUBTYPE_END)
+                depth = depth - 1u64
+            }
+            .Terminator => {}
+        }
+        count = count + 1u64
+        i = i + 1u64
+    }
+    if depth != 0u64 { fail Error { msg: "Unclosed SAB subtype" } }
+    if restore {
+        let tail = 0u64
+        if words == 0u64 && (name == "plane-surface" || name == "sphere-surface" || name == "torus-surface") { tail = 5u64 }
+        if words <= 2u64 && name == "cone-surface" { tail = 5u64 }
+        if words == 0u64 && (name == "straight-curve" || name == "ellipse-curve") { tail = 2u64 }
+        if count == 8u64 && name == "edge" { sab_string(mut out, "unknown") }
+        while tail > 0u64 { out.push(SAB_TAG_TRUE); tail = tail - 1u64 }
+    }
+    out.push(SAB_TAG_END_OF_RECORD)
+}
+
+pub fn write_sab(model: AcisModel, asm4: bool) -> Vec<u8> fails { Error } {
+    let h = model.header
+    let version = if !asm4 && h.version < 700i32 { 700i32 } else { h.version }
+    let out = Vec.with_capacity<u8>(128u64 + model.records.len() * 64u64)
+    push_raw_str(mut out, if asm4 { "ASM BinaryFile4" } else { "ACIS BinaryFile" })
+    push_i32_le(mut out, version)
+    push_i32_le(mut out, if asm4 { h.num_records } else { 0i32 })
+    push_i32_le(mut out, h.num_bodies)
+    let flags = if h.has_history { 1u32 } else { 0u32 }
+    if version >= 21800i32 { flags = flags | 12u32 }
+    else if version / 100i32 == 215i32 { flags = flags | 24u32 }
+    else if version / 100i32 == 212i32 { flags = flags | 26u32 }
+    push_u32_le(mut out, if asm4 { 4u32 } else { flags })
+    sab_string(mut out, h.product_id)
+    sab_string(mut out, h.product_version)
+    sab_string(mut out, h.date)
+    sab_double(mut out, h.spatial_resolution)
+    sab_double(mut out, h.normal_tolerance)
+    if h.resfit_tolerance is .Some(v) { sab_double(mut out, v) }
+    for record in model.records { sab_record(mut out, record, !asm4)? }
+    sab_name(mut out, if asm4 || version >= 21800i32 { "End-of-ASM-data" } else { "End-of-ACIS-data" })?
+    if asm4 { out.push(ASM4_END_TAG); push_u32_le(mut out, ASM4_END_WORD) }
+    out
+}
