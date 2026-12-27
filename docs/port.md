@@ -59,3 +59,7 @@ Extended data distances are scaled by a correctly rounded cube root of the volum
 A Civil record that holds a number which is not finite is refused, where acadrust keeps the number.
 
 A move keeps the stored angles of an arc, where acadrust brings them into one turn. An image definition with no pixel height has no aspect ratio, where acadrust answers 1.
+
+## Escapes in text
+
+Before R2007, `\U+XXXX` in a drawing stands for a character its code page cannot hold, and Vellum decodes it. From R2007 on text is Unicode, so the same letters are what a person typed and Vellum keeps them as text, as acadrust does.
