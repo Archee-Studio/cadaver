@@ -56,9 +56,24 @@ R10 and R12 DWG conversion decodes polylines with their vertices and faces, bloc
 
 DWG output from R2000 to R2018 keeps the handle of every entity, table record, block record, layout and named object that has one, when it is valid and no other record holds it. A duplicate or zero handle gets a new one. Records that Vellum adds take handles after the largest one, and `HANDSEED` follows. Where the source uses one of the writer's standard numbers for something else, the standard record moves. Extension dictionaries, and objects that Vellum does not read, do not keep their numbers. R12 output and DXF output number records as before.
 
-A conversion that writes a drawing names what it left out. When a record of the source has no place in the output, `vellum convert` prints a warning with each type and count and adds the same counts to its JSON under `not_written`. The output is still written. DXF and R2018 DWG keep every entity in its model space, paper layout or block, together with the layout names and tab order. The R2000, R2004 and R2007 DWG writers keep the same spaces, layouts, blocks and attributes as R2018. They leave out multileaders, multilines, meshes, helixes, tables, solids, OLE objects, lights, underlays, point clouds, proxies and the other record types that only the R2018 writer encodes, and count them. R2000 to R2007 output does not carry materials. A conversion from DWG to R2000 or later also counts, under `not_written`, the groups, scales, materials, visual styles, multiline styles, table styles, multileader styles, plot settings, view styles and color book entries that the output has no record of. R2018 output drops groups, scales, visual styles and table styles of an existing drawing today. DXF output and DXF input are not counted this way.
+A conversion that writes a drawing names what it left out. When a record of the source has no place in the output, `vellum convert` prints a warning with each type and count and adds the same counts to its JSON under `not_written`. The output is still written. DXF and R2018 DWG keep every entity in its model space, paper layout or block, together with the layout names and tab order. The R2000, R2004 and R2007 DWG writers keep the same spaces, layouts, blocks and attributes as R2018. They leave out tables, solids, OLE objects, lights, underlays, point clouds, proxies and the other record types that only the R2018 writer encodes, and count them. R2000 to R2007 output does not carry materials. A conversion from DWG to R2000 or later also counts, under `not_written`, the groups, scales, materials, visual styles, multiline styles, table styles, multileader styles, plot settings, view styles and color book entries that the output has no record of. R2018 output drops groups, scales, visual styles and table styles of an existing drawing today. DXF output and DXF input are not counted this way. When the output format has no record for a type, `vellum convert` writes the nearest thing it has and counts it under `converted` in the JSON output, with the old and new kind in the name.
 
-A table in a drawing older than R2004 is read as an insert of its picture block, with the same handle. Its cells are not read. R2000 layouts do not list their viewports. R12 DXF holds one paper layout. R12 DWG holds one paper layout, block contents, attributes and their definitions. R13 and R14 DWG paper viewports take their view from the same `ACAD/MVIEW` data. Frozen layers, snap and grid spacing and the circle sides of such a view are not carried.
+| Source | R2000 to R2007 DWG | R12 DWG and R12 DXF |
+| --- | --- | --- |
+| Multileader, multiline | block of lines, solids and text | block of lines, solids and text |
+| Mesh | polyface mesh, or a block of faces when it is too large | the same |
+| Helix | polyline | polyline |
+| Lightweight polyline | kept | polyline with its bulges and widths |
+| Spline, ellipse | kept | polyline |
+| Ray, construction line | kept | line that ends near the drawing extents |
+| MTEXT | kept | one TEXT for each line |
+| Hatch, wipeout, leader | kept or counted as lost | block of lines and solids |
+| Solid, region, body, surface | counted as lost | block of the stored edges |
+| Table | counted as lost | its picture block, or lines and text |
+
+R12 holds 2D and 3D polylines, meshes, polyface meshes, dimensions with a picture block, viewports, attributes, attribute definitions and the linetype of an entity. It has no linetype scale, lineweight, transparency or true color. It has one paper space: entities of any other layout move to a block named `LAYOUT_n`, and their viewports are counted as lost. An invisible entity moves to the layer `INVISIBLE`, which is off. Block names that R12 would make equal get a number. A dimension without a picture gets one, and is counted as lost when none can be built. R12 DWG and R12 DXF compare the entity count of the written file with the source and report any shortfall as `ENTITY`.
+
+A table in a drawing older than R2004 is read as an insert of its picture block, with the same handle. Its cells are not read. R2000 layouts do not list their viewports. R13 and R14 DWG paper viewports take their view from the same `ACAD/MVIEW` data. Frozen layers, snap and grid spacing and the circle sides of such a view are not carried.
 
 The current pre-R13 view and drafting settings live in `CadDocument.legacy_header`, independently of named viewports. Snap angles use radians. The R12 writer retains the 204-variable R11 layout or 205-variable R12 layout, the AC1009 or AD1009 marker, the maintenance byte and the declared code page. R10 imports use default user units. Read a unit label with `unit_name(index)` or replace it with `set_unit_name(index, name)`. Slots run from zero through three. The setter rejects embedded NULs and labels longer than 32 encoded bytes without changing the old label.
 
@@ -82,7 +97,7 @@ The CLI reads binary DXF and writes it with the `dxf-binary` conversion target. 
 
 An entity can override its linetype, linetype scale, colour book name and transparency. Few entities do, so `CadDocument.appearance.styles` and `ExtendedEntities.appearance.styles` hold only the exceptions, by handle. An entity without a handle keeps none. Line weight, thickness, colour and visibility stay in the entity rows.
 
-The DWG readers from R2000 on, the R10 to R12 reader for linetypes, and the text and binary DXF readers fill them. DXF output and R2018 DWG output write them back. R2018 DWG output drops colour book names, and reading a book colour from DWG keeps the nearest index colour, not the true colour or the name. R2000 to R2007 DWG, R12 DWG and R12 DXF output still write the layer's linetype at scale 1 with no transparency. Plot style names on single entities are not kept. Edits that copy an entity do not copy these overrides yet.
+The DWG readers from R2000 on, the R10 to R12 reader for linetypes, and the text and binary DXF readers fill them. DXF output and R2018 DWG output write them back. R2018 DWG output drops colour book names, and reading a book colour from DWG keeps the nearest index colour, not the true colour or the name. R2000 to R2007 DWG output writes the entity's linetype and linetype scale, and R2004 and R2007 also write its transparency. R12 DWG and R12 DXF output write the entity's linetype, with no scale or transparency. Plot style names on single entities are not kept. Edits that copy an entity do not copy these overrides yet.
 
 A plot shows model space. When model space is empty, it shows the first paper layout that holds something, and `vellum render-png` names that layout in a note and as `layout` in its JSON. Content of paper layouts is never drawn over model space.
 
@@ -106,9 +121,25 @@ A STYLE record carries the primary and big font filenames, text generation flags
 
 The filenames describe resources referenced by the drawing. Reading a drawing does not load fonts from the filesystem.
 
+## Fonts
+
+A plot uses the built-in stroke font unless you name folders of fonts. Repeat `--font-dir PATH` with `render-png`, or with `convert` to SVG, PDF or PNG. Vellum looks in those folders only, not in their subfolders and never in the system on its own. These folders are the usual ones.
+
+| System | Folders |
+| --- | --- |
+| macOS | `/System/Library/Fonts`, `/System/Library/Fonts/Supplemental`, `/Library/Fonts`, `~/Library/Fonts` |
+| Windows | `C:\Windows\Fonts` and the `Fonts` folder of an installed CAD program |
+| Linux | the folders under `/usr/share/fonts/truetype`, and `~/.local/share/fonts` |
+
+Names match without regard to case, from the style's font file, its typeface and the `\f` and `\F` codes of MTEXT. A typeface such as `Arial` matches `arial.ttf`, `Arial Bold.ttf`, `arialbd.ttf` and their italic forms. A name ending in `.shx` matches that file or its `.shp` source. A name that matches no usable file is drawn with the built-in font, and the JSON result lists it once under `missing_fonts`. TrueType outlines in `.ttf` files and compiled or source shape fonts are read. Font collections and OpenType files with PostScript outlines are not.
+
+TrueType text is filled and sized so a capital H is as tall as the text height. Shape fonts are stroked with their own height above the baseline, and a big font supplies the characters the primary font does not have. Very small TrueType text also gets its outline drawn so it stays visible.
+
+From Blood, fill `Drawing.fonts` with `plot.fonts.File` values before plotting. Text in attached external drawings, and attributes holding several lines, still use the built-in font. `edit` does not read fonts.
+
 `plot.mtext.decode_single_line` returns the displayed TEXT or attribute string and its underline and overline ranges. A range starts at a Unicode character index and ends just before the next index outside the stroke. The decoder accepts `%%d`, `%%c`, `%%p`, literal percent signs, one to three decimal digits and toggles `%%u` and `%%o`. Unknown codes stay visible.
 
-MTEXT uses the built-in font advances for both wrapping and drawing. Width, tracking, oblique angle, inline color, stacked fractions and the entity line spacing factor affect the plot. An italic run without an explicit angle uses a 12 degree slant. Font family and bold weight remain stored in the style.
+MTEXT wraps and draws with the advances of the font in use, the built-in font without `--font-dir`. Width, tracking, oblique angle, inline color, stacked fractions and the entity line spacing factor affect the plot. An italic run without an explicit angle uses a 12 degree slant. Lines follow the side of the attachment point unless the paragraph sets its own alignment. Text in columns moves to the next column at `\N`, or where the next line would pass the column height. Font family and bold weight take effect when a font folder holds that face. With fonts, a paragraph without its own codes keeps the indents, margins and tabs of the one before, and tab positions are measured from the edge of the box.
 
 Paragraph codes keep left, centered, right and decimal tab stops. A tab positions the following field using that field’s glyph advances, even when its style changes. With no later stop, the next tab falls on a multiple of four text heights. The `\px` form measures indents, margins and tab positions in text heights for the rest of the label.
 
@@ -469,7 +500,7 @@ Use `dwg.writer_ac32.NamedObjects.geo` for DWG. The geographic payload, mesh and
 
 Line and plane mirrors keep TEXT and MTEXT readable by default. Pass `model.entities.MirrorOptions` to `edit.cad_ops.mirror_with_options` or `edit.spatial.mirror3d_with_options` to mirror glyphs as well. Set `mirror_text` from the drawing’s MIRRTEXT variable. For a measured single-line label, supply its width in drawing units as `text_width`. Otherwise the estimate uses character widths, height and width factor.
 
-`plot.mtext_explode.explode(document, row, limit)` returns a document of TEXT entities for one MTEXT, one per wrapped line. Formatted text gives one entity per run, with its height, width factor, color and font. It returns `.None` for paragraph indents, margins and tabs, a bad row or more entities than the limit. Font names are written as text style names, so add missing styles before saving.
+`plot.mtext_explode.explode(document, row, limit)` returns a document of TEXT and LINE entities for one MTEXT, placed by the same layout the plot uses, with its wrapping, indents, tabs, attachment and columns. Each line becomes a TEXT, and a change of format starts another. Underlines, overlines, strike-throughs and fraction bars become lines. Letter tracking is not kept, and widths are those of the built-in font. It returns `.None` for a bad row or more entities than the limit. Font names are written as text style names, so add missing styles before saving.
 
 ## Custom line types
 
