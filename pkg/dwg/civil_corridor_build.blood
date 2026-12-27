@@ -22,7 +22,8 @@ priv fn applied_record(scan: DwgScan, row: DwgRecord, c: model.aec.profile.Corri
     native_body_record(scan.object_bytes.view_of(), row, body)
 }
 
-priv fn build_record(scan: DwgScan, row: DwgRecord, draft: model.aec.profile.CorridorHeader, build: model.aec.profile.CorridorBuild) -> Option<Vec<u8>> {
+priv fn build_record(scan: DwgScan, row: DwgRecord, draft: model.aec.profile.CorridorHeader, build: model.aec.profile.CorridorBuild,
+    codes: [str], code_styles: [u64]) -> Option<Vec<u8>> {
     if !draft.geometry_complete || draft.baselines.len() != build.lines.len() { return .None }
     let assemblies = corridor_parts(scan, draft) ?? return .None
     let parts = build_parts(scan, assemblies.view_of()) ?? return .None
@@ -34,6 +35,12 @@ priv fn build_record(scan: DwgScan, row: DwgRecord, draft: model.aec.profile.Cor
     if !corridor_unchanged(scan, row, old.view_of()) { return .None }
     let c = draft.clone()
     c.bounds = build.bounds
+    if codes.len() > 0u64 {
+        c.codes = Vec.new<str>()
+        c.code_styles = Vec.new<u64>()
+        for code in codes { c.codes.push(code.clone()) }
+        for held in code_styles { c.code_styles.push(held) }
+    }
     let index = 0u64
     let i = 0u64
     while i < c.baselines.len() {
@@ -52,6 +59,12 @@ priv fn build_record(scan: DwgScan, row: DwgRecord, draft: model.aec.profile.Cor
 }
 
 pub fn patch_corridor_build(data: [u8], handle: u64, build: model.aec.profile.CorridorBuild) -> Vec<u8> fails { Error } {
+    let none = Vec.new<str>()
+    let styles = Vec.new<u64>()
+    built_patch(data, handle, build, none.view_of(), styles.view_of())?
+}
+
+priv fn built_patch(data: [u8], handle: u64, build: model.aec.profile.CorridorBuild, codes: [str], code_styles: [u64]) -> Vec<u8> fails { Error } {
     if dwg.headers.detect_version(data) != .AC1032 { fail Error { msg: "Corridor edits require R2018" } }
     let scan = scan_dwg_aec(data)?
     let index = record_index(scan, handle) ?? fail Error { msg: "Missing corridor" }
@@ -61,28 +74,164 @@ pub fn patch_corridor_build(data: [u8], handle: u64, build: model.aec.profile.Co
     }
     for c in scan.profiles.corridors {
         if c.handle == handle {
-            let body = build_record(scan, scan.records[index], c, build) ?? fail Error { msg: "Invalid build or unsupported corridor layout" }
+            let body = build_record(scan, scan.records[index], c, build, codes, code_styles) ?? fail Error { msg: "Invalid build or unsupported corridor layout" }
             return write_grade(data, handle, move body)?
         }
     }
     fail Error { msg: "Missing corridor definition" }
 }
 
-pub fn set_corridor_definition(data: [u8], c: model.aec.profile.CorridorHeader, assemblies: [dwg.profile.Assembly], styles: RoadwayStyles) -> Vec<u8> fails { Error } {
+priv struct Ends {
+    alignment: u64
+    anchors: Vec<([u8; 16], f64)>
+}
+
+priv fn anchor_free(id: [u8; 16], held: model.aec.profile.CorridorHeader, design: Option<model.aec.civil.AlignmentDesign>) -> bool {
+    for line in held.baselines {
+        for r in line.regions { if r.start_anchor == id || r.end_anchor == id { return false } }
+    }
+    if design is .Some(d) { for a in d.anchors { if a.id == id { return false } } }
+    true
+}
+
+priv fn baseline_before(held: model.aec.profile.CorridorHeader, wanted: model.aec.profile.CorridorHeader, at: u64, taken: Map<u64, bool>) -> Option<u64> {
+    let line = wanted.baselines[at]
+    for i in 0u64..held.baselines.len() {
+        if !taken.contains(i) && held.baselines[i].name == line.name { return .Some(i) }
+    }
+    for i in 0u64..held.baselines.len() {
+        let old = held.baselines[i]
+        if taken.contains(i) || old.alignment != line.alignment || old.profile != line.profile { continue }
+        let kept = for other in wanted.baselines { if other.name == old.name { break true } } else { false }
+        if !kept { return .Some(i) }
+    }
+    .None
+}
+
+priv fn region_before(old: [model.aec.profile.Region], wanted: [model.aec.profile.Region], at: u64, taken: Map<u64, bool>) -> Option<u64> {
+    let r = wanted[at]
+    for i in 0u64..old.len() {
+        if !taken.contains(i) && old[i].name == r.name { return .Some(i) }
+    }
+    for i in 0u64..old.len() {
+        if taken.contains(i) || old[i].start != r.start || old[i].end != r.end { continue }
+        let kept = for other in wanted { if other.name == old[i].name { break true } } else { false }
+        if !kept { return .Some(i) }
+    }
+    .None
+}
+
+priv fn move_locks(mut s: dwg.aec.Stored, held: model.aec.profile.CorridorHeader, mut wanted: model.aec.profile.CorridorHeader) -> bool {
+    let ends = Vec.new<Ends>()
+    let ordinal = 0x3000u32
+    let lines = Map.new<u64, bool>()
+    for i in 0u64..wanted.baselines.len() {
+        let found = baseline_before(held, wanted, i, lines)
+        if found is .Some(b) { lines.insert(b, true) }
+        let regions = Map.new<u64, bool>()
+        let alignment = wanted.baselines[i].alignment
+        let design: Option<model.aec.civil.AlignmentDesign> = .None
+        for d in s.scan.civil.designs { if d.handle == alignment { design = .Some(d.clone()) } }
+        for j in 0u64..wanted.baselines[i].regions.len() {
+            let before: Option<model.aec.profile.Region> = .None
+            let turned = false
+            if found is .Some(b) {
+                let old = held.baselines[b]
+                turned = old.alignment != alignment
+                if region_before(old.regions.view_of(), wanted.baselines[i].regions.view_of(), j, regions) is .Some(k) {
+                    regions.insert(k, true)
+                    before = .Some(old.regions[k].clone())
+                }
+            }
+            for side in [0u8, 1u8] {
+                let station = if side == 0u8 { wanted.baselines[i].regions[j].start } else { wanted.baselines[i].regions[j].end }
+                let id = [0u8; 16]
+                let kept = false
+                if before is .Some(r) {
+                    if !turned && station == (if side == 0u8 { r.start } else { r.end }) {
+                        id = if side == 0u8 { r.start_anchor } else { r.end_anchor }
+                        kept = true
+                    }
+                }
+                if !kept {
+                    id = dwg.civil_surface.offset_guid(wanted.handle, ordinal)
+                    while !anchor_free(id, held, design.clone()) {
+                        ordinal = ordinal + 1u32
+                        id = dwg.civil_surface.offset_guid(wanted.handle, ordinal)
+                    }
+                    ordinal = ordinal + 1u32
+                    let at = ends.len()
+                    for k in 0u64..ends.len() { if ends[k].alignment == alignment { at = k } }
+                    if at == ends.len() { ends.push(move Ends { alignment, anchors: Vec.new<([u8; 16], f64)>() }) }
+                    ends[at].anchors.push((id, station))
+                }
+                if side == 0u8 { wanted.baselines[i].regions[j].start_anchor = id } else { wanted.baselines[i].regions[j].end_anchor = id }
+            }
+        }
+    }
+    for item in ends {
+        if !dwg.civil_surface.insert_anchors(mut s, item.alignment, 582i32, item.anchors.view_of()) { return false }
+    }
+    true
+}
+
+priv fn defined(data: [u8], c: model.aec.profile.CorridorHeader, assemblies: [dwg.profile.Assembly], styles: RoadwayStyles, rebuilt: bool) -> Vec<u8> fails { Error } {
     let s = open_stored(data)?
     if s.class_of(c.handle) != "AECC_CORRIDOR" { fail Error { msg: "Corridor not found" } }
-    for held in s.scan.profiles.corridors {
-        if held.handle == c.handle && held.codes.len() != 0u64 { fail Error { msg: "The corridor is built: its new definition needs its sections" } }
+    let wanted = c.clone()
+    let held: Option<model.aec.profile.CorridorHeader> = .None
+    for item in s.scan.profiles.corridors { if item.handle == c.handle { held = .Some(item.clone()) } }
+    let was = held ?? fail Error { msg: "The corridor cannot be read" }
+    if !rebuilt && was.codes.len() != 0u64 { fail Error { msg: "The corridor is built: its new definition needs its sections" } }
+    if was.geometry_lock != c.geometry_lock || (was.baselines.len() > 0u64 && c.baselines.len() == 0u64) {
+        fail Error { msg: "A corridor keeps its geometry lock and at least one baseline" }
     }
-    let body = dwg.profile.corridor_body(c, assemblies, styles) ?? fail Error { msg: "The corridor definition cannot be written" }
+    if c.geometry_lock {
+        let kept = Map.new<u64, bool>()
+        for i in 0u64..c.baselines.len() {
+            let before = baseline_before(was, c, i, kept)
+            if before is .Some(b) { kept.insert(b, true) }
+            let same = if before is .Some(b) { same_stations(was.baselines[b].stations.view_of(), c.baselines[i].stations.view_of()) } else { false }
+            if !same && c.baselines[i].stations.len() > 0u64 { fail Error { msg: "Stations are not added to a corridor locked to geometry" } }
+        }
+        if !move_locks(mut s, was, mut wanted) { fail Error { msg: "A station is not on the alignment, or its anchors are not read" } }
+    }
+    if rebuilt {
+        wanted.codes = Vec.new<str>()
+        wanted.code_styles = Vec.new<u64>()
+        for i in 0u64..wanted.baselines.len() {
+            wanted.baselines[i].built = false
+            wanted.baselines[i].features = Vec.new<model.aec.profile.Feature>()
+            for j in 0u64..wanted.baselines[i].regions.len() {
+                wanted.baselines[i].regions[j].samples = Vec.new<model.aec.profile.AppliedSection>()
+            }
+        }
+    }
+    let body = dwg.profile.corridor_body(wanted, assemblies, styles) ?? fail Error { msg: "The corridor definition cannot be written" }
     let old = s.body(c.handle) ?? fail Error { msg: "The corridor cannot be read" }
     body.owner = old.owner
     if !s.put(move body) { fail Error { msg: "The corridor cannot be written" } }
     s.finish()?
 }
 
+priv fn same_stations(a: [(f64, str)], b: [(f64, str)]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() { if a[i].0 != b[i].0 || a[i].1 != b[i].1 { return false } }
+    true
+}
+
+pub fn set_corridor_definition(data: [u8], c: model.aec.profile.CorridorHeader, assemblies: [dwg.profile.Assembly], styles: RoadwayStyles) -> Vec<u8> fails { Error } {
+    defined(data, c, assemblies, styles, false)?
+}
+
 pub fn set_built_corridor(data: [u8], c: model.aec.profile.CorridorHeader, assemblies: [dwg.profile.Assembly], styles: RoadwayStyles,
     build: model.aec.profile.CorridorBuild) -> Vec<u8> fails { Error } {
-    let defined = set_corridor_definition(data, c, assemblies, styles)?
-    patch_corridor_build(defined.view_of(), c.handle, build)?
+    let scan = scan_dwg_aec(data)?
+    let codes = Vec.new<str>()
+    let code_styles = Vec.new<u64>()
+    for held in scan.profiles.corridors {
+        if held.handle == c.handle { codes = held.codes.clone(); code_styles = held.code_styles.clone() }
+    }
+    let next = defined(data, c, assemblies, styles, true)?
+    built_patch(next.view_of(), c.handle, build, codes.view_of(), code_styles.view_of())?
 }
