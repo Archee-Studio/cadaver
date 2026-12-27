@@ -85,7 +85,9 @@ Names are unique in a collection ignoring ASCII case; a refused copy returns `No
 
 `scan.profiles.profiles` holds a `model.aec.profile.Chain` per profile with `alignment`, `surface` and `style` (zero if unknown). Stations are horizontal; grades rise over run. `chain.solve()` trims tangents against parabolic, asymmetric or circular curves; runs answer `elevation`, `grade` and `pvis()`, and `segment.sample()` gives 2 or 33 points. `None` means broken links or impossible geometry.
 
-Write designs with `Chain.layout(handle, pvis, curves)` (increasing stations, one `Curve` per interior point, `None` for a sharp one; parabola by length, K, radius or a point; asymmetric by two lengths; circle by radius, length or point) and a unique `identifier`, or `Chain.sampled(handle, surface, points, offset, whole)` with its surface in the drawing (equal adjacent stations make a step; `sampled_elevation` gives the landing). `dwg.civil_surface.add_profiles` creates the alignment and named chains, seven helper handles each. Offset alignments, curb returns, sites, new styles and edits of existing profiles are not covered.
+Write designs with `Chain.layout(handle, pvis, curves)` (increasing stations, one `Curve` per interior point, `None` for a sharp one; parabola by length, K, radius or a point; asymmetric by two lengths; circle by radius, length or point) and a unique `identifier`, or `Chain.sampled(handle, surface, points, offset, whole)` with its surface in the drawing (equal adjacent stations make a step; `sampled_elevation` gives the landing). `dwg.civil_surface.add_profiles` creates the alignment and named chains, seven helper handles each. Offset alignments, curb returns, sites and new styles are not covered.
+
+`dwg.aec.set_profile_pvis(bytes, handle, pvis, curves)` replaces the points and curves of a layout profile in an existing R2018 drawing. Stations may repeat where no curve touches; a profile that stores its end stations keeps them. Labels and view grids are not re-laid.
 
 `dwg.civil_surface.add_profile_views` adds sampling groups and `ViewDraft` views (handle, unique name, origin, station and elevation limits). All views draw the supplied profiles. `user_stations` and `user_elevations` mark limits as manual; nothing computes them. Read `scan.profiles.views`: `line`, `items`, `styles`, `bands`; views with other network references keep only their frame. Label groups, default style collections and pipe graphics are not created here, except as below.
 
@@ -130,6 +132,8 @@ Write with `write_site`, `write_member`, `write_topology` and `write_parcel` (me
 **Point groups.** `dwg.cogo.add_grouped_points` takes `model.cogo.Selection` values (unique name, `Query` with `include` and `exclude` rules on numbers, elevations or name and description patterns with `*` and `?`; at least one rule; `case_sensitive` for a description rule without exclusions), reserving four handles plus two per selection for the directories, `_All Points` and groups. A statement holds 255 constants and the reader expands up to a million numbers per rule. Read `scan.civil.groups`; `dwg.cogo.group_query` and `query.members` recalculate supported queries (custom expressions and group references stay as stored), and `dwg.cogo.set_draw_order` changes only serials.
 
 **Classified properties.** `model.cogo.Schema` with root, classification root and unclassified handles; `classify`, then `define` (16-byte ID; integer, double, boolean, text or choice, with range bounds). Set `db.class_node`, `db.set_property(number, property, value)` (`.None` clears), call `dwg.cogo.add_points` then `dwg.aec.install_point_schema`. `scan.point_property` reads definitions.
+
+`dwg.cogo.set_point_group_styles(bytes, group, point_style, label_style)` gives a point group in an existing R2018 drawing its two styles.
 
 ## Assemblies and corridors
 
