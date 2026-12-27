@@ -1,0 +1,112 @@
+namespace solid.brep
+
+struct Cone {
+    center: model.types.Vec3
+    axis: model.types.Vec3
+    east: model.types.Vec3
+    minor: model.types.Vec3
+    dual: model.types.Vec3
+    radius: f64
+    slope: f64
+    direction: f64
+}
+
+fn cone_frame(surf: Surface, sense: bool) -> Cone {
+    let axis = v3_norm(surf.axis, model.types.Vec3.z_axis())
+    let east = ortho_u(axis, surf.u_dir)
+    let north = v3_cross(axis, east)
+    let ratio = if std.f64.abs(surf.ratio) > 0.000000000001 { surf.ratio } else { 1.0 }
+    let length = std.f64.abs(v3_dot(surf.u_dir, east))
+    let radius = if length > 0.000000001 { length } else { std.num.max(std.f64.abs(surf.radius), 0.000001) }
+    let cos_h = if std.f64.abs(surf.cos_half) > 0.000000001 { surf.cos_half } else { 1.0 }
+    Cone {
+        center: surf.origin, axis, east, minor: v3_scale(north, ratio), dual: v3_scale(north, 1.0 / ratio),
+        radius, slope: surf.sin_half / cos_h, direction: if sense == (cos_h > 0.0) { 1.0 } else { -1.0 },
+    }
+}
+
+priv fn Cone.uv(f: Cone, point: model.types.Vec3) -> model.types.Vec2 {
+    let d = v3_sub(point, f.center)
+    let a = std.f64.atan2(v3_dot(d, f.dual), v3_dot(d, f.east))
+    model.types.Vec2 { x: if a < 0.0 { a + TAU } else { std.f64.abs(a) }, y: v3_dot(d, f.axis) }
+}
+
+fn Cone.sample(f: Cone, u: f64, lo: f64, hi: f64) -> (model.types.Vec3, model.types.Vec3, model.types.Vec3) {
+    let (s, c) = std.f64.sin_cos(if u == TAU { 0.0 } else { u })
+    let radial = v3_add(v3_scale(f.east, c), v3_scale(f.minor, s))
+    let normal = v3_sub(v3_add(v3_scale(f.east, c), v3_scale(f.dual, s)), v3_scale(f.axis, f.slope))
+    let a = v3_add(f.center, v3_add(v3_scale(f.axis, lo), v3_scale(radial, std.num.max(0.0, f.radius + f.slope * lo))))
+    let b = v3_add(f.center, v3_add(v3_scale(f.axis, hi), v3_scale(radial, std.num.max(0.0, f.radius + f.slope * hi))))
+    (a, b, v3_scale(v3_norm(normal, radial), f.direction))
+}
+
+priv fn Cone.patch(f: Cone, r: Strip, tf: Transform, pose: Placement, mut m: solid.mesh.Buffer) {
+    let (p00, p01, na) = f.sample(r.a, r.la, r.ha)
+    let (p10, p11, nb) = f.sample(r.b, r.lb, r.hb)
+    placed_triangle(mut m, tf, pose, p00, p10, p11, na, nb, nb)
+    placed_triangle(mut m, tf, pose, p00, p11, p01, na, nb, na)
+}
+
+fn tessellate_cylinder_or_cone(
+    mut m: solid.mesh.Buffer, solid: Solid, face: Face, surf: Surface, tf: Transform, segs: u32,
+) {
+    let f = cone_frame(surf, face.sense)
+    let pose = placement(tf)
+    let starts = Vec.new<u64>()
+    let points = Vec.new<model.types.Vec3>()
+    let collapsed = false
+    let varying = false
+    let lo = 0.0f64
+    let hi = 0.0f64
+    for index in face.loops {
+        let ring = sample_loop_points(solid, index, identity_transform(), segs)
+        if ring.is_empty() { continue }
+        if ring.len() < 3u64 { collapsed = true }
+        starts.push(points.len())
+        let h = v3_dot(v3_sub(ring[0u64], f.center), f.axis)
+        for p in ring {
+            let y = v3_dot(v3_sub(p, f.center), f.axis)
+            if !std.f64.is_finite(y) { return }
+            if points.is_empty() { lo = y; hi = y }
+            lo = std.num.min(lo, y)
+            hi = std.num.max(hi, y)
+            if std.f64.abs(y - h) > 0.000000001 { varying = true }
+            points.push(p)
+        }
+    }
+    if points.is_empty() { return }
+    if hi - lo < 0.00000001 {
+        tessellate_plane_face(mut m, solid, face, surf, tf, segs)
+        return
+    }
+    if !collapsed && (varying || face.loops.len() > 2u64) {
+        let strips = Strips {}
+        starts.push(points.len())
+        let i = 0u64
+        while i + 1u64 < starts.len() {
+            let end = starts[i + 1u64]
+            let last = f.uv(points[end - 1u64])
+            for point in points[starts[i]..end] {
+                let v = f.uv(point)
+                if !std.f64.is_finite(v.x) { return }
+                add_strip_edge(mut strips, last, v)
+                last = v
+            }
+            i = i + 1u64
+        }
+        if sweep_strips(move strips, segs) is .Some(regions) {
+            for r in regions { f.patch(r, tf, pose, mut m) }
+            return
+        }
+    }
+    let (full, start, end) = angle_range_from_pts(points.view_of(), f.center, f.east, f.dual, segs)
+    let n = if full { segs } else { std.num.max(4u32, std.f64.ceil((end - start) / TAU * segs.to_f64()).to_u32()) }
+    let i = 0u32
+    let a = start
+    while i < n {
+        i = i + 1u32
+        let b = start + (end - start) * (i.to_f64() / n.to_f64())
+        f.patch(Strip { a, b, la: lo, lb: lo, ha: hi, hb: hi }, tf, pose, mut m)
+        a = b
+    }
+}

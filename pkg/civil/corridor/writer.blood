@@ -1,0 +1,162 @@
+namespace civil.corridor
+
+priv fn frequency_keys(mut b: dwg.write.Body, c: model.profile.CorridorHeader) {
+    let targets = false
+    let extra = false
+    let n = 0i32
+    for line in c.baselines {
+        for r in line.regions {
+            let f = r.frequency
+            if r.targets.len() > 0u64 { targets = true }
+            if f.target_curves != 25.0 || f.curve_mid_ordinate != 0.1 || f.target_curve_mid_ordinate != 0.1 { extra = true }
+            n = n + 1i32
+        }
+    }
+    let count = if targets { 3u8 } else { 1u8 }
+    if extra { count = count + 3u8 }
+    b.main.write_byte(count)
+    if targets {
+        b.main.write_bl(0x0C04A61Ci32)
+        b.main.write_bl(0i32)
+        b.text.write_text("[]")
+    }
+    for key in [0x0B001081i32, 2i32, 0i32, 0i32] { b.main.write_bl(key) }
+    for key in [0x0C04A621i32, 0x0C04A61Ei32, 0x0C04A620i32] {
+        if targets && key == 0x0C04A620i32 { b.main.write_bl(0x0404A627i32) }
+        if !extra { continue }
+        b.main.write_bl(key)
+        b.main.write_bl(n)
+        for line in c.baselines {
+            for r in line.regions {
+                let f = r.frequency
+                let x = if key == 0x0C04A621i32 { f.target_curves } else if key == 0x0C04A61Ei32 { f.curve_mid_ordinate } else { f.target_curve_mid_ordinate }
+                b.main.write_bd(x)
+            }
+        }
+    }
+}
+
+priv fn baseline_record(mut b: dwg.write.Body, line: model.profile.Baseline, index: u32, assemblies: [civil.assembly.Assembly],
+    lookup: Map<u64, u64>, locked: bool, first: u32, parts: [civil.assembly.Subassembly], by_part: Map<u64, u64>, built: bool) -> bool {
+    if line.name == "" || line.name.len() > 32767u64 || line.alignment == 0u64 || line.profile == 0u64 ||
+        (!built && (line.built || line.features.len() > 0u64)) || (built && locked && line.stations.len() > 0u64) || line.stations.len() > 2147483647u64 { return false }
+    for h in [line.feature_line, line.alignment, line.profile] { b.references.write_handle(5u8, h) }
+    if index == 0u32 { unsigned(mut b.main, line.regions.len().to_u32(), 7u32) }
+    else { b.main.write_bl(line.regions.len().to_i32()) }
+    let at = first
+    let last_id = [0u8; 16]
+    for r in line.regions {
+        let slot = lookup.lookup(r.assembly) ?? return false
+        if built != (r.samples.len() > 0u64) || r.samples.len() >= 1000000u64 { return false }
+        b.main.write_bl(r.samples.len().to_i32())
+        if built && !section_records(mut b, r, assemblies[slot], parts, by_part) { return false }
+        if !region_record(mut b, r, assemblies[slot], at, locked) { return false }
+        last_id = assemblies[slot].identifier
+        at = at + 1u32
+    }
+    b.main.write_bl(if built { 1i32 } else { 0i32 })
+    if built {
+        if !built_lines(mut b, line, last_id) { return false }
+    } else {
+        b.main.write_bl(0i32)
+        unsigned(mut b.main, 0x205u32, 10u32)
+    }
+    b.text.write_text(line.name)
+    b.main.write_bytes(if line.identifier != [0u8; 16] { line.identifier } else { civil.surface.offset_guid(b.handle, 0x5000u32 + index) })
+    b.main.write_bl(line.stations.len().to_i32())
+    let values = Vec.new<f64>()
+    for s in line.stations {
+        if !std.f64.is_finite(s.0) || s.1.len() > 32767u64 { return false }
+        values.push(s.0)
+    }
+    let order = model.profile.station_order(values.view_of())
+    for i in order {
+        b.main.write_bd(line.stations[i].0)
+        b.text.write_text(line.stations[i].1)
+    }
+    true
+}
+
+pub fn body(c: model.profile.CorridorHeader, assemblies: [civil.assembly.Assembly], styles: civil.style.Roadway) -> Option<dwg.write.Body> {
+    write_corridor(c, assemblies, styles, [], model.types.BBox3.empty())
+}
+
+pub fn built_body(c: model.profile.CorridorHeader, assemblies: [civil.assembly.Assembly], parts: [civil.assembly.Subassembly],
+    styles: civil.style.Roadway, bounds: model.types.BBox3) -> Option<dwg.write.Body> {
+    if !bounds.valid || !civil.record.pt3_finite(bounds.min_x, bounds.min_y, bounds.min_z) || !civil.record.pt3_finite(bounds.max_x, bounds.max_y, bounds.max_z) ||
+        bounds.min_x > bounds.max_x || bounds.min_y > bounds.max_y || bounds.min_z > bounds.max_z || c.baselines.len() == 0u64 { return .None }
+    write_corridor(c, assemblies, styles, parts, bounds)
+}
+
+priv fn write_corridor(c: model.profile.CorridorHeader, assemblies: [civil.assembly.Assembly], styles: civil.style.Roadway,
+    parts: [civil.assembly.Subassembly], bounds: model.types.BBox3) -> Option<dwg.write.Body> {
+    let n = c.baselines.len()
+    let built = bounds.valid
+    if c.handle == 0u64 || c.name == "" || c.name.len() > 32767u64 || c.description.len() > 32767u64 || n > 31u64 ||
+        (!built && c.codes.len() > 0u64) || (n == 0u64 && (c.surfaces.len() > 0u64 || c.geometry_lock)) { return .None }
+    let lookup = Map.new<u64, u64>()
+    let i = 0u64
+    for a in assemblies {
+        if a.handle == 0u64 || a.handle == c.handle || lookup.contains(a.handle) { return .None }
+        lookup.insert(a.handle, i)
+        i = i + 1u64
+    }
+    for line in c.baselines { if line.regions.len() == 0u64 || line.regions.len() > 63u64 { return .None } }
+    let by_part = Map.new<u64, u64>()
+    i = 0u64
+    for part in parts {
+        if part.handle == 0u64 || by_part.contains(part.handle) { return .None }
+        by_part.insert(part.handle, i)
+        i = i + 1u64
+    }
+    let code_set = styles.code_set
+    if n > 0u64 {
+        let first = lookup.lookup(c.baselines[0u64].regions[0u64].assembly) ?? return .None
+        code_set = assemblies[first].code_set
+    }
+    let b = dwg.write.Body.new("AECC_CORRIDOR", c.handle)
+    b.references.write_handle(4u8, 0u64)
+    b.references.write_handle(5u8, styles.corridor)
+    b.references.write_handle(5u8, code_set)
+    for s in ["AeccImpCorridor", "", c.name.clone(), c.description.clone()] { b.text.write_text(s) }
+    assembly_head(mut b.main)
+    b.main.write_bl(0x40008353i32)
+    unsigned(mut b.main, 5u32, 4u32)
+    frequency_keys(mut b, c)
+    b.main.write_2bits(1u8)
+    b.main.write_bytes([0u8; 16])
+    b.main.write_2bits(1u8)
+    b.main.write_byte(82u8)
+    if built {
+        if !build_codes(mut b, c, styles.feature) { return .None }
+    } else { b.main.write_bl(0i32) }
+    if !corridor_surfaces(mut b, c) { return .None }
+    b.main.write_bl(0i32)
+    b.main.write_bit(c.rebuild_automatic)
+    b.main.write_bit(true)
+    b.main.write_byte(32u8)
+    if n == 0u64 {
+        unsigned(mut b.main, 0x155555u32, 22u32)
+        unsigned(mut b.main, 0x0BE04u32, 20u32)
+    } else {
+        b.main.write_byte(if c.geometry_lock { 40u8 } else { 72u8 })
+        b.main.write_byte(n.to_u8() * 8u8 + 2u8)
+        let index = 0u32
+        let first = 0u32
+        for line in c.baselines {
+            if !baseline_record(mut b, line, index, assemblies, lookup, c.geometry_lock, first, parts, by_part, built) { return .None }
+            first = first + line.regions.len().to_u32()
+            index = index + 1u32
+        }
+        if built {
+            b.bounds = bounds
+            for x in [bounds.min_x, bounds.min_y, bounds.min_z, bounds.max_x, bounds.max_y, bounds.max_z] { b.main.write_bd(x) }
+            unsigned(mut b.main, 0x480Du32, 15u32)
+            unsigned(mut b.main, 0x0BE04u32, 20u32)
+        } else {
+            unsigned(mut b.main, 0xAAA40u32, 20u32)
+            unsigned(mut b.main, 0x150BE04u32, 25u32)
+        }
+    }
+    .Some(move b)
+}

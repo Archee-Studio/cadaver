@@ -1,0 +1,1315 @@
+namespace solid.interchange
+
+@derive(Show)
+pub struct Error {
+    pub msg: str
+}
+
+@inline
+fn xml_is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+@inline
+fn xml_is_name_start(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8 || c == 58u8
+}
+
+@inline
+fn xml_is_name_char(c: u8) -> bool {
+    xml_is_name_start(c) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 46u8
+}
+
+@inline
+fn xml_local_name(tag: [u8]) -> [u8] {
+    let n: u64 = tag.len()
+    let i: u64 = n
+    while i > 0u64 {
+        i = i - 1u64
+        if tag[i] == 58u8 {
+            return tag[(i + 1u64)..n]
+        }
+    }
+    tag
+}
+
+@inline
+fn xml_bytes_eq_str(a: [u8], s: str) -> bool {
+    let n: u64 = s.len()
+    if a.len() != n { return false }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != s.byte(i) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+@inline
+fn xml_bytes_to_str(raw: [u8]) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_bytes(raw)
+    b.into_str_lossy()
+}
+
+@inline
+fn xml_strip_hash(raw: [u8]) -> [u8] {
+    if raw.len() > 0u64 && raw[0u64] == 35u8 {
+        return raw[1u64..raw.len()]
+    }
+    raw
+}
+
+fn xml_parse_u64(raw: [u8]) -> Option<u64> {
+    let n: u64 = raw.len()
+    if n == 0u64 { return .None }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = raw[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        let d: u64 = (c - 48u8).to_u64()
+        if acc > (18446744073709551615u64 - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+        i = i + 1u64
+    }
+    .Some(acc)
+}
+
+fn xml_find_attr(attrs: [u8], want: str) -> Option<[u8]> fails { Error } {
+    let n: u64 = attrs.len()
+    let i: u64 = 0u64
+    let found: Option<[u8]> = .None
+    while i < n {
+        while i < n && xml_is_ws(attrs[i]) { i = i + 1u64 }
+        if i >= n { break }
+        if !xml_is_name_start(attrs[i]) {
+            fail Error { msg: "invalid XML attribute name" }
+        }
+        let ns: u64 = i
+        i = i + 1u64
+        while i < n && xml_is_name_char(attrs[i]) { i = i + 1u64 }
+        let name: [u8] = attrs[ns..i]
+        while i < n && xml_is_ws(attrs[i]) { i = i + 1u64 }
+        if i >= n || attrs[i] != 61u8 {
+            fail Error { msg: "XML attribute missing '='" }
+        }
+        i = i + 1u64
+        while i < n && xml_is_ws(attrs[i]) { i = i + 1u64 }
+        if i >= n || (attrs[i] != 34u8 && attrs[i] != 39u8) {
+            fail Error { msg: "XML attribute value must be quoted" }
+        }
+        let q: u8 = attrs[i]
+        i = i + 1u64
+        let vs: u64 = i
+        while i < n && attrs[i] != q { i = i + 1u64 }
+        if i >= n {
+            fail Error { msg: "unterminated XML attribute value" }
+        }
+        let val: [u8] = attrs[vs..i]
+        i = i + 1u64
+        if xml_bytes_eq_str(name, want) {
+            found = .Some(val)
+        }
+    }
+    found
+}
+
+fn xml_parse_floats_into(text: [u8], mut out: Vec<f64>) -> u64 {
+    let n: u64 = text.len()
+    let i: u64 = 0u64
+    let count: u64 = 0u64
+    while i < n {
+        while i < n && xml_is_ws(text[i]) { i = i + 1u64 }
+        if i >= n { break }
+        let s: u64 = i
+        while i < n && !xml_is_ws(text[i]) { i = i + 1u64 }
+        out.push(model.types.parse_f64(text[s..i]))
+        count = count + 1u64
+    }
+    count
+}
+
+fn xml_parse_u64s_into(text: [u8], mut out: Vec<u64>) fails { Error } {
+    let n: u64 = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && xml_is_ws(text[i]) { i = i + 1u64 }
+        if i >= n { break }
+        let s: u64 = i
+        while i < n && !xml_is_ws(text[i]) { i = i + 1u64 }
+        match xml_parse_u64(text[s..i]) {
+            .Some(v) => out.push(v),
+            .None => fail Error { msg: "invalid integer in COLLADA index or vcount list" },
+        }
+    }
+}
+
+struct ColladaMeshCtx {
+    source_ids: Vec<str>
+    source_offs: Vec<u64>
+    source_lens: Vec<u64>
+    floats: Vec<f64>
+    vert_ids: Vec<str>
+    vert_srcs: Vec<str>
+}
+
+fn ColladaMeshCtx.new() -> ColladaMeshCtx {
+    ColladaMeshCtx {
+        source_ids: Vec.new<str>(),
+        source_offs: Vec.new<u64>(),
+        source_lens: Vec.new<u64>(),
+        floats: Vec.new<f64>(),
+        vert_ids: Vec.new<str>(),
+        vert_srcs: Vec.new<str>(),
+    }
+}
+
+fn ColladaMeshCtx.clear(mut ctx: ColladaMeshCtx) {
+    ctx.source_ids.clear()
+    ctx.source_offs.clear()
+    ctx.source_lens.clear()
+    ctx.floats.clear()
+    ctx.vert_ids.clear()
+    ctx.vert_srcs.clear()
+}
+
+fn ColladaMeshCtx.find_source_span(ctx: ColladaMeshCtx, want: str) -> Option<(u64, u64)> {
+    let ns: u64 = ctx.source_ids.len()
+    let i: u64 = 0u64
+    while i < ns {
+        if ctx.source_ids[i] == want {
+            return .Some((ctx.source_offs[i], ctx.source_lens[i]))
+        }
+        i = i + 1u64
+    }
+    let nv: u64 = ctx.vert_ids.len()
+    let vi: u64 = 0u64
+    while vi < nv {
+        if ctx.vert_ids[vi] == want {
+            let target: str = ctx.vert_srcs[vi].clone()
+            let j: u64 = 0u64
+            while j < ns {
+                if ctx.source_ids[j] == target {
+                    return .Some((ctx.source_offs[j], ctx.source_lens[j]))
+                }
+                j = j + 1u64
+            }
+        }
+        vi = vi + 1u64
+    }
+    .None
+}
+
+@inline
+fn fetch_collada_vec3(floats: [f64], src_off: u64, src_len: u64, idx: u64) -> model.types.Vec3 fails { Error } {
+    if idx > (18446744073709551615u64 - 2u64) / 3u64 {
+        fail Error { msg: "COLLADA vertex index overflow" }
+    }
+    let base: u64 = idx * 3u64
+    if base + 2u64 >= src_len {
+        fail Error { msg: "COLLADA vertex index out of bounds" }
+    }
+    model.types.Vec3 {
+        x: floats[src_off + base],
+        y: floats[src_off + base + 1u64],
+        z: floats[src_off + base + 2u64],
+    }
+}
+
+fn emit_collada_triangles(
+    ctx: ColladaMeshCtx,
+    vert_src: str,
+    vert_offset: u64,
+    stride: u64,
+    p: [u64],
+    mut mesh: solid.mesh.Buffer,
+) fails { Error } {
+    let (src_off, src_len) = match ColladaMeshCtx.find_source_span(ctx, vert_src) {
+        .Some(span) => span,
+        .None => return,
+    }
+    if src_len < 3u64 || stride == 0u64 || vert_offset >= stride {
+        return
+    }
+    let fl: [f64] = ctx.floats.view_of()
+    let tri_stride: u64 = stride * 3u64
+    let n: u64 = p.len()
+    let pos: u64 = 0u64
+    while pos + tri_stride <= n {
+        let i0: u64 = p[pos + vert_offset]
+        let i1: u64 = p[pos + stride + vert_offset]
+        let i2: u64 = p[pos + stride * 2u64 + vert_offset]
+        let a: model.types.Vec3 = fetch_collada_vec3(fl, src_off, src_len, i0)?
+        let b: model.types.Vec3 = fetch_collada_vec3(fl, src_off, src_len, i1)?
+        let c: model.types.Vec3 = fetch_collada_vec3(fl, src_off, src_len, i2)?
+        solid.mesh.Buffer.push_triangle(mut mesh, a, b, c)
+        pos = pos + tri_stride
+    }
+}
+
+fn emit_collada_polylist(
+    ctx: ColladaMeshCtx,
+    vert_src: str,
+    vert_offset: u64,
+    stride: u64,
+    vcount: [u64],
+    p: [u64],
+    mut mesh: solid.mesh.Buffer,
+) fails { Error } {
+    let (src_off, src_len) = match ColladaMeshCtx.find_source_span(ctx, vert_src) {
+        .Some(span) => span,
+        .None => return,
+    }
+    if src_len < 3u64 || stride == 0u64 || vert_offset >= stride {
+        return
+    }
+    let fl: [f64] = ctx.floats.view_of()
+    let plen: u64 = p.len()
+    let p_pos: u64 = 0u64
+    let fi: u64 = 0u64
+    let nf: u64 = vcount.len()
+    while fi < nf {
+        let vc: u64 = vcount[fi]
+        let step: u64 = vc * stride
+        if vc >= 3u64 && p_pos + step <= plen {
+            let i0: u64 = p[p_pos + vert_offset]
+            let a: model.types.Vec3 = fetch_collada_vec3(fl, src_off, src_len, i0)?
+            let k: u64 = 1u64
+            while k + 1u64 < vc {
+                let i1: u64 = p[p_pos + k * stride + vert_offset]
+                let i2: u64 = p[p_pos + (k + 1u64) * stride + vert_offset]
+                let b: model.types.Vec3 = fetch_collada_vec3(fl, src_off, src_len, i1)?
+                let c: model.types.Vec3 = fetch_collada_vec3(fl, src_off, src_len, i2)?
+                solid.mesh.Buffer.push_triangle(mut mesh, a, b, c)
+                k = k + 1u64
+            }
+        }
+        if step > plen - p_pos {
+            break
+        }
+        p_pos = p_pos + step
+        fi = fi + 1u64
+    }
+}
+
+fn find_bytes_seq(data: [u8], start: u64, seq: [u8]) -> Option<u64> {
+    let hn: u64 = data.len()
+    let sn: u64 = seq.len()
+    if sn == 0u64 { return .Some(start) }
+    if start + sn > hn { return .None }
+    let i: u64 = start
+    while i + sn <= hn {
+        let j: u64 = 0u64
+        let ok: bool = true
+        while j < sn {
+            if data[i + j] != seq[j] {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn read_collada(data: [u8]) -> solid.mesh.Buffer fails { Error } {
+    let n: u64 = data.len()
+    if n == 0u64 {
+        fail Error { msg: "empty COLLADA document" }
+    }
+
+    let mesh: solid.mesh.Buffer = solid.mesh.Buffer.new()
+    let tag_stack: Vec<str> = Vec.new<str>()
+    let ctx: ColladaMeshCtx = ColladaMeshCtx.new()
+    let prim_p: Vec<u64> = Vec.new<u64>()
+    let prim_vcount: Vec<u64> = Vec.new<u64>()
+
+    let saw_element: bool = false
+    let in_mesh: bool = false
+    let in_source: bool = false
+    let cur_source_id: str = ""
+    let in_float_array: bool = false
+    let float_start: u64 = 0u64
+    let in_vertices: bool = false
+    let cur_vert_id: str = ""
+    let prim_kind: u8 = 0u8
+    let prim_has_vert_src: bool = false
+    let prim_vert_src: str = ""
+    let prim_vert_offset: u64 = 0u64
+    let prim_max_offset: u64 = 0u64
+    let prim_has_input: bool = false
+    let in_p: bool = false
+    let p_start: u64 = 0u64
+    let in_vcount: bool = false
+    let vcount_start: u64 = 0u64
+
+    let cmt_end: [u8; 3] = [45u8, 45u8, 62u8]
+    let pi_end: [u8; 2] = [63u8, 62u8]
+    let cdata_end: [u8; 3] = [93u8, 93u8, 62u8]
+
+    let pos: u64 = 0u64
+    while pos < n {
+        let lt: u64 = pos
+        while lt < n && data[lt] != 60u8 {
+            lt = lt + 1u64
+        }
+        if lt >= n {
+            break
+        }
+        if lt + 1u64 >= n {
+            fail Error { msg: "truncated XML tag" }
+        }
+        let next: u8 = data[lt + 1u64]
+
+        if next == 33u8 {
+            if lt + 3u64 < n && data[lt + 2u64] == 45u8 && data[lt + 3u64] == 45u8 {
+                let end_idx: u64 = match find_bytes_seq(data, lt + 4u64, cmt_end[0..3]) {
+                    .Some(v) => v,
+                    .None => fail Error { msg: "unterminated XML comment" },
+                }
+                pos = end_idx + 3u64
+                continue
+            }
+            if lt + 8u64 < n
+                && data[lt + 2u64] == 91u8
+                && data[lt + 3u64] == 67u8
+                && data[lt + 4u64] == 68u8
+                && data[lt + 5u64] == 65u8
+                && data[lt + 6u64] == 84u8
+                && data[lt + 7u64] == 65u8
+                && data[lt + 8u64] == 91u8 {
+                let end_idx: u64 = match find_bytes_seq(data, lt + 9u64, cdata_end[0..3]) {
+                    .Some(v) => v,
+                    .None => fail Error { msg: "unterminated XML CDATA section" },
+                }
+                pos = end_idx + 3u64
+                continue
+            }
+            let gt: u64 = lt + 2u64
+            let quote: u8 = 0u8
+            while gt < n {
+                let ch: u8 = data[gt]
+                if quote != 0u8 {
+                    if ch == quote { quote = 0u8 }
+                } else if ch == 34u8 || ch == 39u8 {
+                    quote = ch
+                } else if ch == 62u8 {
+                    break
+                }
+                gt = gt + 1u64
+            }
+            if gt >= n {
+                fail Error { msg: "unterminated XML declaration" }
+            }
+            pos = gt + 1u64
+            continue
+        }
+
+        if next == 63u8 {
+            let end_idx: u64 = match find_bytes_seq(data, lt + 2u64, pi_end[0..2]) {
+                .Some(v) => v,
+                .None => fail Error { msg: "unterminated XML processing instruction" },
+            }
+            pos = end_idx + 2u64
+            continue
+        }
+
+        if next == 47u8 {
+            let gt: u64 = lt + 2u64
+            while gt < n && data[gt] != 62u8 {
+                gt = gt + 1u64
+            }
+            if gt >= n {
+                fail Error { msg: "unterminated XML closing tag" }
+            }
+            let ns: u64 = lt + 2u64
+            while ns < gt && xml_is_ws(data[ns]) { ns = ns + 1u64 }
+            let ne: u64 = ns
+            while ne < gt && !xml_is_ws(data[ne]) { ne = ne + 1u64 }
+            let raw_name: [u8] = data[ns..ne]
+            if raw_name.len() == 0u64 || !xml_is_name_start(raw_name[0u64]) {
+                fail Error { msg: "invalid XML closing tag name" }
+            }
+            let tr: u64 = ne
+            while tr < gt && xml_is_ws(data[tr]) { tr = tr + 1u64 }
+            if tr != gt {
+                fail Error { msg: "unexpected characters in XML closing tag" }
+            }
+            let local: [u8] = xml_local_name(raw_name)
+            if tag_stack.len() == 0u64 {
+                fail Error { msg: "unexpected XML closing tag" }
+            }
+            let top_idx: u64 = tag_stack.len() - 1u64
+            let expected: str = tag_stack[top_idx].clone()
+            if !xml_bytes_eq_str(local, expected) {
+                fail Error { msg: "mismatched XML closing tag" }
+            }
+            let _ = tag_stack.pop() ?? ""
+
+            if in_float_array && xml_bytes_eq_str(local, "float_array") {
+                let off: u64 = ctx.floats.len()
+                let cnt: u64 = xml_parse_floats_into(data[float_start..lt], mut ctx.floats)
+                ctx.source_ids.push(cur_source_id.clone())
+                ctx.source_offs.push(off)
+                ctx.source_lens.push(cnt)
+                in_float_array = false
+            } else if in_p && xml_bytes_eq_str(local, "p") {
+                xml_parse_u64s_into(data[p_start..lt], mut prim_p)?
+                in_p = false
+            } else if in_vcount && xml_bytes_eq_str(local, "vcount") {
+                xml_parse_u64s_into(data[vcount_start..lt], mut prim_vcount)?
+                in_vcount = false
+            } else if in_source && xml_bytes_eq_str(local, "source") {
+                in_source = false
+            } else if in_vertices && xml_bytes_eq_str(local, "vertices") {
+                in_vertices = false
+            } else if prim_kind == 1u8 && xml_bytes_eq_str(local, "triangles") {
+                if prim_has_vert_src && prim_has_input {
+                    let stride: u64 = prim_max_offset + 1u64
+                    emit_collada_triangles(ctx, prim_vert_src, prim_vert_offset, stride, prim_p.view_of(), mut mesh)?
+                }
+                prim_kind = 0u8
+                prim_p.clear()
+                prim_vcount.clear()
+            } else if prim_kind == 2u8 && xml_bytes_eq_str(local, "polylist") {
+                if prim_has_vert_src && prim_has_input {
+                    let stride: u64 = prim_max_offset + 1u64
+                    emit_collada_polylist(ctx, prim_vert_src, prim_vert_offset, stride, prim_vcount.view_of(), prim_p.view_of(), mut mesh)?
+                }
+                prim_kind = 0u8
+                prim_p.clear()
+                prim_vcount.clear()
+            } else if in_mesh && xml_bytes_eq_str(local, "mesh") {
+                in_mesh = false
+                ColladaMeshCtx.clear(mut ctx)
+            }
+
+            pos = gt + 1u64
+            continue
+        }
+
+        let gt: u64 = lt + 1u64
+        let quote: u8 = 0u8
+        while gt < n {
+            let ch: u8 = data[gt]
+            if quote != 0u8 {
+                if ch == quote { quote = 0u8 }
+            } else if ch == 34u8 || ch == 39u8 {
+                quote = ch
+            } else if ch == 62u8 {
+                break
+            } else if ch == 60u8 {
+                fail Error { msg: "unexpected '<' inside XML tag" }
+            }
+            gt = gt + 1u64
+        }
+        if gt >= n {
+            fail Error { msg: "unterminated XML opening tag" }
+        }
+        let body_end: u64 = gt
+        let trim_end: u64 = body_end
+        while trim_end > lt + 1u64 && xml_is_ws(data[trim_end - 1u64]) {
+            trim_end = trim_end - 1u64
+        }
+        let self_close: bool = false
+        if trim_end > lt + 1u64 && data[trim_end - 1u64] == 47u8 {
+            self_close = true
+            body_end = trim_end - 1u64
+        }
+
+        let ns: u64 = lt + 1u64
+        if ns >= body_end || !xml_is_name_start(data[ns]) {
+            fail Error { msg: "invalid XML opening tag name" }
+        }
+        let ne: u64 = ns + 1u64
+        while ne < body_end && xml_is_name_char(data[ne]) {
+            ne = ne + 1u64
+        }
+        let raw_name: [u8] = data[ns..ne]
+        let attrs: [u8] = data[ne..body_end]
+        let local: [u8] = xml_local_name(raw_name)
+        let local_str: str = xml_bytes_to_str(local)
+        saw_element = true
+
+        if xml_bytes_eq_str(local, "input") {
+            let sem_opt: Option<[u8]> = xml_find_attr(attrs, "semantic")?
+            let src_opt: Option<[u8]> = xml_find_attr(attrs, "source")?
+            let off_opt: Option<[u8]> = xml_find_attr(attrs, "offset")?
+            if in_vertices {
+                if sem_opt is .Some(sem) && src_opt is .Some(src) {
+                    if xml_bytes_eq_str(sem, "POSITION") {
+                        ctx.vert_ids.push(cur_vert_id.clone())
+                        ctx.vert_srcs.push(xml_bytes_to_str(xml_strip_hash(src)))
+                    }
+                }
+            } else if prim_kind != 0u8 {
+                let off_val: u64 = match off_opt {
+                    .Some(raw_off) => match xml_parse_u64(raw_off) {
+                        .Some(v) => v,
+                        .None => fail Error { msg: "invalid COLLADA input offset" },
+                    },
+                    .None => 0u64,
+                }
+                if !prim_has_input || off_val > prim_max_offset {
+                    prim_max_offset = off_val
+                }
+                prim_has_input = true
+                if sem_opt is .Some(sem) && src_opt is .Some(src) {
+                    let is_vert: bool = xml_bytes_eq_str(sem, "VERTEX")
+                    let is_pos: bool = xml_bytes_eq_str(sem, "POSITION")
+                    if is_vert || (is_pos && !prim_has_vert_src) {
+                        prim_has_vert_src = true
+                        prim_vert_src = xml_bytes_to_str(xml_strip_hash(src))
+                        prim_vert_offset = off_val
+                    }
+                }
+            }
+        } else {
+            let _ = xml_find_attr(attrs, "")?
+        }
+
+        if !self_close {
+            tag_stack.push(local_str)
+            if xml_bytes_eq_str(local, "mesh") {
+                in_mesh = true
+                ColladaMeshCtx.clear(mut ctx)
+            } else if in_mesh && xml_bytes_eq_str(local, "source") {
+                in_source = true
+                cur_source_id = match xml_find_attr(attrs, "id")? {
+                    .Some(raw_id) => xml_bytes_to_str(raw_id),
+                    .None => "",
+                }
+            } else if in_source && xml_bytes_eq_str(local, "float_array") {
+                in_float_array = true
+                float_start = gt + 1u64
+            } else if in_mesh && xml_bytes_eq_str(local, "vertices") {
+                in_vertices = true
+                cur_vert_id = match xml_find_attr(attrs, "id")? {
+                    .Some(raw_id) => xml_bytes_to_str(raw_id),
+                    .None => "",
+                }
+            } else if in_mesh && xml_bytes_eq_str(local, "triangles") {
+                prim_kind = 1u8
+                prim_has_vert_src = false
+                prim_vert_src = ""
+                prim_vert_offset = 0u64
+                prim_max_offset = 0u64
+                prim_has_input = false
+                prim_p.clear()
+                prim_vcount.clear()
+            } else if in_mesh && xml_bytes_eq_str(local, "polylist") {
+                prim_kind = 2u8
+                prim_has_vert_src = false
+                prim_vert_src = ""
+                prim_vert_offset = 0u64
+                prim_max_offset = 0u64
+                prim_has_input = false
+                prim_p.clear()
+                prim_vcount.clear()
+            } else if prim_kind != 0u8 && xml_bytes_eq_str(local, "p") {
+                in_p = true
+                p_start = gt + 1u64
+            } else if prim_kind == 2u8 && xml_bytes_eq_str(local, "vcount") {
+                in_vcount = true
+                vcount_start = gt + 1u64
+            }
+        }
+
+        pos = gt + 1u64
+    }
+
+    if !saw_element {
+        fail Error { msg: "COLLADA document contains no XML elements" }
+    }
+    if tag_stack.len() != 0u64 {
+        fail Error { msg: "unclosed XML element in COLLADA document" }
+    }
+
+    mesh
+}
+
+@inline
+fn push_json_key(mut out: std.bytes.Bytes, key: str, comma: bool) {
+    if comma { out.push_byte(44u8) }
+    out.push_byte(34u8)
+    out.push_str(key)
+    out.push_str("\":")
+}
+
+@inline
+fn push_json_kv_str(mut out: std.bytes.Bytes, key: str, val: str, comma: bool) {
+    push_json_key(mut out, key, comma)
+    model.json.push_string(mut out, val)
+}
+
+@inline
+fn push_json_kv_u64(mut out: std.bytes.Bytes, key: str, val: u64, comma: bool) {
+    push_json_key(mut out, key, comma)
+    out.push_u64(val)
+}
+
+@inline
+fn push_json_kv_i64(mut out: std.bytes.Bytes, key: str, val: i64, comma: bool) {
+    push_json_key(mut out, key, comma)
+    out.push_i64(val)
+}
+
+@inline
+priv fn push_json_kv_bool(mut out: std.bytes.Bytes, key: str, val: bool, comma: bool) {
+    push_json_key(mut out, key, comma)
+    if val {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+@inline
+fn push_json_kv_f64(mut out: std.bytes.Bytes, key: str, val: f64, comma: bool) {
+    push_json_key(mut out, key, comma)
+    if !std.f64.is_finite(val) || val == 0.0 {
+        out.push_str("0.0")
+        return
+    }
+    let tmp: str = ""
+    std.text.push_f64_shortest_compact(mut tmp, val)
+    out.push_str(tmp)
+}
+
+fn push_entity_header(
+    mut out: std.bytes.Bytes,
+    tables: model.tables.Tables,
+    kind_str: str,
+    handle: u64,
+    owner: u64,
+    layer_id: u32,
+    color_aci: i16,
+    color_rgb: i32,
+    line_weight: i16,
+    flags: u16,
+) {
+    out.push_byte(123u8)
+    push_json_kv_str(mut out, "type", kind_str, false)
+    push_json_kv_u64(mut out, "handle", handle, true)
+    push_json_kv_u64(mut out, "owner", owner, true)
+    let lname: str = model.tables.Tables.layer_name(tables, layer_id)
+    push_json_kv_str(mut out, "layer", lname, true)
+    push_json_kv_i64(mut out, "color_aci", color_aci.to_i64(), true)
+    push_json_kv_i64(mut out, "color_rgb", color_rgb.to_i64(), true)
+    push_json_kv_i64(mut out, "line_weight", line_weight.to_i64(), true)
+    push_json_kv_u64(mut out, "flags", flags.to_u64(), true)
+}
+
+pub fn export_json(d: model.doc.CadDocument) -> Vec<u8> {
+    let ne: u64 = d.order_kind.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + ne * 160u64)
+
+    out.push_byte(123u8)
+    push_json_kv_str(mut out, "version", model.types.DxfVersion.as_str(d.version), false)
+    push_json_kv_u64(mut out, "handseed", d.handseed, true)
+
+    push_json_key(mut out, "layers", true)
+    out.push_byte(91u8)
+    let n_layers: u64 = d.tables.layers.len()
+    let li: u64 = 0u64
+    let written_layers: u64 = 0u64
+    while li < n_layers {
+        let lid: model.tables.LayerId = model.tables.LayerId { id: li.to_u32() }
+        if d.tables.layers.get_view(lid) is .Some(l) {
+            if written_layers > 0u64 { out.push_byte(44u8) }
+            out.push_byte(123u8)
+            push_json_kv_str(mut out, "name", l.name.clone(), false)
+            push_json_kv_u64(mut out, "handle", l.handle, true)
+            push_json_kv_u64(mut out, "owner", l.owner, true)
+            push_json_kv_i64(mut out, "color_aci", l.color_aci.to_i64(), true)
+            push_json_kv_i64(mut out, "color_rgb", l.color_rgb.to_i64(), true)
+            push_json_kv_str(mut out, "line_type", l.line_type.clone(), true)
+            push_json_kv_i64(mut out, "line_weight", l.line_weight.to_i64(), true)
+            push_json_kv_u64(mut out, "flags", l.flags.to_u64(), true)
+            push_json_kv_bool(mut out, "is_on", l.is_on, true)
+            push_json_kv_bool(mut out, "is_plottable", l.is_plottable, true)
+            out.push_byte(125u8)
+            written_layers = written_layers + 1u64
+        }
+        li = li + 1u64
+    }
+    out.push_byte(93u8)
+
+    push_json_key(mut out, "entities", true)
+    out.push_byte(91u8)
+    let ord: u64 = 0u64
+    let written_ents: u64 = 0u64
+    while ord < ne {
+        let kind: u8 = d.order_kind[ord]
+        let idx: u64 = d.order_index[ord].to_u64()
+        if kind == model.entities.KIND_LINE {
+            if written_ents > 0u64 { out.push_byte(44u8) }
+            push_entity_header(
+                mut out, d.tables, "LINE",
+                d.lines.view_of().handle[idx], d.lines.view_of().owner[idx], d.lines.view_of().layer[idx],
+                d.lines.view_of().color_aci[idx], d.lines.view_of().color_rgb[idx], d.lines.view_of().line_weight[idx], d.lines.view_of().flags[idx],
+            )
+            push_json_kv_f64(mut out, "x1", d.lines.view_of().x1[idx], true)
+            push_json_kv_f64(mut out, "y1", d.lines.view_of().y1[idx], true)
+            push_json_kv_f64(mut out, "z1", d.lines.view_of().z1[idx], true)
+            push_json_kv_f64(mut out, "x2", d.lines.view_of().x2[idx], true)
+            push_json_kv_f64(mut out, "y2", d.lines.view_of().y2[idx], true)
+            push_json_kv_f64(mut out, "z2", d.lines.view_of().z2[idx], true)
+            out.push_byte(125u8)
+            written_ents = written_ents + 1u64
+        } else if kind == model.entities.KIND_CIRCLE {
+            if written_ents > 0u64 { out.push_byte(44u8) }
+            push_entity_header(
+                mut out, d.tables, "CIRCLE",
+                d.circles.view_of().handle[idx], d.circles.view_of().owner[idx], d.circles.view_of().layer[idx],
+                d.circles.view_of().color_aci[idx], d.circles.view_of().color_rgb[idx], d.circles.view_of().line_weight[idx], d.circles.view_of().flags[idx],
+            )
+            push_json_kv_f64(mut out, "cx", d.circles.view_of().cx[idx], true)
+            push_json_kv_f64(mut out, "cy", d.circles.view_of().cy[idx], true)
+            push_json_kv_f64(mut out, "cz", d.circles.view_of().cz[idx], true)
+            push_json_kv_f64(mut out, "radius", d.circles.view_of().radius[idx], true)
+            push_json_kv_f64(mut out, "nx", d.circles.view_of().nx[idx], true)
+            push_json_kv_f64(mut out, "ny", d.circles.view_of().ny[idx], true)
+            push_json_kv_f64(mut out, "nz", d.circles.view_of().nz[idx], true)
+            out.push_byte(125u8)
+            written_ents = written_ents + 1u64
+        } else if kind == model.entities.KIND_ARC {
+            if written_ents > 0u64 { out.push_byte(44u8) }
+            push_entity_header(
+                mut out, d.tables, "ARC",
+                d.arcs.view_of().handle[idx], d.arcs.view_of().owner[idx], d.arcs.view_of().layer[idx],
+                d.arcs.view_of().color_aci[idx], d.arcs.view_of().color_rgb[idx], d.arcs.view_of().line_weight[idx], d.arcs.view_of().flags[idx],
+            )
+            push_json_kv_f64(mut out, "cx", d.arcs.view_of().cx[idx], true)
+            push_json_kv_f64(mut out, "cy", d.arcs.view_of().cy[idx], true)
+            push_json_kv_f64(mut out, "cz", d.arcs.view_of().cz[idx], true)
+            push_json_kv_f64(mut out, "radius", d.arcs.view_of().radius[idx], true)
+            push_json_kv_f64(mut out, "start_angle", d.arcs.view_of().start_angle[idx], true)
+            push_json_kv_f64(mut out, "end_angle", d.arcs.view_of().end_angle[idx], true)
+            push_json_kv_f64(mut out, "nx", d.arcs.view_of().nx[idx], true)
+            push_json_kv_f64(mut out, "ny", d.arcs.view_of().ny[idx], true)
+            push_json_kv_f64(mut out, "nz", d.arcs.view_of().nz[idx], true)
+            out.push_byte(125u8)
+            written_ents = written_ents + 1u64
+        } else if kind == model.entities.KIND_POINT {
+            if written_ents > 0u64 { out.push_byte(44u8) }
+            push_entity_header(
+                mut out, d.tables, "POINT",
+                d.points.view_of().handle[idx], d.points.view_of().owner[idx], d.points.view_of().layer[idx],
+                d.points.view_of().color_aci[idx], d.points.view_of().color_rgb[idx], d.points.view_of().line_weight[idx], d.points.view_of().flags[idx],
+            )
+            push_json_kv_f64(mut out, "x", d.points.view_of().x[idx], true)
+            push_json_kv_f64(mut out, "y", d.points.view_of().y[idx], true)
+            push_json_kv_f64(mut out, "z", d.points.view_of().z[idx], true)
+            out.push_byte(125u8)
+            written_ents = written_ents + 1u64
+        } else if kind == model.entities.KIND_LWPOLYLINE {
+            if written_ents > 0u64 { out.push_byte(44u8) }
+            let pf: u16 = d.lwpolylines.view_of().poly_flags[idx]
+            push_entity_header(
+                mut out, d.tables, "LWPOLYLINE",
+                d.lwpolylines.view_of().handle[idx], d.lwpolylines.view_of().owner[idx], d.lwpolylines.view_of().layer[idx],
+                d.lwpolylines.view_of().color_aci[idx], d.lwpolylines.view_of().color_rgb[idx], d.lwpolylines.view_of().line_weight[idx], d.lwpolylines.view_of().flags[idx],
+            )
+            push_json_kv_u64(mut out, "poly_flags", pf.to_u64(), true)
+            push_json_kv_bool(mut out, "closed", (pf & 1u16) != 0u16, true)
+            push_json_kv_f64(mut out, "elevation", d.lwpolylines.view_of().elevation[idx], true)
+            push_json_kv_f64(mut out, "const_width", d.lwpolylines.view_of().const_width[idx], true)
+            push_json_key(mut out, "vertices", true)
+            out.push_byte(91u8)
+            let vs: u64 = d.lwpolylines.view_of().vert_start[idx].to_u64()
+            let vl: u64 = d.lwpolylines.view_of().vert_len[idx].to_u64()
+            let vi: u64 = 0u64
+            while vi < vl {
+                if vi > 0u64 { out.push_byte(44u8) }
+                let row_i: u64 = vs + vi
+                out.push_byte(123u8)
+                push_json_kv_f64(mut out, "x", d.lw_verts.view_of().x[row_i], false)
+                push_json_kv_f64(mut out, "y", d.lw_verts.view_of().y[row_i], true)
+                push_json_kv_f64(mut out, "start_width", d.lw_verts.view_of().start_width[row_i], true)
+                push_json_kv_f64(mut out, "end_width", d.lw_verts.view_of().end_width[row_i], true)
+                push_json_kv_f64(mut out, "bulge", d.lw_verts.view_of().bulge[row_i], true)
+                out.push_byte(125u8)
+                vi = vi + 1u64
+            }
+            out.push_byte(93u8)
+            out.push_byte(125u8)
+            written_ents = written_ents + 1u64
+        } else if kind == model.entities.KIND_TEXT {
+            if written_ents > 0u64 { out.push_byte(44u8) }
+            push_entity_header(
+                mut out, d.tables, "TEXT",
+                d.texts.view_of().handle[idx], d.texts.view_of().owner[idx], d.texts.view_of().layer[idx],
+                d.texts.view_of().color_aci[idx], d.texts.view_of().color_rgb[idx], d.texts.view_of().line_weight[idx], d.texts.view_of().flags[idx],
+            )
+            push_json_kv_f64(mut out, "x", d.texts.view_of().x[idx], true)
+            push_json_kv_f64(mut out, "y", d.texts.view_of().y[idx], true)
+            push_json_kv_f64(mut out, "z", d.texts.view_of().z[idx], true)
+            push_json_kv_f64(mut out, "ax", d.texts.view_of().ax[idx], true)
+            push_json_kv_f64(mut out, "ay", d.texts.view_of().ay[idx], true)
+            push_json_kv_f64(mut out, "az", d.texts.view_of().az[idx], true)
+            push_json_kv_f64(mut out, "height", d.texts.view_of().height[idx], true)
+            push_json_kv_f64(mut out, "rotation", d.texts.view_of().rotation[idx], true)
+            push_json_kv_f64(mut out, "width_factor", d.texts.view_of().width_factor[idx], true)
+            push_json_kv_f64(mut out, "oblique", d.texts.view_of().oblique[idx], true)
+            push_json_kv_i64(mut out, "halign", d.texts.view_of().halign[idx].to_i64(), true)
+            push_json_kv_i64(mut out, "valign", d.texts.view_of().valign[idx].to_i64(), true)
+            push_json_kv_str(mut out, "style", d.texts.view_of().style[idx].clone(), true)
+            push_json_kv_str(mut out, "value", d.texts.view_of().value[idx].clone(), true)
+            out.push_byte(125u8)
+            written_ents = written_ents + 1u64
+        } else if kind == model.entities.KIND_MTEXT {
+            if written_ents > 0u64 { out.push_byte(44u8) }
+            push_entity_header(
+                mut out, d.tables, "MTEXT",
+                d.mtexts.view_of().handle[idx], d.mtexts.view_of().owner[idx], d.mtexts.view_of().layer[idx],
+                d.mtexts.view_of().color_aci[idx], d.mtexts.view_of().color_rgb[idx], d.mtexts.view_of().line_weight[idx], d.mtexts.view_of().flags[idx],
+            )
+            push_json_kv_f64(mut out, "x", d.mtexts.view_of().x[idx], true)
+            push_json_kv_f64(mut out, "y", d.mtexts.view_of().y[idx], true)
+            push_json_kv_f64(mut out, "z", d.mtexts.view_of().z[idx], true)
+            push_json_kv_f64(mut out, "height", d.mtexts.view_of().height[idx], true)
+            push_json_kv_f64(mut out, "rect_width", d.mtexts.view_of().rect_width[idx], true)
+            push_json_kv_f64(mut out, "rotation", d.mtexts.view_of().rotation[idx], true)
+            push_json_kv_i64(mut out, "attachment", d.mtexts.view_of().attachment[idx].to_i64(), true)
+            push_json_kv_i64(mut out, "drawing_dir", d.mtexts.view_of().drawing_dir[idx].to_i64(), true)
+            push_json_kv_str(mut out, "style", d.mtexts.view_of().style[idx].clone(), true)
+            push_json_kv_str(mut out, "value", d.mtexts.view_of().value[idx].clone(), true)
+            out.push_byte(125u8)
+            written_ents = written_ents + 1u64
+        } else if kind == model.entities.KIND_INSERT {
+            if written_ents > 0u64 { out.push_byte(44u8) }
+            push_entity_header(
+                mut out, d.tables, "INSERT",
+                d.inserts.view_of().handle[idx], d.inserts.view_of().owner[idx], d.inserts.view_of().layer[idx],
+                d.inserts.view_of().color_aci[idx], d.inserts.view_of().color_rgb[idx], d.inserts.view_of().line_weight[idx], d.inserts.view_of().flags[idx],
+            )
+            push_json_kv_f64(mut out, "x", d.inserts.view_of().x[idx], true)
+            push_json_kv_f64(mut out, "y", d.inserts.view_of().y[idx], true)
+            push_json_kv_f64(mut out, "z", d.inserts.view_of().z[idx], true)
+            push_json_kv_f64(mut out, "sx", d.inserts.view_of().sx[idx], true)
+            push_json_kv_f64(mut out, "sy", d.inserts.view_of().sy[idx], true)
+            push_json_kv_f64(mut out, "sz", d.inserts.view_of().sz[idx], true)
+            push_json_kv_f64(mut out, "rotation", d.inserts.view_of().rotation[idx], true)
+            push_json_kv_str(mut out, "block_name", d.inserts.view_of().block_name[idx].clone(), true)
+            out.push_byte(125u8)
+            written_ents = written_ents + 1u64
+        } else if kind == model.entities.KIND_ELLIPSE {
+            if written_ents > 0u64 { out.push_byte(44u8) }
+            push_entity_header(
+                mut out, d.tables, "ELLIPSE",
+                d.ellipses.view_of().handle[idx], d.ellipses.view_of().owner[idx], d.ellipses.view_of().layer[idx],
+                d.ellipses.view_of().color_aci[idx], d.ellipses.view_of().color_rgb[idx], d.ellipses.view_of().line_weight[idx], d.ellipses.view_of().flags[idx],
+            )
+            push_json_kv_f64(mut out, "cx", d.ellipses.view_of().cx[idx], true)
+            push_json_kv_f64(mut out, "cy", d.ellipses.view_of().cy[idx], true)
+            push_json_kv_f64(mut out, "cz", d.ellipses.view_of().cz[idx], true)
+            push_json_kv_f64(mut out, "mx", d.ellipses.view_of().mx[idx], true)
+            push_json_kv_f64(mut out, "my", d.ellipses.view_of().my[idx], true)
+            push_json_kv_f64(mut out, "mz", d.ellipses.view_of().mz[idx], true)
+            push_json_kv_f64(mut out, "nx", d.ellipses.view_of().nx[idx], true)
+            push_json_kv_f64(mut out, "ny", d.ellipses.view_of().ny[idx], true)
+            push_json_kv_f64(mut out, "nz", d.ellipses.view_of().nz[idx], true)
+            push_json_kv_f64(mut out, "ratio", d.ellipses.view_of().ratio[idx], true)
+            push_json_kv_f64(mut out, "start_param", d.ellipses.view_of().start_param[idx], true)
+            push_json_kv_f64(mut out, "end_param", d.ellipses.view_of().end_param[idx], true)
+            out.push_byte(125u8)
+            written_ents = written_ents + 1u64
+        } else if kind == model.entities.KIND_SOLID || kind == model.entities.KIND_FACE3D {
+            if written_ents > 0u64 { out.push_byte(44u8) }
+            let kstr: str = if kind == model.entities.KIND_FACE3D { "3DFACE" } else if d.solids.view_of().is_trace[idx] { "TRACE" } else { "SOLID" }
+            push_entity_header(
+                mut out, d.tables, kstr,
+                d.solids.view_of().handle[idx], d.solids.view_of().owner[idx], d.solids.view_of().layer[idx],
+                d.solids.view_of().color_aci[idx], d.solids.view_of().color_rgb[idx], d.solids.view_of().line_weight[idx], d.solids.view_of().flags[idx],
+            )
+            let v = d.solids.view_of()
+            if kind == model.entities.KIND_FACE3D {
+                push_json_kv_i64(mut out, "invisible_edges", v.invisible_edges[idx].to_i64(), true)
+            } else {
+                push_json_kv_f64(mut out, "thickness", v.thickness[idx], true)
+                push_json_kv_f64(mut out, "nx", v.nx[idx], true)
+                push_json_kv_f64(mut out, "ny", v.ny[idx], true)
+                push_json_kv_f64(mut out, "nz", v.nz[idx], true)
+            }
+            push_json_kv_f64(mut out, "x1", d.solids.view_of().x1[idx], true)
+            push_json_kv_f64(mut out, "y1", d.solids.view_of().y1[idx], true)
+            push_json_kv_f64(mut out, "z1", d.solids.view_of().z1[idx], true)
+            push_json_kv_f64(mut out, "x2", d.solids.view_of().x2[idx], true)
+            push_json_kv_f64(mut out, "y2", d.solids.view_of().y2[idx], true)
+            push_json_kv_f64(mut out, "z2", d.solids.view_of().z2[idx], true)
+            push_json_kv_f64(mut out, "x3", d.solids.view_of().x3[idx], true)
+            push_json_kv_f64(mut out, "y3", d.solids.view_of().y3[idx], true)
+            push_json_kv_f64(mut out, "z3", d.solids.view_of().z3[idx], true)
+            push_json_kv_f64(mut out, "x4", d.solids.view_of().x4[idx], true)
+            push_json_kv_f64(mut out, "y4", d.solids.view_of().y4[idx], true)
+            push_json_kv_f64(mut out, "z4", d.solids.view_of().z4[idx], true)
+            out.push_byte(125u8)
+            written_ents = written_ents + 1u64
+        } else if kind == model.entities.KIND_RAY || kind == model.entities.KIND_XLINE {
+            if written_ents > 0u64 { out.push_byte(44u8) }
+            let kstr: str = if kind == model.entities.KIND_XLINE { "XLINE" } else { "RAY" }
+            push_entity_header(
+                mut out, d.tables, kstr,
+                d.rays.view_of().handle[idx], d.rays.view_of().owner[idx], d.rays.view_of().layer[idx],
+                d.rays.view_of().color_aci[idx], d.rays.view_of().color_rgb[idx], d.rays.view_of().line_weight[idx], d.rays.view_of().flags[idx],
+            )
+            push_json_kv_f64(mut out, "bx", d.rays.view_of().bx[idx], true)
+            push_json_kv_f64(mut out, "by", d.rays.view_of().by[idx], true)
+            push_json_kv_f64(mut out, "bz", d.rays.view_of().bz[idx], true)
+            push_json_kv_f64(mut out, "dx", d.rays.view_of().dx[idx], true)
+            push_json_kv_f64(mut out, "dy", d.rays.view_of().dy[idx], true)
+            push_json_kv_f64(mut out, "dz", d.rays.view_of().dz[idx], true)
+            out.push_byte(125u8)
+            written_ents = written_ents + 1u64
+        }
+        ord = ord + 1u64
+    }
+    out.push_byte(93u8)
+    out.push_byte(125u8)
+    out.into_vec()
+}
+
+fn json_u64_or(obj: view std.json.Value, key: str, fallback: u64) -> u64 {
+    if std.json.Value.get_view(obj, key) is .Some(v) {
+        if std.json.Value.as_u64(v) is .Some(n) {
+            return n
+        }
+        if std.json.Value.as_i64(v) is .Some(i) {
+            if i >= 0i64 {
+                return i.to_u64()
+            }
+        }
+    }
+    fallback
+}
+
+fn json_i64_or(obj: view std.json.Value, key: str, fallback: i64) -> i64 {
+    if std.json.Value.get_view(obj, key) is .Some(v) {
+        if std.json.Value.as_i64(v) is .Some(i) {
+            return i
+        }
+        if std.json.Value.as_u64(v) is .Some(u) {
+            return u.to_i64()
+        }
+    }
+    fallback
+}
+
+fn json_f64_or(obj: view std.json.Value, key: str, fallback: f64) -> f64 {
+    if std.json.Value.get_view(obj, key) is .Some(v) {
+        if std.json.Value.as_f64(v) is .Some(x) {
+            return x
+        }
+        if std.json.Value.as_i64(v) is .Some(i) {
+            return i.to_f64()
+        }
+        if std.json.Value.as_u64(v) is .Some(u) {
+            return u.to_f64()
+        }
+    }
+    fallback
+}
+
+fn json_bool_or(obj: view std.json.Value, key: str, fallback: bool) -> bool {
+    if std.json.Value.get_view(obj, key) is .Some(v) {
+        if std.json.Value.as_bool(v) is .Some(b) {
+            return b
+        }
+    }
+    fallback
+}
+
+fn json_str_or(obj: view std.json.Value, key: str, fallback: str) -> str {
+    if std.json.Value.get_view(obj, key) is .Some(v) {
+        if std.json.Value.as_str(v) is .Some(s) {
+            return s
+        }
+    }
+    fallback.clone()
+}
+
+pub fn import_json(raw: [u8]) -> model.doc.CadDocument fails { Error } {
+    let root: std.json.Value = try {
+        std.json.Value.parse_bytes(raw)?
+    } catch {
+        _ => fail Error { msg: "invalid CAD JSON" },
+    }
+    if !std.json.Value.is_object(root) {
+        fail Error { msg: "CAD JSON root must be an object" }
+    }
+
+    let d: model.doc.CadDocument = model.doc.CadDocument.new()
+    if std.json.Value.get_view(root, "version") is .Some(vv) {
+        if std.json.Value.as_str(vv) is .Some(vstr) {
+            let vb: Vec<u8> = std.bytes.of_str(vstr)
+            d.version = model.types.DxfVersion.parse_bytes(vb.view_of())
+        }
+    }
+    d.handseed = json_u64_or(root, "handseed", 256u64)
+
+    if std.json.Value.get_view(root, "layers") is .Some(layers_val) {
+        if !std.json.Value.is_array(layers_val) {
+            fail Error { msg: "CAD JSON layers field must be an array" }
+        }
+        let nl: u64 = std.json.Value.len(layers_val)
+        if nl > 0u64 {
+            d.tables = model.tables.Tables.empty()
+            let li: u64 = 0u64
+            while li < nl {
+                if std.json.Value.at_view(layers_val, li) is .Some(lobj) {
+                    if !std.json.Value.is_object(lobj) {
+                        fail Error { msg: "CAD JSON layer entry must be an object" }
+                    }
+                    let lname: str = json_str_or(lobj, "name", "0")
+                    let _ = model.tables.Tables.upsert_layer(mut d.tables, move model.tables.Layer {
+                        handle: json_u64_or(lobj, "handle", 0u64),
+                        owner: json_u64_or(lobj, "owner", 0u64),
+                        name: lname,
+                        color_aci: json_i64_or(lobj, "color_aci", 7i64).to_i16(),
+                        color_rgb: json_i64_or(lobj, "color_rgb", -1i64).to_i32(),
+                        line_type: json_str_or(lobj, "line_type", "Continuous"),
+                        line_weight: json_i64_or(lobj, "line_weight", -3i64).to_i16(),
+                        flags: json_u64_or(lobj, "flags", 0u64).to_u16(),
+                        is_on: json_bool_or(lobj, "is_on", true),
+                        is_plottable: json_bool_or(lobj, "is_plottable", true),
+                    })
+                }
+                li = li + 1u64
+            }
+        }
+    }
+
+    let entities: view std.json.Value = match std.json.Value.get_view(root, "entities") {
+        .Some(v) => v,
+        .None => fail Error { msg: "CAD JSON missing entities array" },
+    }
+    if !std.json.Value.is_array(entities) {
+        fail Error { msg: "CAD JSON entities field must be an array" }
+    }
+
+    let ne: u64 = std.json.Value.len(entities)
+    let ei: u64 = 0u64
+    while ei < ne {
+        if std.json.Value.at_view(entities, ei) is .Some(ent) {
+            if !std.json.Value.is_object(ent) {
+                fail Error { msg: "CAD JSON entity entry must be an object" }
+            }
+            let kind_str: str = match std.json.Value.get_view(ent, "type") {
+                .Some(tv) => match std.json.Value.as_str(tv) {
+                    .Some(s) => s,
+                    .None => fail Error { msg: "CAD JSON entity type must be a string" },
+                },
+                .None => fail Error { msg: "CAD JSON entity missing type" },
+            }
+            let handle: u64 = json_u64_or(ent, "handle", 0u64)
+            let owner: u64 = json_u64_or(ent, "owner", 0u64)
+            let layer_name: str = json_str_or(ent, "layer", "0")
+            let layer_id: u32 = model.tables.Tables.intern_layer(mut d.tables, layer_name).id
+            let color_aci: i16 = json_i64_or(ent, "color_aci", 256i64).to_i16()
+            let color_rgb: i32 = json_i64_or(ent, "color_rgb", -1i64).to_i32()
+            let line_weight: i16 = json_i64_or(ent, "line_weight", -1i64).to_i16()
+            let flags: u16 = json_u64_or(ent, "flags", 0u64).to_u16()
+
+            let ord: u32 = if kind_str == "LINE" {
+                model.doc.CadDocument.push_line(mut d, move model.entities.LineRow {
+                    handle, owner, layer: layer_id, color_aci, color_rgb, line_weight, flags,
+                    x1: json_f64_or(ent, "x1", 0.0),
+                    y1: json_f64_or(ent, "y1", 0.0),
+                    z1: json_f64_or(ent, "z1", 0.0),
+                    x2: json_f64_or(ent, "x2", 0.0),
+                    y2: json_f64_or(ent, "y2", 0.0),
+                    z2: json_f64_or(ent, "z2", 0.0),
+                })
+            } else if kind_str == "CIRCLE" {
+                model.doc.CadDocument.push_circle(mut d, move model.entities.CircleRow {
+                    handle, owner, layer: layer_id, color_aci, color_rgb, line_weight, flags,
+                    cx: json_f64_or(ent, "cx", 0.0),
+                    cy: json_f64_or(ent, "cy", 0.0),
+                    cz: json_f64_or(ent, "cz", 0.0),
+                    radius: json_f64_or(ent, "radius", 0.0),
+                    nx: json_f64_or(ent, "nx", 0.0),
+                    ny: json_f64_or(ent, "ny", 0.0),
+                    nz: json_f64_or(ent, "nz", 1.0),
+                })
+            } else if kind_str == "ARC" {
+                model.doc.CadDocument.push_arc(mut d, move model.entities.ArcRow {
+                    handle, owner, layer: layer_id, color_aci, color_rgb, line_weight, flags,
+                    cx: json_f64_or(ent, "cx", 0.0),
+                    cy: json_f64_or(ent, "cy", 0.0),
+                    cz: json_f64_or(ent, "cz", 0.0),
+                    radius: json_f64_or(ent, "radius", 0.0),
+                    start_angle: json_f64_or(ent, "start_angle", 0.0),
+                    end_angle: json_f64_or(ent, "end_angle", 0.0),
+                    nx: json_f64_or(ent, "nx", 0.0),
+                    ny: json_f64_or(ent, "ny", 0.0),
+                    nz: json_f64_or(ent, "nz", 1.0),
+                })
+            } else if kind_str == "POINT" {
+                model.doc.CadDocument.push_point(mut d, move model.entities.PointRow {
+                    handle, owner, layer: layer_id, color_aci, color_rgb, line_weight, flags,
+                    x: json_f64_or(ent, "x", 0.0),
+                    y: json_f64_or(ent, "y", 0.0),
+                    z: json_f64_or(ent, "z", 0.0),
+                })
+            } else if kind_str == "LWPOLYLINE" {
+                let pf: u16 = json_u64_or(ent, "poly_flags", 0u64).to_u16()
+                if json_bool_or(ent, "closed", false) {
+                    pf = pf | 1u16
+                }
+                let vert_start: u32 = d.lw_verts.len().to_u32()
+                let min_x: f64 = 0.0
+                let min_y: f64 = 0.0
+                let max_x: f64 = 0.0
+                let max_y: f64 = 0.0
+                let has_pt: bool = false
+                if std.json.Value.get_view(ent, "vertices") is .Some(verts) {
+                    if !std.json.Value.is_array(verts) {
+                        fail Error { msg: "CAD JSON LWPOLYLINE vertices must be an array" }
+                    }
+                    let nv: u64 = std.json.Value.len(verts)
+                    let vi: u64 = 0u64
+                    while vi < nv {
+                        if std.json.Value.at_view(verts, vi) is .Some(vobj) {
+                            let vx: f64 = json_f64_or(vobj, "x", 0.0)
+                            let vy: f64 = json_f64_or(vobj, "y", 0.0)
+                            d.lw_verts.push(move model.entities.LwVertex {
+                                x: vx,
+                                y: vy,
+                                start_width: json_f64_or(vobj, "start_width", 0.0),
+                                end_width: json_f64_or(vobj, "end_width", 0.0),
+                                bulge: json_f64_or(vobj, "bulge", 0.0),
+                            })
+                            if !has_pt {
+                                min_x = vx
+                                min_y = vy
+                                max_x = vx
+                                max_y = vy
+                                has_pt = true
+                            } else {
+                                if vx < min_x { min_x = vx }
+                                if vy < min_y { min_y = vy }
+                                if vx > max_x { max_x = vx }
+                                if vy > max_y { max_y = vy }
+                            }
+                        }
+                        vi = vi + 1u64
+                    }
+                }
+                let vert_len: u32 = d.lw_verts.len().to_u32() - vert_start
+                model.doc.CadDocument.push_lwpolyline(mut d, move model.entities.LwPolyline {
+                    handle, owner, layer: layer_id, color_aci, color_rgb, line_weight, flags,
+                    poly_flags: pf,
+                    elevation: json_f64_or(ent, "elevation", 0.0),
+                    const_width: json_f64_or(ent, "const_width", 0.0),
+                    vert_start, vert_len,
+                    min_x, min_y, max_x, max_y,
+                })
+            } else if kind_str == "TEXT" {
+                model.doc.CadDocument.push_text(mut d, move model.entities.TextRow {
+                    handle, owner, layer: layer_id, color_aci, color_rgb, line_weight, flags,
+                    x: json_f64_or(ent, "x", 0.0),
+                    y: json_f64_or(ent, "y", 0.0),
+                    z: json_f64_or(ent, "z", 0.0),
+                    ax: json_f64_or(ent, "ax", 0.0),
+                    ay: json_f64_or(ent, "ay", 0.0),
+                    az: json_f64_or(ent, "az", 0.0),
+                    height: json_f64_or(ent, "height", 1.0),
+                    rotation: json_f64_or(ent, "rotation", 0.0),
+                    width_factor: json_f64_or(ent, "width_factor", 1.0),
+                    oblique: json_f64_or(ent, "oblique", 0.0),
+                    halign: json_i64_or(ent, "halign", 0i64).to_i16(),
+                    valign: json_i64_or(ent, "valign", 0i64).to_i16(),
+                    style: json_str_or(ent, "style", "STANDARD"),
+                    value: json_str_or(ent, "value", ""),
+                })
+            } else if kind_str == "MTEXT" {
+                model.doc.CadDocument.push_mtext(mut d, move model.entities.MText {
+                    handle, owner, layer: layer_id, color_aci, color_rgb, line_weight, flags,
+                    x: json_f64_or(ent, "x", 0.0),
+                    y: json_f64_or(ent, "y", 0.0),
+                    z: json_f64_or(ent, "z", 0.0),
+                    height: json_f64_or(ent, "height", 1.0),
+                    rect_width: json_f64_or(ent, "rect_width", 0.0),
+                    rotation: json_f64_or(ent, "rotation", 0.0),
+                    attachment: json_i64_or(ent, "attachment", 1i64).to_i16(),
+                    drawing_dir: json_i64_or(ent, "drawing_dir", 1i64).to_i16(),
+                    style: json_str_or(ent, "style", "STANDARD"),
+                    value: json_str_or(ent, "value", ""),
+                })
+            } else if kind_str == "INSERT" {
+                model.doc.CadDocument.push_insert(mut d, move model.entities.InsertRow {
+                    handle, owner, layer: layer_id, color_aci, color_rgb, line_weight, flags,
+                    x: json_f64_or(ent, "x", 0.0),
+                    y: json_f64_or(ent, "y", 0.0),
+                    z: json_f64_or(ent, "z", 0.0),
+                    sx: json_f64_or(ent, "sx", 1.0),
+                    sy: json_f64_or(ent, "sy", 1.0),
+                    sz: json_f64_or(ent, "sz", 1.0),
+                    rotation: json_f64_or(ent, "rotation", 0.0),
+                    block_name: json_str_or(ent, "block_name", ""),
+                })
+            } else if kind_str == "ELLIPSE" {
+                model.doc.CadDocument.push_ellipse(mut d, move model.entities.EllipseRow {
+                    handle, owner, layer: layer_id, color_aci, color_rgb, line_weight, flags,
+                    cx: json_f64_or(ent, "cx", 0.0),
+                    cy: json_f64_or(ent, "cy", 0.0),
+                    cz: json_f64_or(ent, "cz", 0.0),
+                    mx: json_f64_or(ent, "mx", 1.0),
+                    my: json_f64_or(ent, "my", 0.0),
+                    mz: json_f64_or(ent, "mz", 0.0),
+                    nx: json_f64_or(ent, "nx", 0.0),
+                    ny: json_f64_or(ent, "ny", 0.0),
+                    nz: json_f64_or(ent, "nz", 1.0),
+                    ratio: json_f64_or(ent, "ratio", 1.0),
+                    start_param: json_f64_or(ent, "start_param", 0.0),
+                    end_param: json_f64_or(ent, "end_param", 6.283185307179586),
+                })
+            } else if kind_str == "SOLID" || kind_str == "TRACE" || kind_str == "3DFACE" {
+                model.doc.CadDocument.push_solid(mut d, move model.entities.SolidRow {
+                    handle, owner, layer: layer_id, color_aci, color_rgb, line_weight, flags,
+                    is_trace: kind_str == "TRACE",
+                    invisible_edges: json_u64_or(ent,"invisible_edges",0u64).to_u16(),
+                    thickness: json_f64_or(ent,"thickness",0.0),
+                    nx: json_f64_or(ent,"nx",0.0), ny: json_f64_or(ent,"ny",0.0), nz: json_f64_or(ent,"nz",1.0),
+                    is_face3d: kind_str == "3DFACE",
+                    x1: json_f64_or(ent, "x1", 0.0),
+                    y1: json_f64_or(ent, "y1", 0.0),
+                    z1: json_f64_or(ent, "z1", 0.0),
+                    x2: json_f64_or(ent, "x2", 0.0),
+                    y2: json_f64_or(ent, "y2", 0.0),
+                    z2: json_f64_or(ent, "z2", 0.0),
+                    x3: json_f64_or(ent, "x3", 0.0),
+                    y3: json_f64_or(ent, "y3", 0.0),
+                    z3: json_f64_or(ent, "z3", 0.0),
+                    x4: json_f64_or(ent, "x4", 0.0),
+                    y4: json_f64_or(ent, "y4", 0.0),
+                    z4: json_f64_or(ent, "z4", 0.0),
+                })
+            } else if kind_str == "RAY" || kind_str == "XLINE" {
+                model.doc.CadDocument.push_ray(mut d, move model.entities.RayRow {
+                    handle, owner, layer: layer_id, color_aci, color_rgb, line_weight, flags,
+                    is_xline: kind_str == "XLINE",
+                    bx: json_f64_or(ent, "bx", 0.0),
+                    by: json_f64_or(ent, "by", 0.0),
+                    bz: json_f64_or(ent, "bz", 0.0),
+                    dx: json_f64_or(ent, "dx", 1.0),
+                    dy: json_f64_or(ent, "dy", 0.0),
+                    dz: json_f64_or(ent, "dz", 0.0),
+                })
+            } else {
+                fail Error { msg: "unsupported CAD JSON entity type" }
+            }
+
+            if handle != 0u64 {
+                d.handle_index.insert(handle, ord)
+            }
+        }
+        ei = ei + 1u64
+    }
+
+    d
+}

@@ -1,0 +1,288 @@
+namespace plot.glb
+
+struct ModelOutput {
+    active: bool = false
+    writer: solid.gltf.Builder = solid.gltf.Builder { settings:solid.gltf.Settings {} }
+    paper: Set<u64> = Set.new<u64>()
+    surfaces: Vec<solid.split.Surface> = Vec.new<solid.split.Surface>()
+    points: Vec<model.types.Vec3> = Vec.new<model.types.Vec3>()
+    normals: Vec<model.types.Vec3> = Vec.new<model.types.Vec3>()
+    material_apps: Vec<str> = Vec.new<str>()
+    chain: Vec<u64> = Vec.new<u64>()
+    by_top: bool = false
+    tops: Vec<u64> = Vec.new<u64>()
+    slots: Map<u64, u64> = Map.new<u64, u64>()
+    held: Vec<solid.gltf.Builder> = Vec.new<solid.gltf.Builder>()
+}
+
+fn ModelOutput.tracks(sink: ModelOutput) -> bool { sink.by_top || !sink.material_apps.is_empty() }
+
+priv fn without_category(name: str) -> str {
+    if !name.ends_with(")") { return name.clone() }
+    let found = try { Option.Some(std.text.rsplit_once(name, " (")?) } catch { std.NotFound { .. } => Option<std.text.Pair>.None }
+    let pair = found ?? return name.clone()
+    if pair.before.trim().len() == 0u64 { return name.clone() }
+    pair.before.clone()
+}
+
+priv fn tag_of(d: model.doc.CadDocument, handle: u64, app: str) -> Option<str> {
+    let at = d.attached.find(handle) ?? return .None
+    let wanted = std.text.upper(app)
+    for held in d.attached.items[at].apps {
+        if std.text.upper(held.app_name) != wanted { continue }
+        for value in held.values {
+            if value is .Str(text) {
+                if text.trim().len() > 0u64 { return .Some(without_category(text)) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn material_tag(d: model.doc.CadDocument, handle: u64, chain: Vec<u64>, apps: Vec<str>) -> Option<(str, str)> {
+    for app in apps {
+        if tag_of(d, handle, app) is .Some(name) { return .Some((name.clone(), app.clone())) }
+        let k = chain.len()
+        while k > 0u64 {
+            k = k - 1u64
+            if tag_of(d, chain[k], app) is .Some(name) { return .Some((name.clone(), app.clone())) }
+        }
+    }
+    .None
+}
+
+fn ModelOutput.place(mut sink: ModelOutput, d: model.doc.CadDocument, style: plot.render.SourceRange, m: model.transform.Mat4, placed: bool) {
+    if !placed { sink.chain.clear() }
+    if !sink.by_top {
+        sink.draw(d, style, m, placed)
+        return
+    }
+    let top = if sink.chain.is_empty() { style.handle } else { sink.chain[0u64] }
+    let slot = sink.slots.lookup(top) ?? {
+        let next = sink.held.len()
+        sink.slots.insert(top, next)
+        sink.tops.push(top)
+        sink.held.push(move solid.gltf.Builder { settings: sink.writer.settings })
+        next
+    }
+    let part = std.mem.replace(mut sink.held[slot], solid.gltf.Builder { settings: sink.writer.settings })
+    let main = std.mem.replace(mut sink.writer, move part)
+    sink.draw(d, style, m, placed)
+    let done = std.mem.replace(mut sink.writer, move main)
+    sink.held[slot] = move done
+}
+
+priv fn ModelOutput.draw(mut sink: ModelOutput, d: model.doc.CadDocument, style: plot.render.SourceRange, m: model.transform.Mat4, placed: bool) {
+    if (style.flags & 2u16) != 0u16 || (style.owner == 0u64 && (style.flags & 1u16) != 0u16) || sink.paper.contains(style.owner) { return }
+    let opacity = 1.0f32
+    if d.tables.layers.get_view(model.tables.LayerId { id:style.layer }) is .Some(layer) {
+        if !layer.is_on || (layer.flags & 1u16) != 0u16 { return }
+        if layer.transparency is .Some(alpha) {
+            if model.variables.Transparency.from_layer(alpha.to_u32()) is .Some(t) {
+                opacity = opacity-t.alpha().to_f32()/255.0f32
+            }
+        }
+    }
+    let rgb = model_rgb(d,style)
+    let paint = solid.gltf.Paint { layer:d.tables.layer_name(style.layer), rgb, opacity, double_sided:style.geometry != .Body }
+    if !sink.material_apps.is_empty() {
+        if material_tag(d, style.handle, sink.chain, sink.material_apps) is .Some(found) {
+            paint.tag = found.0.clone()
+            paint.app = found.1.clone()
+        }
+    }
+    let i = style.first_triangle
+    if style.geometry == .Face {
+        let c = model.entities.SolidRow.SoA.corners(d.solids,i)
+        if placed {
+            let j = 0u64
+            while j < 4u64 { c[j] = m.transform_point(c[j]); j = j+1u64 }
+        }
+        if c[2u64] == c[3u64] { sink.writer.fill([c[0u64],c[1u64],c[2u64]],[],move paint) }
+        else { sink.writer.fill([c[0u64],c[1u64],c[2u64],c[0u64],c[2u64],c[3u64]],[],move paint) }
+        return
+    }
+    if !placed {
+        sink.writer.fill(sink.surfaces[i].positions.view_of(),sink.surfaces[i].normals.view_of(),move paint)
+        return
+    }
+    sink.points.clear()
+    sink.normals.clear()
+    for p in sink.surfaces[i].positions { sink.points.push(m.transform_point(p)) }
+    if !sink.surfaces[i].normals.is_empty() && m.inverse() is .Some(inv) {
+        let normal = inv.transpose()
+        let sign = if m.determinant() < 0.0 { -1.0 } else { 1.0 }
+        for n in sink.surfaces[i].normals {
+            let v = normal.transform_vector(n)
+            sink.normals.push(model.types.Vec3 { x:sign*v.x, y:sign*v.y, z:sign*v.z })
+        }
+    }
+    sink.writer.fill(sink.points.view_of(),sink.normals.view_of(),move paint)
+}
+
+priv fn ModelOutput.push(mut sink: ModelOutput, mut input: plot.render.Scene, d: model.doc.CadDocument, style: plot.render.SourceRange, move surface: solid.split.Surface) {
+    if surface.positions.is_empty() { return }
+    let src = style
+    if d.entities_section_start != 0u32 { src.flags = (src.flags & 1u16) << 1u16 }
+    src.first_triangle = sink.surfaces.len()
+    input.sources.push(src)
+    sink.surfaces.push(move surface)
+}
+
+priv fn ModelOutput.faces(mut sink: ModelOutput, mut input: plot.render.Scene, d: model.doc.CadDocument) {
+    let v = d.solids.view_of()
+    let i = 0u64
+    while i < d.solids.len() {
+        let row = i
+        i = i+1u64
+        if !v.is_face3d[row] { sink.writer.report.dropped = sink.writer.report.dropped+1u64; continue }
+        let style = plot.render.SourceRange {
+            first_segment:v.span_start[row].to_u64(), first_triangle:row, geometry:.Face,
+            handle:v.handle[row], owner:v.owner[row], layer:v.layer[row], flags:v.flags[row],
+            aci:v.color_aci[row], rgb:v.color_rgb[row], weight:v.line_weight[row],
+        }
+        if d.entities_section_start != 0u32 { style.flags = (style.flags & 1u16) << 1u16 }
+        input.sources.push(style)
+    }
+}
+
+priv fn model_rgb(d: model.doc.CadDocument, src: plot.render.SourceRange) -> u32 {
+    if src.rgb >= 0i32 { return src.rgb.to_u32() }
+    let aci = src.aci
+    if aci == 256i16 {
+        if d.tables.layers.get_view(model.tables.LayerId { id:src.layer }) is .Some(layer) {
+            if layer.color_rgb >= 0i32 { return layer.color_rgb.to_u32() }
+            aci = layer.color_aci
+        }
+    }
+    if aci < 1i16 || aci > 255i16 || aci == 7i16 { return 0xFFFFFFu32 }
+    let (r,g,b) = model.aci.to_rgb(aci.to_u8()) ?? return 0xFFFFFFu32
+    (r.to_u32()<<16u32) | (g.to_u32()<<8u32) | b.to_u32()
+}
+
+priv fn merge_sources(mut input: plot.render.Scene, split: u64) {
+    let n = input.sources.len()
+    if split == 0u64 || split == n || input.sources[split-1u64].first_segment <= input.sources[split].first_segment { return }
+    let merged = Vec.with_capacity<plot.render.SourceRange>(n)
+    let a = 0u64
+    let b = split
+    while a < split || b < n {
+        if b == n || (a < split && input.sources[a].first_segment <= input.sources[b].first_segment) {
+            merged.push(input.sources[a])
+            a = a+1u64
+        } else {
+            merged.push(input.sources[b])
+            b = b+1u64
+        }
+    }
+    input.sources = move merged
+}
+
+priv fn ModelOutput.extended(mut sink: ModelOutput, mut input: plot.render.Scene, d: model.doc.CadDocument, e: model.extended.Entities, tol: f64) {
+    let split = input.sources.len()
+    let m = e.meshes.view_of()
+    let i = 0u64
+    while i < e.meshes.len() {
+        let style = plot.render.SourceRange {
+            first_segment:m.span_start[i].to_u64(), first_triangle:0u64,
+            handle:m.handle[i], owner:m.owner[i], layer:m.layer[i], flags:m.flags[i],
+            aci:m.color_aci[i], rgb:m.color_rgb[i], weight:m.line_weight[i],
+        }
+        match solid.split.facet_mesh(e,i) {
+            .Some(s) => sink.push(mut input,d,style,move s)
+            .None => { sink.writer.report.dropped = sink.writer.report.dropped+1u64 }
+        }
+        i = i+1u64
+    }
+    merge_sources(mut input,split)
+    split = input.sources.len()
+    let v = e.polylines.view_of()
+    i = 0u64
+    while i < e.polylines.len() {
+        let j = i
+        i = i+1u64
+        if v.poly_kind[j] != model.extended.POLY_POLYGON_MESH && v.poly_kind[j] != model.extended.POLY_POLYFACE { continue }
+        let style = plot.render.SourceRange {
+            first_segment:v.span_start[j].to_u64(), first_triangle:0u64,
+            handle:v.handle[j], owner:v.owner[j], layer:v.layer[j], flags:v.flags[j],
+            aci:v.color_aci[j], rgb:v.color_rgb[j], weight:v.line_weight[j],
+        }
+        match solid.split.facet_polyline(e,j) {
+            .Some(s) => sink.push(mut input,d,style,move s)
+            .None => { sink.writer.report.dropped = sink.writer.report.dropped+1u64 }
+        }
+    }
+    merge_sources(mut input,split)
+    split = input.sources.len()
+    let a = e.solid3ds.view_of()
+    i = 0u64
+    while i < e.solid3ds.len() {
+        let j = i
+        i = i+1u64
+        let body = solid.brep.read_body(e,j) ?? { sink.writer.report.dropped = sink.writer.report.dropped+1u64; continue }
+        let segments = plot.render.adaptive_segments(body.plan_radius(), plot.render.TAU, tol)
+        let mesh = body.tessellate(((segments+3u64)/4u64*4u64).to_u32())
+        let verts = mesh.verts.view_of()
+        let points = Vec.with_capacity<model.types.Vec3>(mesh.indices.len())
+        let normals = Vec.with_capacity<model.types.Vec3>(mesh.indices.len())
+        for index in mesh.indices {
+            let k = index.to_u64()
+            points.push(model.types.Vec3 { x:verts.x[k].to_f64(), y:verts.y[k].to_f64(), z:verts.z[k].to_f64() })
+            normals.push(model.types.Vec3 { x:verts.nx[k].to_f64(), y:verts.ny[k].to_f64(), z:verts.nz[k].to_f64() })
+        }
+        let style = plot.render.SourceRange {
+            first_segment:a.span_start[j].to_u64(), first_triangle:0u64, geometry:.Body,
+            handle:a.handle[j], owner:a.owner[j], layer:a.layer[j], flags:a.flags[j],
+            aci:a.color_aci[j], rgb:a.color_rgb[j], weight:a.line_weight[j],
+        }
+        sink.push(mut input,d,style,move solid.split.Surface { positions:move points, normals:move normals })
+    }
+    merge_sources(mut input,split)
+}
+
+priv fn ModelOutput.collect(mut sink: ModelOutput, d: model.doc.CadDocument, ext: Option<model.extended.Entities>, tol: f64) {
+    let input = plot.render.Scene.new()
+    let i = 0u64
+    while i < d.tables.block_records.len() {
+        if d.tables.block_records.get_view(model.tables.BlockId { id:i.to_u32() }) is .Some(r) {
+            let key = model.blocks.key(r.name)
+            if r.handle != 0u64 && key != "*MODEL_SPACE" && (key == "*PAPER_SPACE" || r.layout != 0u64) { sink.paper.insert(r.handle) }
+        }
+        i = i+1u64
+    }
+    sink.faces(mut input,d)
+    if ext is .Some(e) { sink.extended(mut input,d,e,tol) }
+    if !input.sources.is_empty() {
+        let plan = model.blocks.Plan.from_tables(d.tables)
+        let out = plot.render.Scene.new()
+        plot.render.walk_blocks(d,input,Vec.new<plot.render.Picture>(),mut plan,mut out,mut sink)
+        sink.writer.report.dropped = sink.writer.report.dropped+out.skipped_inserts
+    }
+}
+
+pub fn export(d: model.doc.CadDocument, ext: Option<model.extended.Entities>, settings: solid.gltf.Settings) -> solid.gltf.Export fails { solid.gltf.Error } {
+    export_tagged(d, ext, settings, Vec.new<str>())?
+}
+
+pub fn export_tagged(d: model.doc.CadDocument, ext: Option<model.extended.Entities>, settings: solid.gltf.Settings, move material_apps: Vec<str>) -> solid.gltf.Export fails { solid.gltf.Error } {
+    let sink = ModelOutput { active:true, writer:solid.gltf.Builder { settings }, material_apps }
+    sink.collect(d, ext, settings.chord_tolerance ?? 0.1)
+    solid.gltf.Builder.finish(move sink.writer)?
+}
+
+pub struct PartExport {
+    pub handle: u64
+    pub glb: solid.gltf.Export
+}
+
+pub fn export_parts(d: model.doc.CadDocument, ext: Option<model.extended.Entities>, settings: solid.gltf.Settings, move material_apps: Vec<str>) -> Vec<PartExport> fails { solid.gltf.Error } {
+    let sink = ModelOutput { active:true, writer:solid.gltf.Builder { settings }, material_apps, by_top: true }
+    sink.collect(d, ext, settings.chord_tolerance ?? 0.1)
+    let out = Vec.new<PartExport>()
+    for i in 0u64..sink.held.len() {
+        let part = std.mem.replace(mut sink.held[i], solid.gltf.Builder { settings })
+        let built = solid.gltf.Builder.finish(move part)?
+        if built.report.triangles > 0u64 { out.push(move PartExport { handle: sink.tops[i], glb: move built }) }
+    }
+    move out
+}

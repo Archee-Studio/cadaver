@@ -1,0 +1,175 @@
+namespace dxf.extended
+
+fn AssocCursor.byte(mut r: AssocCursor, src: [u8], code: i64) -> u8 {
+    let n = pair_i64(src, r.take(code))
+    if n < 0i64 || n > 255i64 { r.valid = false; return 0u8 }
+    n.to_u8()
+}
+
+fn AssocCursor.real(mut r: AssocCursor, src: [u8]) -> f64 {
+    pair_f64(src, r.take(40i64))
+}
+
+fn AssocCursor.point(mut r: AssocCursor, src: [u8], code: i64) -> bits.version.Pt3 {
+    let x = pair_f64(src, r.take(code))
+    let y = pair_f64(src, r.take(code + 10i64))
+    let z = pair_f64(src, r.take(code + 20i64))
+    bits.version.Pt3 { x, y, z }
+}
+
+fn AssocCursor.ids(mut r: AssocCursor, src: [u8]) -> Vec<i32> {
+    let n = r.count(src)
+    let ids = Vec.new<i32>()
+    while r.valid && ids.len() < n { ids.push(r.number(src)) }
+    ids
+}
+
+fn AssocCursor.series(mut r: AssocCursor, src: [u8]) -> ([i32; 2], Vec<f64>) {
+    let count = r.count(src)
+    let physical = r.number(src)
+    let growth = r.number(src)
+    let values = Vec.new<f64>()
+    while r.valid && values.len() < count { values.push(r.real(src)) }
+    ([physical, growth], move values)
+}
+
+fn AssocCursor.spline(mut r: AssocCursor, src: [u8]) -> model.assoc.Spline {
+    let rational = r.byte(src, 70i64) != 0u8
+    let periodic = r.byte(src, 70i64) != 0u8
+    let degree = r.number(src)
+    let tolerance = r.real(src)
+    let (knot_header, knots) = r.series(src)
+    let (weight_header, weights) = r.series(src)
+    let n = r.count(src)
+    let physical = r.number(src)
+    let growth = r.number(src)
+    let controls = Vec.new<bits.version.Pt3>()
+    while r.valid && controls.len() < n { controls.push(r.point(src, 10i64)) }
+    let implicit = r.ids(src)
+    model.assoc.Spline {
+        rational, periodic, degree, tolerance, knot_header, weight_header, control_header: [physical, growth],
+        knots: move knots, weights: move weights, controls: move controls, implicit: move implicit,
+    }
+}
+
+fn AssocCursor.endpoints(mut r: AssocCursor, src: [u8], bounded: bool) -> Option<(bits.version.Pt3, bits.version.Pt3)> {
+    if !bounded { return .None }
+    let start = r.point(src, 10i64)
+    .Some((start, r.point(src, 11i64)))
+}
+
+fn AssocCursor.geometry(mut r: AssocCursor, src: [u8], name: str, modern: bool) -> model.assoc.Geometry {
+    if name == "ACCONSTRAINEDPOINT" || name == "ACCONSTRAINEDIMPLICITPOINT" {
+        let pt: Option<bits.version.Pt3> = if AssocCursor.peek(r, 0u64) == 10i64 { .Some(r.point(src, 10i64)) } else { .None }
+        if name == "ACCONSTRAINEDPOINT" { return .Point(pt) }
+        let kind = r.byte(src, 280i64)
+        let index = r.number(src)
+        return .Implicit(pt, kind, index, r.number(src))
+    }
+    if name == "ACCONSTRAINEDRIGIDSET" {
+        let flag = r.flag(src)
+        let matrix = [0.0f64; 16]
+        let i = 0u64
+        while i < 16u64 { matrix[i] = r.real(src); i = i + 1u64 }
+        return .Rigid(flag, matrix, r.ids(src))
+    }
+    if name == "ACCONSTRAINEDSPLINE" { return .Spline(r.spline(src)) }
+    let origin = r.point(src, 10i64)
+    if name == "ACCONSTRAINEDELLIPSE" || name == "ACCONSTRAINEDBOUNDEDELLIPSE" {
+        let axis = r.point(src, 11i64)
+        let ratio = r.real(src)
+        return .Ellipse(origin, axis, ratio, r.endpoints(src, name == "ACCONSTRAINEDBOUNDEDELLIPSE"))
+    }
+    let direction = r.point(src, 10i64)
+    if name == "ACCONSTRAINEDCIRCLE" || name == "ACCONSTRAINEDARC" {
+        let axis = r.point(src, 10i64)
+        let radius = r.real(src)
+        let start = r.real(src)
+        let end = r.real(src)
+        let reserved = if modern { r.real(src) } else { 0.0 }
+        let endpoints = r.endpoints(src, name == "ACCONSTRAINEDARC")
+        return .Circular(model.assoc.Circular { center: origin, normal: direction, direction: axis, radius, start, end, reserved, endpoints })
+    }
+    if name == "ACCONSTRAINEDBOUNDEDLINE" {
+        let ray = r.flag(src)
+        let start = r.point(src, 10i64)
+        return .BoundedLine(origin, direction, ray, start, r.point(src, 11i64))
+    }
+    if name != "ACCONSTRAINEDLINE" && name != "ACCONSTRAINEDCONSTRUCTIONLINE"
+        && name != "ACCONSTRAINED2POINTSCONSTRUCTIONLINE" && name != "ACCONSTRAINEDDATUMLINE" { r.valid = false }
+    .Line(origin, direction)
+}
+
+fn AssocCursor.rule(mut r: AssocCursor, src: [u8], name: str, modern: bool) -> model.assoc.Constraint {
+    if name == "ACHELPPARAMETER" {
+        let value = r.real(src)
+        return .Help(value, r.flag(src))
+    }
+    let datum = name == "ACHORIZONTALCONSTRAINT" || name == "ACVERTICALCONSTRAINT"
+    let explicit = model.assoc.is_explicit(name)
+    if explicit || datum || name == "ACG2SMOOTHCONSTRAINT" || model.assoc.is_plain(name) {
+        let owner = r.number(src)
+        let implied = r.flag(src)
+        let active = r.flag(src)
+        let rule = model.assoc.Relation { owner, implied, active, children: Vec.new<i32>() }
+        if explicit {
+            rule.value = r.reference(src, 340i64)
+            rule.dimension = r.reference(src, 340i64)
+            rule.mode = r.byte(src, 280i64)
+            if name == "ACDISTANCECONSTRAINT" && rule.mode != 0u8 { rule.distance = r.point(src, 10i64) }
+        } else if datum { rule.datum = r.number(src) }
+        else if name == "ACG2SMOOTHCONSTRAINT" { rule.children = r.ids(src) }
+        return .Relation(move rule)
+    }
+    let dependency = r.reference(src, 330i64)
+    let id = r.number(src)
+    .Geometry(dependency, id, r.geometry(src, name, modern))
+}
+
+fn AssocCursor.group(mut r: AssocCursor, src: [u8], move action: model.assoc.Action, modern: bool) -> model.assoc.ConstraintGroup {
+    if AssocCursor.peek(r, 0u64) == 100i64 { r.subclass(src, "AcDbAssoc2dConstraintGroup") }
+    let version = r.number(src)
+    let flag = r.byte(src, 70i64) != 0u8
+    let origin = r.point(src, 10i64)
+    let x = r.point(src, 10i64)
+    let y = r.point(src, 10i64)
+    let dependency = r.reference(src, 360i64)
+    let actions = r.handles(src, 360i64)
+    let next_id = r.number(src)
+    let nodes = Vec.new<model.assoc.ConstraintNode>()
+    let inline = !modern && (AssocCursor.peek(r, 1u64) == 1i64 || AssocCursor.peek(r, 1u64) == 0i64)
+    let root = model.assoc.ConstraintNode { id: 0i32, status: 0u8, links: Vec.new<i32>(), class_name: "", registered: false, data: .Root }
+    if !inline {
+        root.id = r.number(src)
+        root.links = r.ids(src)
+        if r.flag(src) { root.status = 1u8 }
+    }
+    let n = r.count(src)
+    if !inline || n != 0u64 { nodes.push(move root) }
+    let registry = Vec.new<(str, i32)>()
+    if !inline {
+        while r.valid && registry.len() < n {
+            let label = r.text(src)
+            registry.push((move label, r.number(src)))
+        }
+    }
+    let i = 0u64
+    while r.valid && i < n {
+        let source_class = if inline { r.text(src) } else { registry[i].0.clone() }
+        if inline && AssocCursor.peek(r, 0u64) == 330i64 && r.reference(src, 330i64) != action.handle { r.valid = false }
+        let class_name = model.assoc.upper(source_class)
+        let raw = r.number(src)
+        let registry_id = if inline { raw } else { registry[i].1 }
+        let id = if raw == 0i32 { registry_id } else { raw }
+        let status = if modern { 0u8 } else { r.byte(src, 70i64) }
+        let links = r.ids(src)
+        if modern { status = r.byte(src, 70i64) }
+        let data = r.rule(src, class_name, modern)
+        nodes.push(model.assoc.ConstraintNode { source_class, class_name, id, source_id: raw, registry_id, status, links: move links, registered: true, data: move data })
+        i = i + 1u64
+    }
+    model.assoc.ConstraintGroup {
+        action: move action, version, flag, plane: [origin, x, y], dependency, actions: move actions,
+        next_id, nodes: move nodes, layout: if inline { .Inline } else { .Registry },
+    }
+}

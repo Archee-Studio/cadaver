@@ -1,0 +1,125 @@
+namespace civil.style
+
+@derive(Copy, Eq)
+pub enum Family {
+    Alignment,
+    Profile,
+    Surface,
+    Assembly,
+    CodeSet,
+    Corridor,
+    Point,
+    Marker,
+    Pipe,
+    Structure,
+    Band(model.profile.BandKind),
+}
+
+pub fn style_key(kind: Family) -> i32 {
+    match kind {
+        .Alignment => 93i32
+        .Profile => 74i32
+        .Surface => 77i32
+        .Assembly => 0x118i32
+        .CodeSet => 0xEA0i32
+        .Corridor => 0xEB2i32
+        .Point => 35i32
+        .Marker => 0x11Bi32
+        .Pipe => 0x116i32
+        .Structure => 0x117i32
+        .Band(b) => band_key(b)
+    }
+}
+
+pub fn style_class(kind: Family) -> str {
+    match kind {
+        .Alignment => "AECC_ALIGNMENT_STYLE"
+        .Profile => "AECC_PROFILE_STYLE"
+        .Surface => "AECC_SURFACE_STYLE"
+        .Assembly => "AECC_ASSEMBLY_STYLE"
+        .CodeSet => "AECC_ROADWAY_STYLE_SET"
+        .Corridor => "AECC_CORRIDOR_STYLE"
+        .Point => "AECC_POINT_STYLE"
+        .Marker => "AECC_ROADWAYMARKER_STYLE"
+        .Pipe => "AECC_PIPE_STYLE"
+        .Structure => "AECC_STUCTURE_STYLE"
+        .Band(b) => aec.labels.STYLES[band_template(b)].0
+    }
+}
+
+@derive(Copy)
+priv struct StyleRef {
+    family: Family
+    handle: u64
+    code: u8
+    start: u64
+    end: u64
+}
+
+priv fn surface_leaves(scan: civil.record.DwgScan) -> Map<u64, bool> {
+    let leaves = Map.new<u64, bool>()
+    let styles = Map.new<u64, u64>()
+    let data = scan.object_bytes.view_of()
+    for row in scan.records {
+        if !row.is_object || row.dxf_name != "AECC_SURFACE_STYLE" { continue }
+        let rec = civil.record.read_object_record_at(data, row.span_start.to_u64(), scan.version)
+        if !rec.ok || rec.type_code != row.class_number || rec.span_end != row.span_end { continue }
+        let common = dwg.objects.read_common_non_entity_data(mut rec.mr, data, scan.version)
+        if common.handle != row.handle || common.owner_handle == row.handle || rec.mr.handle.has_error || rec.mr.main.has_error { continue }
+        styles.insert(row.handle, common.owner_handle)
+    }
+    for row in scan.records {
+        if styles.lookup(row.handle) is .Some(h) && styles.contains(h) { leaves.insert(row.handle, true) }
+    }
+    leaves
+}
+
+pub fn style_ref(scan: civil.record.DwgScan, index: u64) -> Option<StyleRef> {
+    if index >= scan.records.len() || scan.records[index].is_object { return .None }
+    let row = scan.records[index]
+    let family = if row.dxf_name == "AECC_ALIGNMENT" { Family.Alignment }
+        else if row.dxf_name == "AECC_PROFILE" { Family.Profile }
+        else if row.dxf_name.starts_with("AECC_") && row.dxf_name.ends_with("_SURFACE") { Family.Surface }
+        else { return .None }
+    let r = civil.record.grading_record(scan, index, row.dxf_name) ?? return .None
+    let data = scan.object_bytes.view_of()
+    let leaves = if family == .Surface { surface_leaves(scan) } else { Map.new<u64, bool>() }
+    let slot = if family == .Alignment { 4u64 } else { 11u64 }
+    let i = 0u64
+    let found: Option<StyleRef> = .None
+    while r.handle.remaining() >= 8u64 {
+        let start = r.handle.bit_position()
+        let (code, id) = r.read_handle(data)
+        if r.handle.has_error { return .None }
+        let handle = bits.stream.resolve_handle(code, id, row.handle)
+        let link = StyleRef { family, handle, code, start, end: r.handle.bit_position() }
+        if family == .Surface {
+            if leaves.contains(handle) { found = .Some(link) }
+        } else if i == slot {
+            let target = civil.record.record_index(scan, handle) ?? return .None
+            if scan.records[target].dxf_name != style_class(family) { return .None }
+            return .Some(link)
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+pub fn assign(data: [u8], handle: u64, style: u64) -> Vec<u8> fails { civil.record.Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail civil.record.Error { msg: "Style assignment requires R2018" } }
+    let scan = civil.record.scan(data)?
+    let index = civil.record.record_index(scan, handle) ?? fail civil.record.Error { msg: "Missing Civil entity" }
+    let link = style_ref(scan, index) ?? fail civil.record.Error { msg: "Missing design style reference" }
+    let valid = false
+    if link.family == .Surface { valid = surface_leaves(scan).contains(style) }
+    else {
+        for item in scan.styles(link.family) { if item.1 == style { valid = true } }
+    }
+    if !valid { fail civil.record.Error { msg: "Style does not belong to this collection" } }
+    if style == link.handle {
+        let bytes = Vec.filled<u8>(data.len(), 0u8)
+        std.Vec.copy_from_slice(mut bytes, 0u64, data, 0u64, data.len())
+        return bytes
+    }
+    civil.record.patch_style_pointer(data, scan, index, link.start, link.end, link.code, style)?
+}

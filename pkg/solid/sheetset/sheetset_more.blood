@@ -1,0 +1,1168 @@
+namespace solid.sheetset
+
+@derive(Show)
+pub struct Error {
+    pub msg: str
+}
+
+@derive(Show)
+pub struct VbaError {
+    pub msg: str
+}
+
+const MAX_XML_DEPTH: u64 = 64u64
+const MAX_XML_NODES: u64 = 131072u64
+const MAX_OVBA_OUTPUT_BYTES: u64 = 16777216u64
+const U64_MAX: u64 = 18446744073709551615u64
+
+const CLSID_DATABASE: str = "g2162C6B6-0CE4-40E8-912B-46F59DFDF826"
+const CLSID_SHEET_SET: str = "gB20534F2-0978-418C-8D14-2E6928A077ED"
+const CLSID_SUBSET: str = "g076D548F-B0F5-4FE1-B35D-7F7B73B8D322"
+const CLSID_SHEET: str = "g16A07941-BC15-4D48-A880-9D5A211D5065"
+const CLSID_LAYOUT_REF: str = "g94910E94-4FCA-427C-B6ED-2EC9E1C900C7"
+const CLSID_PROP_BAG: str = "g4D103908-8C86-4D95-BBF4-68B9A7B00731"
+const CLSID_PROP_VALUE: str = "g8D22A2A4-1777-4D78-84CC-69EF741FE954"
+
+pub struct CustomProperty {
+    pub name: str
+    pub value: str
+    pub flags: i32
+}
+
+pub struct SheetEntry {
+    pub id: str
+    pub number: str
+    pub title: str
+    pub description: str
+    pub layout_name: str
+    pub layout_handle: str
+    pub file_name: str
+    pub custom_props: Vec<CustomProperty>
+}
+
+pub struct SheetSubset {
+    pub id: str
+    pub name: str
+    pub description: str
+    pub sheets: Vec<SheetEntry>
+    pub subsets: Vec<SheetSubset>
+}
+
+pub struct SheetSet {
+    pub name: str
+    pub description: str
+    pub project_number: str
+    pub project_name: str
+    pub project_phase: str
+    pub project_milestone: str
+    pub sheets: Vec<SheetEntry>
+    pub subsets: Vec<SheetSubset>
+    pub custom_props: Vec<CustomProperty>
+}
+
+pub struct VbaModule {
+    pub name: str
+    pub stream_name: str
+    pub source_offset: u32
+    pub source: str
+}
+
+pub struct VbaProject {
+    pub name: str
+    pub code_page: u16
+    pub modules: Vec<VbaModule>
+}
+
+@inline
+fn add_checked(a: u64, b: u64) -> Option<u64> {
+    if b > U64_MAX - a {
+        return .None
+    }
+    .Some(a + b)
+}
+
+@inline
+fn read_u16_le(data: [u8], pos: u64) -> u16 {
+    data[pos].to_u16() | (data[pos + 1u64].to_u16() << 8u16)
+}
+
+@inline
+fn read_u32_le(data: [u8], pos: u64) -> u32 {
+    data[pos].to_u32()
+        | (data[pos + 1u64].to_u32() << 8u32)
+        | (data[pos + 2u64].to_u32() << 16u32)
+        | (data[pos + 3u64].to_u32() << 24u32)
+}
+
+@inline
+fn is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+@inline
+fn starts_with_bytes(data: [u8], s: str) -> bool {
+    let n: u64 = s.len()
+    if data.len() < n { return false }
+    let i: u64 = 0u64
+    while i < n {
+        if data[i] != s.byte(i) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn push_utf8_char(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+fn parse_entity_code(ent: [u8]) -> Option<u32> {
+    if ent.len() < 2u64 || ent[0u64] != 35u8 {
+        return .None
+    }
+    let is_hex: bool = ent[1u64] == 120u8 || ent[1u64] == 88u8
+    let start: u64 = if is_hex { 2u64 } else { 1u64 }
+    if start >= ent.len() { return .None }
+    let acc: u32 = 0u32
+    let i: u64 = start
+    while i < ent.len() {
+        let c: u8 = ent[i]
+        let d: u32 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u32()
+        } else if is_hex && c >= 97u8 && c <= 102u8 {
+            (c - 87u8).to_u32()
+        } else if is_hex && c >= 65u8 && c <= 70u8 {
+            (c - 55u8).to_u32()
+        } else {
+            return .None
+        }
+        let base: u32 = if is_hex { 16u32 } else { 10u32 }
+        if acc > 0x10FFFFu32 / base {
+            return .None
+        }
+        acc = acc * base + d
+        if acc > 0x10FFFFu32 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    .Some(acc)
+}
+
+fn xml_unescape(raw: [u8]) -> str {
+    let n: u64 = raw.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if raw[i] == 38u8 {
+            let semi: u64 = i + 1u64
+            while semi < n && raw[semi] != 59u8 && semi - i <= 12u64 {
+                semi = semi + 1u64
+            }
+            if semi < n && raw[semi] == 59u8 {
+                let ent: [u8] = raw[(i + 1u64)..semi]
+                if starts_with_bytes(ent, "amp") && ent.len() == 3u64 {
+                    out.push_byte(38u8)
+                    i = semi + 1u64
+                    continue
+                }
+                if starts_with_bytes(ent, "lt") && ent.len() == 2u64 {
+                    out.push_byte(60u8)
+                    i = semi + 1u64
+                    continue
+                }
+                if starts_with_bytes(ent, "gt") && ent.len() == 2u64 {
+                    out.push_byte(62u8)
+                    i = semi + 1u64
+                    continue
+                }
+                if starts_with_bytes(ent, "quot") && ent.len() == 4u64 {
+                    out.push_byte(34u8)
+                    i = semi + 1u64
+                    continue
+                }
+                if starts_with_bytes(ent, "apos") && ent.len() == 4u64 {
+                    out.push_byte(39u8)
+                    i = semi + 1u64
+                    continue
+                }
+                if parse_entity_code(ent) is .Some(cp) {
+                    push_utf8_char(mut out, cp)
+                    i = semi + 1u64
+                    continue
+                }
+            }
+        }
+        out.push_byte(raw[i])
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+fn xml_escape(mut out: std.bytes.Bytes, s: str, is_attr: bool) {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 38u8 {
+            out.push_str("&amp;")
+        } else if b == 60u8 {
+            out.push_str("&lt;")
+        } else if b == 62u8 {
+            out.push_str("&gt;")
+        } else if b == 34u8 && is_attr {
+            out.push_str("&quot;")
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1u64
+    }
+}
+
+struct XmlAttr {
+    key: str
+    val: str
+}
+
+struct XmlNode {
+    tag: str
+    attrs: Vec<XmlAttr>
+    text: str
+    children: Vec<u64>
+}
+
+struct XmlTree {
+    nodes: Vec<XmlNode>
+    root: u64
+}
+
+fn xml_skip_ws(data: [u8], mut pos: u64) {
+    let n: u64 = data.len()
+    while pos < n && is_ws(data[pos]) {
+        pos = pos + 1u64
+    }
+}
+
+fn find_bytes(data: [u8], pos: u64, needle: str) -> Option<u64> {
+    let nn: u64 = needle.len()
+    let hn: u64 = data.len()
+    if nn == 0u64 { return .Some(pos) }
+    if pos + nn > hn { return .None }
+    let i: u64 = pos
+    while i + nn <= hn {
+        let j: u64 = 0u64
+        let ok: bool = true
+        while j < nn {
+            if data[i + j] != needle.byte(j) {
+                ok = false
+                break
+            }
+            j = j + 1u64
+        }
+        if ok { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn xml_skip_misc(data: [u8], mut pos: u64) fails { Error } {
+    let n: u64 = data.len()
+    while pos < n {
+        xml_skip_ws(data, mut pos)
+        if pos >= n { return }
+        let rest: [u8] = data[pos..n]
+        if starts_with_bytes(rest, "<?") {
+            match find_bytes(data, pos + 2u64, "?>") {
+                .Some(end_p) => { pos = end_p + 2u64 }
+                .None => fail Error { msg: "unterminated XML processing instruction" },
+            }
+        } else if starts_with_bytes(rest, "<!--") {
+            match find_bytes(data, pos + 4u64, "-->") {
+                .Some(end_p) => { pos = end_p + 3u64 }
+                .None => fail Error { msg: "unterminated XML comment" },
+            }
+        } else if starts_with_bytes(rest, "<!") {
+            match find_bytes(data, pos + 2u64, ">") {
+                .Some(end_p) => { pos = end_p + 1u64 }
+                .None => fail Error { msg: "unterminated XML declaration" },
+            }
+        } else {
+            return
+        }
+    }
+}
+
+fn xml_is_blank(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !is_ws(s.byte(i)) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn xml_parse_element(
+    data: [u8],
+    mut pos: u64,
+    depth: u64,
+    mut nodes: Vec<XmlNode>,
+) -> u64 fails { Error } {
+    if depth > MAX_XML_DEPTH {
+        fail Error { msg: "XML nesting depth exceeded" }
+    }
+    let n: u64 = data.len()
+    xml_skip_misc(data, mut pos)?
+    if pos >= n || data[pos] != 60u8 {
+        fail Error { msg: "expected '<' starting XML element" }
+    }
+    pos = pos + 1u64
+    let tag_start: u64 = pos
+    while pos < n && !is_ws(data[pos]) && data[pos] != 62u8 && data[pos] != 47u8 {
+        pos = pos + 1u64
+    }
+    if pos == tag_start || pos >= n {
+        fail Error { msg: "invalid or unterminated XML tag name" }
+    }
+    let tag_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pos - tag_start)
+    tag_bytes.push_bytes(data[tag_start..pos])
+    let tag: str = tag_bytes.into_str_lossy()
+
+    let attrs: Vec<XmlAttr> = Vec.new<XmlAttr>()
+    let self_close: bool = false
+    while pos < n {
+        xml_skip_ws(data, mut pos)
+        if pos >= n {
+            fail Error { msg: "unterminated XML start tag" }
+        }
+        if data[pos] == 47u8 && pos + 1u64 < n && data[pos + 1u64] == 62u8 {
+            pos = pos + 2u64
+            self_close = true
+            break
+        }
+        if data[pos] == 62u8 {
+            pos = pos + 1u64
+            break
+        }
+        let kstart: u64 = pos
+        while pos < n && data[pos] != 61u8 && !is_ws(data[pos]) && data[pos] != 62u8 {
+            pos = pos + 1u64
+        }
+        if pos == kstart {
+            fail Error { msg: "invalid XML attribute name" }
+        }
+        let key_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pos - kstart)
+        key_bytes.push_bytes(data[kstart..pos])
+        let key: str = key_bytes.into_str_lossy()
+
+        xml_skip_ws(data, mut pos)
+        if pos >= n || data[pos] != 61u8 {
+            fail Error { msg: "XML attribute missing '='" }
+        }
+        pos = pos + 1u64
+        xml_skip_ws(data, mut pos)
+        if pos >= n || (data[pos] != 34u8 && data[pos] != 39u8) {
+            fail Error { msg: "XML attribute value must be quoted" }
+        }
+        let q: u8 = data[pos]
+        pos = pos + 1u64
+        let vstart: u64 = pos
+        while pos < n && data[pos] != q {
+            pos = pos + 1u64
+        }
+        if pos >= n {
+            fail Error { msg: "unterminated XML attribute value" }
+        }
+        let val: str = xml_unescape(data[vstart..pos])
+        pos = pos + 1u64
+        attrs.push(move XmlAttr { key: move key, val: move val })
+    }
+
+    let text_acc: std.bytes.Bytes = std.bytes.Bytes.new()
+    let children: Vec<u64> = Vec.new<u64>()
+    if !self_close {
+        let closed: bool = false
+        while pos < n {
+            let tstart: u64 = pos
+            while pos < n && data[pos] != 60u8 {
+                pos = pos + 1u64
+            }
+            if pos >= n {
+                fail Error { msg: "unterminated XML element" }
+            }
+            if pos > tstart {
+                let chunk: str = xml_unescape(data[tstart..pos])
+                text_acc.push_str(chunk)
+            }
+            if pos + 1u64 < n && data[pos + 1u64] == 47u8 {
+                let cstart: u64 = pos + 2u64
+                let cend: u64 = cstart
+                while cend < n && data[cend] != 62u8 && !is_ws(data[cend]) {
+                    cend = cend + 1u64
+                }
+                let gt: u64 = cend
+                while gt < n && data[gt] != 62u8 {
+                    gt = gt + 1u64
+                }
+                if gt >= n {
+                    fail Error { msg: "unterminated XML end tag" }
+                }
+                let close_tag_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cend - cstart)
+                close_tag_bytes.push_bytes(data[cstart..cend])
+                let close_tag: str = close_tag_bytes.into_str_lossy()
+                if close_tag != tag {
+                    fail Error { msg: "mismatched XML end tag" }
+                }
+                pos = gt + 1u64
+                closed = true
+                break
+            } else if starts_with_bytes(data[pos..n], "<!--") {
+                xml_skip_misc(data, mut pos)?
+            } else {
+                let child_idx: u64 = xml_parse_element(data, mut pos, depth + 1u64, mut nodes)?
+                children.push(child_idx)
+            }
+        }
+        if !closed {
+            fail Error { msg: "unterminated XML element" }
+        }
+    }
+
+    let text: str = text_acc.into_str_lossy()
+    if children.len() > 0u64 && xml_is_blank(text) {
+        text = ""
+    }
+    if nodes.len() >= MAX_XML_NODES {
+        fail Error { msg: "XML node count exceeds limit" }
+    }
+    let idx: u64 = nodes.len()
+    nodes.push(move XmlNode {
+        tag: move tag,
+        attrs: move attrs,
+        text: move text,
+        children: move children,
+    })
+    idx
+}
+
+fn parse_xml_tree(xml: [u8]) -> XmlTree fails { Error } {
+    if xml.len() == 0u64 {
+        fail Error { msg: "XML input is empty" }
+    }
+    let pos: u64 = 0u64
+    if xml.len() >= 3u64 && xml[0u64] == 0xEFu8 && xml[1u64] == 0xBBu8 && xml[2u64] == 0xBFu8 {
+        pos = 3u64
+    }
+    let nodes: Vec<XmlNode> = Vec.new<XmlNode>()
+    let root: u64 = xml_parse_element(xml, mut pos, 0u64, mut nodes)?
+    XmlTree { nodes: move nodes, root: root }
+}
+
+fn xml_attr(node: XmlNode, key: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < node.attrs.len() {
+        if node.attrs[i].key == key {
+            return .Some(node.attrs[i].val.clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn xml_named_child(tree: XmlTree, node_idx: u64, propname: str) -> Option<u64> {
+    let n: u64 = tree.nodes[node_idx].children.len()
+    let i: u64 = 0u64
+    while i < n {
+        let ci: u64 = tree.nodes[node_idx].children[i]
+        if xml_attr(tree.nodes[ci], "propname") is .Some(pn) {
+            if pn == propname {
+                return .Some(ci)
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn xml_prop(tree: XmlTree, node_idx: u64, propname: str) -> str {
+    if xml_named_child(tree, node_idx, propname) is .Some(ci) {
+        if tree.nodes[ci].tag == "AcSmProp" {
+            return tree.nodes[ci].text.clone()
+        }
+    }
+    ""
+}
+
+fn parse_i32_str(s: str) -> i32 {
+    let n: u64 = s.len()
+    if n == 0u64 { return 0i32 }
+    let i: u64 = 0u64
+    while i < n && is_ws(s.byte(i)) { i = i + 1u64 }
+    let neg: bool = false
+    if i < n && s.byte(i) == 45u8 {
+        neg = true
+        i = i + 1u64
+    } else if i < n && s.byte(i) == 43u8 {
+        i = i + 1u64
+    }
+    let acc: i64 = 0i64
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c >= 48u8 && c <= 57u8 {
+            acc = acc * 10i64 + (c - 48u8).to_i64()
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    let v: i64 = if neg { 0i64 - acc } else { acc }
+    v.to_i32()
+}
+
+fn extract_custom_props(tree: XmlTree, node_idx: u64) -> Vec<CustomProperty> {
+    let out: Vec<CustomProperty> = Vec.new<CustomProperty>()
+    if xml_named_child(tree, node_idx, "CustomPropertyBag") is .Some(bag_idx) {
+        let i: u64 = 0u64
+        while i < tree.nodes[bag_idx].children.len() {
+            let ci: u64 = tree.nodes[bag_idx].children[i]
+            if tree.nodes[ci].tag == "AcSmCustomPropertyValue" {
+                let pname: str = xml_attr(tree.nodes[ci], "propname") ?? ""
+                let pval: str = xml_prop(tree, ci, "Value")
+                let pflags: i32 = parse_i32_str(xml_prop(tree, ci, "Flags"))
+                out.push(move CustomProperty {
+                    name: move pname,
+                    value: move pval,
+                    flags: pflags,
+                })
+            }
+            i = i + 1u64
+        }
+    }
+    out
+}
+
+fn extract_sheet(tree: XmlTree, node_idx: u64) -> SheetEntry {
+    let id: str = xml_attr(tree.nodes[node_idx], "ID") ?? ""
+    let number: str = xml_prop(tree, node_idx, "Number")
+    let title: str = xml_prop(tree, node_idx, "Title")
+    let description: str = xml_prop(tree, node_idx, "Desc")
+    let layout_name: str = ""
+    let layout_handle: str = ""
+    let file_name: str = ""
+
+    if xml_named_child(tree, node_idx, "Layout") is .Some(lidx) {
+        layout_name = xml_prop(tree, lidx, "Name")
+        layout_handle = xml_prop(tree, lidx, "AcDbHandle")
+        file_name = xml_prop(tree, lidx, "FileName")
+        if file_name.len() == 0u64 {
+            file_name = xml_prop(tree, lidx, "Relative_FileName")
+        }
+        if file_name.len() == 0u64 {
+            file_name = xml_prop(tree, lidx, "Environ_FileName")
+        }
+        if file_name.len() == 0u64 {
+            file_name = xml_prop(tree, lidx, "SpecialFolder_FileName")
+        }
+    }
+
+    SheetEntry {
+        id: move id,
+        number: move number,
+        title: move title,
+        description: move description,
+        layout_name: move layout_name,
+        layout_handle: move layout_handle,
+        file_name: move file_name,
+        custom_props: extract_custom_props(tree, node_idx),
+    }
+}
+
+fn extract_subset(tree: XmlTree, node_idx: u64, depth: u64) -> SheetSubset {
+    let id: str = xml_attr(tree.nodes[node_idx], "ID") ?? ""
+    let name: str = xml_prop(tree, node_idx, "Name")
+    let description: str = xml_prop(tree, node_idx, "Desc")
+    let sheets: Vec<SheetEntry> = Vec.new<SheetEntry>()
+    let subsets: Vec<SheetSubset> = Vec.new<SheetSubset>()
+    if depth < MAX_XML_DEPTH {
+        let i: u64 = 0u64
+        while i < tree.nodes[node_idx].children.len() {
+            let ci: u64 = tree.nodes[node_idx].children[i]
+            let tag: str = tree.nodes[ci].tag.clone()
+            if tag == "AcSmSheet" {
+                sheets.push(extract_sheet(tree, ci))
+            } else if tag == "AcSmSubset" {
+                subsets.push(extract_subset(tree, ci, depth + 1u64))
+            }
+            i = i + 1u64
+        }
+    }
+    SheetSubset {
+        id: move id,
+        name: move name,
+        description: move description,
+        sheets: move sheets,
+        subsets: move subsets,
+    }
+}
+
+fn find_sheet_set_node(tree: XmlTree) -> Option<u64> {
+    if tree.nodes[tree.root].tag == "AcSmSheetSet" {
+        return .Some(tree.root)
+    }
+    let i: u64 = 0u64
+    while i < tree.nodes[tree.root].children.len() {
+        let ci: u64 = tree.nodes[tree.root].children[i]
+        if tree.nodes[ci].tag == "AcSmSheetSet" {
+            return .Some(ci)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn parse_set(xml: [u8]) -> SheetSet fails { Error } {
+    let tree: XmlTree = parse_xml_tree(xml)?
+    let ss_idx: u64 = match find_sheet_set_node(tree) {
+        .Some(v) => v,
+        .None => fail Error { msg: "AcSmSheetSet element not found" },
+    }
+    let sheets: Vec<SheetEntry> = Vec.new<SheetEntry>()
+    let subsets: Vec<SheetSubset> = Vec.new<SheetSubset>()
+    let i: u64 = 0u64
+    while i < tree.nodes[ss_idx].children.len() {
+        let ci: u64 = tree.nodes[ss_idx].children[i]
+        let tag: str = tree.nodes[ci].tag.clone()
+        if tag == "AcSmSheet" {
+            sheets.push(extract_sheet(tree, ci))
+        } else if tag == "AcSmSubset" {
+            subsets.push(extract_subset(tree, ci, 0u64))
+        }
+        i = i + 1u64
+    }
+    SheetSet {
+        name: xml_prop(tree, ss_idx, "Name"),
+        description: xml_prop(tree, ss_idx, "Desc"),
+        project_number: xml_prop(tree, ss_idx, "ProjectNumber"),
+        project_name: xml_prop(tree, ss_idx, "ProjectName"),
+        project_phase: xml_prop(tree, ss_idx, "ProjectPhase"),
+        project_milestone: xml_prop(tree, ss_idx, "ProjectMilestone"),
+        sheets: move sheets,
+        subsets: move subsets,
+        custom_props: extract_custom_props(tree, ss_idx),
+    }
+}
+
+fn looks_like_xml(data: [u8]) -> bool {
+    let i: u64 = 0u64
+    if data.len() >= 3u64 && data[0u64] == 0xEFu8 && data[1u64] == 0xBBu8 && data[2u64] == 0xBFu8 {
+        i = 3u64
+    }
+    while i < data.len() && is_ws(data[i]) {
+        i = i + 1u64
+    }
+    i < data.len() && data[i] == 60u8
+}
+
+fn has_cfb_header(data: [u8]) -> bool {
+    data.len() >= 8u64
+        && data[0u64] == 0xD0u8
+        && data[1u64] == 0xCFu8
+        && data[2u64] == 0x11u8
+        && data[3u64] == 0xE0u8
+        && data[4u64] == 0xA1u8
+        && data[5u64] == 0xB1u8
+        && data[6u64] == 0x1Au8
+        && data[7u64] == 0xE1u8
+}
+
+pub fn decrypt_xml(data: [u8]) -> Vec<u8> fails { Error } {
+    if data.len() == 0u64 {
+        fail Error { msg: "DST input is empty" }
+    }
+    if has_cfb_header(data) {
+        let cf: solid.acis.CompoundFile = match solid.acis.CompoundFile.parse(data) {
+            .Some(v) => move v,
+            .None => fail Error { msg: "invalid CFBF compound file in DST" },
+        }
+        let names: Vec<str> = solid.acis.CompoundFile.stream_names(cf)
+        let i: u64 = 0u64
+        while i < names.len() {
+            if solid.acis.CompoundFile.read_stream(cf, names[i]) is .Some(raw) {
+                if looks_like_xml(raw.view_of()) {
+                    return move raw
+                }
+                let dec: Vec<u8> = decode(raw.view_of())
+                if looks_like_xml(dec.view_of()) {
+                    return move dec
+                }
+            }
+            i = i + 1u64
+        }
+        fail Error { msg: "no SheetSet XML stream found in DST container" }
+    }
+    if looks_like_xml(data) {
+        let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+        let i: u64 = 0u64
+        while i < data.len() {
+            out.push(data[i])
+            i = i + 1u64
+        }
+        return move out
+    }
+    let decoded: Vec<u8> = decode(data)
+    if !looks_like_xml(decoded.view_of()) {
+        fail Error { msg: "decoded DST bytes do not contain XML" }
+    }
+    decoded
+}
+
+pub fn parse_bytes(data: [u8]) -> SheetSet fails { Error } {
+    let xml: Vec<u8> = decrypt_xml(data)?
+    parse_set(xml.view_of())?
+}
+
+fn push_id_attr(mut out: std.bytes.Bytes, id: str, counter: u64) {
+    out.push_str(" ID=\"")
+    if id.len() > 0u64 {
+        xml_escape(mut out, id, true)
+    } else {
+        out.push_str("g00000000-0000-4000-8000-")
+        let hex: str = model.types.format_hex(counter)
+        let pad: u64 = if hex.len() < 12u64 { 12u64 - hex.len() } else { 0u64 }
+        let p: u64 = 0u64
+        while p < pad {
+            out.push_byte(48u8)
+            p = p + 1u64
+        }
+        out.push_str(hex)
+    }
+    out.push_str("\"")
+}
+
+fn write_prop(mut out: std.bytes.Bytes, name: str, vt: i32, val: str) {
+    out.push_str("<AcSmProp propname=\"")
+    xml_escape(mut out, name, true)
+    out.push_str("\" vt=\"")
+    model.types.push_i64(mut out, vt.to_i64())
+    out.push_str("\">")
+    xml_escape(mut out, val, false)
+    out.push_str("</AcSmProp>")
+}
+
+fn write_custom_props_clean(mut out: std.bytes.Bytes, props: [CustomProperty], mut next_id: u64) {
+    if props.len() == 0u64 {
+        return
+    }
+    out.push_str("<AcSmCustomPropertyBag clsid=\"")
+    out.push_str(CLSID_PROP_BAG)
+    out.push_str("\"")
+    next_id = next_id + 1u64
+    push_id_attr(mut out, "", next_id)
+    out.push_str(" propname=\"CustomPropertyBag\" vt=\"13\">")
+    let i: u64 = 0u64
+    while i < props.len() {
+        out.push_str("<AcSmCustomPropertyValue clsid=\"")
+        out.push_str(CLSID_PROP_VALUE)
+        out.push_str("\"")
+        next_id = next_id + 1u64
+        push_id_attr(mut out, "", next_id)
+        out.push_str(" propname=\"")
+        xml_escape(mut out, props[i].name, true)
+        out.push_str("\" vt=\"13\">")
+        out.push_str("<AcSmProp propname=\"Flags\" vt=\"3\">")
+        model.types.push_i64(mut out, props[i].flags.to_i64())
+        out.push_str("</AcSmProp>")
+        write_prop(mut out, "Value", 8i32, props[i].value)
+        out.push_str("</AcSmCustomPropertyValue>")
+        i = i + 1u64
+    }
+    out.push_str("</AcSmCustomPropertyBag>")
+}
+
+fn write_sheet(mut out: std.bytes.Bytes, sh: SheetEntry, mut next_id: u64) {
+    out.push_str("<AcSmSheet clsid=\"")
+    out.push_str(CLSID_SHEET)
+    out.push_str("\"")
+    next_id = next_id + 1u64
+    push_id_attr(mut out, sh.id, next_id)
+    out.push_str(">")
+    if sh.custom_props.len() > 0u64 {
+        write_custom_props_clean(mut out, sh.custom_props.view_of(), mut next_id)
+    }
+    if sh.description.len() > 0u64 {
+        write_prop(mut out, "Desc", 8i32, sh.description)
+    }
+    if sh.layout_name.len() > 0u64 || sh.layout_handle.len() > 0u64 || sh.file_name.len() > 0u64 {
+        out.push_str("<AcSmAcDbLayoutReference clsid=\"")
+        out.push_str(CLSID_LAYOUT_REF)
+        out.push_str("\"")
+        next_id = next_id + 1u64
+        push_id_attr(mut out, "", next_id)
+        out.push_str(" propname=\"Layout\" vt=\"13\">")
+        if sh.layout_handle.len() > 0u64 {
+            write_prop(mut out, "AcDbHandle", 8i32, sh.layout_handle)
+        }
+        if sh.file_name.len() > 0u64 {
+            write_prop(mut out, "FileName", 8i32, sh.file_name)
+        }
+        if sh.layout_name.len() > 0u64 {
+            write_prop(mut out, "Name", 8i32, sh.layout_name)
+        }
+        out.push_str("</AcSmAcDbLayoutReference>")
+    }
+    if sh.number.len() > 0u64 {
+        write_prop(mut out, "Number", 8i32, sh.number)
+    }
+    write_prop(mut out, "Title", 8i32, sh.title)
+    out.push_str("</AcSmSheet>")
+}
+
+fn write_subset(mut out: std.bytes.Bytes, sub: SheetSubset, mut next_id: u64) {
+    out.push_str("<AcSmSubset clsid=\"")
+    out.push_str(CLSID_SUBSET)
+    out.push_str("\"")
+    next_id = next_id + 1u64
+    push_id_attr(mut out, sub.id, next_id)
+    out.push_str(">")
+    if sub.description.len() > 0u64 {
+        write_prop(mut out, "Desc", 8i32, sub.description)
+    }
+    write_prop(mut out, "Name", 8i32, sub.name)
+    let i: u64 = 0u64
+    while i < sub.sheets.len() {
+        write_sheet(mut out, sub.sheets[i], mut next_id)
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < sub.subsets.len() {
+        write_subset(mut out, sub.subsets[j], mut next_id)
+        j = j + 1u64
+    }
+    out.push_str("</AcSmSubset>")
+}
+
+pub fn SheetSet.write_xml(ss: SheetSet) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    let next_id: u64 = 0u64
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n")
+    out.push_str("<AcSmDatabase clsid=\"")
+    out.push_str(CLSID_DATABASE)
+    out.push_str("\"")
+    next_id = next_id + 1u64
+    push_id_attr(mut out, "", next_id)
+    out.push_str(">")
+    write_prop(mut out, "DbVersion", 8i32, "1.1")
+    out.push_str("<AcSmSheetSet clsid=\"")
+    out.push_str(CLSID_SHEET_SET)
+    out.push_str("\"")
+    next_id = next_id + 1u64
+    push_id_attr(mut out, "", next_id)
+    out.push_str(" propname=\"SheetSet\" vt=\"13\">")
+    write_custom_props_clean(mut out, ss.custom_props.view_of(), mut next_id)
+    write_prop(mut out, "Desc", 8i32, ss.description)
+    write_prop(mut out, "Name", 8i32, ss.name)
+    if ss.project_milestone.len() > 0u64 {
+        write_prop(mut out, "ProjectMilestone", 8i32, ss.project_milestone)
+    }
+    if ss.project_name.len() > 0u64 {
+        write_prop(mut out, "ProjectName", 8i32, ss.project_name)
+    }
+    if ss.project_number.len() > 0u64 {
+        write_prop(mut out, "ProjectNumber", 8i32, ss.project_number)
+    }
+    if ss.project_phase.len() > 0u64 {
+        write_prop(mut out, "ProjectPhase", 8i32, ss.project_phase)
+    }
+    let i: u64 = 0u64
+    while i < ss.sheets.len() {
+        write_sheet(mut out, ss.sheets[i], mut next_id)
+        i = i + 1u64
+    }
+    let j: u64 = 0u64
+    while j < ss.subsets.len() {
+        write_subset(mut out, ss.subsets[j], mut next_id)
+        j = j + 1u64
+    }
+    out.push_str("</AcSmSheetSet></AcSmDatabase>\r\n")
+    out.into_vec()
+}
+
+fn ovba_offset_bits(decompressed_current: u64) -> u64 {
+    if decompressed_current <= 16u64 {
+        return 4u64
+    }
+    let n: u64 = decompressed_current - 1u64
+    let bits: u64 = 0u64
+    while n > 0u64 {
+        bits = bits + 1u64
+        n = n >> 1u64
+    }
+    if bits < 4u64 { 4u64 } else if bits > 12u64 { 12u64 } else { bits }
+}
+
+pub fn decompress_ovba(data: [u8]) -> Vec<u8> fails { VbaError } {
+    if data.len() == 0u64 {
+        fail VbaError { msg: "OVBA container is empty" }
+    }
+    if data[0u64] != 0x01u8 {
+        fail VbaError { msg: "invalid OVBA signature byte" }
+    }
+    let out: Vec<u8> = Vec.new<u8>()
+    let offset: u64 = 1u64
+    let total: u64 = data.len()
+
+    while offset < total {
+        let chunk_start: u64 = offset
+        if offset + 2u64 > total {
+            fail VbaError { msg: "OVBA chunk header truncated" }
+        }
+        let header: u16 = read_u16_le(data, offset)
+        offset = offset + 2u64
+
+        if ((header >> 12u16) & 0x07u16) != 0x03u16 {
+            fail VbaError { msg: "invalid OVBA chunk signature" }
+        }
+        let chunk_size: u64 = (header & 0x0FFFu16).to_u64() + 3u64
+        if chunk_size < 3u64 || chunk_size > 4098u64 {
+            fail VbaError { msg: "OVBA chunk size out of bounds" }
+        }
+        let chunk_end: u64 = match add_checked(chunk_start, chunk_size) {
+            .Some(v) => v,
+            .None => fail VbaError { msg: "OVBA chunk offset overflow" },
+        }
+        if chunk_end > total {
+            fail VbaError { msg: "OVBA chunk exceeds container length" }
+        }
+
+        if (header & 0x8000u16) == 0u16 {
+            let payload_len: u64 = chunk_end - offset
+            if out.len() + payload_len > MAX_OVBA_OUTPUT_BYTES {
+                fail VbaError { msg: "OVBA decompressed output exceeds cap" }
+            }
+            while offset < chunk_end {
+                out.push(data[offset])
+                offset = offset + 1u64
+            }
+        } else {
+            let chunk_out_start: u64 = out.len()
+            while offset < chunk_end && (out.len() - chunk_out_start) < 4096u64 {
+                let flags: u8 = data[offset]
+                offset = offset + 1u64
+                let bit: u64 = 0u64
+                while bit < 8u64 {
+                    if offset >= chunk_end || (out.len() - chunk_out_start) >= 4096u64 {
+                        break
+                    }
+                    if (flags & (1u8 << bit.to_u8())) == 0u8 {
+                        if out.len() >= MAX_OVBA_OUTPUT_BYTES {
+                            fail VbaError { msg: "OVBA decompressed output exceeds cap" }
+                        }
+                        out.push(data[offset])
+                        offset = offset + 1u64
+                    } else {
+                        if offset + 2u64 > chunk_end {
+                            fail VbaError { msg: "OVBA copy token truncated" }
+                        }
+                        let token: u64 = read_u16_le(data, offset).to_u64()
+                        offset = offset + 2u64
+                        let cur: u64 = out.len() - chunk_out_start
+                        let obits: u64 = ovba_offset_bits(cur)
+                        let len_mask: u64 = 0xFFFFu64 >> obits
+                        let copy_len: u64 = (token & len_mask) + 3u64
+                        let dist: u64 = (token >> (16u64 - obits)) + 1u64
+                        if dist > cur {
+                            fail VbaError { msg: "OVBA copy token distance exceeds chunk buffer" }
+                        }
+                        let k: u64 = 0u64
+                        while k < copy_len && (out.len() - chunk_out_start) < 4096u64 {
+                            if out.len() >= MAX_OVBA_OUTPUT_BYTES {
+                                fail VbaError { msg: "OVBA decompressed output exceeds cap" }
+                            }
+                            let b: u8 = out[out.len() - dist]
+                            out.push(b)
+                            k = k + 1u64
+                        }
+                    }
+                    bit = bit + 1u64
+                }
+            }
+            offset = chunk_end
+        }
+    }
+    out
+}
+
+fn decode_utf16le_str(raw: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i + 1u64 < raw.len() {
+        let cu: u32 = read_u16_le(raw, i).to_u32()
+        if cu == 0u32 {
+            break
+        }
+        push_utf8_char(mut out, cu)
+        i = i + 2u64
+    }
+    out.into_str_lossy()
+}
+
+fn decode_ansi_str(raw: [u8]) -> str {
+    let len: u64 = raw.len()
+    if len > 0u64 && raw[len - 1u64] == 0u8 {
+        len = len - 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        let b: u8 = raw[i]
+        if b < 0x80u8 {
+            out.push_byte(b)
+        } else {
+            push_utf8_char(mut out, b.to_u32())
+        }
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+fn all_zero(data: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < data.len() {
+        if data[i] != 0u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn parse_dir(compressed_dir: [u8]) -> VbaProject fails { VbaError } {
+    let raw: Vec<u8> = decompress_ovba(compressed_dir)?
+    let rv: [u8] = raw.view_of()
+    let proj_name: str = ""
+    let code_page: u16 = 1252u16
+    let modules: Vec<VbaModule> = Vec.new<VbaModule>()
+
+    let cur_name: str = ""
+    let cur_stream: str = ""
+    let cur_offset: u32 = 0u32
+
+    let pos: u64 = 0u64
+    let n: u64 = rv.len()
+    while pos < n {
+        if all_zero(rv[pos..n]) {
+            break
+        }
+        if pos + 6u64 > n {
+            fail VbaError { msg: "VBA dir record header truncated" }
+        }
+        let rec_id: u16 = read_u16_le(rv, pos)
+        let rec_size: u64 = read_u32_le(rv, pos + 2u64).to_u64()
+        pos = pos + 6u64
+        let actual_size: u64 = if rec_id == 0x0009u16 {
+            match add_checked(rec_size, 2u64) {
+                .Some(v) => v,
+                .None => fail VbaError { msg: "VBA dir record size overflow" },
+            }
+        } else {
+            rec_size
+        }
+        let end: u64 = match add_checked(pos, actual_size) {
+            .Some(v) => v,
+            .None => fail VbaError { msg: "VBA dir record offset overflow" },
+        }
+        if end > n {
+            fail VbaError { msg: "VBA dir record exceeds stream length" }
+        }
+        let payload: [u8] = rv[pos..end]
+        pos = end
+
+        if rec_id == 0x0003u16 && payload.len() >= 2u64 {
+            code_page = read_u16_le(payload, 0u64)
+        } else if rec_id == 0x0004u16 {
+            proj_name = decode_ansi_str(payload)
+        } else if rec_id == 0x0019u16 {
+            cur_name = decode_ansi_str(payload)
+        } else if rec_id == 0x0047u16 {
+            let uname: str = decode_utf16le_str(payload)
+            if uname.len() > 0u64 {
+                cur_name = move uname
+            }
+        } else if rec_id == 0x001Au16 {
+            cur_stream = decode_ansi_str(payload)
+        } else if rec_id == 0x0032u16 {
+            let ustream: str = decode_utf16le_str(payload)
+            if ustream.len() > 0u64 {
+                cur_stream = move ustream
+            }
+        } else if rec_id == 0x0031u16 && payload.len() >= 4u64 {
+            cur_offset = read_u32_le(payload, 0u64)
+        } else if rec_id == 0x002Bu16 {
+            if cur_stream.len() > 0u64 {
+                modules.push(move VbaModule {
+                    name: move cur_name,
+                    stream_name: move cur_stream,
+                    source_offset: cur_offset,
+                    source: "",
+                })
+            }
+            cur_name = ""
+            cur_stream = ""
+            cur_offset = 0u32
+        }
+    }
+
+    VbaProject {
+        name: move proj_name,
+        code_page: code_page,
+        modules: move modules,
+    }
+}
+
+pub fn parse_project(ole_bytes: [u8]) -> VbaProject fails { VbaError } {
+    let cf: solid.acis.CompoundFile = match solid.acis.CompoundFile.parse(ole_bytes) {
+        .Some(v) => move v,
+        .None => fail VbaError { msg: "invalid OLE2 compound file for VBA project" },
+    }
+    let dir_bytes: Vec<u8> = match solid.acis.CompoundFile.read_stream(cf, "dir") {
+        .Some(v) => move v,
+        .None => match solid.acis.CompoundFile.read_stream(cf, "VBA/dir") {
+            .Some(v2) => move v2,
+            .None => fail VbaError { msg: "VBA dir stream not found in OLE2 container" },
+        }
+    }
+    let proj: VbaProject = parse_dir(dir_bytes.view_of())?
+    let mi: u64 = 0u64
+    while mi < proj.modules.len() {
+        let sname: str = proj.modules[mi].stream_name.clone()
+        let alt_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sname.len() + 4u64)
+        alt_bytes.push_str("VBA/")
+        alt_bytes.push_str(sname)
+        let alt_name: str = alt_bytes.into_str_lossy()
+
+        let mod_stream_opt: Option<Vec<u8>> = match solid.acis.CompoundFile.read_stream(cf, sname) {
+            .Some(v) => .Some(move v),
+            .None => solid.acis.CompoundFile.read_stream(cf, alt_name),
+        }
+        if mod_stream_opt is .Some(mbytes) {
+            let off: u64 = proj.modules[mi].source_offset.to_u64()
+            if off > mbytes.len() {
+                fail VbaError { msg: "VBA module source offset exceeds stream length" }
+            }
+            let src_bytes: Vec<u8> = decompress_ovba(mbytes.view_of()[off..mbytes.len()])?
+            proj.modules[mi].source = decode_ansi_str(src_bytes.view_of())
+        }
+        mi = mi + 1u64
+    }
+    proj
+}

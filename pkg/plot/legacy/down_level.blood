@@ -1,0 +1,1153 @@
+namespace plot.legacy
+
+const TAU: f64 = 6.283185307179586
+const DEG: f64 = 0.017453292519943295
+const HIDDEN_LAYER: str = "INVISIBLE"
+const MAX_BLOCKS: u64 = 30000u64
+const MAX_SOLID_WORK: u64 = 2000000u64
+
+@derive(Copy, Eq)
+pub enum Format {
+    R12Dwg,
+    R12Dxf,
+    Legacy,
+}
+
+pub struct Counts {
+    pub names: Vec<str> = Vec.new<str>()
+    pub counts: Vec<u64> = Vec.new<u64>()
+}
+
+pub fn Counts.add(mut c: Counts, name: str) {
+    let i = 0u64
+    while i < c.names.len() && c.names[i] != name { i = i + 1u64 }
+    if i == c.names.len() {
+        c.names.push(name.clone())
+        c.counts.push(1u64)
+    } else {
+        c.counts[i] = c.counts[i] + 1u64
+    }
+}
+
+pub struct Report {
+    pub converted: Counts = Counts {}
+    pub dropped: Counts = Counts {}
+}
+
+@derive(Copy)
+priv struct Source {
+    handle: u64 = 0u64
+    owner: u64 = 0u64
+    layer: u32 = 0u32
+    aci: i16 = 256i16
+    rgb: i32 = -1i32
+    weight: i16 = -1i16
+    flags: u16 = 0u16
+}
+
+priv enum Outcome {
+    Keep,
+    Replace,
+    Drop(str),
+}
+
+priv struct State {
+    format: Format
+    limit: u64
+    hidden: u16
+    next: u64
+    blocks: u64
+    serial: u64 = 0u64
+    frame: Frame
+    names: Map<str, u64> = Map.new<str, u64>()
+    handles: Map<u64, bool> = Map.new<u64, bool>()
+    held: Vec<u64> = Vec.new<u64>()
+}
+
+priv fn State.handle(mut s: State) -> u64 {
+    let h = s.next
+    s.next = s.next + 1u64
+    h
+}
+
+priv fn v3(x: f64, y: f64, z: f64) -> model.types.Vec3 { model.types.Vec3 { x, y, z } }
+
+priv fn finite(p: model.types.Vec3) -> bool {
+    std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.is_finite(p.z)
+}
+
+priv fn dot(a: model.types.Vec3, b: model.types.Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+priv fn span(a: model.types.Vec3, b: model.types.Vec3) -> f64 {
+    let x = a.x - b.x
+    let y = a.y - b.y
+    let z = a.z - b.z
+    std.f64.sqrt(x * x + y * y + z * z)
+}
+
+@derive(Copy)
+struct Frame {
+    min_x: f64 = -500.0
+    min_y: f64 = -500.0
+    max_x: f64 = 500.0
+    max_y: f64 = 500.0
+    across: f64 = 1000.0
+}
+
+priv fn frame_of(d: model.doc.CadDocument) -> Frame {
+    let b = model.doc.CadDocument.drawing_bbox(d)
+    if !b.valid { return Frame {} }
+    let dx = b.max_x - b.min_x
+    let dy = b.max_y - b.min_y
+    let across = std.f64.sqrt(dx * dx + dy * dy)
+    if !(across > 0.000000001) || !std.f64.is_finite(across) { return Frame {} }
+    let margin = across * 0.02
+    Frame { min_x: b.min_x - margin, min_y: b.min_y - margin, max_x: b.max_x + margin, max_y: b.max_y + margin, across }
+}
+
+priv fn inside(frame: Frame, base: model.types.Vec3, unit: model.types.Vec3, both: bool) -> (f64, f64) {
+    let low = if both { -1.0e300 } else { 0.0 }
+    let high = 1.0e300
+    if std.f64.abs(unit.x) > 0.000000001 {
+        let a = (frame.min_x - base.x) / unit.x
+        let b = (frame.max_x - base.x) / unit.x
+        low = std.f64.max(low, std.f64.min(a, b))
+        high = std.f64.min(high, std.f64.max(a, b))
+    }
+    if std.f64.abs(unit.y) > 0.000000001 {
+        let a = (frame.min_y - base.y) / unit.y
+        let b = (frame.max_y - base.y) / unit.y
+        low = std.f64.max(low, std.f64.min(a, b))
+        high = std.f64.min(high, std.f64.max(a, b))
+    }
+    if high - low > frame.across * 0.05 && high - low < frame.across * 4.0 { return (low, high) }
+    (if both { 0.0 - frame.across } else { 0.0 }, frame.across)
+}
+
+priv fn style_like(mut d: model.doc.CadDocument, e: model.extended.Entities, from: u64, to: u64) {
+    if from == 0u64 { return }
+    if d.appearance.styles.lookup(from) is .Some(s) {
+        d.appearance.styles.insert(to, s)
+        return
+    }
+    if e.appearance.styles.lookup(from) is .Some(s) {
+        d.appearance.set_linetype(to, e.appearance.linetype_name(s))
+        d.appearance.set_scale(to, s.scale)
+    }
+}
+
+priv fn closed_polyline(
+    mut d: model.doc.CadDocument, src: Source, handle: u64, xs: [f64], ys: [f64], closed: bool, elevation: f64,
+    normal: model.types.Vec3,
+) {
+    let start = d.lw_verts.len()
+    for i in 0u64..xs.len() {
+        d.lw_verts.push(move model.entities.LwVertex { x: xs[i], y: ys[i] })
+    }
+    let _ = d.push_lwpolyline(move model.entities.LwPolyline {
+        handle, owner: src.owner, layer: src.layer, color_aci: src.aci, color_rgb: src.rgb, line_weight: src.weight,
+        flags: src.flags, poly_flags: if closed { 1u16 } else { 0u16 }, elevation,
+        nx: normal.x, ny: normal.y, nz: normal.z, vert_start: start.to_u32(), vert_len: xs.len().to_u32(),
+    })
+}
+
+priv fn raw_row(mut d: model.doc.CadDocument, src: Source, handle: u64, name: str) {
+    let _ = d.push_raw(move model.entities.RawEntity {
+        type_name: name.clone(), handle, owner: src.owner, layer: src.layer, color_aci: src.aci,
+    })
+}
+
+priv fn spatial_polyline(
+    mut d: model.doc.CadDocument, mut e: model.extended.Entities, src: Source, handle: u64,
+    points: [model.types.Vec3], closed: bool,
+) {
+    let start = e.poly_verts.len()
+    for p in points {
+        e.poly_verts.push(move model.extended.PolyVertex { x: p.x, y: p.y, z: p.z, vert_flags: 32u16 })
+    }
+    e.polylines.push(move model.extended.PolylineRow {
+        handle, owner: src.owner, layer: src.layer, color_aci: src.aci, color_rgb: src.rgb, line_weight: src.weight,
+        flags: src.flags, poly_kind: model.extended.POLY_3D, poly_flags: if closed { 9u16 } else { 8u16 },
+        vert_start: start.to_u32(), vert_len: points.len().to_u32(), face_start: e.poly_faces.len().to_u32(),
+    })
+    raw_row(mut d, src, handle, "POLYLINE")
+}
+
+priv fn path(
+    mut s: State, mut d: model.doc.CadDocument, mut e: model.extended.Entities, src: Source,
+    move points: Vec<model.types.Vec3>, normal: model.types.Vec3, closing: bool,
+) -> bool {
+    if points.len() < 2u64 || points.len() > 32000u64 { return false }
+    for p in points { if !finite(p) { return false } }
+    let closed = closing && points.len() > 2u64 && span(points[0u64], points[points.len() - 1u64]) <= 1.0e-9 * (1.0 + span(points[0u64], model.types.Vec3 {}))
+    if closed { points.truncate(points.len() - 1u64) }
+    let used = if finite(normal) && dot(normal, normal) > 0.0 { normal } else { model.types.Vec3.z_axis() }
+    let (ax, ay, az) = used.ocs_axes()
+    let level = dot(points[0u64], az)
+    let tolerance = 1.0e-7 * (1.0 + std.f64.abs(level))
+    let xs = Vec.with_capacity<f64>(points.len())
+    let ys = Vec.with_capacity<f64>(points.len())
+    let flat = true
+    for p in points {
+        if std.f64.abs(dot(p, az) - level) > tolerance { flat = false }
+        xs.push(dot(p, ax))
+        ys.push(dot(p, ay))
+    }
+    let h = s.handle()
+    if flat { closed_polyline(mut d, src, h, xs.view_of(), ys.view_of(), closed, level, az) }
+    else { spatial_polyline(mut d, mut e, src, h, points.view_of(), closed) }
+    true
+}
+
+priv fn line_row(mut s: State, mut d: model.doc.CadDocument, src: Source, a: model.types.Vec3, b: model.types.Vec3) {
+    let h = s.handle()
+    let _ = d.push_line(move model.entities.LineRow {
+        handle: h, owner: src.owner, layer: src.layer, color_aci: src.aci, color_rgb: src.rgb, line_weight: src.weight,
+        flags: src.flags, x1: a.x, y1: a.y, z1: a.z, x2: b.x, y2: b.y, z2: b.z,
+    })
+}
+
+priv fn ellipse_points(c: model.types.Vec3, major: model.types.Vec3, normal: model.types.Vec3, ratio: f64, t0: f64, t1: f64) -> Vec<model.types.Vec3> {
+    let out = Vec.new<model.types.Vec3>()
+    let sweep = t1 - t0
+    if !std.f64.is_finite(sweep) { return out }
+    if sweep <= 0.0 {
+        sweep = model.transform.normalize_angle(sweep)
+        if sweep == 0.0 { sweep = TAU }
+    }
+    if sweep > TAU { sweep = TAU }
+    let minor = major.ellipse_minor(normal, ratio)
+    let count = std.num.clamp(std.f64.ceil(sweep / TAU * 96.0).to_u64(), 8u64, 512u64)
+    for i in 0u64..count + 1u64 {
+        let (sn, cs) = std.f64.sin_cos(t0 + sweep * i.to_f64() / count.to_f64())
+        out.push(v3(c.x + major.x * cs + minor.x * sn, c.y + major.y * cs + minor.y * sn, c.z + major.z * cs + minor.z * sn))
+    }
+    out
+}
+
+priv fn spline_points(e: model.extended.Entities, i: u64) -> Vec<model.types.Vec3> {
+    let v = e.splines.view_of()
+    if v.degree[i] < 1i32 || v.degree[i] > 32i32 { return Vec.new<model.types.Vec3>() }
+    if v.ctrl_len[i] < 2u32 || model.spline.clamped(e, e.splines, i) is .Some(_) { return edit.geom.sample_spline(e, i, edit.geom.spline_steps(e, i)) }
+    let out = knot_points(e, e.splines, i)
+    if (v.spline_flags[i] & model.extended.SPLINE_FLAG_CLOSED) != 0u16 && out.len() > 2u64 && span(out[0u64], out[out.len() - 1u64]) > 0.0 {
+        let first = out[0u64]
+        out.push(first)
+    }
+    out
+}
+
+priv fn helix_path(e: model.extended.Entities, i: u64) -> Vec<model.types.Vec3> {
+    let v = e.helixes.view_of()
+    let at = v.spline_index[i].to_u64()
+    if v.has_spline[i] && at < e.helix_splines.len() {
+        let out = knot_points(e, e.helix_splines, at)
+        if out.len() >= 2u64 { return out }
+    }
+    e.helix_points(i)
+}
+
+priv fn knot_points(e: model.extended.Entities, rows: model.extended.SplineRow.SoA, i: u64) -> Vec<model.types.Vec3> {
+    let out = Vec.new<model.types.Vec3>()
+    let v = rows.view_of()
+    let start = v.ctrl_start[i].to_u64()
+    let n = v.ctrl_len[i].to_u64()
+    if n < 2u64 || start + n > e.spline_ctrls.len() { return out }
+    let degree = if v.degree[i] < 0i32 { 3u64 } else { std.num.max(v.degree[i].to_u64(), 1u64) }
+    let p = std.num.min(degree, n - 1u64)
+    let from = v.knot_start[i].to_u64()
+    let stored = v.knot_len[i].to_u64()
+    let knots = Vec.new<f64>()
+    if stored == n + p + 1u64 && from + stored <= e.spline_knots.len() {
+        for j in 0u64..stored { knots.push(e.spline_knots[from + j]) }
+        for j in 1u64..stored { if !(knots[j] >= knots[j - 1u64]) { knots.clear(); break } }
+    }
+    if knots.len() == 0u64 {
+        let inner = (n - p).to_f64()
+        for j in 0u64..n + p + 1u64 { knots.push(if j <= p { 0.0 } else if j >= n { 1.0 } else { (j - p).to_f64() / inner }) }
+    }
+    let c = e.spline_ctrls.view_of()
+    let rational = false
+    for j in start..start + n { if std.f64.abs(c.w[j] - 1.0) > 1.0e-12 { rational = true } }
+    let xs = Vec.with_capacity<f64>(n)
+    let ys = Vec.with_capacity<f64>(n)
+    let zs = Vec.with_capacity<f64>(n)
+    let ws = Vec.with_capacity<f64>(n)
+    for j in start..start + n {
+        xs.push(c.x[j])
+        ys.push(c.y[j])
+        zs.push(c.z[j])
+        ws.push(if rational && c.w[j] > 0.0 { c.w[j] } else { 1.0 })
+    }
+    for k in p..n {
+        let low = knots[k]
+        let high = knots[k + 1u64]
+        if high - low <= 1.0e-15 { continue }
+        let first = if out.is_empty() { 0u64 } else { 1u64 }
+        for s in first..17u64 {
+            let u = low + (high - low) * s.to_f64() / 16.0
+            out.push(model.spline.evaluate_span(knots.view_of(), xs.view_of(), ys.view_of(), zs.view_of(), ws.view_of(), p, k, u))
+        }
+    }
+    if out.is_empty() { for j in 0u64..n { out.push(v3(xs[j], ys[j], zs[j])) } }
+    out
+}
+
+priv fn open_block(mut s: State, mut d: model.doc.CadDocument, prefix: str) -> (u64, str) {
+    s.serial = s.serial + 1u64
+    let name = "$prefix${s.serial}"
+    while s.names.contains(name) {
+        s.serial = s.serial + 1u64
+        name = "$prefix${s.serial}"
+    }
+    s.names.insert(name.clone(), 1u64)
+    s.blocks = s.blocks + 1u64
+    let handle = s.handle()
+    let _ = d.tables.block_records.alloc(move model.tables.BlockRecord {
+        handle, name: name.clone(), flags: if prefix.starts_with("*") { 1u16 } else { 0u16 },
+    })
+    (handle, name)
+}
+
+priv fn place_block(mut s: State, mut d: model.doc.CadDocument, src: Source, name: str, x: f64, y: f64, z: f64, rotation: f64) {
+    let h = s.handle()
+    let _ = d.push_insert(move model.entities.InsertRow {
+        handle: h, owner: src.owner, layer: src.layer, color_aci: src.aci, color_rgb: src.rgb, line_weight: src.weight,
+        flags: src.flags, block_name: name.clone(), x, y, z, sx: 1.0, sy: 1.0, sz: 1.0, rotation,
+    })
+}
+
+priv fn grouped(mut s: State, mut d: model.doc.CadDocument, src: Source) -> (Source, str) {
+    if s.blocks >= MAX_BLOCKS { return (src, "") }
+    let (handle, name) = open_block(mut s, mut d, "*X")
+    let inner = src
+    inner.owner = handle
+    inner.flags = src.flags & s.hidden
+    (inner, name)
+}
+
+priv fn close_group(mut s: State, mut d: model.doc.CadDocument, src: Source, name: str) {
+    if name == "" { return }
+    place_block(mut s, mut d, src, name, 0.0, 0.0, 0.0, 0.0)
+}
+
+priv fn adopt(mut s: State, mut d: model.doc.CadDocument, parts: model.doc.CadDocument, at: Source, paint: bool) {
+    let n = parts.order_kind.len()
+    for i in 0u64..n {
+        let kind = parts.order_kind[i]
+        let k = parts.order_index[i].to_u64()
+        if kind == model.entities.KIND_LINE {
+            let v = parts.lines.view_of()
+            let h = s.handle()
+            let _ = d.push_line(move model.entities.LineRow {
+                handle: h, owner: at.owner, layer: if paint { v.layer[k] } else { at.layer },
+                color_aci: if paint { v.color_aci[k] } else { at.aci }, color_rgb: if paint { v.color_rgb[k] } else { at.rgb },
+                line_weight: at.weight, flags: at.flags, nx: v.nx[k], ny: v.ny[k], nz: v.nz[k],
+                x1: v.x1[k], y1: v.y1[k], z1: v.z1[k], x2: v.x2[k], y2: v.y2[k], z2: v.z2[k],
+            })
+        } else if kind == model.entities.KIND_ARC {
+            let v = parts.arcs.view_of()
+            let h = s.handle()
+            let _ = d.push_arc(move model.entities.ArcRow {
+                handle: h, owner: at.owner, layer: v.layer[k], color_aci: v.color_aci[k], color_rgb: v.color_rgb[k],
+                line_weight: at.weight, flags: at.flags, nx: v.nx[k], ny: v.ny[k], nz: v.nz[k],
+                cx: v.cx[k], cy: v.cy[k], cz: v.cz[k], radius: v.radius[k], start_angle: v.start_angle[k], end_angle: v.end_angle[k],
+            })
+        } else if kind == model.entities.KIND_CIRCLE {
+            let v = parts.circles.view_of()
+            let h = s.handle()
+            let _ = d.push_circle(move model.entities.CircleRow {
+                handle: h, owner: at.owner, layer: v.layer[k], color_aci: v.color_aci[k], color_rgb: v.color_rgb[k],
+                line_weight: at.weight, flags: at.flags, nx: v.nx[k], ny: v.ny[k], nz: v.nz[k],
+                cx: v.cx[k], cy: v.cy[k], cz: v.cz[k], radius: v.radius[k],
+            })
+        } else if kind == model.entities.KIND_TEXT {
+            let v = parts.texts.view_of()
+            let h = s.handle()
+            let _ = d.push_text(move model.entities.TextRow {
+                handle: h, owner: at.owner, layer: v.layer[k], color_aci: v.color_aci[k], color_rgb: v.color_rgb[k],
+                line_weight: at.weight, flags: at.flags, x: v.x[k], y: v.y[k], z: v.z[k], ax: v.ax[k], ay: v.ay[k], az: v.az[k],
+                height: v.height[k], rotation: v.rotation[k], width_factor: v.width_factor[k], oblique: v.oblique[k],
+                halign: v.halign[k], valign: v.valign[k], value: v.value[k].clone(), style: v.style[k].clone(), layout: v.layout[k],
+            })
+        } else if kind == model.entities.KIND_MTEXT {
+            let v = parts.mtexts.view_of()
+            let h = s.handle()
+            let _ = d.push_mtext(move model.entities.MText {
+                handle: h, owner: at.owner, layer: v.layer[k], color_aci: v.color_aci[k], color_rgb: v.color_rgb[k],
+                line_weight: at.weight, flags: at.flags, x: v.x[k], y: v.y[k], z: v.z[k], height: v.height[k],
+                rect_width: v.rect_width[k], rotation: v.rotation[k], value: v.value[k].clone(), style: v.style[k].clone(),
+            })
+        } else if kind == model.entities.KIND_SOLID || kind == model.entities.KIND_FACE3D {
+            let v = parts.solids.view_of()
+            let h = s.handle()
+            let _ = d.push_solid(move model.entities.SolidRow {
+                handle: h, owner: at.owner, layer: v.layer[k], color_aci: v.color_aci[k], color_rgb: v.color_rgb[k],
+                line_weight: at.weight, flags: at.flags, is_trace: v.is_trace[k], is_face3d: v.is_face3d[k],
+                nx: v.nx[k], ny: v.ny[k], nz: v.nz[k], invisible_edges: v.invisible_edges[k],
+                x1: v.x1[k], y1: v.y1[k], z1: v.z1[k], x2: v.x2[k], y2: v.y2[k], z2: v.z2[k],
+                x3: v.x3[k], y3: v.y3[k], z3: v.z3[k], x4: v.x4[k], y4: v.y4[k], z4: v.z4[k],
+            })
+        } else if kind == model.entities.KIND_LWPOLYLINE {
+            let v = parts.lwpolylines.view_of()
+            let first = v.vert_start[k].to_u64()
+            let count = v.vert_len[k].to_u64()
+            if first + count > parts.lw_verts.len() { continue }
+            let start = d.lw_verts.len()
+            let pv = parts.lw_verts.view_of()
+            for j in first..first + count {
+                d.lw_verts.push(move model.entities.LwVertex {
+                    x: pv.x[j], y: pv.y[j], bulge: pv.bulge[j], start_width: pv.start_width[j], end_width: pv.end_width[j],
+                })
+            }
+            let h = s.handle()
+            let _ = d.push_lwpolyline(move model.entities.LwPolyline {
+                handle: h, owner: at.owner, layer: v.layer[k], color_aci: v.color_aci[k], color_rgb: v.color_rgb[k],
+                line_weight: at.weight, flags: at.flags, poly_flags: v.poly_flags[k], elevation: v.elevation[k],
+                const_width: v.const_width[k], nx: v.nx[k], ny: v.ny[k], nz: v.nz[k],
+                vert_start: start.to_u32(), vert_len: count.to_u32(),
+            })
+        }
+    }
+}
+
+priv fn lower_mtext(mut s: State, mut d: model.doc.CadDocument, src: Source, row: u64) -> Outcome {
+    let parts = plot.mtext.explode(d, row, s.limit) ?? return .Keep
+    if parts.order_kind.is_empty() { return .Keep }
+    adopt(mut s, mut d, parts, src, true)
+    .Replace
+}
+
+@derive(Copy)
+priv struct Edge {
+    a: model.types.Vec2
+    b: model.types.Vec2
+}
+
+priv fn crossing(e: Edge, y: f64) -> f64 { e.a.x + (e.b.x - e.a.x) * (y - e.a.y) / (e.b.y - e.a.y) }
+
+priv fn hatch_rings(e: model.extended.Entities, row: u64) -> Option<Vec<edit.hatch.Ring>> {
+    let h = e.hatches.view_of()
+    let i = h.path_start[row].to_u64()
+    let end = i + h.path_len[row].to_u64()
+    if end > e.hatch_paths.len() { return .None }
+    let out = Vec.new<edit.hatch.Ring>()
+    while i < end {
+        let ring = edit.hatch.boundary(e, i) ?? return .None
+        if ring.vertices.len() >= 2u64 { out.push(move ring) }
+        i = i + 1u64
+    }
+    .Some(move out)
+}
+
+priv fn hatch_outline(mut s: State, mut d: model.doc.CadDocument, e: model.extended.Entities, row: u64, at: Source, rings: Vec<edit.hatch.Ring>) {
+    let h = e.hatches.view_of()
+    let (x, y, z) = model.types.Vec3.ocs_axes(v3(h.nx[row], h.ny[row], h.nz[row]))
+    let level = h.elevation[row]
+    for ring in rings {
+        let n = ring.vertices.len()
+        for i in 0u64..n {
+            let a = ring.vertices[i]
+            let b = ring.vertices[if i + 1u64 == n { 0u64 } else { i + 1u64 }]
+            line_row(mut s, mut d, at,
+                v3(x.x * a.x + y.x * a.y + z.x * level, x.y * a.x + y.y * a.y + z.y * level, x.z * a.x + y.z * a.y + z.z * level),
+                v3(x.x * b.x + y.x * b.y + z.x * level, x.y * b.x + y.y * b.y + z.y * level, x.z * b.x + y.z * b.y + z.z * level))
+        }
+    }
+}
+
+priv fn hatch_fill(mut s: State, mut d: model.doc.CadDocument, e: model.extended.Entities, row: u64, at: Source, rings: Vec<edit.hatch.Ring>) -> bool {
+    let edges = Vec.new<Edge>()
+    let levels = Vec.new<f64>()
+    for ring in rings {
+        let n = ring.vertices.len()
+        for i in 0u64..n {
+            let a = ring.vertices[i]
+            let b = ring.vertices[if i + 1u64 == n { 0u64 } else { i + 1u64 }]
+            if !std.f64.is_finite(a.x) || !std.f64.is_finite(a.y) { return false }
+            levels.push(a.y)
+            if a.y != b.y { edges.push(Edge { a, b }) }
+        }
+    }
+    if levels.len() < 2u64 || edges.len() * levels.len() > MAX_SOLID_WORK { return false }
+    plot.patterns.sort_f64_asc(mut levels)
+    let h = e.hatches.view_of()
+    let normal = v3(h.nx[row], h.ny[row], h.nz[row])
+    let level = h.elevation[row]
+    let pieces = 0u64
+    let cuts = Vec.new<f64>()
+    let hits = Vec.new<Edge>()
+    for k in 1u64..levels.len() {
+        let y0 = levels[k - 1u64]
+        let y1 = levels[k]
+        if !(y1 > y0) { continue }
+        let mid = 0.5 * (y0 + y1)
+        cuts.clear()
+        hits.clear()
+        for edge in edges {
+            if (edge.a.y < mid) != (edge.b.y < mid) {
+                let x = crossing(edge, mid)
+                let at_x = cuts.len()
+                cuts.push(x)
+                hits.push(edge)
+                while at_x > 0u64 && cuts[at_x - 1u64] > x {
+                    cuts[at_x] = cuts[at_x - 1u64]
+                    hits[at_x] = hits[at_x - 1u64]
+                    at_x = at_x - 1u64
+                }
+                cuts[at_x] = x
+                hits[at_x] = edge
+            }
+        }
+        let j = 0u64
+        while j + 1u64 < hits.len() {
+            if pieces >= 200000u64 { return false }
+            let handle = s.handle()
+            let _ = d.push_solid(move model.entities.SolidRow {
+                handle, owner: at.owner, layer: at.layer, color_aci: at.aci, color_rgb: at.rgb, line_weight: at.weight,
+                flags: at.flags, nx: normal.x, ny: normal.y, nz: normal.z,
+                x1: crossing(hits[j], y0), y1: y0, z1: level, x2: crossing(hits[j + 1u64], y0), y2: y0, z2: level,
+                x3: crossing(hits[j], y1), y3: y1, z3: level, x4: crossing(hits[j + 1u64], y1), y4: y1, z4: level,
+            })
+            pieces = pieces + 1u64
+            j = j + 2u64
+        }
+    }
+    pieces > 0u64
+}
+
+priv fn lower_hatch(mut s: State, mut d: model.doc.CadDocument, e: model.extended.Entities, src: Source, row: u64) -> Outcome {
+    let h = e.hatches.view_of()
+    let solid = h.is_solid[row] || h.pattern_len[row] == 0u32
+    let pattern: Option<model.doc.CadDocument> = if solid { .None } else { edit.hatch.explode(e, row, std.num.min(s.limit, 200000u64)) }
+    let (at, name) = grouped(mut s, mut d, src)
+    let mark = d.order_kind.len()
+    if pattern is .Some(parts) {
+        if !parts.order_kind.is_empty() { adopt(mut s, mut d, parts, at, false) }
+    }
+    if d.order_kind.len() == mark {
+        let rings = hatch_rings(e, row) ?? return .Drop("HATCH")
+        if rings.is_empty() { return .Drop("HATCH") }
+        if !solid || !hatch_fill(mut s, mut d, e, row, at, rings) { hatch_outline(mut s, mut d, e, row, at, rings) }
+    }
+    if d.order_kind.len() == mark { return .Drop("HATCH") }
+    close_group(mut s, mut d, src, name)
+    .Replace
+}
+
+priv fn lower_leader(mut s: State, mut d: model.doc.CadDocument, mut e: model.extended.Entities, src: Source, source: edit.leaders.Source, label: str) -> Outcome {
+    let parts = edit.leaders.explode(e, source, .Flatten, std.num.min(s.limit, 100000u64)) ?? return .Drop(label.clone())
+    if parts.doc.order_kind.is_empty() && parts.spline_positions.is_empty() { return .Drop(label.clone()) }
+    let (at, name) = grouped(mut s, mut d, src)
+    let mark = d.order_kind.len()
+    adopt(mut s, mut d, parts.doc, at, true)
+    for i in 0u64..parts.geometry.splines.len() {
+        let _ = path(mut s, mut d, mut e, at, spline_points(parts.geometry, i), model.types.Vec3.z_axis(), true)
+    }
+    if d.order_kind.len() == mark { return .Drop(label.clone()) }
+    close_group(mut s, mut d, src, name)
+    .Replace
+}
+
+priv fn face_mesh(mut s: State, mut d: model.doc.CadDocument, mut e: model.extended.Entities, src: Source, row: u64) -> bool {
+    let m = e.meshes.view_of()
+    let first = m.vert_start[row].to_u64()
+    let count = m.vert_len[row].to_u64()
+    let pos = m.face_start[row].to_u64()
+    let end = pos + m.face_len[row].to_u64()
+    if m.faces_truncated[row] || count == 0u64 || count > 32000u64 || first + count > e.mesh_verts.len() || end > e.mesh_face_indices.len() { return false }
+    let faces = Vec.new<model.extended.PolyFace>()
+    while pos < end {
+        let n = e.mesh_face_indices[pos]
+        pos = pos + 1u64
+        if n < 0i32 || n.to_u64() > end - pos { return false }
+        let start = pos
+        pos = pos + n.to_u64()
+        if n < 3i32 { continue }
+        let ids = Vec.new<i16>()
+        for j in start..pos {
+            let id = e.mesh_face_indices[j]
+            if id < 0i32 || id.to_u64() >= count { return false }
+            ids.push((id + 1i32).to_i16())
+        }
+        if ids.len() <= 4u64 {
+            faces.push(model.extended.PolyFace {
+                index1: ids[0u64], index2: ids[1u64], index3: ids[2u64],
+                index4: if ids.len() == 4u64 { ids[3u64] } else { 0i16 }, face_flags: 128u16, color_aci: src.aci,
+            })
+        } else {
+            for j in 1u64..ids.len() - 1u64 {
+                faces.push(model.extended.PolyFace {
+                    index1: if j == 1u64 { ids[0u64] } else { 0i16 - ids[0u64] }, index2: ids[j],
+                    index3: if j + 2u64 == ids.len() { ids[j + 1u64] } else { 0i16 - ids[j + 1u64] },
+                    face_flags: 128u16, color_aci: src.aci,
+                })
+            }
+        }
+    }
+    if faces.is_empty() || faces.len() > 32000u64 { return false }
+    let vert_start = e.poly_verts.len()
+    let face_start = e.poly_faces.len()
+    for j in first..first + count {
+        let v = e.mesh_verts.view_of()
+        let p = v3(v.x[j], v.y[j], v.z[j])
+        e.poly_verts.push(move model.extended.PolyVertex { x: p.x, y: p.y, z: p.z, vert_flags: 192u16 })
+    }
+    for f in faces { e.poly_faces.push(f) }
+    let handle = s.handle()
+    e.polylines.push(move model.extended.PolylineRow {
+        handle, owner: src.owner, layer: src.layer, color_aci: src.aci, color_rgb: src.rgb, line_weight: src.weight,
+        flags: src.flags, poly_kind: model.extended.POLY_POLYFACE, poly_flags: 64u16,
+        m_count: count.to_u16(), n_count: faces.len().to_u16(),
+        vert_start: vert_start.to_u32(), vert_len: count.to_u32(),
+        face_start: face_start.to_u32(), face_len: faces.len().to_u32(),
+    })
+    raw_row(mut d, src, handle, "POLYLINE")
+    true
+}
+
+priv fn lower_mesh(mut s: State, mut d: model.doc.CadDocument, mut e: model.extended.Entities, src: Source, row: u64) -> Outcome {
+    if face_mesh(mut s, mut d, mut e, src, row) { return .Replace }
+    let parts = edit.mesh.explode(e, .Mesh(row), .Facets, std.num.min(s.limit, 200000u64)) ?? return .Drop("MESH")
+    if parts.order_kind.is_empty() { return .Drop("MESH") }
+    let (at, name) = grouped(mut s, mut d, src)
+    adopt(mut s, mut d, parts, at, true)
+    close_group(mut s, mut d, src, name)
+    .Replace
+}
+
+priv fn lower_solid(mut s: State, mut d: model.doc.CadDocument, e: model.extended.Entities, src: Source, label: str) -> Outcome {
+    let record = e.modeler.get_view(src.handle) ?? return .Drop(label.clone())
+    let segments = 0u64
+    for wire in record.wires { if wire.points.len() > 1u64 { segments = segments + wire.points.len() - 1u64 } }
+    if segments == 0u64 || segments > 200000u64 { return .Drop(label.clone()) }
+    let (at, name) = grouped(mut s, mut d, src)
+    for wire in record.wires {
+        let last = model.types.Vec3 {}
+        for i in 0u64..wire.points.len() {
+            let p = wire.points[i]
+            let q = if wire.transform {
+                v3(wire.x_axis.x * p.x + wire.y_axis.x * p.y + wire.z_axis.x * p.z + wire.translation.x,
+                    wire.x_axis.y * p.x + wire.y_axis.y * p.y + wire.z_axis.y * p.z + wire.translation.y,
+                    wire.x_axis.z * p.x + wire.y_axis.z * p.y + wire.z_axis.z * p.z + wire.translation.z)
+            } else { p }
+            if i > 0u64 && finite(last) && finite(q) { line_row(mut s, mut d, at, last, q) }
+            last = q
+        }
+    }
+    close_group(mut s, mut d, src, name)
+    .Replace
+}
+
+priv fn lower_table(mut s: State, mut d: model.doc.CadDocument, e: model.extended.Entities, src: Source, row: u64) -> Outcome {
+    let t = e.tables.view_of()
+    let angle = std.f64.atan2(t.hy[row], t.hx[row])
+    let block = t.block_name[row].clone()
+    if block != "" && s.names.contains(model.blocks.key(block)) {
+        place_block(mut s, mut d, src, block, t.x[row], t.y[row], t.z[row], angle / DEG)
+        return .Replace
+    }
+    let rows = t.row_count[row].to_u64()
+    let cols = t.col_count[row].to_u64()
+    let start = t.cell_start[row].to_u64()
+    let n = t.cell_len[row].to_u64()
+    if rows == 0u64 || cols == 0u64 || n != rows * cols || start + n > e.table_cells.len() { return .Drop("TABLE") }
+    let width = 12.0
+    for j in 0u64..n {
+        let w = e.table_cells[start + j].len().to_f64() * 2.125 + 2.0
+        if w > width { width = w }
+    }
+    let layout = edit.table.Layout.from_row(e, row, width, 4.0, [], edit.xref.TABLE_FLOW_DOWN)
+    let (at, name) = grouped(mut s, mut d, src)
+    let lines = layout.borders.view_of()
+    for j in 0u64..layout.borders.len() {
+        line_row(mut s, mut d, at, v3(lines.x1[j], lines.y1[j], t.z[row]), v3(lines.x2[j], lines.y2[j], t.z[row]))
+    }
+    let cells = layout.cells.view_of()
+    let (sn, cs) = std.f64.sin_cos(angle)
+    for j in 0u64..layout.cells.len() {
+        if cells.is_merged_child[j] || layout.cell_texts[j] == "" { continue }
+        let height = std.f64.min(2.5, cells.h[j] * 0.6)
+        let pad = std.f64.min(cells.w[j] * 0.5, 1.0)
+        let dx = cells.x[j] - t.x[row] + pad
+        let dy = cells.y[j] - t.y[row] + std.f64.min(cells.h[j] * 0.5, 0.75)
+        let handle = s.handle()
+        let _ = d.push_mtext(move model.entities.MText {
+            handle, owner: at.owner, layer: at.layer, color_aci: at.aci, color_rgb: at.rgb, line_weight: at.weight, flags: at.flags,
+            x: t.x[row] + dx * cs - dy * sn, y: t.y[row] + dx * sn + dy * cs, z: t.z[row],
+            height, rotation: angle / DEG, value: layout.cell_texts[j].clone(), style: "Standard",
+        })
+    }
+    close_group(mut s, mut d, src, name)
+    .Replace
+}
+
+priv fn source_of(d: model.doc.CadDocument, e: model.extended.Entities, raw: u64, t: model.extended.Target) -> Source {
+    let v = d.raw_entities[raw]
+    let src = Source { handle: v.handle, owner: v.owner, layer: v.layer, aci: v.color_aci }
+    let i = t.row
+    if t.kind == model.extended.KIND_SPLINE {
+        let r = e.splines.view_of()
+        src.rgb = r.color_rgb[i]; src.weight = r.line_weight[i]; src.flags = r.flags[i]
+    } else if t.kind == model.extended.KIND_HATCH {
+        let r = e.hatches.view_of()
+        src.rgb = r.color_rgb[i]; src.weight = r.line_weight[i]; src.flags = r.flags[i]
+    } else if t.kind == model.extended.KIND_DIMENSION {
+        let r = e.dimensions.view_of()
+        src.rgb = r.color_rgb[i]; src.weight = r.line_weight[i]; src.flags = r.flags[i]
+    } else if t.kind == model.extended.KIND_LEADER {
+        let r = e.leaders.view_of()
+        src.rgb = r.color_rgb[i]; src.weight = r.line_weight[i]; src.flags = r.flags[i]
+    } else if t.kind == model.extended.KIND_MULTILEADER {
+        let r = e.multileaders.view_of()
+        src.rgb = r.color_rgb[i]; src.weight = r.line_weight[i]; src.flags = r.flags[i]
+    } else if t.kind == model.extended.KIND_MESH {
+        let r = e.meshes.view_of()
+        src.rgb = r.color_rgb[i]; src.weight = r.line_weight[i]; src.flags = r.flags[i]
+    } else if t.kind == model.extended.KIND_MLINE {
+        let r = e.mlines.view_of()
+        src.rgb = r.color_rgb[i]; src.weight = r.line_weight[i]; src.flags = r.flags[i]
+    } else if t.kind == model.extended.KIND_HELIX {
+        let r = e.helixes.view_of()
+        src.rgb = r.color_rgb[i]; src.weight = r.line_weight[i]; src.flags = r.flags[i]
+    } else if t.kind == model.extended.KIND_TABLE {
+        let r = e.tables.view_of()
+        src.rgb = r.color_rgb[i]; src.weight = r.line_weight[i]; src.flags = r.flags[i]
+    } else if t.kind == model.extended.KIND_POLYLINE {
+        let r = e.polylines.view_of()
+        src.rgb = r.color_rgb[i]; src.weight = r.line_weight[i]; src.flags = r.flags[i]
+    } else if t.kind == model.extended.KIND_VIEWPORT {
+        src.flags = e.viewports.view_of().flags[i]
+    } else if t.kind == model.extended.KIND_WIPEOUT {
+        src.flags = e.wipeouts.view_of().flags[i]
+    }
+    src
+}
+
+priv fn lower_raw(
+    mut s: State, mut d: model.doc.CadDocument, mut e: model.extended.Entities, raw: u64,
+    found: Option<model.extended.Target>,
+) -> Outcome {
+    let label = d.raw_entities[raw].type_name.clone()
+    let t = match found {
+        .Some(t) => t
+        .None => {
+            if s.format == .Legacy { return .Keep }
+            let start = d.raw_entities[raw].span_start
+            if s.format == .R12Dxf && (d.legacy.contains(start) || d.version.is_pre_r13()) { return .Keep }
+            let src = Source { handle: d.raw_entities[raw].handle }
+            if label == "3DSOLID" || label == "REGION" || label == "BODY" || label.ends_with("SURFACE") {
+                src.owner = d.raw_entities[raw].owner
+                src.layer = d.raw_entities[raw].layer
+                src.aci = d.raw_entities[raw].color_aci
+                return lower_solid(mut s, mut d, e, src, label)
+            }
+            return .Drop(label.clone())
+        }
+    }
+    let src = source_of(d, e, raw, t)
+    let i = t.row
+    if t.kind == model.extended.KIND_MULTILEADER { return lower_leader(mut s, mut d, mut e, src, .MultiLeader(i), label) }
+    if t.kind == model.extended.KIND_MESH { return lower_mesh(mut s, mut d, mut e, src, i) }
+    if t.kind == model.extended.KIND_MLINE {
+        let parts = edit.explode.mline(e, i, std.num.min(s.limit, 200000u64)) ?? return .Drop(label.clone())
+        if parts.order_kind.is_empty() { return .Drop(label.clone()) }
+        let (at, name) = grouped(mut s, mut d, src)
+        adopt(mut s, mut d, parts, at, true)
+        close_group(mut s, mut d, src, name)
+        return .Replace
+    }
+    if t.kind == model.extended.KIND_HELIX {
+        if path(mut s, mut d, mut e, src, helix_path(e, i), model.types.Vec3.z_axis(), false) { return .Replace }
+        return .Drop(label.clone())
+    }
+    if s.format == .Legacy { return .Keep }
+    if t.kind == model.extended.KIND_POLYLINE || t.kind == model.extended.KIND_ATTDEF || t.kind == model.extended.KIND_ATTRIB { return .Keep }
+    if t.kind == model.extended.KIND_VIEWPORT { return .Keep }
+    if t.kind == model.extended.KIND_SPLINE {
+        let v = e.splines.view_of()
+        let normal = v3(v.nx[i], v.ny[i], v.nz[i])
+        if path(mut s, mut d, mut e, src, spline_points(e, i), normal, false) { return .Replace }
+        return .Drop(label.clone())
+    }
+    if t.kind == model.extended.KIND_HATCH { return lower_hatch(mut s, mut d, e, src, i) }
+    if t.kind == model.extended.KIND_LEADER { return lower_leader(mut s, mut d, mut e, src, .Leader(i), label) }
+    if t.kind == model.extended.KIND_TABLE { return lower_table(mut s, mut d, e, src, i) }
+    if t.kind == model.extended.KIND_DIMENSION {
+        let v = e.dimensions.view_of()
+        let block = v.block_name[i].clone()
+        let pictured = block != "" && s.names.contains(model.blocks.key(block))
+        if !pictured { return .Drop(label.clone()) }
+        if v.dim_type[i] <= 6u8 { return .Keep }
+        place_block(mut s, mut d, src, block, 0.0, 0.0, 0.0, 0.0)
+        return .Replace
+    }
+    if t.kind == model.extended.KIND_WIPEOUT {
+        let parts = edit.explode.wipeout(e, i, 100000u64) ?? return .Drop(label.clone())
+        if parts.order_kind.is_empty() { return .Drop(label.clone()) }
+        let (at, name) = grouped(mut s, mut d, src)
+        adopt(mut s, mut d, parts, at, false)
+        close_group(mut s, mut d, src, name)
+        return .Replace
+    }
+    .Drop(label.clone())
+}
+
+priv fn converted_name(d: model.doc.CadDocument, kind: u8, raw_name: str, mark: u64) -> str {
+    let target = if d.order_kind.len() == mark + 1u64 {
+        let k = d.order_kind[mark]
+        if k == model.entities.KIND_RAW { d.raw_entities[d.order_index[mark].to_u64()].type_name.clone() }
+        else if k == model.entities.KIND_LWPOLYLINE { "POLYLINE" }
+        else { model.entities.kind_name(k) }
+    } else if d.order_kind.len() > mark && d.order_kind[d.order_kind.len() - 1u64] == model.entities.KIND_INSERT { "BLOCK" }
+    else if kind == model.entities.KIND_MTEXT { "TEXT" }
+    else { "PARTS" }
+    "$raw_name to $target"
+}
+
+priv fn build_pictures(mut d: model.doc.CadDocument, mut e: model.extended.Entities, first: u64) -> u64 {
+    let plan = model.blocks.Plan.from_tables(d.tables)
+    let missing = Vec.new<u64>()
+    for i in 0u64..e.dimensions.len() {
+        let v = e.dimensions.view_of()
+        if v.handle[i] != 0u64 && (v.block_name[i] == "" || !plan.by_name.contains(model.blocks.key(v.block_name[i]))) {
+            missing.push(v.handle[i])
+        }
+    }
+    let next = first
+    for h in missing {
+        next = try { edit.dimensions.build_from(mut d, mut e, [h], next)? }
+            catch { edit.dimensions.Error { .. } => next }
+    }
+    next
+}
+
+priv fn hidden_layer(mut d: model.doc.CadDocument) -> u32 {
+    let id = d.tables.upsert_layer(move model.tables.Layer { name: HIDDEN_LAYER, color_aci: 7i16, is_on: false, line_type: "Continuous" })
+    id.id
+}
+
+priv fn hide(
+    mut d: model.doc.CadDocument, mut e: model.extended.Entities, ord: u64, layer: u32,
+    targets: Map<u64, model.extended.Target>,
+) {
+    let kind = d.order_kind[ord]
+    let i = d.order_index[ord].to_u64()
+    if kind == model.entities.KIND_RAW {
+        if targets.lookup(d.raw_entities[i].handle) is .Some(t) { e.set_layer(t, layer) }
+    }
+    model.entities.assign_layer(mut d, kind, i, layer)
+}
+
+priv fn owner_of(d: model.doc.CadDocument, ord: u64) -> u64 {
+    d.entity_owner(d.order_kind[ord], d.order_index[ord].to_u64())
+}
+
+priv fn set_owner(
+    mut d: model.doc.CadDocument, mut e: model.extended.Entities, ord: u64, owner: u64,
+    targets: Map<u64, model.extended.Target>,
+) -> bool {
+    let kind = d.order_kind[ord]
+    let i = d.order_index[ord].to_u64()
+    if kind == model.entities.KIND_RAW {
+        let t = targets.lookup(d.raw_entities[i].handle) ?? return false
+        if t.kind != model.extended.KIND_POLYLINE && t.kind != model.extended.KIND_DIMENSION { return false }
+        e.set_owner(t, owner)
+    }
+    model.entities.assign_owner(mut d, kind, i, owner)
+    true
+}
+
+priv fn targets_of(d: model.doc.CadDocument, e: model.extended.Entities) -> Map<u64, model.extended.Target> {
+    let wanted = Map.new<u64, u8>()
+    for row in d.raw_entities { if row.handle != 0u64 { wanted.insert(row.handle, 1u8) } }
+    e.targets(wanted)
+}
+
+priv fn follow_copies(d: model.doc.CadDocument, mut e: model.extended.Entities) {
+    if d.annotation_sources.len() == 0u64 { return }
+    let wanted = Map.new<u64, u8>()
+    for s in d.annotation_sources {
+        wanted.insert(s.source, 1u8)
+        wanted.insert(s.target, 1u8)
+    }
+    let found = e.targets(wanted)
+    for s in d.annotation_sources {
+        if found.contains(s.target) { continue }
+        if found.lookup(s.source) is .Some(t) { e.set_handle(t, s.target) }
+    }
+}
+
+priv fn settle_layouts(
+    mut s: State, mut d: model.doc.CadDocument, mut e: model.extended.Entities, mut report: Report,
+    targets: Map<u64, model.extended.Target>,
+) {
+    let sheet = d.tables.paper_space()
+    let extra = Map.new<u64, u64>()
+    for i in 0u64..d.tables.block_records.len() {
+        let r = d.tables.block_records.get_view(model.tables.BlockId { id: i.to_u32() }) ?? continue
+        if r.handle != 0u64 && r.handle != sheet && model.blocks.is_paper_name(r.name) { extra.insert(r.handle, 0u64) }
+    }
+    if extra.len() == 0u64 { return }
+    let keep = Vec.new<bool>()
+    for ord in 0u64..d.order_kind.len() {
+        let owner = owner_of(d, ord)
+        let held = true
+        if extra.lookup(owner) is .Some(mapped) {
+            let target = mapped
+            if target == 0u64 {
+                let (handle, _) = open_block(mut s, mut d, "LAYOUT_")
+                extra.insert(owner, handle)
+                target = handle
+            }
+            if set_owner(mut d, mut e, ord, target, targets) { report.converted.add("PAPER LAYOUT ENTITY to BLOCK") }
+            else {
+                held = false
+                let kind = d.order_kind[ord]
+                report.dropped.add(if kind == model.entities.KIND_RAW { d.raw_entities[d.order_index[ord].to_u64()].type_name.clone() } else { model.entities.kind_name(kind) })
+            }
+        }
+        keep.push(held)
+    }
+    let kinds = Vec.with_capacity<u8>(keep.len())
+    let indices = Vec.with_capacity<u32>(keep.len())
+    for ord in 0u64..keep.len() {
+        if keep[ord] {
+            kinds.push(d.order_kind[ord])
+            indices.push(d.order_index[ord])
+        }
+    }
+    d.order_kind = move kinds
+    d.order_index = move indices
+}
+
+priv fn r12_key(name: str) -> str {
+    let anonymous = name.len() > 1u64 && name.byte(0u64) == 42u8
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..std.num.min(name.len(), 31u64) {
+        let c = name.byte(i)
+        if anonymous && i == 0u64 { out.push_byte(c) }
+        else if c < 128u8 && (std.text.is_ascii_alnum(c) || c == 36u8 || c == 45u8 || c == 95u8) { out.push_byte(std.text.ascii_upper(c)) }
+        else { out.push_byte(95u8) }
+    }
+    (out.into_vec().view_of().to_str() ?? "_").clone()
+}
+
+priv fn numbered(key: str, n: u64) -> str {
+    let tail = "$$${n}"
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..std.num.min(key.len(), 31u64 - tail.len()) { out.push_byte(key.byte(i)) }
+    out.push_str(tail)
+    (out.into_vec().view_of().to_str() ?? "_").clone()
+}
+
+priv fn part_names(mut d: model.doc.CadDocument, mut e: model.extended.Entities) -> u64 {
+    let taken = Map.new<str, bool>()
+    let seen = Map.new<str, bool>()
+    let next = Map.new<str, u64>()
+    let renames = Map.new<str, str>()
+    let renamed = 0u64
+    for i in 0u64..d.tables.block_records.len() {
+        let r = d.tables.block_records.get_view(model.tables.BlockId { id: i.to_u32() }) ?? continue
+        if r.name == "" || model.blocks.is_paper_name(r.name) || std.text.eq_ignore_ascii_case(r.name, "*Model_Space") { continue }
+        let own = model.blocks.key(r.name)
+        if seen.contains(own) { continue }
+        seen.insert(own.clone(), true)
+        let key = r12_key(r.name)
+        if !taken.contains(key) {
+            taken.insert(key.clone(), true)
+            continue
+        }
+        let n = next.lookup(key) ?? 1u64
+        let free = numbered(key, n)
+        while taken.contains(free) {
+            n = n + 1u64
+            free = numbered(key, n)
+        }
+        next.insert(key.clone(), n + 1u64)
+        taken.insert(free.clone(), true)
+        renames.insert(own.clone(), free.clone())
+        renamed = renamed + 1u64
+    }
+    if renamed > 0u64 {
+        e.rename_blocks(renames)
+        model.entities.rename_blocks(mut d, renames)
+    }
+    renamed
+}
+
+priv fn pair_unhandled(mut d: model.doc.CadDocument, mut e: model.extended.Entities, kind: u8, prefix: str, first: u64) -> u64 {
+    let held = Vec.new<u64>()
+    if kind == model.extended.KIND_POLYLINE {
+        for i in 0u64..e.polylines.len() { held.push(e.polylines.view_of().handle[i]) }
+    } else {
+        for i in 0u64..e.dimensions.len() { held.push(e.dimensions.view_of().handle[i]) }
+    }
+    let by_handle = Map.new<u64, bool>()
+    for h in held { if h != 0u64 { by_handle.insert(h, true) } }
+    let entries = Vec.new<u64>()
+    let named = Map.new<u64, bool>()
+    for i in 0u64..d.raw_entities.len() {
+        if !d.raw_entities[i].type_name.starts_with(prefix) { continue }
+        let h = d.raw_entities[i].handle
+        if h != 0u64 && by_handle.contains(h) { named.insert(h, true) }
+        else { entries.push(i) }
+    }
+    let rows = Vec.new<u64>()
+    for i in 0u64..held.len() { if held[i] == 0u64 || !named.contains(held[i]) { rows.push(i) } }
+    if entries.len() != rows.len() { return first }
+    let next = first
+    for i in 0u64..entries.len() {
+        let h = d.raw_entities[entries[i]].handle
+        if h == 0u64 {
+            h = next
+            next = next + 1u64
+            d.set_raw_handle(entries[i], h)
+        }
+        e.set_handle(model.extended.Target { kind, row: rows[i] }, h)
+    }
+    next
+}
+
+pub fn lower(mut d: model.doc.CadDocument, mut e: model.extended.Entities, format: Format, limit: u64) -> Report {
+    let report = Report {}
+    let older = format != .Legacy
+    let fresh = d.handseed
+    for ord in 0u64..d.order_kind.len() { fresh = std.num.max(fresh, d.handle_at(ord) + 1u64) }
+    for i in 0u64..d.tables.block_records.len() {
+        let r = d.tables.block_records.get_view(model.tables.BlockId { id: i.to_u32() }) ?? continue
+        fresh = std.num.max(fresh, r.handle + 1u64)
+    }
+    fresh = pair_unhandled(mut d, mut e, model.extended.KIND_POLYLINE, "POLYLINE", fresh + 1048576u64)
+    fresh = pair_unhandled(mut d, mut e, model.extended.KIND_DIMENSION, "DIMENSION", fresh)
+    if older {
+        for _ in 0u64..part_names(mut d, mut e) { report.converted.add("BLOCK to NEW NAME") }
+    }
+    follow_copies(d, mut e)
+    let targets = targets_of(d, e)
+    let top = fresh
+    if older { top = build_pictures(mut d, mut e, top) }
+    let s = State {
+        format, limit, hidden: if d.entities_section_start == 0u32 { 2u16 } else { 1u16 },
+        next: top + 4096u64, blocks: d.tables.block_records.len(), frame: if d.rays.len() > 0u64 { frame_of(d) } else { Frame {} },
+    }
+    for i in 0u64..d.tables.block_records.len() {
+        let r = d.tables.block_records.get_view(model.tables.BlockId { id: i.to_u32() }) ?? continue
+        s.names.insert(model.blocks.key(r.name), i)
+    }
+    let count = d.order_kind.len()
+    let kinds = Vec.with_capacity<u8>(count)
+    let indices = Vec.with_capacity<u32>(count)
+    let changed = false
+    for ord in 0u64..count {
+        let kind = d.order_kind[ord]
+        let idx = d.order_index[ord].to_u64()
+        let mark = d.order_kind.len()
+        let outcome: Outcome = .Keep
+        let label = ""
+        let origin = 0u64
+        if kind == model.entities.KIND_RAW {
+            label = d.raw_entities[idx].type_name.clone()
+            origin = d.raw_entities[idx].handle
+            outcome = lower_raw(mut s, mut d, mut e, idx, targets.lookup(origin))
+        } else if older && kind == model.entities.KIND_MTEXT {
+            let v = d.mtexts.view_of()
+            label = "MTEXT"
+            origin = v.handle[idx]
+            let src = Source { handle: origin, owner: v.owner[idx], layer: v.layer[idx], aci: v.color_aci[idx], rgb: v.color_rgb[idx], weight: v.line_weight[idx], flags: v.flags[idx] }
+            outcome = lower_mtext(mut s, mut d, src, idx)
+            if outcome is .Keep { report.converted.add("MTEXT to TEXT") }
+        } else if older && kind == model.entities.KIND_ELLIPSE {
+            let v = d.ellipses.view_of()
+            label = "ELLIPSE"
+            origin = v.handle[idx]
+            let src = Source { handle: origin, owner: v.owner[idx], layer: v.layer[idx], aci: v.color_aci[idx], rgb: v.color_rgb[idx], weight: v.line_weight[idx], flags: v.flags[idx] }
+            let normal = v3(v.nx[idx], v.ny[idx], v.nz[idx])
+            let points = ellipse_points(v3(v.cx[idx], v.cy[idx], v.cz[idx]), v3(v.mx[idx], v.my[idx], v.mz[idx]), normal, v.ratio[idx], v.start_param[idx], v.end_param[idx])
+            outcome = if path(mut s, mut d, mut e, src, points, normal, true) { .Replace } else { .Drop("ELLIPSE") }
+        } else if older && (kind == model.entities.KIND_RAY || kind == model.entities.KIND_XLINE) {
+            let v = d.rays.view_of()
+            let both = kind == model.entities.KIND_XLINE || v.is_xline[idx]
+            label = if both { "XLINE" } else { "RAY" }
+            origin = v.handle[idx]
+            let src = Source { handle: origin, owner: v.owner[idx], layer: v.layer[idx], aci: v.color_aci[idx], rgb: v.color_rgb[idx], weight: v.line_weight[idx], flags: v.flags[idx] }
+            let dir = v3(v.dx[idx], v.dy[idx], v.dz[idx])
+            let length = span(dir, model.types.Vec3 {})
+            if length > 0.000000000001 && std.f64.is_finite(length) {
+                let unit = v3(dir.x / length, dir.y / length, dir.z / length)
+                let base = v3(v.bx[idx], v.by[idx], v.bz[idx])
+                let (low, high) = inside(s.frame, base, unit, both)
+                let far = v3(base.x + unit.x * high, base.y + unit.y * high, base.z + unit.z * high)
+                let near = v3(base.x + unit.x * low, base.y + unit.y * low, base.z + unit.z * low)
+                line_row(mut s, mut d, src, near, far)
+                outcome = .Replace
+            } else { outcome = .Drop(label.clone()) }
+        } else if older && kind == model.entities.KIND_LWPOLYLINE {
+            report.converted.add("LWPOLYLINE to POLYLINE")
+        }
+        match outcome {
+            .Keep => {
+                kinds.push(kind)
+                indices.push(d.order_index[ord])
+            }
+            .Replace => {
+                changed = true
+                report.converted.add(converted_name(d, kind, label, mark))
+                for j in mark..d.order_kind.len() {
+                    style_like(mut d, e, origin, d.handle_at(j))
+                    kinds.push(d.order_kind[j])
+                    indices.push(d.order_index[j])
+                }
+            }
+            .Drop(name) => {
+                changed = true
+                if !d.annotation_copies.contains(d.handle_at(ord)) { report.dropped.add(name) }
+            }
+        }
+    }
+    if changed {
+        d.order_kind = move kinds
+        d.order_index = move indices
+    }
+    d.handseed = s.next
+    if older {
+        let after = targets_of(d, e)
+        settle_layouts(mut s, mut d, mut e, mut report, after)
+        d.handseed = s.next
+        let layer = 0u32
+        for ord in 0u64..d.order_kind.len() {
+            let flags_hidden = hidden_at(d, e, ord, s.hidden, after)
+            if !flags_hidden { continue }
+            if layer == 0u32 { layer = hidden_layer(mut d) }
+            hide(mut d, mut e, ord, layer, after)
+            report.converted.add("INVISIBLE ENTITY to OFF LAYER")
+        }
+        for _ in 0u64..model.entities.settle_colors(mut d) + e.settle_colors() { report.converted.add("TRUE COLOR to COLOR INDEX") }
+        for _ in 0u64..e.hide_attributes(s.hidden) { report.converted.add("INVISIBLE ATTRIBUTE to HIDDEN") }
+    }
+    report
+}
+
+priv fn hidden_at(
+    d: model.doc.CadDocument, e: model.extended.Entities, ord: u64, mask: u16,
+    targets: Map<u64, model.extended.Target>,
+) -> bool {
+    let kind = d.order_kind[ord]
+    let i = d.order_index[ord].to_u64()
+    let flags = if kind == model.entities.KIND_LINE { d.lines.view_of().flags[i] }
+        else if kind == model.entities.KIND_CIRCLE { d.circles.view_of().flags[i] }
+        else if kind == model.entities.KIND_ARC { d.arcs.view_of().flags[i] }
+        else if kind == model.entities.KIND_POINT { d.points.view_of().flags[i] }
+        else if kind == model.entities.KIND_LWPOLYLINE { d.lwpolylines.view_of().flags[i] }
+        else if kind == model.entities.KIND_TEXT { d.texts.view_of().flags[i] }
+        else if kind == model.entities.KIND_MTEXT { d.mtexts.view_of().flags[i] }
+        else if kind == model.entities.KIND_INSERT { d.inserts.view_of().flags[i] }
+        else if kind == model.entities.KIND_SOLID || kind == model.entities.KIND_FACE3D { d.solids.view_of().flags[i] }
+        else if kind == model.entities.KIND_RAW {
+            let t = targets.lookup(d.raw_entities[i].handle) ?? return false
+            if t.kind == model.extended.KIND_POLYLINE { e.polylines.view_of().flags[t.row] }
+            else if t.kind == model.extended.KIND_DIMENSION { e.dimensions.view_of().flags[t.row] }
+            else { 0u16 }
+        } else { 0u16 }
+    (flags & mask) != 0u16
+}

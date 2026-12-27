@@ -1,0 +1,93 @@
+namespace dxf.extended
+
+priv fn editable_entry(code: i32, v: model.objects.XRecordValue) -> bool {
+    if code <= 0i32 || code >= 1000i32 { return false }
+    let kind = model.objects.value_type(code)
+    match v {
+        .Str(s) => {
+            if kind != .Text { return false }
+            let i = 0u64
+            while i < s.len() {
+                if s.byte(i) == 0u8 { return false }
+                i = i + 1u64
+            }
+            true
+        }
+        .Point3D(x,y,z) => kind == .Point3D && std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.is_finite(z)
+        .Double(n) => kind == .Double && std.f64.is_finite(n)
+        .I16(_) => kind == .I16
+        .I32(_) => kind == .I32
+        .I64(_) => kind == .I64
+        .Byte(_) => kind == .Byte
+        .Bool(_) => kind == .Bool
+        .Chunk(b) => kind == .Chunk && b.len() <= 127u64
+        .Handle(_) => false
+    }
+}
+
+pub fn Doc.set_record(mut doc: Doc, h: u64, index: u64, value: model.objects.XRecordValue) -> bool {
+    let target = doc.objects.lookup(h) ?? return false
+    if target.kind != model.objects.OBJ_XRECORD { return false }
+    let ok = false
+    doc.objects.xrecords.update_at(model.objects.XRecordId { id:target.id },|mut record| {
+        if record.entries_complete && index < record.entries.len() {
+            let code = record.entries[index].0
+            if editable_entry(code,value) {
+                record.entries[index] = (code,value.clone())
+                ok = true
+            }
+        }
+    })
+    ok
+}
+
+priv fn edited_xrecord(doc: Doc, h: u64, raw: [u8]) -> Option<Vec<u8>> {
+    let record = doc.objects.xrecord(h) ?? return .None
+    if !record.entries_complete || record.handle != h { return .None }
+    let r = ExtCursor { len:raw.len() }
+    let link = ExtensionLink {}
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let data = false
+    let cloning = false
+    let start = 0u64
+    let end = 0u64
+    let index = 0u64
+    let owner = 0u64
+    while r.at < r.len {
+        let p = next_pair(raw,mut r)
+        if !p.valid { return .None }
+        if !data {
+            if extension_pair(mut link,raw,p) { continue }
+            if p.code == 330i64 { owner = pair_handle(raw,p) }
+            if p.code == 100i64 && eq_kw(pair_bytes(raw,p),"AcDbXrecord") { data = true; end = r.at }
+            continue
+        }
+        if p.code >= 1000i64 && p.code <= 1071i64 { continue }
+        if p.code == 280i64 && !cloning {
+            if pair_i64(raw,p) != record.cloning_flags.to_i64() { return .None }
+            cloning = true
+        } else {
+            if index >= record.entries.len() || record.entries[index].0.to_i64() != p.code { return .None }
+            let old = xrecord_value(raw,mut r,p) ?? return .None
+            let entry = record.entries[index]
+            if old != entry.1 {
+                if !editable_entry(entry.0,entry.1) { return .None }
+                out.push_bytes(raw[start..p.pair_start])
+                write_xrecord_value(mut out,p.code,entry.1)
+                start = r.at
+            }
+            index = index + 1u64
+        }
+        end = r.at
+    }
+    if !data || owner != record.owner || !cloning && record.cloning_flags != 1i16 { return .None }
+    out.push_bytes(raw[start..end])
+    while index < record.entries.len() {
+        let entry = record.entries[index]
+        if !editable_entry(entry.0,entry.1) || !cloning && entry.0 == 280i32 { return .None }
+        write_xrecord_value(mut out,entry.0.to_i64(),entry.1)
+        index = index + 1u64
+    }
+    out.push_bytes(raw[end..raw.len()])
+    .Some(out.into_vec())
+}

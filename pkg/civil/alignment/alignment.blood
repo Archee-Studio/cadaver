@@ -1,0 +1,226 @@
+namespace civil.alignment
+
+const EQUATION_ANCHOR: i32 = 3i32
+const SPEED_ANCHOR: i32 = 2i32
+
+priv fn fresh_id(d: model.civil.AlignmentDesign, seed: u32) -> [u8; 16] {
+    let ordinal = seed
+    while true {
+        let id = civil.surface.offset_guid(d.handle, ordinal)
+        let taken = for a in d.anchors { if a.id == id { break true } } else { false }
+        if !taken { return id }
+        ordinal = ordinal + 1u32
+    }
+    civil.surface.offset_guid(d.handle, ordinal)
+}
+
+priv fn bit_text(text: str, width: u64) -> bool {
+    if text.len() != width { return false }
+    for i in 0u64..width { if text.byte(i) != 48u8 && text.byte(i) != 49u8 { return false } }
+    true
+}
+
+priv fn replayable(design: model.civil.AlignmentDesign) -> bool {
+    let turns = for e in design.elements { if e.kind == .Reverse { break true } } else { false }
+    if design.fit is .Some(fit) {
+        return std.f64.is_finite(fit.radius) && fit.radius > 0.0 && fit.points.len() >= 1u64 && fit.points.len() <= 4096u64 &&
+            bit_text(fit.before, 79u64) && bit_text(fit.after, 162u64)
+    }
+    !turns
+}
+
+pub fn add(data: [u8], name: str, design: model.civil.AlignmentDesign, layer: str) -> civil.record.Added fails { civil.record.Error } {
+    if design.offset is .Some(_) || design.curb is .Some(_) || (design.kind != 1i32 && design.kind != 4i32 && design.kind != 5i32) {
+        fail civil.surface.deny("Offset alignments and curb returns are added with their own functions")
+    }
+    if design.kind == 5i32 && !(std.f64.is_finite(design.gauge) && design.gauge > 0.0) { fail civil.surface.deny("A rail alignment needs a positive track gauge") }
+    if !replayable(design) { fail civil.surface.deny("A best-fit arc needs its regression record") }
+    let s = civil.record.open_stored(data)?
+    let on = civil.surface.alignment_layer(s, layer)?
+    civil.surface.alignment_tree(mut s)?
+    let fallback = civil.surface.default_alignment_style(s) ?? fail civil.surface.deny("The drawing has no alignment styles")
+    let node = civil.surface.siteless_node(s) ?? fail civil.surface.deny("The drawing has no node for siteless alignments")
+    let made = design.clone()
+    if made.style == 0u64 { made.style = fallback }
+    if s.class_of(made.style) != "AECC_ALIGNMENT_STYLE" { fail civil.surface.deny("Not an alignment style") }
+    made.handle = s.allocate()
+    made.companion = s.allocate()
+    made.related = [0i32; 3]
+    let plan = civil.surface.solve(made) ?? fail civil.surface.deny("The alignment curves do not fit on its lines")
+    if !civil.surface.place_alignment(mut s, made, name, plan, node, on) { fail civil.surface.deny("The alignment cannot be written") }
+    let handle = made.handle
+    civil.record.Added { drawing: s.finish()?, handle }
+}
+
+pub fn add_offset(data: [u8], parent: u64, draft: model.civil.OffsetDraft, layer: str) -> civil.record.Added fails { civil.record.Error } {
+    if draft.name == "" { fail civil.surface.deny("An offset alignment needs a name") }
+    let s = civil.record.open_stored(data)?
+    let on = civil.surface.alignment_layer(s, layer)?
+    let held = civil.surface.written_alignment(s, parent)?
+    if held.design.offset is .Some(_) || held.design.curb is .Some(_) { fail civil.surface.deny("Only a plain alignment can be offset") }
+    let node = civil.surface.siteless_node(s) ?? fail civil.surface.deny("The drawing has no node for siteless alignments")
+    let style = draft.style
+    if style == 0u64 { style = civil.surface.default_alignment_style(s) ?? fail civil.surface.deny("The drawing has no alignment styles") }
+    if s.class_of(style) != "AECC_ALIGNMENT_STYLE" { fail civil.surface.deny("Not an alignment style") }
+    let wanted = model.civil.OffsetDraft {
+        widenings: draft.widenings.clone(), handle: s.allocate(), name: draft.name.clone(), distance: draft.distance,
+        range: draft.range, style,
+    }
+    let plan = civil.surface.solve(held.design) ?? fail civil.surface.deny("The parent alignment cannot be solved")
+    let order = held.design.order() ?? fail civil.surface.deny("The parent alignment cannot be solved")
+    let child = civil.surface.parallel_child(mut held.design, plan, order.view_of(), wanted)
+        ?? fail civil.surface.deny("The offset does not fit on the parent alignment")
+    child.companion = s.allocate()
+    let parts = civil.surface.solve(child) ?? fail civil.surface.deny("The offset alignment cannot be solved")
+    if !offset_path(child, mut parts) { fail civil.surface.deny("The offset alignment cannot be solved") }
+    if !civil.surface.order_anchors(mut held.design) || !civil.surface.put_alignment(mut s, mut held) || !civil.surface.place_alignment(mut s, child, wanted.name, parts, node, on) {
+        fail civil.surface.deny("The offset alignment cannot be written")
+    }
+    let handle = child.handle
+    civil.record.Added { drawing: s.finish()?, handle }
+}
+
+priv fn followed(s: civil.record.Stored, alignment: u64) -> bool {
+    for h in s.civil_records() {
+        if h != alignment && s.class_of(h) == "AECC_ALIGNMENT" && civil.surface.listed(s.links(h).view_of(), alignment) { return true }
+    }
+    false
+}
+
+priv fn rebuilt_anchors(d: model.civil.AlignmentDesign, plan: civil.surface.Solution, order: [u64], held: [model.civil.Anchor]) -> Option<Vec<model.civil.Anchor>> {
+    let out = Vec.with_capacity<model.civil.Anchor>(held.len())
+    for a in held { out.push(civil.surface.anchor_on(d, plan, order, a.kind, a.id, a.station) ?? return .None) }
+    .Some(move out)
+}
+
+pub fn set_elements(data: [u8], alignment: u64, vertices: [model.types.Vec2], curves: [model.civil.VertexCurve]) -> Vec<u8> fails { civil.record.Error } {
+    let elements = model.civil.vertex_elements(vertices, .None, curves) ?? fail civil.surface.deny("An alignment needs distinct finite vertices and one curve per inner vertex")
+    for e in elements { if e.kind == .Reverse { fail civil.surface.deny("A best-fit arc is not written into a stored alignment") } }
+    let s = civil.record.open_stored(data)?
+    let held = civil.surface.written_alignment(s, alignment)?
+    if held.design.offset is .Some(_) { fail civil.surface.deny("An offset alignment follows its parent") }
+    if held.design.superelevation.len() != 0u64 { fail civil.surface.deny("An alignment with superelevation curves is not rewritten") }
+    if followed(s, alignment) { fail civil.surface.deny("Another alignment follows this one") }
+    held.design.elements = move elements
+    for e in held.design.elements { if e.previous == 0i32 { held.design.reference = e.id } }
+    held.design.fraction = 0.0
+    let plan = civil.surface.solve(held.design) ?? fail civil.surface.deny("The alignment curves do not fit on its lines")
+    let order = held.design.order() ?? fail civil.surface.deny("The alignment curves do not fit on its lines")
+    held.design.anchors = rebuilt_anchors(held.design, plan, order.view_of(), held.design.anchors.view_of())
+        ?? fail civil.surface.deny("A station tied to the alignment is past its new end")
+    let feature = held.design.companion
+    let old = s.body(feature) ?? fail civil.surface.deny("The alignment's feature style cannot be read")
+    let node = s.node(old.owner) ?? fail civil.surface.deny("The alignment's feature style is not in its node")
+    let key = 0i32
+    for child in node.children { if child.handle == feature { key = child.key } }
+    if key == 0i32 { fail civil.surface.deny("The alignment's feature style is not in its node") }
+    let fresh = civil.surface.companion(held.design, plan, old.owner, key.to_u32())
+    fresh.text = old.text.clone()
+    fresh.key = old.key.clone()
+    if !s.put(move fresh) || !civil.surface.put_alignment(mut s, mut held) { fail civil.surface.deny("The alignment cannot be written") }
+    s.finish()?
+}
+
+pub fn add_superelevation(data: [u8], alignment: u64, curves: [model.civil.Superelevation]) -> Vec<u8> fails { civil.record.Error } {
+    if curves.is_empty() { fail civil.surface.deny("No superelevation curves") }
+    let s = civil.record.open_stored(data)?
+    let held = civil.surface.written_alignment(s, alignment)?
+    if held.design.offset is .Some(_) { fail civil.surface.deny("An offset alignment takes no superelevation") }
+    let order = held.design.order() ?? fail civil.surface.deny("The alignment cannot be solved")
+    let placed = Vec.new<model.civil.Superelevation>()
+    let used = 0u64
+    for index in order {
+        let e = held.design.elements[index]
+        for c in curves {
+            if c.element != e.id { continue }
+            if e.kind == .Line || c.stations.is_empty() { fail civil.surface.deny("A superelevation curve needs a curve element and critical stations") }
+            let stations = Vec.with_capacity<model.civil.CriticalStation>(c.stations.len())
+            let last = 0.0
+            for i in 0u64..c.stations.len() {
+                let v = c.stations[i]
+                if !std.f64.is_finite(v.station) || (i > 0u64 && v.station < last) { fail civil.surface.deny("Critical stations need finite values in station order") }
+                for slope in v.slopes { if !std.f64.is_finite(slope) { fail civil.surface.deny("Critical stations need finite values in station order") } }
+                last = v.station
+                stations.push(move model.civil.CriticalStation { kind: v.kind, station: v.station, ending: v.ending, slopes: v.slopes })
+            }
+            placed.push(move model.civil.Superelevation { element: c.element, stations })
+            used = used + 1u64
+        }
+    }
+    if used != curves.len() || placed.len() != curves.len() { fail civil.surface.deny("One superelevation curve per curve element") }
+    held.design.superelevation = move placed
+    if !civil.surface.put_alignment(mut s, mut held) { fail civil.surface.deny("The superelevation cannot be written") }
+    s.finish()?
+}
+
+pub fn add_speeds(data: [u8], alignment: u64, speeds: [(f64, f64)]) -> Vec<u8> fails { civil.record.Error } {
+    for (station, speed) in speeds {
+        if !std.f64.is_finite(station) || !(std.f64.is_finite(speed) && speed >= 0.0) { fail civil.surface.deny("Design speeds need finite stations and speeds") }
+    }
+    let s = civil.record.open_stored(data)?
+    let held = civil.surface.written_alignment(s, alignment)?
+    let plan = civil.surface.solve(held.design) ?? fail civil.surface.deny("The alignment cannot be solved")
+    let order = held.design.order() ?? fail civil.surface.deny("The alignment cannot be solved")
+    for (station, speed) in speeds {
+        let id = fresh_id(held.design, 0x1000u32 + held.design.anchors.len().to_u32())
+        let anchor = civil.surface.anchor_on(held.design, plan, order.view_of(), SPEED_ANCHOR, id, station) ?? fail civil.surface.deny("A station is not on the alignment")
+        held.design.anchors.push(move anchor)
+        let at = held.design.speeds.len()
+        while at > 0u64 && held.design.speeds[at - 1u64].station > station { at = at - 1u64 }
+        held.design.speeds.insert(at, model.civil.DesignSpeed { id, station, speed }) ?? fail civil.surface.deny("The design speed cannot be stored")
+    }
+    if !civil.surface.order_anchors(mut held.design) || !civil.surface.put_alignment(mut s, mut held) { fail civil.surface.deny("The design speeds cannot be written") }
+    s.finish()?
+}
+
+pub fn add_equations(data: [u8], alignment: u64, equations: [(f64, f64, bool)]) -> Vec<u8> fails { civil.record.Error } {
+    for i in 0u64..equations.len() {
+        let (raw, ahead, _) = equations[i]
+        if !std.f64.is_finite(raw) || !std.f64.is_finite(ahead) || (i > 0u64 && raw <= equations[i - 1u64].0) {
+            fail civil.surface.deny("Station equations need finite stations in increasing order")
+        }
+    }
+    let s = civil.record.open_stored(data)?
+    let held = civil.surface.written_alignment(s, alignment)?
+    let plan = civil.surface.solve(held.design) ?? fail civil.surface.deny("The alignment cannot be solved")
+    let order = held.design.order() ?? fail civil.surface.deny("The alignment cannot be solved")
+    let total = civil.surface.plan_length(plan)
+    for (raw, ahead, increasing) in equations {
+        let id = fresh_id(held.design, 0x1000u32 + held.design.anchors.len().to_u32())
+        let anchor = civil.surface.anchor_on(held.design, plan, order.view_of(), EQUATION_ANCHOR, id, raw) ?? fail civil.surface.deny("A station is not on the alignment")
+        if raw <= plan.start || raw >= plan.start + total { fail civil.surface.deny("A station equation needs a raw station inside the alignment, not at an end") }
+        let at = held.design.equations.len()
+        while at > 0u64 && held.design.equations[at - 1u64].raw > raw { at = at - 1u64 }
+        if at > 0u64 && held.design.equations[at - 1u64].raw == raw { fail civil.surface.deny("One station equation per raw station") }
+        held.design.anchors.push(move anchor)
+        held.design.equations.insert(at, model.civil.StationEquation { id, raw, back: raw, ahead, increasing }) ?? fail civil.surface.deny("The equation cannot be stored")
+    }
+    let count = held.design.equations.len()
+    let backs = Vec.with_capacity<f64>(count)
+    for i in 0u64..count {
+        let raw = held.design.equations[i].raw
+        let back = raw
+        if i > 0u64 {
+            let eq = held.design.equations[i - 1u64]
+            let length = raw - eq.raw
+            back = if eq.increasing { eq.ahead + length } else { eq.ahead - length }
+        }
+        backs.push(back)
+    }
+    for i in 0u64..count { held.design.equations[i].back = backs[i] }
+    if !civil.surface.order_anchors(mut held.design) || !civil.surface.put_alignment(mut s, mut held) { fail civil.surface.deny("The station equations cannot be written") }
+    s.finish()?
+}
+
+pub fn remove(data: [u8], alignment: u64) -> Vec<u8> fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    let held = civil.surface.written_alignment(s, alignment)?
+    if !held.profiles.is_empty() || !held.views.is_empty() || !held.groups.is_empty() {
+        fail civil.surface.deny("The alignment has profiles, profile views or sample line groups")
+    }
+    if held.design.offset is .Some(_) { fail civil.surface.deny("An offset alignment is not removed, its parent keeps anchors for it") }
+    let companions = Vec.new<u64>()
+    if civil.surface.referrers(s, alignment, 0u64, mut companions) != 0u64 { fail civil.surface.deny("Other records refer to the alignment") }
+    if !civil.surface.drop_record(mut s, alignment, companions.view_of()) { fail civil.surface.deny("The alignment cannot be removed") }
+    s.finish()?
+}

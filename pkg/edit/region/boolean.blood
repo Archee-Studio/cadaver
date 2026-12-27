@@ -1,0 +1,293 @@
+namespace edit.region
+
+@derive(Copy, Eq)
+pub enum Operation {
+    Union,
+    Intersection,
+    Difference,
+}
+
+@derive(Show)
+pub struct Error {
+    pub msg: str
+}
+
+pub struct Rings {
+    pub vertices: Vec<model.types.Vec2>
+    pub offsets: Vec<u64>
+    pub area: f64
+}
+
+@derive(Copy)
+struct Node {
+    left: f64
+    right: f64
+    low: f64
+    high: f64
+    end: u64
+    edge: u64
+}
+
+struct Boundary {
+    points: Vec<model.types.Vec2>
+    tree: Vec<Node>
+}
+
+@derive(Copy)
+struct Edge {
+    a: model.types.Vec2
+    b: model.types.Vec2
+    next: u64 = 0u64
+    used: bool = false
+}
+
+struct Graph {
+    edges: Vec<Edge>
+    heads: Map<u64, u64>
+}
+
+@inline
+priv fn side(a: model.types.Vec2, b: model.types.Vec2, p: model.types.Vec2) -> f64 {
+    edit.modify.orient2d_robust(a.x, a.y, b.x, b.y, p.x, p.y)
+}
+
+@inline
+priv fn low(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+@inline
+priv fn high(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+@inline
+priv fn within(a: model.types.Vec2, b: model.types.Vec2, p: model.types.Vec2) -> bool {
+    p.x >= low(a.x, b.x) && p.x <= high(a.x, b.x) && p.y >= low(a.y, b.y) && p.y <= high(a.y, b.y)
+}
+
+priv fn build(mut tree: Vec<Node>, points: [model.types.Vec2], begin: u64, end: u64) -> Node {
+    let a = points[begin]
+    let b = points[begin + 1u64]
+    let index = tree.len()
+    let node = Node {
+        left: low(a.x, b.x), right: high(a.x, b.x),
+        low: low(a.y, b.y), high: high(a.y, b.y),
+        end: index + 1u64, edge: begin,
+    }
+    tree.push(node)
+    if end - begin > 1u64 {
+        let mid = (begin + end) / 2u64
+        let l = build(mut tree, points, begin, mid)
+        let r = build(mut tree, points, mid, end)
+        node = Node {
+            left: low(l.left, r.left), right: high(l.right, r.right),
+            low: low(l.low, r.low), high: high(l.high, r.high),
+            end: tree.len(), edge: begin,
+        }
+        tree[index] = node
+    }
+    node
+}
+
+priv fn boundary(input: [model.types.Vec2]) -> Boundary fails { Error } {
+    let n = input.len()
+    if n > 1u64 && input[0u64] == input[n - 1u64] { n = n - 1u64 }
+    if n < 3u64 { fail Error { msg: "Polygon needs three points" } }
+    let i = 0u64
+    let first = 0u64
+    while i < n {
+        let p = input[i]
+        if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) || std.f64.abs(p.x) > 1e140 || std.f64.abs(p.y) > 1e140 {
+            fail Error { msg: "Invalid polygon coordinate" }
+        }
+        if p == input[(i + 1u64) % n] { fail Error { msg: "Zero length polygon edge" } }
+        if p.x < input[first].x || (p.x == input[first].x && p.y < input[first].y) { first = i }
+        i = i + 1u64
+    }
+    let turn = side(input[(first + n - 1u64) % n], input[first], input[(first + 1u64) % n])
+    if turn == 0.0 { fail Error { msg: "Degenerate polygon" } }
+    let points = Vec.with_capacity<model.types.Vec2>(n + 1u64)
+    i = 0u64
+    while i <= n {
+        points.push(input[if turn > 0.0 { i % n } else { (n - i) % n }])
+        i = i + 1u64
+    }
+    let tree = Vec.with_capacity<Node>(n * 2u64)
+    let _ = build(mut tree, points.view_of(), 0u64, n)
+    i = 0u64
+    while i < n {
+        let a = points[i]
+        let b = points[i + 1u64]
+        let c = points[(i + 2u64) % n]
+        if side(a, b, c) == 0.0 && (within(a, b, c) || within(b, c, a)) {
+            fail Error { msg: "Overlapping adjacent polygon edges" }
+        }
+        let j = 0u64
+        while j < tree.len() {
+            let node = tree[j]
+            if node.left > high(a.x, b.x) || node.right < low(a.x, b.x) || node.low > high(a.y, b.y) || node.high < low(a.y, b.y) {
+                j = node.end
+                continue
+            }
+            j = j + 1u64
+            if node.end != j || node.edge <= i + 1u64 || (i == 0u64 && node.edge + 1u64 == n) { continue }
+            let q = points[node.edge]
+            let r = points[node.edge + 1u64]
+            if edit.modify.intersect_exact(a.x, a.y, b.x, b.y, q.x, q.y, r.x, r.y) is .Some(_) {
+                fail Error { msg: "Self-intersecting polygon" }
+            }
+        }
+        i = i + 1u64
+    }
+    Boundary { points: points, tree: tree }
+}
+
+priv fn insert_cut(mut cuts: Vec<model.types.Vec2>, a: model.types.Vec2, b: model.types.Vec2, p: model.types.Vec2) {
+    let axis_x = std.f64.abs(b.x - a.x) >= std.f64.abs(b.y - a.y)
+    let forward = if axis_x { b.x > a.x } else { b.y > a.y }
+    let i = cuts.len()
+    cuts.push(p)
+    while i > 0u64 {
+        let q = cuts[i - 1u64]
+        let earlier = if axis_x { p.x < q.x } else { p.y < q.y }
+        if earlier != forward { break }
+        cuts[i] = q
+        i = i - 1u64
+    }
+    cuts[i] = p
+}
+
+priv fn split_edge(mut cuts: Vec<model.types.Vec2>, a: model.types.Vec2, b: model.types.Vec2, other: Boundary, second: bool) {
+    cuts.clear()
+    cuts.push(a)
+    let i = 0u64
+    while i < other.tree.len() {
+        let node = other.tree[i]
+        if node.left > high(a.x, b.x) || node.right < low(a.x, b.x) || node.low > high(a.y, b.y) || node.high < low(a.y, b.y) {
+            i = node.end
+            continue
+        }
+        i = i + 1u64
+        if node.end != i { continue }
+        let c = other.points[node.edge]
+        let d = other.points[node.edge + 1u64]
+        if side(a, b, c) == 0.0 && side(a, b, d) == 0.0 {
+            if within(a, b, c) { insert_cut(mut cuts, a, b, c) }
+            if within(a, b, d) { insert_cut(mut cuts, a, b, d) }
+        } else {
+            let hit = if second {
+                edit.modify.intersect_exact(c.x, c.y, d.x, d.y, a.x, a.y, b.x, b.y)
+            } else {
+                edit.modify.intersect_exact(a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y)
+            }
+            if hit is .Some(p) { insert_cut(mut cuts, a, b, model.types.Vec2 { x: p.0, y: p.1 }) }
+        }
+    }
+    cuts.push(b)
+}
+
+priv fn classify(a: model.types.Vec2, b: model.types.Vec2, other: Boundary) -> i32 {
+    let mid = model.types.Vec2 { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 }
+    let inside = false
+    let i = 0u64
+    while i < other.tree.len() {
+        let node = other.tree[i]
+        if node.right < mid.x || node.low > mid.y || node.high < mid.y {
+            i = node.end
+            continue
+        }
+        i = i + 1u64
+        if node.end != i { continue }
+        let c = other.points[node.edge]
+        let d = other.points[node.edge + 1u64]
+        if within(c, d, a) && within(c, d, b) && side(c, d, a) == 0.0 && side(c, d, b) == 0.0 {
+            let same = if c.x != d.x { (d.x > c.x) == (b.x > a.x) } else { (d.y > c.y) == (b.y > a.y) }
+            return if same { 2i32 } else { -2i32 }
+        }
+        if (c.y > mid.y) != (d.y > mid.y) && (side(c, d, mid) > 0.0) == (d.y > c.y) {
+            inside = !inside
+        }
+    }
+    if inside { 1i32 } else { -1i32 }
+}
+
+priv fn key(p: model.types.Vec2) -> u64 {
+    let x = if p.x == 0.0 { 0u64 } else { std.f64.to_bits(p.x) }
+    let y = if p.y == 0.0 { 0u64 } else { std.f64.to_bits(p.y) }
+    x ^ ((y << 29u64) | (y >> 35u64))
+}
+
+priv fn collect(mut graph: Graph, source: Boundary, other: Boundary, op: Operation, second: bool) {
+    let cuts = Vec.new<model.types.Vec2>()
+    let i = 0u64
+    while i + 1u64 < source.points.len() {
+        split_edge(mut cuts, source.points[i], source.points[i + 1u64], other, second)
+        i = i + 1u64
+        let j = 0u64
+        while j + 1u64 < cuts.len() {
+            let a = cuts[j]
+            let b = cuts[j + 1u64]
+            j = j + 1u64
+            if a == b { continue }
+            let location = classify(a, b, other)
+            let keep = match op {
+                .Union => location == -1i32 || (!second && location == 2i32)
+                .Intersection => location == 1i32 || (!second && location == 2i32)
+                .Difference => if second { location == 1i32 } else { location == -1i32 || location == -2i32 }
+            }
+            if !keep { continue }
+            let reverse = second && op == .Difference
+            let start = if reverse { b } else { a }
+            let k = key(start)
+            let next = graph.heads.lookup(k) ?? 0u64
+            graph.edges.push(Edge { a: start, b: if reverse { a } else { b }, next: next })
+            graph.heads.insert(k, graph.edges.len())
+        }
+    }
+}
+
+priv fn trace(mut graph: Graph) -> Rings fails { Error } {
+    let vertices = Vec.with_capacity<model.types.Vec2>(graph.edges.len())
+    let offsets = Vec.new<u64>()
+    offsets.push(0u64)
+    let area = 0.0
+    let i = 0u64
+    while i < graph.edges.len() {
+        let index = i
+        i = i + 1u64
+        if graph.edges[index].used { continue }
+        let root = graph.edges[index].a
+        while true {
+            let e = graph.edges[index]
+            graph.edges[index].used = true
+            vertices.push(e.a)
+            area = area + side(root, e.a, e.b) * 0.5
+            if e.b == root { break }
+            let next = graph.heads.lookup(key(e.b)) ?? 0u64
+            let best = 7.0
+            while next > 0u64 {
+                let q = graph.edges[next - 1u64]
+                if !q.used && q.a == e.b {
+                    let dot = (e.a.x - e.b.x) * (q.b.x - q.a.x) + (e.a.y - e.b.y) * (q.b.y - q.a.y)
+                    let angle = std.f64.atan2(side(e.a, e.b, q.b), dot)
+                    if angle < 0.0 { angle = angle + model.transform.TWO_PI }
+                    if angle < best { best = angle; index = next - 1u64 }
+                }
+                next = q.next
+            }
+            if best == 7.0 { fail Error { msg: "Open polygon boundary" } }
+        }
+        offsets.push(vertices.len())
+    }
+    Rings { vertices: vertices, offsets: offsets, area: area }
+}
+
+pub fn combine(a: [model.types.Vec2], b: [model.types.Vec2], op: Operation) -> Rings fails { Error } {
+    let left = boundary(a)?
+    let right = boundary(b)?
+    let graph = Graph { edges: Vec.new<Edge>(), heads: Map.new<u64, u64>() }
+    collect(mut graph, left, right, op, false)
+    collect(mut graph, right, left, op, true)
+    trace(mut graph)?
+}

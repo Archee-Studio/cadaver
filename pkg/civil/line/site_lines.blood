@@ -1,0 +1,250 @@
+namespace civil.line
+
+@derive(Copy)
+pub struct Vertex {
+    pub point: model.types.Vec3
+    pub bulge: f64 = 0.0
+    pub elevation_point: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Style {
+    Container,
+    Without,
+    Named(u64),
+}
+
+pub fn add(data: [u8], site: u64, name: str, points: [model.types.Vec3], layer: str) -> civil.record.Added fails { civil.record.Error } {
+    let vertices = Vec.new<Vertex>()
+    for point in points { vertices.push(Vertex { point }) }
+    add_vertices(data, site, name, vertices.view_of(), layer)?
+}
+
+pub fn add_vertices(data: [u8], site: u64, name: str, vertices: [Vertex], layer: str) -> civil.record.Added fails { civil.record.Error } {
+    if name == "" { fail civil.record.Error { msg: "A feature line needs a name" } }
+    let s = civil.record.open_stored(data)?
+    let handle = s.add_feature_line_on(site, name, vertices, false, layer, Style.Container, .Created)?
+    civil.record.Added { drawing: s.finish()?, handle }
+}
+
+pub fn add_styled(data: [u8], site: Option<u64>, name: str, vertices: [Vertex], layer: str, style: Style) -> civil.record.Added fails { civil.record.Error } {
+    add_marked(data, site, name, vertices, false, layer, style, .Created)?
+}
+
+pub fn add_closed(data: [u8], site: Option<u64>, name: str, vertices: [Vertex], layer: str, style: Style) -> civil.record.Added fails { civil.record.Error } {
+    if vertices.len() < 3u64 { fail civil.record.Error { msg: "A closed feature line needs three or more points" } }
+    add_marked(data, site, name, vertices, true, layer, style, .Created)?
+}
+
+pub fn add_marked(data: [u8], site: Option<u64>, name: str, vertices: [Vertex], closed: bool, layer: str,
+    style: Style, origin: civil.site.Marking) -> civil.record.Added fails { civil.record.Error } {
+    if closed && vertices.len() < 3u64 { fail civil.record.Error { msg: "A closed feature line needs three or more points" } }
+    if origin != .Created && origin != .Drawn && origin != .FromObjects { fail civil.record.Error { msg: "A new feature line is created, drawn or made from objects" } }
+    let s = civil.record.open_stored(data)?
+    let handle = if site is .Some(on) { s.add_feature_line_on(on, name, vertices, closed, layer, style, origin)? }
+        else { s.siteless_line(name, vertices, closed, layer, style)? }
+    civil.record.Added { drawing: s.finish()?, handle }
+}
+
+pub fn is_closed(data: [u8], feature_line: u64) -> bool fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    let found_line = s.feature_line_edge(feature_line) ?? fail civil.record.Error { msg: "The record is not a feature line" }
+    let body = s.body(found_line.0) ?? fail civil.record.Error { msg: "The feature line's container is missing" }
+    let read = s.class_reader(body) ?? fail civil.record.Error { msg: "The feature line's container cannot be read" }
+    for e in read.graph.edges { if e.id == found_line.1 { return (e.flags & 1i32) != 0i32 } }
+    fail civil.record.Error { msg: "The feature line's edge cannot be read" }
+}
+
+priv fn lone(members: [civil.record.SiteMember], next: civil.record.SiteState, i: u64) -> bool {
+    if i >= next.edge_ids.len() { return false }
+    let edge = next.edge_ids[i]
+    for item in next.closing {
+        if item.0 != edge { continue }
+        for list in item.1 { if !list.is_empty() { return false } }
+    }
+    let nodes = Vec.new<i32>()
+    for x in members[i].ids {
+        if x.0 == 0i32 { return false }
+        nodes.push(x.0)
+    }
+    if members[i].read is .Some(r) { if !r.inserted.is_empty() { return false } }
+    for k in 0u64..members.len() {
+        if k == i { continue }
+        for x in members[k].ids { if dwg.write.held(nodes.view_of(), x.0) { return false } }
+        if members[k].read is .Some(r) { for x in r.inserted { if dwg.write.held(nodes.view_of(), x.1) { return false } } }
+    }
+    true
+}
+
+priv fn edited_ids(old: civil.record.SiteMember, vertices: [Vertex]) -> Vec<(i32, i32)> {
+    let ids = Vec.new<(i32, i32)>()
+    let same_count = old.path.len() == vertices.len()
+    for i in 0u64..vertices.len() {
+        let v = vertices[i]
+        let at = Option<u64>.None
+        if same_count { at = .Some(i) }
+        else {
+            for k in 0u64..old.path.len() {
+                if old.path[k].x == v.point.x && old.path[k].y == v.point.y { at = .Some(k); break }
+            }
+        }
+        let pair = (0i32, 0i32)
+        if at is .Some(k) {
+            if k < old.ids.len() {
+                let kept_key = if v.elevation_point && k < old.elevation_points.len() && old.elevation_points[k] { old.ids[k].1 } else { 0i32 }
+                pair = (old.ids[k].0, kept_key)
+            }
+        }
+        ids.push(pair)
+    }
+    move ids
+}
+
+priv fn reelevation(old: civil.record.SiteMember, line: civil.record.SiteMember) -> bool {
+    if old.path.len() != line.path.len() { return false }
+    for i in 0u64..old.path.len() {
+        if old.path[i].x != line.path[i].x || old.path[i].y != line.path[i].y { return false }
+    }
+    for i in 0u64..std.num.min(old.elevation_points.len(), line.elevation_points.len()) {
+        if old.elevation_points[i] != line.elevation_points[i] { return false }
+    }
+    true
+}
+
+priv fn replaced_member(old: civil.record.SiteMember, vertices: [Vertex]) -> (civil.record.SiteMember, bool) {
+    let line = civil.record.feature_member(old.handle, vertices, old.closed)
+    line.ids = edited_ids(old, vertices)
+    let reelevated = reelevation(old, line)
+    let plain = Vec.new<u64>()
+    let k = 0u64
+    while k + 1u64 < old.path.len() {
+        let kept = false
+        for p in line.path { if p.x == old.path[k].x && p.y == old.path[k].y { kept = true } }
+        if !kept {
+            for at in 0u64..line.path.len() {
+                if line.path[at].x == old.path[k + 1u64].x && line.path[at].y == old.path[k + 1u64].y { plain.push(at); break }
+            }
+        }
+        k = k + 1u64
+    }
+    if old.read is .Some(r) {
+        line.read = .Some(civil.record.ReadEdge {
+            flags: r.flags,
+            plain: if reelevated { Vec.new<u64>() } else { move plain },
+            points: Vec.new(),
+            inserted: if reelevated { Vec.new() } else { r.inserted.clone() },
+            inserted_z: if reelevated { Vec.new() } else { r.inserted_z.clone() },
+            shape: Vec.new(),
+        })
+    }
+    (move line, reelevated)
+}
+
+priv fn newest(members: [civil.record.SiteMember], mut next: civil.record.SiteState, i: u64) -> Vec<civil.record.SiteMember> {
+    let out = civil.record.copy_members(members, i)
+    out.push(civil.record.copy_member(members[i]))
+    if i < next.edge_ids.len() {
+        let ids = Vec.new<i32>()
+        for k in 0u64..next.edge_ids.len() { if k != i { ids.push(next.edge_ids[k]) } }
+        ids.push(next.edge_ids[i])
+        next.edge_ids = move ids
+    }
+    next.actor = .Some(out.len() - 1u64)
+    move out
+}
+
+priv fn keep_whole_faces(members: [civil.record.SiteMember], mut next: civil.record.SiteState, parcels: [u64], old: civil.record.Arranged, after: civil.record.Arranged) -> Option<bool> {
+    let parted = Vec.new<i32>()
+    parted.push(0i32)
+    for f in 1u64..after.faces.len() { parted.push(old.face_at(after.faces[f].label, 0i32) ?? 0i32) }
+    let kept = Vec.new<(u64, i32)>()
+    for f in 1u64..after.faces.len() {
+        if old.face_number(after.face_ids[f]) is .Some(_) { continue }
+        let b = parted[f]
+        if b <= 1i32 || b.to_u64() - 2u64 >= parcels.len() || parcels[b.to_u64() - 2u64] == 0u64 { continue }
+        if civil.record.parts_in_all(parted[1u64..parted.len()], b) != 1u64 { continue }
+        let id = old.face_id(b)
+        if !dwg.write.held(after.face_ids.view_of(), id) { kept.push((f, id)) }
+    }
+    if kept.is_empty() { return .Some(false) }
+    let raw = civil.record.arranged_of(members, next.outside) ?? return .None
+    let free = old.next_face
+    let map = Vec.new<(i32, i32)>()
+    for f in 1u64..after.faces.len() {
+        if old.face_number(after.face_ids[f]) is .Some(_) { continue }
+        let chosen = Option<i32>.None
+        for item in kept { if item.0 == f { chosen = .Some(item.1); break } }
+        let id = 0i32
+        if chosen is .Some(x) { id = x }
+        else {
+            id = free
+            free = free + 1i32
+        }
+        map.push((raw.face_ids[f], id))
+    }
+    let ordered = Vec.new<(i32, i32)>()
+    let i = map.len()
+    while i > 0u64 {
+        i = i - 1u64
+        ordered.push(map[i])
+    }
+    for item in next.face_map { ordered.push(item) }
+    next.face_map = move ordered
+    .Some(true)
+}
+
+pub fn set_vertices(data: [u8], feature_line: u64, vertices: [Vertex]) -> civil.record.Added fails { civil.record.Error } {
+    civil.record.check_feature_line(vertices)?
+    let s = civil.record.open_stored(data)?
+    if !s.has(feature_line) { fail civil.record.Error { msg: "The feature line is not found" } }
+    let found_line = s.feature_line_edge(feature_line) ?? fail civil.record.Error { msg: "The record is not a feature line" }
+    let holder = s.body(found_line.0) ?? fail civil.record.Error { msg: "The feature line's container is missing" }
+    let site = holder.owner
+    let record = s.members_of(site)?
+    let place = Option<u64>.None
+    for k in 0u64..record.members.len() { if record.members[k].handle == feature_line { place = .Some(k); break } }
+    let i = place ?? fail civil.record.Error { msg: "The site does not list the feature line" }
+    let n = vertices.len()
+    let count = n
+    if record.members[i].closed && vertices[0u64].point.x == vertices[n - 1u64].point.x && vertices[0u64].point.y == vertices[n - 1u64].point.y {
+        count = n - 1u64
+    }
+    let before = Option<civil.record.Arranged>.None
+    if civil.record.arranged_of(record.members.view_of(), record.state.outside) is .Some(a) {
+        let numbered_faces = a
+        record.state.number_faces(mut numbered_faces)
+        before = .Some(move numbered_faces)
+    }
+    let replaced = replaced_member(record.members[i], vertices[0u64..count])
+    let (line, reelevated) = replaced
+    if record.state.elements is .Some(_) && !(reelevated && lone(record.members.view_of(), record.state, i)) {
+        civil.record.ungraded(record.state)?
+    }
+    let crossings = Vec.new<model.types.Vec2>()
+    if record.members[i].read is .Some(r) { for x in r.inserted { crossings.push(x.0) } }
+    let members = civil.record.copy_members(record.members.view_of(), 0xFFFFFFFFu64)
+    members[i] = move line
+    record.state.edited = true
+    record.state.marks = if reelevated { civil.site.Marking.Reelevated } else { civil.site.Marking.Moved }
+    record.state.actor = .Some(i)
+    if reelevated {
+        civil.record.drop_inserted(mut members, crossings.view_of())
+        if record.state.elements is .None { members = newest(members.view_of(), mut record.state, i) }
+    }
+    let after = numbered_of(members.view_of(), record.state) ?? fail civil.record.unarranged()
+    if before is .Some(old) {
+        let again = keep_whole_faces(members.view_of(), mut record.state, record.parcels.view_of(), old, after) ?? fail civil.record.unarranged()
+        if again { after = numbered_of(members.view_of(), record.state) ?? fail civil.record.unarranged() }
+        if record.state.elements is .None {
+            s.closed_gradings(mut record.state, members.view_of(), record.parcels.view_of(), old, after)?
+        }
+    }
+    let _ = s.put_container(record.container, site, members.view_of(), record.parcels.view_of(), record.style, record.state) ?? fail civil.record.refused_write()
+    civil.record.Added { drawing: s.finish()?, handle: feature_line }
+}
+
+priv fn numbered_of(members: [civil.record.SiteMember], next: civil.record.SiteState) -> Option<civil.record.Arranged> {
+    let a = civil.record.arranged_of(members, next.outside) ?? return .None
+    next.number_faces(mut a)
+    .Some(move a)
+}

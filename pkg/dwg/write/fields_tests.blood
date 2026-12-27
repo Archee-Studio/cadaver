@@ -1,0 +1,157 @@
+namespace dwg.write
+
+priv fn field_fixture() -> Vec<u8> fails { Error } {
+    let d = model.doc.CadDocument.new()
+    let _ = d.tables.intern_layer("0")
+    let _ = d.push_mtext(move model.entities.MText { handle: 71u64, value: "Area 12", height: 2.5 })
+    let _ = d.push_circle(move model.entities.CircleRow { handle: 72u64, radius: 2.0 })
+    let a = NamedObjects.new()
+    let root = model.objects.Field.new(84u64, 71u64, "_text", "Area %<\\_FldIdx 0>%")
+    root.child_fields.push(79u64)
+    root.state = 13i32
+    root.evaluation_status = 2i32
+    root.value_string = "Area 12"
+    root.value_string_length = 7i32
+    let f = model.objects.Field.new(79u64, 84u64, "AcExpr", "\\AcExpr (3*4)")
+    f.referenced_objects.push(72u64)
+    f.value = model.objects.CellValue { flags: 0i32, type_code: 1i32, body: .Integer(12) }
+    f.value_string = "12"
+    f.value_string_length = 2i32
+    f.child_values.push(("UNITS", model.objects.CellValue { flags: 0i32, type_code: 4i32, body: .Text("m²") }))
+    a.fields.push(move f)
+    a.fields.push(move root)
+    objects(d, a)?
+}
+
+test "field list, dictionary ownership, values and references survive handle remapping" {
+    let bytes = field_fixture()?
+    let obj = dwg.objects.read(bytes.view_of())?
+    let doc = dwg.read.bytes(bytes.view_of())?
+    assert obj.store.field_lists.len() == 1u64
+    let lh = obj.store.resolve_entry(obj.named_objects_dict_handle, "ACAD_FIELDLIST") ?? 0u64
+    let list = match obj.store.field_list(lh) { .Some(l) => l, .None => { assert false; return } }
+    assert list.fields.len() == 2u64
+    assert list.handle == (obj.store.resolve_entry(obj.named_objects_dict_handle, "ACAD_FIELDLIST") ?? 0u64)
+    let ext = doc.mtexts.view_of().extension_dict[0u64]
+    let dict = obj.store.resolve_entry(ext, "ACAD_FIELD") ?? 0u64
+    assert dict != 0u64
+    let root = obj.store.resolve_entry(dict, "TEXT") ?? 0u64
+    assert root == list.fields[1u64]
+    if obj.store.field(root) is .Some(r) {
+        assert r.owner == dict
+        assert r.child_fields.len() == 1u64
+        assert r.child_fields[0u64] == list.fields[0u64]
+        assert r.value_string == "Area 12"
+        assert r.state == 13i32
+        assert r.evaluation_status == 2i32
+    } else { assert false }
+    if obj.store.field(list.fields[0u64]) is .Some(child) {
+        assert child.owner == root
+        assert child.value_string == "12"
+        assert child.referenced_objects.len() == 1u64
+        assert child.referenced_objects[0u64] == doc.circles.view_of().handle[0u64]
+        assert child.child_values.len() == 1u64
+        assert child.child_values[0u64].0 == "UNITS"
+        if child.child_values[0u64].1.body is .Text(s) { assert s == "m²" } else { assert false }
+    } else { assert false }
+}
+
+test "unreachable field cycles fail before writing" {
+    let d = model.doc.CadDocument.new()
+    let a = NamedObjects.new()
+    let f = model.objects.Field.new(9u64, 9u64, "_text", "")
+    f.child_fields.push(9u64)
+    a.fields.push(move f)
+    let rejected = try {
+        let _ = objects(d, a)?
+        false
+    } catch { Error { .. } => true }
+    assert rejected
+}
+
+@derive(Copy)
+pub struct FieldForest { pub bits: u8 }
+
+impl verify.Model<u8,u8> for FieldForest {
+    fn init(_m: FieldForest, mut out: Vec<u8>) { out.push(0u8) }
+    fn actions(m: FieldForest, _s: u8, mut out: Vec<u8>) {
+        let i = 0u8
+        while i < m.bits { out.push(i); i = i + 1u8 }
+    }
+    fn step(_m: FieldForest, s: u8, action: u8) -> Option<u8> { .Some(s ^ (1u8 << action)) }
+    fn check(_m: FieldForest, s: u8, mut broken: Vec<verify.FailureId>) {
+        let d = model.doc.CadDocument.new()
+        let _ = d.push_text(move model.entities.TextRow { handle: 4u64 })
+        let ids = Map.new<u64,u64>()
+        ids.insert(4u64, 100u64)
+        let a = NamedObjects.new()
+        let roots = 0u64
+        let connected = true
+        let i = 0u8
+        while i < 3u8 {
+            let parent = (s >> (2u8 * i)) & 3u8
+            if parent == 3u8 { roots = roots + 1u64 }
+            let p = parent
+            let depth = 1u8
+            while p != 3u8 && depth < 3u8 {
+                p = (s >> (2u8 * p)) & 3u8
+                depth = depth + 1u8
+            }
+            if p != 3u8 { connected = false }
+            let f = model.objects.Field.new(i.to_u64() + 1u64, parent.to_u64() + 1u64, "_text", "")
+            let j = 0u8
+            while j < 3u8 {
+                if ((s >> (2u8 * j)) & 3u8) == i { f.child_fields.push(j.to_u64() + 1u64) }
+                j = j + 1u8
+            }
+            a.fields.push(move f)
+            i = i + 1u8
+        }
+        let accepted = try { validate_fields(d, a, ids)?; true } catch { Error { .. } => false }
+        if accepted != (roots == 1u64 && connected) {
+            broken.push(verify.FailureId.invariant("field forest", .Custom("owner chain")))
+        }
+    }
+}
+
+test "all three-field ownership graphs agree with walking each owner chain" {
+    let sp = verify.spec<FieldForest,u8,u8>(FieldForest { bits: 6u8 })
+    let report = sp.try_explore(verify.ExploreOptions { name: "native_field_forest" })
+    report.verdict.assert_proved()
+    let complete = match report.verdict {
+        .Proved { stats } => match stats {
+            .Graph { states, edges, .. } => states == 64u64 && edges == 384u64
+            _ => false
+        }
+        _ => false
+    }
+    assert complete
+}
+
+test "editing a child field and list keeps ownership and named references" {
+    let raw = field_fixture()?
+    let obj = dwg.objects.read(raw.view_of())?
+    let h = obj.store.resolve_entry(H_NOD,"ACAD_FIELDLIST") ?? 0u64
+    let list = match obj.decode(h) { .Some(.FieldList(l)) => move l, _ => { assert false; return } }
+    let child = list.fields[0u64]
+    let parent = list.fields[1u64]
+    let f = match obj.decode(child) { .Some(.Field(v)) => move v, _ => { assert false; return } }
+    let entity = f.referenced_objects[0u64]
+    f.code = "\\AcExpr (4*4)"
+    f.value.body = .Integer(16)
+    f.value_string = "16"
+    f.child_values[0u64] = ("UNITS",model.objects.CellValue { flags: 0i32, type_code: 4i32, body: .Text("cm²") })
+    list.flag = true
+    let out = dwg.delta.patch_objects(raw.view_of(),[dwg.delta.ObjectEdit.Field(move f),dwg.delta.ObjectEdit.FieldList(move list)])?
+    let edited = dwg.objects.read(out.view_of())?
+    if edited.store.field_list(h) is .Some(v) { assert v.flag && v.fields[1u64] == parent } else { assert false }
+    let next = match edited.decode(child) { .Some(.Field(v)) => move v, _ => { assert false; return } }
+    assert next.value_string == "16" && next.owner == parent && next.referenced_objects[0u64] == entity
+    if next.value.body is .Integer(n) { assert n == 16i32 } else { assert false }
+    if next.child_values[0u64].1.body is .Text(s) { assert s == "cm²" } else { assert false }
+    next.referenced_objects[0u64] = 0u64
+    assert try {
+        let _ = dwg.delta.patch_objects(out.view_of(),[dwg.delta.ObjectEdit.Field(move next)])?
+        false
+    } catch { dwg.delta.Error { .. } => true }
+}

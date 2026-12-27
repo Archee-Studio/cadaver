@@ -1,0 +1,385 @@
+namespace model.extended
+
+priv const NEW_CELL: u64 = 18446744073709551615u64
+
+priv fn grid_of(e: Entities, i: u64) -> Option<u64> {
+    if i >= e.tables.len() { return .None }
+    let at = e.tables.view_of().grid_index[i].to_u64()
+    if at == 0u64 || at > e.table_grids.len() { return .None }
+    let rows = e.tables.view_of().row_count[i].to_u64()
+    let cols = e.tables.view_of().col_count[i].to_u64()
+    if rows > 1000000u64 || cols > 65536u64 || rows * cols > 1000000u64 { return .None }
+    .Some(at - 1u64)
+}
+
+priv fn overlaps(a: model.cells.Range, b: model.cells.Range) -> bool {
+    !(a.bottom < b.top || a.top > b.bottom || a.right < b.left || a.left > b.right)
+}
+
+priv fn spans(r: model.cells.Range) -> bool {
+    r.bottom > r.top || r.right > r.left
+}
+
+priv fn keep(mut out: Vec<model.cells.Range>, mut seen: Map<str, bool>, r: model.cells.Range) {
+    if !spans(r) { return }
+    let key = "${r.top},${r.left},${r.bottom},${r.right}"
+    if seen.contains(key) { return }
+    seen.insert(key.clone(), true)
+    out.push(r)
+}
+
+pub fn Entities.merged_ranges(e: Entities, i: u64) -> Vec<model.cells.Range> {
+    let out = Vec.new<model.cells.Range>()
+    let g = grid_of(e, i) ?? return move out
+    let rows = e.tables.view_of().row_count[i].to_i32()
+    let cols = e.tables.view_of().col_count[i].to_i32()
+    if rows == 0i32 || cols == 0i32 { return move out }
+    let seen = Map.new<str, bool>()
+    if e.table_grids[g].content is .Some(t) {
+        for r in t.merged_ranges {
+            if r.top < 0i32 || r.left < 0i32 || r.top >= rows || r.left >= cols || r.top > r.bottom || r.left > r.right { continue }
+            keep(mut out, mut seen, model.cells.Range {
+                top: r.top, left: r.left, bottom: if r.bottom < rows - 1i32 { r.bottom } else { rows - 1i32 },
+                right: if r.right < cols - 1i32 { r.right } else { cols - 1i32 },
+            })
+        }
+    }
+    let n = e.table_grids[g].cells.len()
+    for y in 0i32..rows {
+        for x in 0i32..cols {
+            let at = (y * cols + x).to_u64()
+            if at >= n { continue }
+            let h = e.table_grids[g].cells[at].merge_height.to_u64()
+            let w = e.table_grids[g].cells[at].merge_width.to_u64()
+            if h <= 1u64 && w <= 1u64 { continue }
+            let down = if h > 1u64 { h - 1u64 } else { 0u64 }
+            let across = if w > 1u64 { w - 1u64 } else { 0u64 }
+            keep(mut out, mut seen, model.cells.Range {
+                top: y, left: x, bottom: if down < (rows - 1i32 - y).to_u64() { y + down.to_i32() } else { rows - 1i32 },
+                right: if across < (cols - 1i32 - x).to_u64() { x + across.to_i32() } else { cols - 1i32 },
+            })
+        }
+    }
+    move out
+}
+
+priv fn set_ranges(mut e: Entities, i: u64, g: u64, move ranges: Vec<model.cells.Range>) {
+    let rows = e.tables.view_of().row_count[i].to_u64()
+    let cols = e.tables.view_of().col_count[i].to_u64()
+    let n = e.table_grids[g].cells.len()
+    for at in 0u64..n {
+        e.table_grids[g].cells[at].merge_width = 1u32
+        e.table_grids[g].cells[at].merge_height = 1u32
+        e.table_grids[g].cells[at].merged = false
+    }
+    let budget = 16u64 * rows * cols + 1024u64
+    for r in ranges {
+        let height = (r.bottom - r.top).to_u64() + 1u64
+        let width = (r.right - r.left).to_u64() + 1u64
+        if height * width <= budget {
+            budget = budget - height * width
+            for y in r.top.to_u64()..r.bottom.to_u64() + 1u64 {
+                for x in r.left.to_u64()..r.right.to_u64() + 1u64 {
+                    if y * cols + x < n { e.table_grids[g].cells[y * cols + x].merged = true }
+                }
+            }
+        }
+        let anchor = r.top.to_u64() * cols + r.left.to_u64()
+        if anchor < n {
+            e.table_grids[g].cells[anchor].merged = false
+            e.table_grids[g].cells[anchor].merge_width = width.to_u32()
+            e.table_grids[g].cells[anchor].merge_height = height.to_u32()
+        }
+    }
+    if e.table_grids[g].content is .Some(held) {
+        let t = held.clone()
+        t.merged_ranges = move ranges
+        e.table_grids[g].content = .Some(move t)
+    }
+}
+
+priv fn order(count: u64, inserted: Option<u64>, removed: Option<u64>) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for k in 0u64..count {
+        if inserted is .Some(at) && at == k { out.push(NEW_CELL) }
+        if removed is .Some(at) && at == k { continue }
+        out.push(k)
+    }
+    if inserted is .Some(at) && at == count { out.push(NEW_CELL) }
+    move out
+}
+
+priv fn reshape(mut e: Entities, i: u64, g: u64, rows: [u64], cols: [u64], size: f64, move ranges: Vec<model.cells.Range>) {
+    let old_cols = e.tables.view_of().col_count[i].to_u64()
+    let start = e.tables.view_of().cell_start[i].to_u64()
+    let held = e.tables.view_of().cell_len[i].to_u64()
+    let cells = Vec.new<model.cells.Cell>()
+    let texts = Vec.new<str>()
+    for y in rows {
+        for x in cols {
+            let at = if y == NEW_CELL || x == NEW_CELL { NEW_CELL } else { y * old_cols + x }
+            if at < e.table_grids[g].cells.len() { cells.push(e.table_grids[g].cells[at].clone()) }
+            else { cells.push(model.cells.Cell.new()) }
+            if at < held && start + at < e.table_cells.len() { texts.push(e.table_cells[start + at].clone()) }
+            else { texts.push("") }
+        }
+    }
+    let heights = Vec.new<f64>()
+    for y in rows { heights.push(if y < e.table_grids[g].heights.len() { e.table_grids[g].heights[y] } else { size }) }
+    let widths = Vec.new<f64>()
+    for x in cols { widths.push(if x < e.table_grids[g].widths.len() { e.table_grids[g].widths[x] } else { size }) }
+    e.tables.cell_start[i] = e.table_cells.len().to_u32()
+    e.tables.cell_len[i] = texts.len().to_u32()
+    e.tables.row_count[i] = rows.len().to_u32()
+    e.tables.col_count[i] = cols.len().to_u32()
+    for t in texts { e.table_cells.push(t.clone()) }
+    e.table_grids[g].cells = move cells
+    e.table_grids[g].heights = move heights
+    e.table_grids[g].widths = move widths
+    e.table_grids[g].geometry = Vec.new<model.cells.Geometry>()
+    if e.table_grids[g].content is .Some(held) {
+        let t = held.clone()
+        t.reorder(rows, cols, size)
+        e.table_grids[g].content = .Some(move t)
+    }
+    set_ranges(mut e, i, g, move ranges)
+}
+
+pub fn Entities.insert_row(mut e: Entities, i: u64, at: u64, height: f64) -> bool {
+    let g = grid_of(e, i) ?? return false
+    let rows = e.tables.view_of().row_count[i].to_u64()
+    let cols = e.tables.view_of().col_count[i].to_u64()
+    if at > rows || rows >= 1000000u64 || (rows + 1u64) * cols > 1000000u64 { return false }
+    let ranges = e.merged_ranges(i)
+    let line = at.to_i32()
+    for k in 0u64..ranges.len() {
+        let r = ranges[k]
+        if line <= r.top { ranges[k] = model.cells.Range { top: r.top + 1i32, left: r.left, bottom: r.bottom + 1i32, right: r.right } }
+        else if line <= r.bottom { ranges[k] = model.cells.Range { top: r.top, left: r.left, bottom: r.bottom + 1i32, right: r.right } }
+    }
+    let new_rows = order(rows, .Some(at), .None)
+    let same = order(cols, .None, .None)
+    reshape(mut e, i, g, new_rows.view_of(), same.view_of(), height, move ranges)
+    true
+}
+
+pub fn Entities.insert_column(mut e: Entities, i: u64, at: u64, width: f64) -> bool {
+    let g = grid_of(e, i) ?? return false
+    let rows = e.tables.view_of().row_count[i].to_u64()
+    let cols = e.tables.view_of().col_count[i].to_u64()
+    if at > cols || cols >= 65536u64 || rows * (cols + 1u64) > 1000000u64 { return false }
+    let ranges = e.merged_ranges(i)
+    let line = at.to_i32()
+    for k in 0u64..ranges.len() {
+        let r = ranges[k]
+        if line <= r.left { ranges[k] = model.cells.Range { top: r.top, left: r.left + 1i32, bottom: r.bottom, right: r.right + 1i32 } }
+        else if line <= r.right { ranges[k] = model.cells.Range { top: r.top, left: r.left, bottom: r.bottom, right: r.right + 1i32 } }
+    }
+    let same = order(rows, .None, .None)
+    let new_cols = order(cols, .Some(at), .None)
+    reshape(mut e, i, g, same.view_of(), new_cols.view_of(), width, move ranges)
+    true
+}
+
+pub fn Entities.remove_row(mut e: Entities, i: u64, at: u64) -> bool {
+    let g = grid_of(e, i) ?? return false
+    let rows = e.tables.view_of().row_count[i].to_u64()
+    let cols = e.tables.view_of().col_count[i].to_u64()
+    if at >= rows { return false }
+    let ranges = Vec.new<model.cells.Range>()
+    let line = at.to_i32()
+    for r in e.merged_ranges(i) {
+        let moved = if line < r.top { model.cells.Range { top: r.top - 1i32, left: r.left, bottom: r.bottom - 1i32, right: r.right } }
+            else if line <= r.bottom {
+                if r.top == r.bottom { continue }
+                model.cells.Range { top: r.top, left: r.left, bottom: r.bottom - 1i32, right: r.right }
+            } else { r }
+        if spans(moved) { ranges.push(moved) }
+    }
+    let new_rows = order(rows, .None, .Some(at))
+    let same = order(cols, .None, .None)
+    reshape(mut e, i, g, new_rows.view_of(), same.view_of(), 0.0, move ranges)
+    true
+}
+
+pub fn Entities.remove_column(mut e: Entities, i: u64, at: u64) -> bool {
+    let g = grid_of(e, i) ?? return false
+    let rows = e.tables.view_of().row_count[i].to_u64()
+    let cols = e.tables.view_of().col_count[i].to_u64()
+    if at >= cols { return false }
+    let ranges = Vec.new<model.cells.Range>()
+    let line = at.to_i32()
+    for r in e.merged_ranges(i) {
+        let moved = if line < r.left { model.cells.Range { top: r.top, left: r.left - 1i32, bottom: r.bottom, right: r.right - 1i32 } }
+            else if line <= r.right {
+                if r.left == r.right { continue }
+                model.cells.Range { top: r.top, left: r.left, bottom: r.bottom, right: r.right - 1i32 }
+            } else { r }
+        if spans(moved) { ranges.push(moved) }
+    }
+    let same = order(rows, .None, .None)
+    let new_cols = order(cols, .None, .Some(at))
+    reshape(mut e, i, g, same.view_of(), new_cols.view_of(), 0.0, move ranges)
+    true
+}
+
+pub fn Entities.merge_cells(mut e: Entities, i: u64, range: model.cells.Range) -> bool {
+    let g = grid_of(e, i) ?? return false
+    let rows = e.tables.view_of().row_count[i].to_i32()
+    let cols = e.tables.view_of().col_count[i].to_i32()
+    if range.top < 0i32 || range.left < 0i32 || range.top > range.bottom || range.left > range.right
+        || range.bottom >= rows || range.right >= cols || !spans(range) { return false }
+    let ranges = Vec.new<model.cells.Range>()
+    for r in e.merged_ranges(i) { if !overlaps(r, range) { ranges.push(r) } }
+    ranges.push(range)
+    set_ranges(mut e, i, g, move ranges)
+    true
+}
+
+pub fn Entities.unmerge_cell(mut e: Entities, i: u64, row: u64, column: u64) -> bool {
+    let g = grid_of(e, i) ?? return false
+    if row >= e.tables.view_of().row_count[i].to_u64() || column >= e.tables.view_of().col_count[i].to_u64() { return false }
+    let at = model.cells.Range { top: row.to_i32(), left: column.to_i32(), bottom: row.to_i32(), right: column.to_i32() }
+    let ranges = Vec.new<model.cells.Range>()
+    for r in e.merged_ranges(i) { if !overlaps(r, at) { ranges.push(r) } }
+    set_ranges(mut e, i, g, move ranges)
+    true
+}
+
+pub fn Entities.resize_row(mut e: Entities, i: u64, row: Option<u64>, height: f64) {
+    let g = grid_of(e, i) ?? return
+    for y in 0u64..e.table_grids[g].heights.len() {
+        if row is .Some(only) && only != y { continue }
+        e.table_grids[g].heights[y] = height
+    }
+    if e.table_grids[g].content is .Some(held) {
+        let t = held.clone()
+        for y in 0u64..t.rows.len() {
+            if row is .Some(only) && only != y { continue }
+            t.rows[y].height = height
+        }
+        e.table_grids[g].content = .Some(move t)
+    }
+}
+
+pub fn Entities.resize_column(mut e: Entities, i: u64, column: Option<u64>, width: f64) {
+    let g = grid_of(e, i) ?? return
+    for x in 0u64..e.table_grids[g].widths.len() {
+        if column is .Some(only) && only != x { continue }
+        e.table_grids[g].widths[x] = width
+    }
+    if e.table_grids[g].content is .Some(held) {
+        let t = held.clone()
+        for x in 0u64..t.columns.len() {
+            if column is .Some(only) && only != x { continue }
+            t.columns[x].width = width
+        }
+        e.table_grids[g].content = .Some(move t)
+    }
+}
+
+pub fn Entities.clear_table(mut e: Entities, i: u64) {
+    let g = grid_of(e, i) ?? return
+    for at in 0u64..e.table_grids[g].cells.len() {
+        let c = model.cells.Cell.new()
+        c.merged = e.table_grids[g].cells[at].merged
+        c.merge_width = e.table_grids[g].cells[at].merge_width
+        c.merge_height = e.table_grids[g].cells[at].merge_height
+        e.table_grids[g].cells[at] = move c
+    }
+    let start = e.tables.view_of().cell_start[i].to_u64()
+    let held = e.tables.view_of().cell_len[i].to_u64()
+    for at in start..start + held { if at < e.table_cells.len() { e.table_cells[at] = "" } }
+    if e.table_grids[g].content is .Some(held) {
+        let t = held.clone()
+        for y in 0u64..t.rows.len() {
+            for x in 0u64..t.rows[y].cells.len() { t.rows[y].cells[x].contents = Vec.new<model.cells.ContentItem>() }
+        }
+        e.table_grids[g].content = .Some(move t)
+    }
+}
+
+priv fn typed_text(text: str) -> model.objects.CellValue {
+    model.objects.CellValue { flags: 6i32, type_code: 4i32, body: .Text(text.clone()) }
+}
+
+priv fn replace_content(mut t: model.cells.TableContent, row: u64, column: u64, text: str) {
+    if row >= t.rows.len() || column >= t.rows[row].cells.len() { return }
+    let format = Option<u32>.None
+    if t.rows[row].cells[column].contents.len() > 0u64 {
+        if t.rows[row].cells[column].contents[0u64].item is .Value(_) { format = t.rows[row].cells[column].contents[0u64].format_index }
+    }
+    let contents = Vec.new<model.cells.ContentItem>()
+    contents.push(model.cells.ContentItem { item: .Value(typed_text(text)), attributes: Vec.new<model.cells.Attribute>(), format_index: format })
+    t.rows[row].cells[column].contents = move contents
+}
+
+pub fn Entities.set_cell(mut e: Entities, i: u64, row: u64, column: u64, text: str) -> bool {
+    let g = grid_of(e, i) ?? return false
+    let rows = e.tables.view_of().row_count[i].to_u64()
+    let cols = e.tables.view_of().col_count[i].to_u64()
+    if row >= rows || column >= cols { return false }
+    let at = row * cols + column
+    let start = e.tables.view_of().cell_start[i].to_u64()
+    let held = e.tables.view_of().cell_len[i].to_u64()
+    if at >= e.table_grids[g].cells.len() || at >= held || start + at >= e.table_cells.len() { return false }
+    e.table_cells[start + at] = text.clone()
+    e.table_grids[g].cells[at].kind = 1i16
+    e.table_grids[g].cells[at].field = 0u64
+    e.table_grids[g].cells[at].block = 0u64
+    e.table_grids[g].cells[at].typed = true
+    let value = model.cells.Value { flags: 6i32, kind: 4i32, text: text.clone(), binary: Vec.new<u8>() }
+    e.table_grids[g].cells[at].value = move value
+    if e.table_grids[g].content is .Some(content) {
+        let t = content.clone()
+        replace_content(mut t, row, column, text)
+        e.table_grids[g].content = .Some(move t)
+    }
+    true
+}
+
+pub fn Entities.set_row(mut e: Entities, i: u64, row: u64, texts: [str]) -> u64 {
+    let done = 0u64
+    for column in 0u64..texts.len() {
+        if e.set_cell(i, row, column, texts[column]) { done = done + 1u64 }
+    }
+    done
+}
+
+pub fn Entities.add_row(mut e: Entities, i: u64, height: f64) -> bool {
+    if i >= e.tables.len() { return false }
+    let at = e.tables.view_of().row_count[i].to_u64()
+    e.insert_row(i, at, height)
+}
+
+pub fn Entities.add_column(mut e: Entities, i: u64, width: f64) -> bool {
+    if i >= e.tables.len() { return false }
+    let at = e.tables.view_of().col_count[i].to_u64()
+    e.insert_column(i, at, width)
+}
+
+pub fn Entities.flow_direction(e: Entities, i: u64) -> Option<i16> {
+    let g = grid_of(e, i) ?? return .None
+    let text = std.text.from_utf8_slice(e.table_grids[g].overrides.view_of()) ?? ""
+    let code = ""
+    let paired = false
+    for line in std.text.split(text, "\n") {
+        if !paired {
+            code = std.text.trim(line).clone()
+            paired = true
+            continue
+        }
+        if code == "70" { return .Some((std.num.parse_i64(std.text.trim(line)) ?? 0i64).to_i16()) }
+        paired = false
+    }
+    if e.table_grids[g].content is .Some(t) && t.base is .Explicit(at) && at.to_u64() < t.styles.len() {
+        if (t.styles[at.to_u64()].overrides & model.cells.FLOW_UP) != 0i32 {
+            return .Some(if (t.styles[at.to_u64()].merge_flags & model.cells.FLOW_UP) != 0i32 { 1i16 } else { 0i16 })
+        }
+    }
+    .None
+}
+
+pub fn Entities.is_upward(e: Entities, i: u64) -> bool {
+    e.flow_direction(i) == .Some(1i16)
+}

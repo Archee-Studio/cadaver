@@ -1,0 +1,232 @@
+namespace model.map
+
+pub const DICTIONARY: str = "IrdDscDictionary"
+pub const TABLE_KIND: i32 = 0x3000i32
+
+pub enum Kind {
+    Real
+    Integer
+    Character
+    Other(str)
+}
+
+pub struct Field {
+    pub name: str
+    pub kind: Kind
+    pub description: str = ""
+}
+
+pub struct Table {
+    pub name: str
+    pub description: str = ""
+    pub fields: Vec<Field>
+}
+
+pub enum Value {
+    Real(f64)
+    Integer(i32)
+    Character(str)
+}
+
+pub struct Attachment {
+    pub record: u64
+    pub table: u64
+    pub values: Vec<Value>
+}
+
+priv fn class_name(kind: Kind) -> str {
+    match kind {
+        .Real => "ClassReal",
+        .Integer => "ClassLong",
+        .Character => "ClassChar",
+        .Other(name) => name.clone(),
+    }
+}
+
+priv fn field_kind(move name: str) -> Kind {
+    if name == "ClassReal" { return .Real }
+    if name == "ClassLong" { return .Integer }
+    if name == "ClassChar" { return .Character }
+    .Other(move name)
+}
+
+priv fn put_string(mut w: bits.stream.BitWriter, value: str) {
+    let units = bits.stream.encode_utf16le(value)
+    let i = 0u64
+    while i < units.len() {
+        if units[i] != 0u16 { w.write_rus(units[i]) }
+        i = i + 1u64
+    }
+    w.write_rus(0u16)
+}
+
+priv fn get_string(mut r: bits.stream.BitCursor, data: [u8]) -> str {
+    let first = r.bit_position() / 8u64
+    let paired = false
+    while r.remaining() >= 16u64 && !r.has_error {
+        let unit = r.read_rus(data)
+        if paired {
+            if unit < 0xDC00u16 || unit > 0xDFFFu16 { break }
+            paired = false
+        } else if unit == 0u16 {
+            let end = r.bit_position() / 8u64 - 2u64
+            return bits.stream.decode_utf16le(data[first..end])
+        } else if unit >= 0xD800u16 && unit <= 0xDBFFu16 { paired = true }
+        else if unit >= 0xDC00u16 && unit <= 0xDFFFu16 { break }
+    }
+    r.has_error = true
+    ""
+}
+
+pub fn Table.descriptor(t: Table) -> Vec<u8> {
+    let w = bits.stream.BitWriter.new(.AC1032)
+    w.write_rl(TABLE_KIND)
+    put_string(mut w, t.name)
+    put_string(mut w, "ade")
+    put_string(mut w, "Class")
+    put_string(mut w, "Ird")
+    put_string(mut w, t.description)
+    put_string(mut w, "1")
+    let i = 0u64
+    while i < t.fields.len() {
+        let count = if i == 0u64 { t.fields.len().to_u32() } else { 0u32 }
+        w.write_rul(0x80000000u32 | count)
+        w.write_rus(0u16)
+        let f = t.fields[i]
+        put_string(mut w, f.name)
+        put_string(mut w, class_name(f.kind))
+        put_string(mut w, "Ird")
+        put_string(mut w, f.description)
+        w.write_rus(0u16)
+        i = i + 1u64
+    }
+    w.write_rul(0u32)
+    w.into_bytes()
+}
+
+pub fn read_table(data: [u8]) -> Option<Table> {
+    let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+    if r.read_rus(data) != TABLE_KIND.to_u16() { return .None }
+    let _ = r.read_rus(data)
+    let name = get_string(mut r, data)
+    let _ = get_string(mut r, data)
+    let _ = get_string(mut r, data)
+    let _ = get_string(mut r, data)
+    let description = get_string(mut r, data)
+    let _ = get_string(mut r, data)
+    let fields = Vec.new<Field>()
+    while !r.has_error && r.remaining() >= 32u64 {
+        if (r.read_rul(data) & 0x80000000u32) == 0u32 {
+            return .Some(Table { name, description, fields: move fields })
+        }
+        let _ = r.read_rus(data)
+        let field = get_string(mut r, data)
+        let kind = field_kind(move get_string(mut r, data))
+        let _ = get_string(mut r, data)
+        let label = get_string(mut r, data)
+        if r.read_rus(data) != 0u16 || r.has_error { return .None }
+        fields.push(Field { name: move field, kind: move kind, description: move label })
+    }
+    .None
+}
+
+priv fn read_values(t: Table, mut r: bits.stream.BitCursor, data: [u8]) -> Option<Vec<Value>> {
+    if data.len() < 2u64 || t.fields.len() > data.len() / 2u64 { return .None }
+    let _ = r.read_rus(data)
+    let values = Vec.new<Value>()
+    while values.len() < t.fields.len() {
+        let value: Value = match t.fields[values.len()].kind {
+            .Real => .Real(r.read_rd(data)),
+            .Integer => .Integer(r.read_rl(data)),
+            .Character => .Character(get_string(mut r, data)),
+            .Other(_) => return .None,
+        }
+        if r.has_error { return .None }
+        values.push(move value)
+    }
+    .Some(move values)
+}
+
+pub fn Table.values(t: Table, data: [u8]) -> Option<Vec<Value>> {
+    let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+    read_values(t, mut r, data)
+}
+
+priv fn write_values(t: Table, mut w: bits.stream.BitWriter, values: [Value]) -> bool {
+    if values.len() != t.fields.len() { return false }
+    let i = 0u64
+    while i < values.len() {
+        let kind = t.fields[i].kind
+        match values[i] {
+            .Real(x) => {
+                if !(kind is .Real) { return false }
+                w.write_rd(x)
+            }
+            .Integer(n) => {
+                if !(kind is .Integer) { return false }
+                w.write_rl(n)
+            }
+            .Character(s) => {
+                if !(kind is .Character) { return false }
+                put_string(mut w, s)
+            }
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn Table.record(t: Table, values: [Value]) -> Option<Vec<u8>> {
+    let w = bits.stream.BitWriter.new(.AC1032)
+    w.write_rus(0u16)
+    if !write_values(t, mut w, values) { return .None }
+    .Some(w.into_bytes())
+}
+
+pub fn Table.replace(t: Table, data: [u8], values: [Value]) -> Option<Vec<u8>> {
+    let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+    if read_values(t, mut r, data) is .None { return .None }
+    let w = bits.stream.BitWriter.new(.AC1032)
+    w.write_bytes(data[0u64..2u64])
+    if !write_values(t, mut w, values) { return .None }
+    let end = r.bit_position() / 8u64
+    w.write_bytes(data[end..data.len()])
+    .Some(w.into_bytes())
+}
+
+pub struct Row {
+    pub entity: u64
+    pub table: u64
+    pub values: Vec<Value>
+}
+
+priv fn base_type(kind: i32, name: str, parent: str, description: str) -> (i32, str, Vec<u8>) {
+    let w = bits.stream.BitWriter.new(.AC1032)
+    w.write_rl(kind)
+    put_string(mut w, name)
+    put_string(mut w, "Ird")
+    put_string(mut w, parent)
+    put_string(mut w, "Ird")
+    put_string(mut w, description)
+    put_string(mut w, "Ird Class V 1.02")
+    w.write_rl(0i32)
+    (kind, "${name}-_-Ird", w.into_bytes())
+}
+
+pub fn descriptors() -> Vec<(i32, str, Vec<u8>)> {
+    let types = Vec.new<(i32, str, Vec<u8>)>()
+    types.push(base_type(0x1501i32, "Class", "", "The base superclass"))
+    types.push(base_type(0x1701i32, "ClassNumeric", "Class", "The base class for the numerics"))
+    types.push(base_type(0x1601i32, "ClassReal", "ClassNumeric", "The real value"))
+    types.push(base_type(0x1601i32, "ClassLong", "ClassNumeric", "The long value"))
+    types.push(base_type(0x1601i32, "ClassChar", "Class", "The character value"))
+    types
+}
+
+pub fn is_unique(tables: [Table]) -> bool {
+    let seen = Set.new<str>()
+    for table in tables {
+        if table.name == "" || !seen.insert(model.blocks.key(table.name)) { return false }
+    }
+    true
+}

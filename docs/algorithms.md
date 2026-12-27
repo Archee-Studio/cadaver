@@ -10,13 +10,13 @@ Decimal strings are parsed into a 64-bit significand and base-10 exponent, then 
 
 Entity bounding boxes are quantized to 16-bit centers, interleaved into 32-bit Morton Z-order codes, and sorted with a 4-pass 8-bit LSD radix sort in `O(N)` time. Ranges are split iteratively on the highest differing bit with a leaf size of 16, then refit bottom-up into flat SoA columns. Each node stores a 32-bit link to the next node after its subtree. A left child links to its right sibling and a right child inherits its parent’s link. Queries use these links without a stack and skip Z comparisons when the window covers the root’s Z interval. Lauterbach et al., *Fast BVH Construction on GPUs* (2009); Karras, *Maximizing Parallelism in the Construction of BVHs, Octrees, and k-d Trees* (2012).
 
-## SIMD 2-stage DXF scanner (`pkg/dxf/simd_reader.blood`)
+## SIMD 2-stage DXF scanner (`pkg/dxf/simd.blood`)
 
 A register-resident `u8x32` scanner keeps the current 32-byte newline bitmask in one `u32` register and pops line endings via `trailing_zeros` and `mask & (mask - 1)`, avoiding repeated window loads across short DXF lines. Entities return the next group-0 span directly, layer names hit a 128-slot open-addressed span cache, and parallel opens snap shard boundaries to group-0 entities and merge shards in source order with no locks. Langdale and Lemire, *Parsing Gigabytes of JSON per Second*, [`arXiv:1902.08318`](https://arxiv.org/abs/1902.08318).
 
-## Lazy and sharded DWG open (`pkg/dwg/lazy.blood`)
+## Lazy and sharded DWG open (`pkg/dwg/lazy/lazy.blood`)
 
-`DwgIndex.open` extracts sections, reads `AcDb:Classes` and `AcDb:Handles` into flat SoA columns, and keeps the object stream unparsed. A dense run of handles has a constant difference between handle and row. Predict the row using the middle entry and verify the key and its successor. A hit takes constant time. Gaps and duplicates fall back to an upper-bound search with logarithmic worst-case cost. Single-entity readers decode only that record. See [Adaptive Search over Sorted Sets](https://arxiv.org/abs/1502.03845) for related search strategies.
+`Index.open` extracts sections, reads `AcDb:Classes` and `AcDb:Handles` into flat SoA columns, and keeps the object stream unparsed. A dense run of handles has a constant difference between handle and row. Predict the row using the middle entry and verify the key and its successor. A hit takes constant time. Gaps and duplicates fall back to an upper-bound search with logarithmic worst-case cost. Single-entity readers decode only that record. See [Adaptive Search over Sorted Sets](https://arxiv.org/abs/1502.03845) for related search strategies.
 
 ## Page-preserving DWG delta patch (`pkg/dwg`)
 
@@ -73,7 +73,7 @@ a direct scan. A 5,007-vertex solid with a rectangular hole has filled area
 
 ## Nested block copies
 
-`edit.doc_ops.ncopy_block_entities` indexes each block’s members by owner in drawing order. An explicit stack stores the current transform, the next member and the next cell of an array insert. The active bit for a block is cleared when its frame exits. A back edge records a cycle. Reusing the same block from a sibling is valid.
+`edit.doc.ncopy_entities` indexes each block’s members by owner in drawing order. An explicit stack stores the current transform, the next member and the next cell of an array insert. The active bit for a block is cleared when its frame exits. A back edge records a cycle. Reusing the same block from a sibling is valid.
 
 A child transform subtracts the block base point before scaling. Column and row spacing apply before rotation and the change of coordinate system. The caller supplies the outer transform. A copy stops after eight million visits or before overflowing a handle. Arrays above one million cells are skipped. Inspect `expansion_limit_hit`, `depth_limit_hit` and `cycle_detected` before using a partial result.
 
@@ -89,15 +89,15 @@ A comparison with acadrust checked 1,024 transforms and 12,288 scalar values. Th
 
 ## Exploding an insert
 
-Build `edit.doc_ops.Explosion` once for a drawing. Call `insert` with the unchanged source drawing and a zero-based INSERT row index. The returned drawing holds detached parts. Their owner is the original insert’s owner. Repeated calls on the same index allocate disjoint handles above the input seed and indexed handles. Rebuild the index if the input changes.
+Build `edit.explode.Explosion` once for a drawing. Call `insert` with the unchanged source drawing and a zero-based INSERT row index. The returned drawing holds detached parts. Their owner is the original insert’s owner. Repeated calls on the same index allocate disjoint handles above the input seed and indexed handles. Rebuild the index if the input changes.
 
 Explosion applies the block base point, resolves layer zero and ByBlock colors and lineweights, and copies one level of geometry. Nested references that can still be expressed as inserts keep their links to the source definitions. Those definitions stay in the source drawing. A nested shear needs a new anonymous definition, so the result includes its member geometry and block record. A nonuniform transform splits bulged polylines before transforming the arcs. The operation leaves the original insert in place.
 
-The operation returns no result for missing, external, array or protected root definitions, unsupported members and unrepresentable nested arrays. It does not clone extension dictionaries. For a flattened copy with repeated rows or columns use `ncopy_block_entities`.
+The operation returns no result for missing, external, array or protected root definitions, unsupported members and unrepresentable nested arrays. It does not clone extension dictionaries. For a flattened copy with repeated rows or columns use `ncopy_entities`.
 
 ## Handle ranges
 
-`edit.audit.reserve_handles` checks a typed document before moving its seed. Use `reserve_with_objects` when an object store accompanies the drawing. Owners, block markers, filters, table links and object references can reach beyond the greatest entity handle. The first available handle is the greater of the seed and one above the highest protected value. A zero seed therefore recovers from the records. A zero count skips inspection and leaves the seed alone.
+`edit.audit.reserve` checks a typed document before moving its seed. Use `reserve_objects` when an object store accompanies the drawing. Owners, block markers, filters, table links and object references can reach beyond the greatest entity handle. The first available handle is the greater of the seed and one above the highest protected value. A zero seed therefore recovers from the records. A zero count skips inspection and leaves the seed alone.
 
 A nonempty interval must fit below its representable exclusive end and must exclude the reserved handle `0x5C9DE1B7A3F2468B`. Only a successful reservation updates the seed. `get` indexes the original interval and `take` advances a cursor. Storage for the interval is constant. Checking identities takes one map entry per record.
 
@@ -127,7 +127,7 @@ Average and Paeth depend on the previous decoded pixel. Their RGBA loops evaluat
 
 ## Dimension snaps
 
-Use `dxf.ext.associate_dimension(bytes, dimension, slot, entity, target)` on a DXF with explicit handles. It returns a new drawing, or no value if the edit cannot be represented. Slots range from zero to three. Choose `.Start` or `.End` on a line or arc, `.Center` on a circle or arc, and `.Vertex(index)` on a lightweight polyline. Vertices use zero-based indices.
+Use `dxf.extended.associate_dimension(bytes, dimension, slot, entity, target)` on a DXF with explicit handles. It returns a new drawing, or no value if the edit cannot be represented. Slots range from zero to three. Choose `.Start` or `.End` on a line or arc, `.Center` on a circle or arc, and `.Vertex(index)` on a lightweight polyline. Vertices use zero-based indices.
 
 The edit reuses the dimension’s extension dictionary and DIMASSOC handle. It adds a reactor to the new target and removes it from a previous target only after the last reference is gone. New handles account for the seed and explicit reference codes. Text DXF keeps unrelated source ranges. Binary DXF is decoded and re-encoded. The edit changes the association only. Recomputing the dimension graphics is a separate operation.
 
@@ -135,6 +135,6 @@ Use `dwg.delta.associate_dimension` with the same arguments to edit an existing 
 
 ## Plot coordinates
 
-A plot keeps millions of points, so each one is stored as two `f32` values (`pkg/plot/points.blood`). A map drawing sits hundreds of thousands of units from the origin, or billions in millimetres, where `f32` cannot tell neighbouring points apart. A point beyond 65,536 units is therefore stored from a base: its coordinate rounded down to a multiple of 4,096. Nearer points have a base of zero. `Scene.segment` and `Scene.vertex` add the base back, and the stored values cannot be read any other way. The base depends only on the point, so the order in which a file lists its entities never changes a plot. SVG output subtracts one base from every coordinate of a far drawing, because viewers also work in `f32`.
+A plot keeps millions of points, so each one is stored as two `f32` values (`pkg/plot/render/points.blood`). A map drawing sits hundreds of thousands of units from the origin, or billions in millimetres, where `f32` cannot tell neighbouring points apart. A point beyond 65,536 units is therefore stored from a base: its coordinate rounded down to a multiple of 4,096. Nearer points have a base of zero. `Scene.segment` and `Scene.vertex` add the base back, and the stored values cannot be read any other way. The base depends only on the point, so the order in which a file lists its entities never changes a plot. SVG output subtracts one base from every coordinate of a far drawing, because viewers also work in `f32`.
 
 The model plot leaves paper layouts out. A layout plot keeps them.

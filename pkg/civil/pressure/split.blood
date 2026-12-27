@@ -1,0 +1,162 @@
+namespace civil.pressure
+
+priv struct PressureSnapshot {
+    links: model.network.PartLinks
+    peers: Vec<(u64, i32)>
+    start: model.types.Vec3 = model.types.Vec3 {}
+    end: model.types.Vec3 = model.types.Vec3 {}
+    bulge: f64 = 0.0
+}
+
+priv fn pressure_snapshot(b: dwg.write.Body) -> Option<PressureSnapshot> {
+    let data = b.main.buffer.clone()
+    if b.main.bit_shift != 0u8 { data.push(b.main.last_byte) }
+    let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+    r.set_end(b.main.bit_position())
+    let n = pressure_ports(mut r, data.view_of(), b.dxf_name) ?? return .None
+    let handles = b.references.buffer.view_of()
+    let h = bits.stream.BitCursor.slice(0u64, handles.len(), .AC1032)
+    let ids = [0u64; 8]
+    let i = 0u64
+    while i < 8u64 {
+        ids[i] = h.read_handle(handles).1
+        i = i + 1u64
+    }
+    let snap = PressureSnapshot {
+        links: model.network.PartLinks { network: ids[0u64], list: ids[3u64], definition: ids[6u64], style: ids[7u64] },
+        peers: Vec.new<(u64, i32)>(),
+    }
+    let pipe = b.dxf_name == "AECC_PRESSUREPIPE"
+    i = 0u64
+    while i < n {
+        let (p, _, _) = civil.pipe.read_port(mut r, data.view_of(), !pipe && i + 1u64 == n)
+        let (kind, peer) = h.read_handle(handles)
+        if r.has_error || h.has_error || kind != 4u8 || p.connected_port >= 16i32 || (peer == 0u64) != (p.connected_port < 0i32) { return .None }
+        snap.peers.push((peer, p.connected_port))
+        i = i + 1u64
+    }
+    if pipe {
+        civil.pipe.skip(mut r, data.view_of(), 18u64)
+        snap.start = civil.pipe.point(mut r, data.view_of())
+        snap.end = civil.pipe.point(mut r, data.view_of())
+        snap.bulge = civil.pipe.bd(mut r, data.view_of())
+        if r.has_error { return .None }
+    }
+    .Some(move snap)
+}
+
+priv fn pressure_diameter(b: dwg.write.Body) -> Option<u32> {
+    let data = b.text.buffer.clone()
+    if b.text.bit_shift != 0u8 { data.push(b.text.last_byte) }
+    let t = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+    t.set_end(b.text.bit_position())
+    let _ = t.read_text(data.view_of())
+    let _ = t.read_text(data.view_of())
+    let description = t.read_text(data.view_of())
+    if t.has_error { return .None }
+    for row in aec.pressure.PIPE_SIZES {
+        if model.network.pressure_size(row.0) is .Some(s) && s.description == description { return .Some(row.0) }
+    }
+    .None
+}
+
+priv fn half_pipe(b: dwg.write.Body, snap: PressureSnapshot, handle: u64, middle: model.types.Vec3, second: bool,
+    bulge: f64, ordinal: u64, diameter: u32) -> Option<dwg.write.Body> {
+    let name = "Pressure Pipe - ($ordinal)"
+    let run = Run {
+        handle, name, links: snap.links, inches: diameter, start: if second { middle } else { snap.start },
+        end: if second { snap.end } else { middle }, bulge,
+    }
+    if second {
+        run.end_part = snap.peers[1u64].0
+        run.end_port = snap.peers[1u64].1
+    } else {
+        run.start_part = snap.peers[0u64].0
+        run.start_port = snap.peers[0u64].1
+    }
+    let body = run.write() ?? return .None
+    body.layer = b.layer
+    .Some(move body)
+}
+
+priv fn remove_member(mut members: Vec<u64>, id: u64) -> bool {
+    let i = 0u64
+    while i < members.len() && members[i] != id { i = i + 1u64 }
+    if i >= members.len() { return false }
+    try { let _ = members.remove(i)?; true } catch { std.NotFound { .. } => false }
+}
+
+priv fn replace_pressure(mut objects: dwg.write.NamedObjects, mut system: model.network.System,
+    handle: u64, split: Option<(model.types.Vec2, u64, u64)>) -> bool {
+    if !system.pressure || system.handle == 0u64 || handle == 0u64 { return false }
+    let by_handle = Map.new<u64, u64>()
+    let i = 0u64
+    for item in objects.aec {
+        if by_handle.contains(item.handle) || item.handle == system.handle { return false }
+        by_handle.insert(item.handle, i)
+        i = i + 1u64
+    }
+    let at = by_handle.lookup(handle) ?? return false
+    let snap = pressure_snapshot(objects.aec[at]) ?? return false
+    if snap.links.network != system.handle || snap.links.list != system.list { return false }
+    let name = objects.aec[at].dxf_name.clone()
+    let replacements = Vec.new<dwg.write.Body>()
+    if split is .Some(spec) {
+        if name != "AECC_PRESSUREPIPE" || spec.1 == spec.2 { return false }
+        for id in [spec.1, spec.2] { if id == 0u64 || id == system.handle || by_handle.contains(id) { return false } }
+        let (middle, a, b) = snap.start.split_at(snap.end, snap.bulge, spec.0) ?? return false
+        let diameter = pressure_diameter(objects.aec[at]) ?? return false
+        let n = system.pipes.len()
+        let first = half_pipe(objects.aec[at], snap, spec.1, middle, false, a, n, diameter) ?? return false
+        let second = half_pipe(objects.aec[at], snap, spec.2, middle, true, b, n + 1u64, diameter) ?? return false
+        replacements.push(move second)
+        replacements.push(move first)
+    }
+    let updates = Vec.new<civil.pipe.Connection>()
+    let seen = Map.new<u64, bool>()
+    for peer in snap.peers {
+        if peer.0 == 0u64 || seen.contains(peer.0) { continue }
+        let index = by_handle.lookup(peer.0) ?? return false
+        if index == at { return false }
+        let changes = Vec.new<PortChange>()
+        i = 0u64
+        while i < snap.peers.len() {
+            if snap.peers[i].0 == peer.0 {
+                let id = if split is .Some(spec) { if i == 0u64 { spec.1 } else { spec.2 } } else { 0u64 }
+                changes.push(PortChange {
+                    port: snap.peers[i].1.to_u64(), expected: handle, previous: i.to_i32(), target: id, other: if id == 0u64 { -1i32 } else { i.to_i32() },
+                })
+            }
+            i = i + 1u64
+        }
+        let (change, _) = update_connections(objects.aec[index], index, changes.view_of()) ?? return false
+        if change.network != system.handle { return false }
+        updates.push(move change)
+        seen.insert(peer.0, true)
+    }
+    let removed = if name == "AECC_PRESSUREPIPE" { remove_member(mut system.pipes, handle) }
+        else if name == "AECC_FITTING" { remove_member(mut system.fittings, handle) }
+        else { remove_member(mut system.appurtenances, handle) }
+    if !removed { return false }
+    while updates.len() > 0u64 {
+        let item = updates.pop() ?? return false
+        objects.aec[item.index].main = move item.main
+        objects.aec[item.index].references = move item.refs
+    }
+    try { let _ = objects.aec.remove(at)? } catch { std.NotFound { .. } => return false }
+    while replacements.len() > 0u64 {
+        let body = replacements.pop() ?? return false
+        system.pipes.push(body.handle)
+        objects.aec.push(move body)
+    }
+    true
+}
+
+pub fn remove_part(mut objects: dwg.write.NamedObjects, mut system: model.network.System, handle: u64) -> bool {
+    replace_pressure(mut objects, mut system, handle, .None)
+}
+
+pub fn split(mut objects: dwg.write.NamedObjects, mut system: model.network.System,
+    pipe: u64, at: model.types.Vec2, first: u64, second: u64) -> bool {
+    replace_pressure(mut objects, mut system, pipe, .Some((at, first, second)))
+}

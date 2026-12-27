@@ -1,0 +1,103 @@
+namespace civil.surface
+
+priv fn labelled_section() -> Option<dwg.write.NamedObjects> {
+    let objects = dwg.write.NamedObjects.new()
+    let source = mesh_record()
+    let store = model.civil.Store.new()
+    let cursor = bits.stream.BitCursor.slice(0u64, source.len(), .AC1032)
+    if !read_tin(cursor, source.view_of(), 9u64, mut store) { return .None }
+    let body = tin_body(store, 0u64, .Some(0u64), "Ground", "") ?? return .None
+    objects.aec.push(move body)
+    let g = model.profile.Sampling.new(78u64, "Survey")
+    if !g.add(79u64, "A", 50.0, 22.0, 12.0) { return .None }
+    g.sources.push(move model.profile.Source { surface: 9u64, name: "Ground", first_section: 100u64 })
+    if !g.lines[0u64].add_view(80u64, "Cut", model.types.Vec2 {}, 0u64) { return .None }
+    if !civil.section.write(mut objects, move civil.alignment.sample_design(), "Track", 0u32, 0u64, [], [move g]) { return .None }
+    let styles = civil.label.install_styles(mut objects) ?? return .None
+    let anchor = model.types.Vec2 { x: -8.0, y: 18.0 }
+    if !civil.label.add_offset(mut objects, 1900u64, 80u64, styles.point, styles.marker, -5.0, 12.0, anchor, 0u32) { return .None }
+    if !civil.section.add_depth(mut objects, 1901u64, 80u64, styles.point, [-6.0, 2.0, 10.0, 8.0], anchor, 0u32) { return .None }
+    let handle = 1902u64
+    for kind in [civil.label.SectionKind.Offset(10.0), .Minor(5.0, 1902u64), .GradeBreak, .Segment, .Corridor] {
+        let d = civil.label.Section { handle, kind, section: 100u64, view: 80u64, style: styles.point }
+        if kind is .Offset(_) { d.marks.push(.Offset(-10.0)); d.marks.push(.Grade(1u8)); d.marks.push(.Elevation(0u8)) }
+        if kind is .Minor(_, _) { d.marks.push(.Minor(-5.0, 10.0)) }
+        if kind == .GradeBreak { for n in [9i32, 17i32, 9i32, 1i32] { d.marks.push(.GradeBreak(n)) } }
+        if kind == .Segment { d.marks.push(.Segment(1i32, 0.5)) }
+        if !civil.label.add_section(mut objects, d) { return .None }
+        handle = handle + 1u64
+    }
+    .Some(move objects)
+}
+
+test "section measurements retain anchors and minor labels reference the same view" {
+    let objects = labelled_section() ?? fail civil.record.Error { msg: "Missing section labels" }
+    let bytes = dwg.write.objects(model.doc.CadDocument.new(), objects)?
+    let scan = civil.record.scan(bytes.view_of())?
+    let i = scan.records.len() - 7u64
+    let depth = scan.label_entity(i + 1u64) ?? fail civil.record.Error { msg: "Missing depth" }
+    let levels = depth.levels() ?? fail civil.record.Error { msg: "Missing depth values" }
+    assert levels.len() == 4u64 && levels[0u64] == -6.0 && levels[2u64] == 10.0
+    assert !depth.set_levels([1.0, 4.0])
+    assert depth.set_levels([1.0, 4.0, 0.0, 11.5])
+    let patched = civil.label.patch_group(bytes.view_of(), scan.records[i + 1u64].handle, depth.group)?
+    let after = civil.record.scan(patched.view_of())?
+    let updated = after.label_entity(i + 1u64) ?? fail civil.record.Error { msg: "Missing updated depth" }
+    let result = updated.levels() ?? fail civil.record.Error { msg: "Missing updated values" }
+    assert result[2u64] == 0.0 && result[3u64] == 11.5 && updated.anchor() == depth.anchor()
+    let minor = after.label_entity(i + 3u64) ?? fail civil.record.Error { msg: "Missing minor labels" }
+    assert minor.section_mark(0u64) == .Some(.Minor(-5.0, 10.0))
+    let offsets = after.label_entity(i + 2u64) ?? fail civil.record.Error { msg: "Missing offsets" }
+    assert offsets.section_mark(1u64) == .Some(.Grade(1u8)) && offsets.section_mark(2u64) == .Some(.Elevation(0u8))
+    assert minor.references[7u64].1 == scan.records[i + 2u64].handle
+    assert minor.references[4u64].1 == after.profiles.views[0u64].handle
+}
+
+priv fn refused_values(raw: [u8], handle: u64) -> bool {
+    try { let _ = civil.label.set_offset(raw, handle, 2.0, 3.0)?; false }
+    catch { civil.record.Error { .. } => true }
+}
+
+priv fn refused_removal(raw: [u8], handle: u64, index: u64) -> bool {
+    try { let _ = civil.label.remove_section(raw, handle, index)?; false }
+    catch { civil.record.Error { .. } => true }
+}
+
+test "an offset elevation label takes new values in place and is restyled and removed" {
+    let objects = labelled_section() ?? fail civil.record.Error { msg: "Missing section labels" }
+    let bytes = dwg.write.objects(model.doc.CadDocument.new(), objects)?
+    let scan = civil.record.scan(bytes.view_of())?
+    let i = scan.records.len() - 7u64
+    let label = scan.records[i].handle
+    let before = scan.label_entity(i) ?? fail civil.record.Error { msg: "Missing offset label" }
+    let changed = civil.label.set_offset(bytes.view_of(), label, 0.0, 41.5)?
+    let after = civil.record.scan(changed.view_of())?
+    let group = after.label_group(i) ?? fail civil.record.Error { msg: "Missing group" }
+    for key in group.labels[0u64].nodes[0u64].keys {
+        assert key.value == .Number(if key.key == 0x0201D009u32 { 0.0 } else { 41.5 })
+    }
+    assert group.settings.doubles == before.group.settings.doubles && group.residual == before.group.residual
+    assert refused_values(changed.view_of(), label)
+    assert refused_values(bytes.view_of(), scan.records[i + 1u64].handle)
+    assert refused_values(bytes.view_of(), 0xDEADu64)
+    let gone = civil.record.remove(bytes.view_of(), label)?
+    assert civil.record.scan(gone.view_of())?.records.len() == scan.records.len() - 1u64
+}
+
+test "a section label leaves its group with its own references" {
+    let objects = labelled_section() ?? fail civil.record.Error { msg: "Missing section labels" }
+    let bytes = dwg.write.objects(model.doc.CadDocument.new(), objects)?
+    let scan = civil.record.scan(bytes.view_of())?
+    let row = scan.records.len() - 5u64
+    let group = scan.records[row].handle
+    let before = scan.label_entity(row) ?? fail civil.record.Error { msg: "Missing offset group" }
+    let n = before.group.labels.len()
+    let less = civil.label.remove_section(bytes.view_of(), group, 0u64)?
+    let after = civil.record.scan(less.view_of())?
+    let e = after.label_entity(row) ?? fail civil.record.Error { msg: "Missing group" }
+    assert e.group.labels.len() == n - 1u64 && e.references.len() == before.references.len() - 2u64
+    assert e.references[4u64] == before.references[4u64]
+    assert refused_removal(bytes.view_of(), group, n)
+    let dragged = civil.label.drag(bytes.view_of(), group, 0u64, model.types.Vec3 { x: 1.0, y: 2.0, z: 0.0 })?
+    assert refused_removal(dragged.view_of(), group, 0u64)
+}

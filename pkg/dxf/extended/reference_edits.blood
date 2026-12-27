@@ -1,0 +1,151 @@
+namespace dxf.extended
+
+@derive(Copy)
+priv enum DefinitionSlot {
+    Underlay(u64)
+    Model(u64)
+    Cloud(u64)
+    Reactor(u64)
+    Geo(u64)
+}
+
+priv fn underlay_load(raw: [u8], unloaded: bool) -> Option<Vec<u8>> {
+    let r = ExtCursor { len:raw.len() }
+    let link = ExtensionLink {}
+    let app = raw.len()
+    let stop = raw.len()
+    let value = raw.len()
+    let end = raw.len()
+    let active = false
+    let others = false
+    while r.at < r.len {
+        let p = next_pair(raw,mut r)
+        if !p.valid { return .None }
+        if extension_pair(mut link,raw,p) { continue }
+        if p.code == 1001i64 {
+            if active { stop = p.pair_start }
+            active = eq_kw(pair_bytes(raw,p),"ACAD")
+            if active {
+                if app != raw.len() { return .None }
+                app = p.pair_start
+            }
+        } else if active {
+            if p.code == 1000i64 && eq_kw(pair_bytes(raw,p),"NOLOAD") {
+                if value != raw.len() { return .None }
+                value = p.pair_start
+                end = r.at
+            } else { others = true }
+        }
+    }
+    if link.depth != 0u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    if unloaded == (value != raw.len()) { out.push_bytes(raw) }
+    else if unloaded {
+        out.push_bytes(raw[0u64..stop])
+        if app == raw.len() { w_str(mut out,1001i64,"ACAD") }
+        w_str(mut out,1000i64,"NOLOAD")
+        out.push_bytes(raw[stop..raw.len()])
+    } else {
+        let begin = if others { value } else { app }
+        out.push_bytes(raw[0u64..begin])
+        out.push_bytes(raw[end..raw.len()])
+    }
+    .Some(out.into_vec())
+}
+
+priv fn edited_underlay(v: model.extended.UnderlayDefinition, raw: [u8]) -> Option<Vec<u8>> {
+    if !proxy_line(v.path) || !proxy_line(v.page) { return .None }
+    let r = ExtCursor { len:raw.len() }
+    let p = next_pair(raw,mut r)
+    let cls = model.extended.underlay_class(model.extended.underlay_index(v.kind))
+    if !p.valid || p.code != 0i64 || !eq_kw(pair_bytes(raw,p),cls.definition) { return .None }
+    let fields = Vec.new<FieldEdit>()
+    plot_text(mut fields,1i64,v.path)
+    plot_text(mut fields,2i64,v.page)
+    let body = definition_fields(raw,v.handle,v.owner,"AcDbUnderlayDefinition",mut fields) ?? return .None
+    underlay_load(body.view_of(),v.unloaded)
+}
+
+priv fn definition_bounds(mut fields: Vec<FieldEdit>, low: model.types.Vec3, high: model.types.Vec3) -> bool {
+    for n in [low.x,low.y,low.z,high.x,high.y,high.z] {
+        if !std.f64.is_finite(n) { return false }
+    }
+    layout_point(mut fields,10i64,low,model.types.Vec3 {})
+    layout_point(mut fields,11i64,high,model.types.Vec3 {})
+    true
+}
+
+priv fn edited_model(v: model.extended.CoordinationDefinition, raw: [u8]) -> Option<Vec<u8>> {
+    if !proxy_line(v.path) { return .None }
+    let fields = Vec.new<FieldEdit>()
+    plot_short(mut fields,70i64,v.flags,0i16)
+    plot_text(mut fields,1i64,v.path)
+    fields.push(FieldEdit { code:290i64,value:.Bool(v.status),required:v.status || v.host_drawing_visibility })
+    if !definition_bounds(mut fields,v.extents_min,v.extents_max) { return .None }
+    fields.push(FieldEdit { code:290i64,value:.Bool(v.host_drawing_visibility),required:v.host_drawing_visibility })
+    definition_fields(raw,v.handle,v.owner,"AcDbNavisworksModelDef",mut fields)
+}
+
+priv fn cloud_fields(raw: [u8], h: u64, owner: u64, kind: u64, version: i32, mut fields: Vec<FieldEdit>) -> Option<Vec<u8>> {
+    let (_,subclass,_) = model.extended.cloud_class(kind)
+    fields.push(FieldEdit { code:90i64,value:.I32(version),required:version != 0i32,fixed:true })
+    definition_fields(raw,h,owner,subclass,mut fields)
+}
+
+priv fn edited_cloud(v: model.extended.CloudDefinition, raw: [u8]) -> Option<Vec<u8>> {
+    if !proxy_line(v.file) || v.count > 9223372036854775807u64 { return .None }
+    let fields = Vec.new<FieldEdit>()
+    plot_text(mut fields,1i64,v.file)
+    fields.push(FieldEdit { code:280i64,value:.Byte(if v.loaded { 1u8 } else { 0u8 }),required:v.loaded })
+    fields.push(FieldEdit { code:160i64,value:.I64(v.count.to_i64()),required:v.count != 0u64 })
+    if !definition_bounds(mut fields,v.min,v.max) { return .None }
+    cloud_fields(raw,v.handle,v.owner,2u64 + model.extended.cloud_index(v.extended),v.version,mut fields)
+}
+
+priv fn edited_reference(d: Doc, h: u64, slot: DefinitionSlot, raw: [u8]) -> Option<Vec<u8>> {
+    let e = d.ext_entities
+    match slot {
+        .Underlay(i) => {
+            if i >= e.underlay_defs.len() || e.underlay_defs[i].handle != h { return .None }
+            edited_underlay(e.underlay_defs[i],raw)
+        }
+        .Model(i) => {
+            if i >= e.coordination_defs.len() || e.coordination_defs[i].handle != h { return .None }
+            edited_model(e.coordination_defs[i],raw)
+        }
+        .Cloud(i) => {
+            if i >= e.cloud_defs.len() || e.cloud_defs[i].handle != h { return .None }
+            edited_cloud(e.cloud_defs[i],raw)
+        }
+        .Geo(i) => {
+            if i >= d.geodata.len() || d.geodata[i].handle != h { return .None }
+            edited_geo(d.geodata[i],raw)
+        }
+        .Reactor(i) => {
+            if i >= e.cloud_reactors.len() || e.cloud_reactors[i].handle != h { return .None }
+            let v = e.cloud_reactors[i]
+            let fields = Vec.new<FieldEdit>()
+            cloud_fields(raw,h,v.owner,4u64 + model.extended.cloud_index(v.extended),v.version,mut fields)
+        }
+    }
+}
+
+pub fn Doc.relink_definition(mut d: Doc, h: u64, path: str) -> bool {
+    if path == "" || !proxy_line(path) { return false }
+    if d.objects.imagedef(h) is .Some(image) {
+        let v = image.to_owned()
+        v.file_name = path.clone()
+        return d.put_image(move v)
+    }
+    let slot = d.linked_slots.lookup(h) ?? return false
+    let raw = d.record_sources.get_view(h) ?? return false
+    if edited_reference(d,h,slot,raw.view_of()) is .None { return false }
+    match slot {
+        .Underlay(i) => { d.ext_entities.underlay_defs[i].path = path.clone() }
+        .Model(i) => { d.ext_entities.coordination_defs[i].path = path.clone() }
+        .Cloud(i) => { d.ext_entities.cloud_defs[i].file = path.clone() }
+        .Reactor(_) => { return false }
+        .Geo(_) => { return false }
+    }
+    true
+}

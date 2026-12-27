@@ -1,0 +1,176 @@
+namespace dxf.extended
+
+pub struct XDataEdit {
+    pub handle: u64
+    pub app: model.xdata.AppXData
+    pub remove: bool = false
+}
+
+priv fn valid_point(p: model.types.Vec3) -> bool {
+    std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.is_finite(p.z)
+}
+
+priv fn valid_data_text(s: str, page: dxf.codepage.CodePage) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 0u8 { return false }
+        i = i + 1u64
+    }
+    if page == .Utf8 { return s.len() <= 255u64 }
+    dxf.codepage.encode_legacy(s, page).len() <= 255u64
+}
+
+priv fn valid_edit(edit: XDataEdit, page: dxf.codepage.CodePage) -> bool {
+    let name = edit.app.app_name
+    if edit.handle == 0u64 || name == "" || !valid_data_text(name, page) { return false }
+    if model.types.trim_ascii(std.bytes.of_str(name).view_of()).len() != name.len() { return false }
+    if edit.remove { return edit.app.values.len() == 0u64 }
+    let depth = 0u64
+    for value in edit.app.values {
+        let ok = match value {
+            .Str(s) => valid_data_text(s, page)
+            .LayerName(s) => s != "" && valid_data_text(s, page)
+            .BinaryChunk(b) => b.len() <= 127u64
+            .ControlBrace(open) => {
+                if !open && depth == 0u64 { return false }
+                depth = if open { depth + 1u64 } else { depth - 1u64 }
+                true
+            }
+            .Real3(p) => valid_point(p)
+            .WorldPosition(p) => valid_point(p)
+            .WorldDisplacement(p) => valid_point(p)
+            .WorldDirection(p) => valid_point(p)
+            .Real(x) => std.f64.is_finite(x)
+            .Distance(x) => std.f64.is_finite(x)
+            .ScaleFactor(x) => std.f64.is_finite(x)
+            _ => true
+        }
+        if !ok { return false }
+    }
+    depth == 0u64
+}
+
+priv fn emit_edit(mut out: std.bytes.Bytes, edit: XDataEdit, page: dxf.codepage.CodePage, cursor: ObjectCursor) fails { dxf.write.DeltaError } {
+    if edit.remove { return }
+    let text = std.bytes.Bytes.new()
+    edit.app.write_dxf(mut text)
+    let body = std.bytes.Bytes.new()
+    dxf.read.encode_groups(text.view_of(), page, .Ascii, Map.new<str, bool>(), mut body)
+    if cursor.bin.len > 0u64 {
+        try { dxf.binary.write_pairs_page(mut out, body.view_of(), cursor.bin.single_byte_codes, page)? }
+        catch { dxf.binary.Error { msg } => fail dxf.write.DeltaError { msg } }
+    } else { out.push_bytes(body.view_of()) }
+}
+
+priv fn application_key(src: [u8], p: ExtPair, page: dxf.codepage.CodePage, binary: bool) -> str {
+    let text = dxf.read.text_bytes(pair_bytes(src, p), page)
+    dxf.text.decode(mut text, binary, page)
+    std.text.upper(text)
+}
+
+priv fn data_code(code: i64) -> bool {
+    (code >= 1000i64 && code <= 1005i64) || (code >= 1010i64 && code <= 1013i64)
+        || (code >= 1020i64 && code <= 1023i64) || (code >= 1030i64 && code <= 1033i64)
+        || (code >= 1040i64 && code <= 1042i64) || code == 1070i64 || code == 1071i64
+}
+
+pub fn patch_xdata(src: [u8], edits: [XDataEdit]) -> Vec<u8> fails { dxf.write.DeltaError } {
+    let page = dxf.read.source_page(src)
+    let hosts = Map.new<u64, u64>()
+    let links = Vec.with_capacity<u64>(edits.len())
+    let seen = Vec.with_capacity<bool>(edits.len())
+    let keys = Vec.with_capacity<str>(edits.len())
+    for edit in edits {
+        if !valid_edit(edit, page) { fail dxf.write.DeltaError { msg:"Invalid DXF XDATA edit" } }
+        links.push(edits.len())
+        seen.push(false)
+        keys.push(std.text.upper(edit.app.app_name))
+    }
+    let i = edits.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let h = edits[i].handle
+        links[i] = hosts.lookup(h) ?? edits.len()
+        hosts.insert(h, i)
+    }
+    let registered = Map.new<str, bool>()
+    registered.insert("ACAD", true)
+    let selected = Map.new<str, u64>()
+    let cursor = ObjectCursor { text:ExtCursor { at:dxf.read.text_offset(src), len:src.len() } }
+    let binary = dxf.binary.is_binary(src)
+    if binary {
+        cursor.bin = try { dxf.binary.open_binary_cursor(src)? }
+            catch { dxf.binary.Error { msg } => fail dxf.write.DeltaError { msg } }
+    }
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let start = 0u64
+    let inside = false
+    let tables = false
+    let appid = false
+    let head = edits.len()
+    let handle_code = 0i64
+    let skipping = false
+    let count = 0u64
+    while true {
+        let p = object_pair(mut cursor, src)?
+        if !p.valid { fail dxf.write.DeltaError { msg:"Truncated DXF XDATA stream" } }
+        if skipping {
+            if p.code >= 1000i64 && p.code <= 1071i64 && p.code != 1001i64 {
+                if !data_code(p.code) { fail dxf.write.DeltaError { msg:"Unknown XDATA group" } }
+                continue
+            }
+            start = p.pair_start
+            skipping = false
+        }
+        if p.code == 0i64 {
+            while head < edits.len() {
+                if !seen[head] {
+                    if edits[head].remove { fail dxf.write.DeltaError { msg:"Missing XDATA application" } }
+                    if !registered.contains(keys[head]) { fail dxf.write.DeltaError { msg:"Unregistered XDATA application" } }
+                    out.push_bytes(src[start..p.pair_start])
+                    emit_edit(mut out, edits[head], page, cursor)?
+                    start = p.pair_start
+                }
+                head = links[head]
+            }
+            let kind = pair_bytes(src, p)
+            if eq_kw(kind, "EOF") { break }
+            if eq_kw(kind, "SECTION") {
+                let q = object_pair(mut cursor, src)?
+                if !q.valid || q.code != 2i64 { fail dxf.write.DeltaError { msg:"Missing DXF section name" } }
+                let name = pair_bytes(src, q)
+                tables = eq_kw(name, "TABLES")
+                inside = tables || eq_kw(name, "ENTITIES") || eq_kw(name, "OBJECTS") || eq_kw(name, "BLOCKS")
+            } else if eq_kw(kind, "ENDSEC") { inside = false; tables = false }
+            appid = tables && eq_kw(kind, "APPID")
+            handle_code = if tables && eq_kw(kind, "DIMSTYLE") { 105i64 } else { 5i64 }
+        } else if inside {
+            if appid && p.code == 2i64 { registered.insert(application_key(src, p, page, binary), true) }
+            if p.code == handle_code {
+                handle_code = -1i64
+                let h = pair_handle(src, p)
+                head = hosts.lookup(h) ?? continue
+                if head == edits.len() { fail dxf.write.DeltaError { msg:"Duplicate DXF host handle" } }
+                hosts.insert(h, edits.len())
+                count = count + 1u64
+                selected.clear()
+                let j = head
+                while j < edits.len() {
+                    if selected.contains(keys[j]) { fail dxf.write.DeltaError { msg:"Duplicate XDATA edit" } }
+                    selected.insert(keys[j].clone(), j)
+                    j = links[j]
+                }
+            } else if head < edits.len() && p.code == 1001i64 {
+                let j = selected.lookup(application_key(src, p, page, binary)) ?? continue
+                if seen[j] { fail dxf.write.DeltaError { msg:"Duplicate XDATA application" } }
+                seen[j] = true
+                out.push_bytes(src[start..p.pair_start])
+                emit_edit(mut out, edits[j], page, cursor)?
+                skipping = true
+            }
+        }
+    }
+    if inside || count != hosts.len() { fail dxf.write.DeltaError { msg:"Incomplete XDATA host selection" } }
+    out.push_bytes(src[start..src.len()])
+    out.into_vec()
+}

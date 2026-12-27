@@ -1,0 +1,151 @@
+namespace plot.render
+
+priv fn coordinates(mut out: std.bytes.Bytes, x: f64, y: f64) {
+    model.types.push_f64(mut out, x)
+    out.push_byte(32u8)
+    model.types.push_f64(mut out, y)
+}
+
+priv fn affine(mut out: std.bytes.Bytes, x: f64, y: f64, ux: f64, uy: f64, vx: f64, vy: f64) {
+    coordinates(mut out, ux, uy)
+    out.push_byte(32u8)
+    coordinates(mut out, vx, vy)
+    out.push_byte(32u8)
+    coordinates(mut out, x, y)
+}
+
+priv fn resources(s: Scene) -> Vec<u64> {
+    let ids = Vec.filled<u64>(s.images.len(), 0u64)
+    let next = 5u64
+    for p in s.stamps {
+        if p.image < ids.len() && ids[p.image] == 0u64 {
+            ids[p.image] = next
+            next = next + 2u64
+        }
+    }
+    ids
+}
+
+fn svg_images(s: Scene, base: f64, flip: f64, mut out: std.bytes.Bytes) {
+    if s.stamps.len() == 0u64 { return }
+    let ids = resources(s)
+    out.push_str("<defs>\n")
+    let i = 0u64
+    while i < ids.len() {
+        let id = ids[i]
+        if id != 0u64 {
+            let raw = plot.raster.Framebuffer.encode_png(s.images[i])
+            out.push_str("<image image-rendering=\"pixelated\" id=\"img$id\" width=\"1\" height=\"1\" preserveAspectRatio=\"none\" href=\"data:image/png;base64,")
+            out.push_str(std.enc.base64_str(raw.view_of(), .Standard))
+            out.push_str("\"/>\n")
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    for p in s.stamps {
+        if p.clip.len() > 0u64 {
+            out.push_str("<clipPath id=\"mask$i\">")
+            let j = 0u64
+            while j + 3u64 <= p.clip.len() {
+                out.push_str("<polygon points=\"")
+                for k in [0u64, 1u64, 2u64] {
+                    let pt = p.clip[j + k]
+                    coordinates(mut out, pt.0 - base, flip - pt.1)
+                    out.push_byte(32u8)
+                }
+                out.push_str("\"/>")
+                j = j + 3u64
+            }
+            out.push_str("</clipPath>\n")
+        }
+        i = i + 1u64
+    }
+    out.push_str("</defs>\n")
+    i = 0u64
+    for p in s.stamps {
+        if p.image < ids.len() {
+            let id = ids[p.image]
+            if p.clip.len() > 0u64 { out.push_str("<g clip-path=\"url(#mask$i)\">") }
+            out.push_str("<use href=\"#img$id\" transform=\"matrix(")
+            affine(mut out, p.x - base, flip - p.y, p.ux, -p.uy, p.vx, -p.vy)
+            out.push_str(")\"/>")
+            if p.clip.len() > 0u64 { out.push_str("</g>") }
+            out.push_byte(10u8)
+        }
+        i = i + 1u64
+    }
+}
+
+fn pdf_images(s: Scene, ids: [u64], scale: f64, dx: f64, dy: f64, mut out: std.bytes.Bytes) {
+    for p in s.stamps {
+        if p.image >= ids.len() { continue }
+        let id = ids[p.image]
+        out.push_str("q\n")
+        if p.clip.len() != 0u64 {
+            let j = 0u64
+            while j + 3u64 <= p.clip.len() {
+                for k in [0u64, 1u64, 2u64] {
+                    let pt = p.clip[j + k]
+                    coordinates(mut out, dx + scale * pt.0, dy + scale * pt.1)
+                    out.push_str(if k == 0u64 { " m " } else { " l " })
+                }
+                out.push_str("h\n")
+                j = j + 3u64
+            }
+            out.push_str("W n\n")
+        }
+        affine(mut out, dx + scale * (p.x + p.vx), dy + scale * (p.y + p.vy), scale * p.ux, scale * p.uy, -scale * p.vx, -scale * p.vy)
+        out.push_str(" cm\n/Im$id Do\nQ\n")
+    }
+}
+
+fn pdf_resources(ids: [u64], mut out: std.bytes.Bytes) {
+    if ids.len() == 0u64 { return }
+    out.push_str("/XObject << ")
+    for id in ids {
+        if id != 0u64 { out.push_str("/Im$id $id 0 R ") }
+    }
+    out.push_str(">> ")
+}
+
+priv fn image_object(image: plot.raster.Framebuffer, id: u64, pixels: [u8], gray: bool, mut out: std.bytes.Bytes) {
+    let raw = std.compress.deflate.deflate_zlib(pixels)
+    let w = image.width
+    let h = image.height
+    let n = raw.len()
+    out.push_str("$id 0 obj\n<< /Type /XObject /Subtype /Image /Width $w /Height $h /BitsPerComponent 8 /ColorSpace ")
+    if gray { out.push_str("/DeviceGray") }
+    else {
+        let mask = id + 1u64
+        out.push_str("/DeviceRGB /SMask $mask 0 R")
+    }
+    out.push_str(" /Filter /FlateDecode /Length $n >>\nstream\n")
+    out.push_bytes(raw.view_of())
+    out.push_str("\nendstream\nendobj\n")
+}
+
+fn pdf_image_objects(s: Scene, ids: [u64], mut out: std.bytes.Bytes) -> Vec<u64> {
+    let offsets = Vec.new<u64>()
+    for p in s.stamps {
+        if p.image >= ids.len() { continue }
+        let id = ids[p.image]
+        if id != offsets.len() + 5u64 { continue }
+        let image = s.images[p.image]
+        let n = image.pixels.len() / 4u64
+        let rgb = Vec.with_capacity<u8>(n * 3u64)
+        let alpha = Vec.with_capacity<u8>(n)
+        let i = 0u64
+        while i < n * 4u64 {
+            rgb.push(image.pixels[i])
+            rgb.push(image.pixels[i + 1u64])
+            rgb.push(image.pixels[i + 2u64])
+            alpha.push(image.pixels[i + 3u64])
+            i = i + 4u64
+        }
+        offsets.push(out.len())
+        image_object(image, id, rgb.view_of(), false, mut out)
+        offsets.push(out.len())
+        image_object(image, id + 1u64, alpha.view_of(), true, mut out)
+    }
+    offsets
+}

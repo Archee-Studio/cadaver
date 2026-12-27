@@ -1,0 +1,184 @@
+namespace civil.grading
+
+priv fn grading_objects() -> dwg.write.NamedObjects {
+    let objects = dwg.write.NamedObjects.new()
+    let _ = add_groups(mut objects, 700u64, 701u64, [])
+    let b = dwg.write.Body.new("AECC_GRADING_CRITERIA", 702u64)
+    b.owner = 700u64
+    b.main.write_bs(0x04BEi16)
+    for v in [7i32, 1i32, 11i32, 0i32, 0i32] { b.main.write_bl(v) }
+    b.main.write_bit(true)
+    b.main.write_byte(10u8)
+    for v in [0x02033102i32, 0x02033101i32, 0x02033112i32] {
+        b.main.write_bl(v)
+        b.main.write_bd(0.25)
+    }
+    b.main.write_bl(0x10033008i32)
+    b.main.write_bl(0x0D433001i32)
+    b.main.write_bl(3i32)
+    b.main.write_bl(0x4D433120i32)
+    b.main.write_bl(0x0D033100i32)
+    b.main.write_bl(0i32)
+    b.main.write_bl(0x1603101Ei32)
+    b.main.write_rull(0x12345678ABCDEF00u64)
+    b.main.write_bl(0x03034000i32)
+    b.main.write_byte(92u8)
+    b.main.write_bl(0x02033004i32)
+    b.main.write_bd(1.0)
+    b.main.write_3bits(3u8)
+    b.references.write_handle(4u8, 701u64)
+    b.references.write_handle(4u8, 0u64)
+    b.references.write_handle(4u8, 0u64)
+    b.text.write_text("Slope")
+    objects.aec.push(move b)
+    objects
+}
+
+priv fn rejected_criteria(data: [u8], handle: u64, edits: [CriteriaEdit]) -> bool {
+    try {
+        let _ = patch_criteria(data, handle, edits)?
+        false
+    } catch {
+        civil.record.Error { msg: _ } => true
+    }
+}
+
+test "grading criteria preserve defaults, derived references and slope copies across edits" {
+    let objects = grading_objects()
+    let data = dwg.write.objects(model.doc.CadDocument.new(), objects)?
+    let scan = civil.record.scan(data.view_of())?
+    let index = 2u64
+    let h = scan.records[index].handle
+    let initial = scan.grading_criteria(index)
+    assert initial is .Some(_)
+    if initial is .Some(c) {
+        assert c.references.len() == 1u64 && c.references[0u64] == scan.records[1u64].handle
+        assert c.derived.len() == 1u64 && c.derived[0u64] == 11i32
+        assert c.find(.Slope) is .None
+        assert matches_edit(c, CriteriaEdit { key: .SlopeFormat, locked: .Some(true), value: .Some(.Default) })
+        assert matches_edit(c, CriteriaEdit { key: .Target, value: .Some(.Mode(3i32)), locked: .Some(true) })
+        assert matches_edit(c, CriteriaEdit { key: .Created, value: .Some(.Stamp(0x12345678ABCDEF00u64)) })
+    }
+    let slope = CriteriaEdit { key: .CutSlope, value: .Some(.Number(0.0)), locked: .Some(true) }
+    let changes = [
+        slope,
+        CriteriaEdit { key: .CutSlopeFormat, value: .Some(.Mode(2i32)) },
+        CriteriaEdit { key: .Distance, value: .Some(.Number(8.125)) },
+        CriteriaEdit { key: .TargetSurface, value: .Some(.Surface(0x1234u64)) },
+    ]
+    let out = patch_criteria(data.view_of(), h, changes)?
+    let updated = civil.record.scan(out.view_of())?
+    let result = updated.grading_criteria(index)
+    assert result is .Some(_)
+    if result is .Some(c) {
+        for edit in changes { assert matches_edit(c, edit) }
+        assert c.settings[1u64].value == .Number(0.0)
+        assert !c.settings[1u64].locked && c.settings[0u64].locked
+        assert c.references[0u64] == scan.records[1u64].handle
+    }
+    assert rejected_criteria(data.view_of(), h, [slope, slope])
+    assert rejected_criteria(data.view_of(), h, [CriteriaEdit { key: .SlopeFormat, locked: .Some(false) }])
+    assert rejected_criteria(data.view_of(), h, [CriteriaEdit { key: .RelativeElevation, value: .Some(.Number(3.0)) }])
+    assert rejected_criteria(data.view_of(), h, [CriteriaEdit { key: .Target, value: .Some(.Mode(2i32)) }])
+}
+
+test "grading group trees share the point database root and retain tag order" {
+    let objects = dwg.write.NamedObjects.new()
+    let db = model.cogo.Database.new(701u64, 700u64)
+    assert db.add(move model.cogo.Point.new(702u64, 1u32, model.types.Vec3 { x: 5.0 }))
+    assert civil.point.write(mut objects, db, 0u32)
+    let groups = [GroupDraft.new(704u64, "West"), GroupDraft.new(705u64, "East")]
+    assert add_groups(mut objects, 700u64, 703u64, groups)
+    assert !add_groups(mut objects, 700u64, 706u64, [])
+    let data = dwg.write.objects(model.doc.CadDocument.new(), objects)?
+    let scan = civil.record.scan(data.view_of())?
+    assert scan.civil.database is .Some(_)
+    let tree = scan.grading_group(3u64)
+    assert tree is .Some(.Tree(_))
+    if tree is .Some(.Tree(entries)) {
+        assert entries.len() == 2u64
+        assert entries[0u64].name == "West" && entries[0u64].tag == 1u32
+        assert entries[1u64].handle == scan.records[5u64].handle
+    }
+    let named = scan.grading_group(5u64)
+    assert named is .Some(.Group(_))
+    if named is .Some(.Group(g)) { assert g.name == "East" && g.tag == 2u32 && g.parcel == 0u64 && g.members.len() == 0u64 }
+}
+
+test "grading group edits preserve creator and handle streams in both settings layouts" {
+    for old in [false, true] {
+        let objects = dwg.write.NamedObjects.new()
+        assert add_groups(mut objects, 700u64, 701u64, [GroupDraft.new(702u64, "West")])
+        let b = dwg.write.Body.new("AECC_GRADING_GROUP", 702u64)
+        b.owner = 701u64
+        b.main.write_bs(0x04BEi16)
+        b.main.write_bl(0x80000001u32.to_i32())
+        b.main.write_bl(0i32)
+        b.main.write_bl(0i32)
+        b.main.write_3bits(2u8)
+        b.main.write_2bits(2u8)
+        b.main.write_bit(true)
+        b.main.write_bit(false)
+        if old { b.main.write_byte(1u8) }
+        b.main.write_bd(1.0)
+        b.main.write_bd(0.1)
+        for word in ["West", "Finish", "Survey"] { b.text.write_text(word) }
+        b.references.write_handle(4u8, 0u64)
+        objects.aec[2u64] = move b
+        let raw = dwg.write.objects(model.doc.CadDocument.new(), objects)?
+        let before = civil.record.scan(raw.view_of())?
+        let out = patch_group(raw.view_of(), before.records[2u64].handle, "Finish phase 2", 2.75, 0.25)?
+        let scan = civil.record.scan(out.view_of())?
+        let result = scan.grading_group(2u64)
+        assert result is .Some(.Group(_))
+        if result is .Some(.Group(g)) {
+            assert g.name == "West" && g.description == "Finish phase 2" && g.creator == .Some("Survey")
+            assert g.settings is .Some(_)
+            if g.settings is .Some(s) {
+                assert s.spacing == 2.75 && s.angle == 0.25
+                if old { assert s.automatic_surface is .None }
+                else { assert s.automatic_surface == .Some(true) && s.volume_base == .Some(false) }
+            }
+        }
+    }
+}
+
+priv fn grading_member(handle: u64, parcel: u64, style: u64) -> dwg.write.Body {
+    let b = dwg.write.Body.new("AECC_GRADING", handle)
+    for word in [80u16, 256u16, 0xC76Au16, 80u16, 80u16, 0u16] { b.main.write_bs(word.to_i16()) }
+    b.main.write_bl(0x10025F04i32)
+    for word in [80u16, 0x1540u16, 0xC1C0u16] { b.main.write_bs(word.to_i16()) }
+    for h in [0u64, parcel, 0u64, 0u64, style, 0u64] { b.references.write_handle(4u8, h) }
+    b
+}
+
+test "grading group membership requires unique grading entities on a common parcel" {
+    let objects = dwg.write.NamedObjects.new()
+    for h in [701u64, 702u64] {
+        let parcel = dwg.write.Body.new("AECC_PARCEL", h)
+        parcel.main.write_bs(0x04BEi16)
+        objects.aec.push(move parcel)
+    }
+    objects.aec.push(move grading_member(703u64, 701u64, 702u64))
+    objects.aec.push(move grading_member(704u64, 702u64, 701u64))
+    let g = GroupDraft.new(706u64, "Drainage")
+    g.members.push(703u64)
+    g.members.push(704u64)
+    assert !add_groups(mut objects, 700u64, 705u64, [g.clone()])
+    g.members[1u64] = 703u64
+    assert !add_groups(mut objects, 700u64, 705u64, [g.clone()])
+    let _ = g.members.pop()?
+    assert add_groups(mut objects, 700u64, 705u64, [move g])
+    let data = dwg.write.objects(model.doc.CadDocument.new(), objects)?
+    let scan = civil.record.scan(data.view_of())?
+    let a = scan.grading(2u64)
+    assert a is .Some(_)
+    if a is .Some(entity) {
+        assert entity.parcel == scan.records[0u64].handle && entity.label_style == scan.records[1u64].handle
+        let record = scan.grading_group(6u64)
+        assert record is .Some(.Group(_))
+        if record is .Some(.Group(group)) {
+            assert group.parcel == entity.parcel && group.members.len() == 1u64 && group.members[0u64] == entity.handle
+        }
+    }
+}

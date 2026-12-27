@@ -1,0 +1,92 @@
+namespace civil.pressure
+
+priv fn pressure_ports(mut r: bits.stream.BitCursor, data: [u8], name: str) -> Option<u64> {
+    if !civil.pipe.part_head(mut r, data) { return .None }
+    if name == "AECC_PRESSUREPIPE" {
+        civil.pipe.skip(mut r, data, 36u64)
+        if r.has_error { return .None }
+        return .Some(2u64)
+    }
+    if name != "AECC_FITTING" && name != "AECC_APPURTENANCE" { return .None }
+    for _ in [0u8; 4] { let _ = civil.pipe.point(mut r, data) }
+    let n = civil.pipe.bl(mut r, data)
+    civil.pipe.skip(mut r, data, 2u64)
+    if r.has_error || n < 1i32 || n > 16i32 { return .None }
+    .Some(n.to_u64())
+}
+
+@derive(Copy)
+priv struct PortChange {
+    port: u64
+    expected: u64 = 0u64
+    previous: i32 = -1i32
+    target: u64
+    other: i32
+}
+
+priv fn update_connections(b: dwg.write.Body, index: u64, changes: [PortChange]) -> Option<(civil.pipe.Connection, model.types.Vec3)> {
+    let data = b.main.buffer.clone()
+    if b.main.bit_shift != 0u8 { data.push(b.main.last_byte) }
+    let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+    r.set_end(b.main.bit_position())
+    let count = pressure_ports(mut r, data.view_of(), b.dxf_name) ?? return .None
+    let handles = b.references.buffer.view_of()
+    let h = bits.stream.BitCursor.slice(0u64, handles.len(), .AC1032)
+    let (code, network) = h.read_handle(handles)
+    if h.has_error || code != 5u8 || network == 0u64 { return .None }
+    for _ in [0u8; 7] { let _ = h.read_handle(handles) }
+    let main = bits.stream.BitWriter.new(.AC1032)
+    let refs = bits.stream.BitWriter.new(.AC1032)
+    let location = model.types.Vec3 {}
+    let i = 0u64
+    let first = 0u64
+    let from = 0u64
+    let applied = 0u64
+    while i < count {
+        let (p, at, end) = civil.pipe.read_port(mut r, data.view_of(), b.dxf_name != "AECC_PRESSUREPIPE" && i + 1u64 == count)
+        let pos = h.bit_position()
+        let (kind, old) = h.read_handle(handles)
+        if r.has_error || h.has_error || kind != 4u8 { return .None }
+        for edit in changes {
+            if edit.port != i { continue }
+            if old != edit.expected || p.connected_port != edit.previous || at < first { return .None }
+            location = p.position
+            dwg.delta.copy_bit_range(mut main, data.view_of(), first, at)
+            main.write_bl(edit.other)
+            first = end
+            dwg.delta.copy_bit_range(mut refs, handles, from, pos)
+            refs.write_handle(4u8, edit.target)
+            from = h.bit_position()
+            applied = applied + 1u64
+        }
+        i = i + 1u64
+    }
+    if applied != changes.len() { return .None }
+    dwg.delta.copy_bit_range(mut main, data.view_of(), first, b.main.bit_position())
+    dwg.delta.copy_bit_range(mut refs, handles, from, handles.len() * 8u64)
+    .Some((move civil.pipe.Connection { index, network, main: move main, refs: move refs }, location))
+}
+
+pub fn connect(mut objects: dwg.write.NamedObjects, a: u64, port_a: u64, b: u64, port_b: u64) -> bool {
+    if a == b || a == 0u64 || b == 0u64 || port_a >= 16u64 || port_b >= 16u64 { return false }
+    let x = objects.aec.len()
+    let y = x
+    let i = 0u64
+    while i < objects.aec.len() {
+        if objects.aec[i].handle == a { x = i }
+        if objects.aec[i].handle == b { y = i }
+        i = i + 1u64
+    }
+    if x == i || y == i { return false }
+    let (left, p) = update_connections(objects.aec[x], x, [PortChange { port: port_a, target: b, other: port_b.to_i32() }]) ?? return false
+    let (right, q) = update_connections(objects.aec[y], y, [PortChange { port: port_b, target: a, other: port_a.to_i32() }]) ?? return false
+    let dx = p.x - q.x
+    let dy = p.y - q.y
+    let dz = p.z - q.z
+    if left.network != right.network || dx * dx + dy * dy + dz * dz > 1e-12 { return false }
+    objects.aec[x].main = move left.main
+    objects.aec[x].references = move left.refs
+    objects.aec[y].main = move right.main
+    objects.aec[y].references = move right.refs
+    true
+}

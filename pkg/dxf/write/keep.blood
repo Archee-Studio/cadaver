@@ -1,0 +1,403 @@
+namespace dxf.write
+
+priv struct Keeping {
+    moved: Map<u64, u64> = Map.new<u64, u64>()
+    held: Map<u64, bool> = Map.new<u64, bool>()
+    queue: Vec<(u64, u64, u64)> = Vec.new<(u64, u64, u64)>()
+    next: u64 = 1u64
+}
+
+@derive(Copy)
+priv struct Spot {
+    area: u8
+    at: u64
+    owner: u64
+    reacting: bool
+    extended: bool
+    stop: u64
+}
+
+priv struct Survey {
+    found: Map<u64, Spot> = Map.new<u64, Spot>()
+    missing: Map<u64, bool> = Map.new<u64, bool>()
+    classes: Map<str, bool> = Map.new<str, bool>()
+    seed_from: u64 = 0u64
+    seed_to: u64 = 0u64
+    root: u64 = 0u64
+    root_end: u64 = 0u64
+    names: Map<str, bool> = Map.new<str, bool>()
+    declare: u64 = 0u64
+    tables: u64 = 0u64
+    end: u64 = 0u64
+}
+
+priv fn section_at(src: [u8], name: str, from: u64, back: bool) -> Option<u64> {
+    let mark = "\n2\n$name\n"
+    let want = std.bytes.of_str(mark).view_of()
+    if src.len() < want.len() { return .None }
+    let last = src.len() - want.len()
+    let i = if back { last } else { from }
+    while i <= last {
+        if src[i] == 10u8 && model.types.is_same(src[i..i + want.len()], mark) && i >= 9u64 && model.types.is_same(src[i - 9u64..i], "0\nSECTION") { return .Some(i - 9u64) }
+        if back {
+            if i <= from { break }
+            i = i - 1u64
+        } else { i = i + 1u64 }
+    }
+    .None
+}
+
+priv fn Survey.scan(mut s: Survey, src: [u8], from: u64, stop: u64) {
+    let at = from
+    let section = ""
+    let kind = ""
+    let handle = 0u64
+    let owner = 0u64
+    let spot = 0u64
+    let braced = false
+    let reacting = false
+    let extended = false
+    let top = false
+    while at < stop {
+        let start = at
+        let (a, b) = kept_line(src, mut at)
+        if at >= stop { break }
+        let code = kept_code(src, a, b)
+        let (x, y) = kept_line(src, mut at)
+        if code == 0i64 {
+            if handle != 0u64 {
+                s.found.insert(handle, Spot { area: if section == "OBJECTS" { 2u8 } else if section == "TABLES" { 1u8 } else { 0u8 }, at: spot, owner, reacting, extended, stop: start })
+                let _ = s.missing.remove(handle)
+            }
+            if top { s.root = handle; s.root_end = start; top = false }
+            kind = std.bytes.to_str(src[x..y]) ?? ""
+            handle = 0u64
+            owner = 0u64
+            spot = 0u64
+            braced = false
+            reacting = false
+            extended = false
+            if kind == "ENDSEC" {
+                if section == "CLASSES" { s.declare = start }
+                if section == "OBJECTS" { s.end = start }
+                section = ""
+            }
+            continue
+        }
+        if code == 2i64 && kind == "SECTION" { section = std.bytes.to_str(src[x..y]) ?? "" }
+        else if code == 9i64 && model.types.is_same(src[x..y], "$$HANDSEED") {
+            let _ = kept_line(src, mut at)
+            let (p, q) = kept_line(src, mut at)
+            s.seed_from = p
+            s.seed_to = q
+        } else if code == 1i64 && kind == "CLASS" { s.classes.insert(std.bytes.to_str(src[x..y]) ?? "", true) }
+        else if code == 102i64 {
+            if spot == 0u64 { spot = start }
+            braced = x < y && src[x] == 123u8
+            if braced && model.types.is_same(src[x..y], "{ACAD_REACTORS") { reacting = true }
+            if braced && model.types.is_same(src[x..y], "{ACAD_XDICTIONARY") { extended = true }
+        } else if braced { continue }
+        else if (code == 5i64 || code == 105i64) && handle == 0u64 && section != "HEADER" { handle = kept_hex(src, x, y) }
+        else if code == 330i64 && owner == 0u64 {
+            if spot == 0u64 { spot = start }
+            owner = kept_hex(src, x, y)
+            if section == "OBJECTS" && kind == "DICTIONARY" && owner == 0u64 && s.root == 0u64 { top = true }
+        } else if code == 100i64 { if spot == 0u64 { spot = start } }
+        else if top && code == 3i64 {
+            s.names.insert(model.blocks.key(std.bytes.to_str(src[x..y]) ?? ""), true)
+        }
+    }
+}
+
+priv struct Splice {
+    at: u64
+    until: u64
+    text: Vec<u8>
+}
+
+priv fn holds(a: model.attached.Attached, h: u64, mut held: Map<u64, bool>, depth: u64) -> bool {
+    if held.lookup(h) is .Some(known) { return known }
+    let at = a.find(h) ?? return false
+    if depth > 32u64 { return false }
+    held.insert(h, false)
+    let found = a.items[at].class == "ACDBPLACEHOLDER"
+    if a.items[at].body is .Record(r) { found = r.entries_complete }
+    if a.items[at].body is .Scale(_) || a.items[at].body is .Variable(_, _) || a.items[at].body is .Wipeout(_) { found = true }
+    if a.items[at].body is .Group(_) || a.items[at].body is .Order(_) { found = true }
+    if a.items[at].body is .Dictionary(d) {
+        found = d.entries.is_empty()
+        for e in d.entries { if holds(a, e.1, mut held, depth + 1u64) { found = true } }
+    }
+    held.insert(h, found)
+    found
+}
+
+priv fn Keeping.adopt(mut k: Keeping, a: model.attached.Attached, used: Map<u64, Spot>, source: u64, owner: u64) -> u64 {
+    if source == 0u64 || k.moved.contains(source) || !holds(a, source, mut k.held, 0u64) { return 0u64 }
+    let at = a.find(source) ?? return 0u64
+    let h = source
+    if used.contains(source) {
+        h = k.next
+        k.next = k.next + 1u64
+    }
+    k.moved.insert(source, h)
+    k.queue.push((at, h, owner))
+    h
+}
+
+priv fn Keeping.target(k: Keeping, used: Map<u64, Spot>, source: u64) -> u64 {
+    if k.moved.lookup(source) is .Some(h) { return h }
+    if used.contains(source) { source } else { 0u64 }
+}
+
+priv fn class_of(item: model.attached.Item) -> Option<(str, str, i64)> {
+    if item.class == "ACDBPLACEHOLDER" { return .Some(("ACDBPLACEHOLDER", "AcDbPlaceHolder", 0i64)) }
+    if item.body is .Dictionary(d) && d.default_handle is .Some(_) { return .Some(("ACDBDICTIONARYWDFLT", "AcDbDictionaryWithDefault", 0i64)) }
+    match item.body {
+        .Scale(_) => .Some(("SCALE", "AcDbScale", 1153i64)),
+        .Variable(_, _) => .Some(("DICTIONARYVAR", "AcDbDictionaryVar", 0i64)),
+        .Wipeout(_) => .Some(("WIPEOUTVARIABLES", "AcDbWipeoutVariables", 0i64)),
+        .Order(_) => .Some(("SORTENTSTABLE", "AcDbSortentsTable", 0i64)),
+        _ => .None,
+    }
+}
+
+priv fn braces(mut out: std.bytes.Bytes, name: str, code: i64, handles: [u64]) {
+    push_str(mut out, 102i64, name)
+    for h in handles { push_hex(mut out, code, h) }
+    push_str(mut out, 102i64, "}")
+}
+
+priv fn Keeping.emit(k: Keeping, a: model.attached.Attached, used: Map<u64, Spot>, at: u64, h: u64, owner: u64, mut out: std.bytes.Bytes) {
+    let item = a.items[at]
+    let kind = if class_of(item) is .Some(class) { class.0 }
+        else if item.body is .Dictionary(_) { "DICTIONARY" }
+        else if item.body is .Record(_) { "XRECORD" }
+        else if item.body is .Group(_) { "GROUP" }
+        else { return }
+    push_str(mut out, 0i64, kind)
+    push_hex(mut out, 5i64, h)
+    let reactors = Vec.new<u64>()
+    for r in item.reactors {
+        let target = k.target(used, r)
+        if target != 0u64 { reactors.push(target) }
+    }
+    if !reactors.is_empty() { braces(mut out, "{ACAD_REACTORS", 330i64, reactors.view_of()) }
+    if k.moved.lookup(item.extension) is .Some(extension) { braces(mut out, "{ACAD_XDICTIONARY", 360i64, [extension]) }
+    push_hex(mut out, 330i64, owner)
+    if item.class == "ACDBPLACEHOLDER" {
+        for app in item.apps { app.write_dxf(mut out) }
+        return
+    }
+    match item.body {
+        .Dictionary(d) => {
+            push_str(mut out, 100i64, "AcDbDictionary")
+            push_i64(mut out, 280i64, if d.hard_owner { 1i64 } else { 0i64 })
+            push_i64(mut out, 281i64, d.duplicate_cloning.to_i64())
+            for e in d.entries {
+                let target = k.moved.lookup(e.1) ?? continue
+                push_str(mut out, 3i64, e.0)
+                push_hex(mut out, if d.hard_owner { 360i64 } else { 350i64 }, target)
+            }
+            if d.default_handle is .Some(fallback) {
+                push_str(mut out, 100i64, "AcDbDictionaryWithDefault")
+                push_hex(mut out, 340i64, k.moved.lookup(fallback) ?? 0u64)
+            }
+        }
+        .Record(r) => {
+            push_str(mut out, 100i64, "AcDbXrecord")
+            push_i64(mut out, 280i64, r.cloning_flags.to_i64())
+            for e in r.entries {
+                if e.1 is .Handle(source) {
+                    let target = k.target(used, source)
+                    push_hex(mut out, e.0.to_i64(), if target != 0u64 { target } else { source })
+                } else { dxf.extended.write_xrecord_value(mut out, e.0.to_i64(), e.1) }
+            }
+        }
+        .Scale(s) => {
+            push_str(mut out, 100i64, "AcDbScale")
+            push_i64(mut out, 70i64, s.reserved.to_i64())
+            push_str(mut out, 300i64, s.name)
+            push_f64(mut out, 140i64, s.paper_units)
+            push_f64(mut out, 141i64, s.drawing_units)
+            push_i64(mut out, 290i64, if s.is_unit_scale { 1i64 } else { 0i64 })
+        }
+        .Variable(schema, value) => {
+            push_str(mut out, 100i64, "DictionaryVariables")
+            push_i64(mut out, 280i64, schema.to_u64().to_i64())
+            push_str(mut out, 1i64, value)
+        }
+        .Wipeout(frame) => {
+            push_str(mut out, 100i64, "AcDbWipeoutVariables")
+            push_i64(mut out, 70i64, frame.to_i64())
+        }
+        .Group(g) => {
+            push_str(mut out, 100i64, "AcDbGroup")
+            push_str(mut out, 300i64, g.description)
+            push_i64(mut out, 70i64, if g.unnamed { 1i64 } else { 0i64 })
+            push_i64(mut out, 71i64, if g.selectable { 1i64 } else { 0i64 })
+            for member in g.entity_handles {
+                if used.contains(member) { push_hex(mut out, 340i64, member) }
+            }
+        }
+        .Order(table) => {
+            push_str(mut out, 100i64, "AcDbSortentsTable")
+            let block = 0u64
+            for row in table.entries {
+                let found = used.lookup(row.1) ?? continue
+                block = found.owner
+                break
+            }
+            push_hex(mut out, 330i64, if block != 0u64 { block } else { table.block_owner_handle })
+            for row in table.entries {
+                if !used.contains(row.1) { continue }
+                push_hex(mut out, 331i64, row.1)
+                push_hex(mut out, 5i64, row.0)
+            }
+        }
+        _ => {}
+    }
+    for app in item.apps { app.write_dxf(mut out) }
+}
+
+priv fn applications(src: [u8], from: u64, stop: u64) -> Map<str, bool> {
+    let found = Map.new<str, bool>()
+    let at = from
+    while at < stop {
+        let (a, b) = kept_line(src, mut at)
+        if at >= stop { break }
+        let (x, y) = kept_line(src, mut at)
+        if kept_code(src, a, b) == 1001i64 { found.insert(model.blocks.key(std.bytes.to_str(src[x..y]) ?? ""), true) }
+    }
+    found
+}
+
+priv fn missing_classes(mut known: Map<str, bool>, wanted: [(str, str, i64)], mut out: std.bytes.Bytes) {
+    for class in wanted {
+        if known.contains(class.0) { continue }
+        known.insert(class.0.clone(), true)
+        push_str(mut out, 0i64, "CLASS")
+        push_str(mut out, 1i64, class.0)
+        push_str(mut out, 2i64, class.1)
+        push_str(mut out, 3i64, "ObjectDBX Classes")
+        push_i64(mut out, 90i64, class.2)
+        push_i64(mut out, 91i64, 0i64)
+        push_i64(mut out, 280i64, 0i64)
+        push_i64(mut out, 281i64, 0i64)
+    }
+}
+
+fn keep_objects(d: model.doc.CadDocument, move written: Vec<u8>) -> Vec<u8> {
+    let a = d.attached
+    let top = a.find(a.root) ?? return written
+    if !(a.items[top].body is .Dictionary) { return written }
+    let src = written.view_of()
+    let objects_at = section_at(src, "OBJECTS", 0u64, true) ?? return written
+    let tables_at = section_at(src, "TABLES", 0u64, false) ?? return written
+    let geometry_at = section_at(src, "BLOCKS", tables_at, false) ?? section_at(src, "ENTITIES", tables_at, false) ?? objects_at
+    let s = Survey {}
+    for item in a.items {
+        if item.body is .Host && (item.extension != 0u64 || !item.reactors.is_empty() || (!item.entity && !item.apps.is_empty())) { s.missing.insert(item.handle, true) }
+        if item.body is .Group(g) { for member in g.entity_handles { s.missing.insert(member, true) } }
+        if item.body is .Order(table) { for row in table.entries { s.missing.insert(row.1, true) } }
+    }
+    s.scan(src, 0u64, geometry_at)
+    s.scan(src, objects_at, src.len())
+    if s.missing.len() > 0u64 { s.scan(src, geometry_at, objects_at) }
+    if s.root == 0u64 || s.end == 0u64 { return written }
+    let k = Keeping {}
+    k.next = std.num.max(kept_hex(src, s.seed_from, s.seed_to), 1u64)
+    for item in a.items { k.next = std.num.max(k.next, item.handle + 1u64) }
+    let used = s.found.clone()
+
+    let named = std.bytes.Bytes.new()
+    if a.items[top].body is .Dictionary(found) {
+        for e in found.entries {
+            if s.names.contains(model.blocks.key(e.0)) { continue }
+            let h = k.adopt(a, used, e.1, s.root)
+            if h == 0u64 { continue }
+            push_str(mut named, 3i64, e.0)
+            push_hex(mut named, 350i64, h)
+        }
+    }
+
+    let hosts = Vec.new<(u64, u64)>()
+    for i in 0u64..a.items.len() {
+        if !(a.items[i].body is .Host) { continue }
+        let spot = used.lookup(a.items[i].handle) ?? continue
+        if spot.area == 2u8 || spot.at == 0u64 { continue }
+        let extension = if spot.extended { 0u64 } else { k.adopt(a, used, a.items[i].extension, a.items[i].handle) }
+        hosts.push((i, extension))
+    }
+    let n = 0u64
+    while n < k.queue.len() {
+        let (at, h, _) = k.queue[n]
+        n = n + 1u64
+        if a.items[at].body is .Dictionary(found) {
+            for e in found.entries { let _ = k.adopt(a, used, e.1, h) }
+        }
+        let _ = k.adopt(a, used, a.items[at].extension, h)
+    }
+
+    let splices = Vec.new<Splice>()
+    let classes = Vec.new<(str, str, i64)>()
+    let objects = std.bytes.Bytes.new()
+    for (at, h, owner) in k.queue {
+        if class_of(a.items[at]) is .Some(class) { classes.push(move class) }
+        k.emit(a, used, at, h, owner, mut objects)
+    }
+    if s.seed_to > s.seed_from && kept_hex(src, s.seed_from, s.seed_to) < k.next {
+        let text = std.bytes.Bytes.new()
+        model.types.push_hex(mut text, k.next)
+        splices.push(Splice { at: s.seed_from, until: s.seed_to, text: text.into_vec() })
+    }
+    let declared = std.bytes.Bytes.new()
+    missing_classes(mut s.classes, classes.view_of(), mut declared)
+    if declared.len() > 0u64 {
+        if s.declare != 0u64 {
+            splices.push(Splice { at: s.declare, until: s.declare, text: encode_document(d, move declared, .Ascii) })
+        } else {
+            let section = std.bytes.Bytes.new()
+            section.push_str("0\nSECTION\n2\nCLASSES\n")
+            section.push_bytes(declared.view_of())
+            section.push_str("0\nENDSEC\n")
+            splices.push(Splice { at: tables_at, until: tables_at, text: encode_document(d, move section, .Ascii) })
+        }
+    }
+    for (i, extension) in hosts {
+        let spot = used.lookup(a.items[i].handle) ?? continue
+        let reactors = Vec.new<u64>()
+        for r in a.items[i].reactors {
+            let target = k.target(used, r)
+            if target != 0u64 { reactors.push(target) }
+        }
+        let text = std.bytes.Bytes.new()
+        if !spot.reacting && !reactors.is_empty() { braces(mut text, "{ACAD_REACTORS", 330i64, reactors.view_of()) }
+        if extension != 0u64 { braces(mut text, "{ACAD_XDICTIONARY", 360i64, [extension]) }
+        if text.len() > 0u64 { splices.push(Splice { at: spot.at, until: spot.at, text: text.into_vec() }) }
+        if spot.area == 1u8 && !a.items[i].apps.is_empty() {
+            let present = applications(src, spot.at, spot.stop)
+            let kept = std.bytes.Bytes.new()
+            for app in a.items[i].apps {
+                if !present.contains(model.blocks.key(app.app_name)) { app.write_dxf(mut kept) }
+            }
+            if kept.len() > 0u64 { splices.push(Splice { at: spot.stop, until: spot.stop, text: encode_document(d, move kept, .Ascii) }) }
+        }
+    }
+    if named.len() > 0u64 { splices.push(Splice { at: s.root_end, until: s.root_end, text: encode_document(d, move named, .Ascii) }) }
+    if objects.len() > 0u64 { splices.push(Splice { at: s.end, until: s.end, text: encode_document(d, move objects, .Ascii) }) }
+    if splices.is_empty() { return written }
+    splices.sort_by(|x, y| x.at.cmp(y.at))
+    let extra = 0u64
+    for piece in splices { extra = extra + piece.text.len() }
+    let out = std.bytes.Bytes.with_capacity(written.len() + extra)
+    let done = 0u64
+    for piece in splices {
+        if piece.at < done { continue }
+        out.push_bytes(src[done..piece.at])
+        out.push_bytes(piece.text.view_of())
+        done = piece.until
+    }
+    out.push_bytes(src[done..written.len()])
+    out.into_vec()
+}

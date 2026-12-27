@@ -1,0 +1,144 @@
+namespace solid.brep
+
+priv fn resolve_record(ids: Map<u64, u64>, pointer: i64) -> Option<u64> {
+    if pointer < 0i64 { return .None }
+    ids.lookup(pointer.to_u64())
+}
+
+priv fn triple(r: AcisRecord, at: u64, x: f64, y: f64, z: f64) -> model.types.Vec3 {
+    model.types.Vec3 { x: rec_token_float(r, at, x), y: rec_token_float(r, at + 1u64, y), z: rec_token_float(r, at + 2u64, z) }
+}
+
+priv fn vertex_position(m: AcisModel, ids: Map<u64, u64>, pointer: i64) -> Option<model.types.Vec3> {
+    let vertex = resolve_record(ids, pointer) ?? return .None
+    if base_entity_name(m.records[vertex].entity_type) != "vertex" { return .None }
+    let seen = 0u64
+    let target = -1i64
+    for token in m.records[vertex].tokens {
+        if token is .Pointer(p) {
+            if seen == 2u64 { target = p }
+            seen = seen + 1u64
+        }
+    }
+    let point = resolve_record(ids, target) ?? return .None
+    if m.records[point].entity_type != "point" { return .None }
+    .Some(triple(m.records[point], 1u64, 0.0, 0.0, 0.0))
+}
+
+priv fn IntCurve.nearest(c: IntCurve, target: model.types.Vec3) -> Option<f64> {
+    let v = c.controls.view_of()
+    let lo = c.knots[c.degree.to_u64()]
+    let hi = c.knots[c.controls.len()]
+    let a = lo
+    let b = hi
+    let best = lo
+    for _ in 0u64..8u64 {
+        let step = (b - a) / 32.0
+        let from = std.f64.max(std.f64.min(a, b), lo)
+        let to = std.f64.min(std.f64.max(a, b), hi)
+        if !(to > from) { return .None }
+        let index = 0u64
+        let least = 0.0
+        for i in 0u64..33u64 {
+            let t = from + (to - from) * (i.to_f64() / 32.0)
+            let gap = v3_sub(target, model.spline.evaluate(c.knots.view_of(), v.x, v.y, v.z, v.w, c.degree, t))
+            let distance = gap.x * gap.x + gap.y * gap.y + gap.z * gap.z
+            if i == 0u64 || distance < least || (least != least && distance == distance) {
+                least = distance
+                index = i
+            }
+        }
+        best = a + step * index.to_f64()
+        a = std.f64.max(best - step, lo)
+        b = std.f64.min(best + step, hi)
+    }
+    .Some(best)
+}
+
+priv fn edge_parameters(m: AcisModel, ids: Map<u64, u64>, edge: u64) -> Option<(f64, f64)> {
+    let row = m.records[edge]
+    if row.tokens.len() < 8u64 || row.tokens[2u64] is .Pointer(_) { return .None }
+    if rec_token_float(row, 2u64, 0.0) != 0.0 || rec_token_float(row, 4u64, 0.0) != 0.0 { return .None }
+    let start_vertex = rec_token_ptr(row, 1u64)
+    let end_vertex = rec_token_ptr(row, 3u64)
+    let start = vertex_position(m, ids, start_vertex) ?? return .None
+    let end = vertex_position(m, ids, end_vertex) ?? return .None
+    let closed = start_vertex == end_vertex
+    let curve = resolve_record(ids, rec_token_ptr(row, 6u64)) ?? return .None
+    let sign = if rec_token_sense(row, 7u64) { 1.0 } else { -1.0 }
+    let kind = m.records[curve].entity_type
+    if kind == "straight-curve" {
+        let root = triple(m.records[curve], 1u64, 0.0, 0.0, 0.0)
+        let direction = triple(m.records[curve], 4u64, 0.0, 0.0, 1.0)
+        let length = v3_dot(direction, direction)
+        return .Some((sign * (v3_dot(v3_sub(start, root), direction) / length), sign * (v3_dot(v3_sub(end, root), direction) / length)))
+    }
+    if kind == "ellipse-curve" {
+        let center = triple(m.records[curve], 1u64, 0.0, 0.0, 0.0)
+        let normal = triple(m.records[curve], 4u64, 0.0, 0.0, 1.0)
+        let major = triple(m.records[curve], 7u64, 1.0, 0.0, 0.0)
+        let norm = std.f64.sqrt(v3_dot(normal, normal))
+        let unit = model.types.Vec3 { x: normal.x / norm, y: normal.y / norm, z: normal.z / norm }
+        let minor = v3_cross(unit, major)
+        let ratio = rec_token_float(m.records[curve], 10u64, 1.0)
+        let from = sign * std.f64.atan2(v3_dot(v3_sub(start, center), minor) / ratio, v3_dot(v3_sub(start, center), major))
+        let to = sign * std.f64.atan2(v3_dot(v3_sub(end, center), minor) / ratio, v3_dot(v3_sub(end, center), major))
+        if closed || to <= from { to = to + 6.283185307179586 }
+        return .Some((from, to))
+    }
+    if kind != "intcurve-curve" && kind != "bs3-curve" && kind != "exactcur-curve"
+        && !kind.ends_with("-intcurve-curve") && !kind.ends_with("-bs3-curve") && !kind.ends_with("-exactcur-curve") { return .None }
+    let spline = read_curve(m.records[curve].tokens.view_of()) ?? return .None
+    for token in m.records[curve].tokens {
+        if token is .SubtypeStart { break }
+        if token is .Ident(word) && word == "reversed" {
+            sign = sign * -1.0
+            break
+        }
+    }
+    if closed {
+        let lo = spline.knots[spline.degree.to_u64()]
+        let hi = spline.knots[spline.controls.len()]
+        return .Some(if sign < 0.0 { (hi * -1.0, lo * -1.0) } else { (lo, hi) })
+    }
+    let first = spline.nearest(start) ?? return .None
+    let last = spline.nearest(end) ?? return .None
+    .Some((sign * first, sign * last))
+}
+
+pub fn AcisModel.upgrade_from_v400(mut m: AcisModel) {
+    if m.header.version >= 700i32 { return }
+    let ids = Map.new<u64, u64>()
+    for i in 0u64..m.records.len() {
+        if m.records[i].id >= 0i64 && ids.lookup(m.records[i].id.to_u64()) is .None { ids.insert(m.records[i].id.to_u64(), i) }
+    }
+    let found = Vec.new<Option<(f64, f64)>>()
+    for i in 0u64..m.records.len() {
+        found.push(if base_entity_name(m.records[i].entity_type) == "edge" { edge_parameters(m, ids, i) } else { .None })
+    }
+    for i in 0u64..m.records.len() {
+        if base_entity_name(m.records[i].entity_type) != "edge" { continue }
+        if found[i] is .Some(pair) {
+            m.records[i].tokens[2u64] = .Float(pair.0)
+            m.records[i].tokens[4u64] = .Float(pair.1)
+        }
+        if m.records[i].tokens.len() == 8u64 {
+            m.records[i].tokens.push(.Str("unknown"))
+            m.records[i].strings.push("unknown")
+        }
+    }
+    m.header.version = 700i32
+}
+
+pub fn AcisModel.downgrade_to_v400(mut m: AcisModel) {
+    for i in 0u64..m.records.len() {
+        if m.records[i].entity_type != "edge" || m.records[i].tokens.len() < 9u64 { continue }
+        let kept = Vec.new<AcisToken>()
+        for at in 0u64..m.records[i].tokens.len() - 1u64 {
+            if at != 2u64 && at != 4u64 { kept.push(m.records[i].tokens[at].clone()) }
+        }
+        m.records[i].tokens = move kept
+        m.records[i].nums = Vec.new<f64>()
+        m.records[i].strings = Vec.new<str>()
+    }
+}

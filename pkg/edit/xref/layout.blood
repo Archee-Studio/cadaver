@@ -1,0 +1,578 @@
+namespace edit.xref
+
+pub const TABLE_FLOW_DOWN: u8 = 0u8
+pub const HATCH_FLAG_OUTERMOST: u32 = 16u32
+pub const BLOCK_FLAG_ANONYMOUS: u16 = 1u16
+pub const BLOCK_FLAG_HAS_ATTRIBS: u16 = 2u16
+pub const BLOCK_FLAG_XREF: u16 = 4u16
+pub const BLOCK_FLAG_XREF_OVERLAY: u16 = 8u16
+pub const BLOCK_FLAG_XREF_DEPENDENT: u16 = 16u16
+pub const BLOCK_FLAG_XREF_RESOLVED: u16 = 32u16
+
+priv const XREF_DEP_SEP: u8 = 124u8
+priv const XREF_BIND_SEP: u8 = 36u8
+pub const TAU: f64 = 6.28318530717958647692
+priv const DEG_TO_RAD: f64 = 0.01745329251994329577
+pub const EPS: f64 = 0.000000000001
+
+pub fn push_unique_2d(mut out_x: Vec<f64>, mut out_y: Vec<f64>, x: f64, y: f64) {
+    let n: u64 = out_x.len()
+    if n > 0u64 {
+        let dx: f64 = out_x[n - 1u64] - x
+        let dy: f64 = out_y[n - 1u64] - y
+        if dx * dx + dy * dy < 0.0000000000000001 {
+            return
+        }
+    }
+    out_x.push(x)
+    out_y.push(y)
+}
+
+pub fn trim_closing_dup(mut out_x: Vec<f64>, mut out_y: Vec<f64>, start: u64) {
+    let n: u64 = out_x.len()
+    if n >= start + 2u64 {
+        let dx: f64 = out_x[start] - out_x[n - 1u64]
+        let dy: f64 = out_y[start] - out_y[n - 1u64]
+        if dx * dx + dy * dy < 0.0000000000000001 {
+            let _ = out_x.pop() ?? 0.0
+            let _ = out_y.pop() ?? 0.0
+        }
+    }
+}
+
+pub fn arc_step_count(abs_sweep: f64, max_step_deg: f64, max_steps: u32) -> u32 {
+    let deg: f64 = if max_step_deg > 0.5 { max_step_deg } else { 5.0 }
+    let step_rad: f64 = deg * DEG_TO_RAD
+    let raw: f64 = std.f64.ceil(abs_sweep / step_rad)
+    let cap: u32 = if max_steps >= 2u32 { max_steps } else { 128u32 }
+    if raw < 2.0 {
+        2u32
+    } else if raw > cap.to_f64() {
+        cap
+    } else {
+        raw.to_u32()
+    }
+}
+
+pub fn tessellate_bulge_seg(
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+    bulge: f64,
+    max_step_deg: f64,
+    max_steps: u32,
+    mut out_x: Vec<f64>,
+    mut out_y: Vec<f64>,
+) {
+    if std.f64.abs(bulge) < 0.0000000001 {
+        push_unique_2d(mut out_x, mut out_y, x1, y1)
+        push_unique_2d(mut out_x, mut out_y, x2, y2)
+        return
+    }
+    let dx: f64 = x2 - x1
+    let dy: f64 = y2 - y1
+    let chord: f64 = std.f64.sqrt(dx * dx + dy * dy)
+    if chord < 0.0000000001 {
+        push_unique_2d(mut out_x, mut out_y, x1, y1)
+        return
+    }
+    let b2: f64 = bulge * bulge
+    let radius: f64 = chord * (1.0 + b2) / (4.0 * std.f64.abs(bulge))
+    let offset: f64 = chord * (1.0 - b2) / (4.0 * bulge)
+    let mx: f64 = (x1 + x2) * 0.5
+    let my: f64 = (y1 + y2) * 0.5
+    let cx: f64 = mx + ((0.0 - dy) / chord) * offset
+    let cy: f64 = my + (dx / chord) * offset
+    let a1: f64 = std.f64.atan2(y1 - cy, x1 - cx)
+    let a2: f64 = std.f64.atan2(y2 - cy, x2 - cx)
+    let sweep: f64 = a2 - a1
+    if bulge > 0.0 && sweep < 0.0 {
+        sweep = sweep + TAU
+    } else if bulge < 0.0 && sweep > 0.0 {
+        sweep = sweep - TAU
+    }
+    let steps: u32 = arc_step_count(std.f64.abs(sweep), max_step_deg, max_steps)
+    let s: u32 = 0u32
+    while s <= steps {
+        let ang: f64 = a1 + sweep * s.to_f64() / steps.to_f64()
+        let (sn, cs): (f64, f64) = std.f64.sin_cos(ang)
+        push_unique_2d(mut out_x, mut out_y, cx + radius * cs, cy + radius * sn)
+        s = s + 1u32
+    }
+}
+
+pub struct Node {
+    pub id: u32
+    pub name: str
+    pub path: str
+    pub flags: u16
+    pub is_overlay: bool
+    pub is_resolved: bool
+    pub is_external: bool
+    pub handle: u64
+}
+
+@derive(Copy, std.SoA)
+pub struct Edge {
+    pub from_id: u32 = 0u32
+    pub to_id: u32 = 0u32
+}
+
+pub struct Graph {
+    pub nodes: Vec<Node>
+    pub edges: Edge.SoA
+}
+
+pub struct Order {
+    pub order: Vec<u32>
+    pub has_cycle: bool
+    pub cycle_nodes: Vec<u32>
+}
+
+@inline
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn str_eq_ascii_ci(a: str, b: str) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn str_starts_with_ci_sep(s: str, prefix: str, sep: u8) -> bool {
+    let pn: u64 = prefix.len()
+    if s.len() <= pn {
+        return false
+    }
+    if s.byte(pn) != sep {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < pn {
+        if ascii_lower(s.byte(i)) != ascii_lower(prefix.byte(i)) {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn is_block(flags: u16) -> bool {
+    (flags & (BLOCK_FLAG_XREF | BLOCK_FLAG_XREF_OVERLAY)) != 0u16
+}
+
+pub fn is_overlay(flags: u16) -> bool {
+    (flags & BLOCK_FLAG_XREF_OVERLAY) != 0u16
+}
+
+pub fn is_dependent(name: str) -> bool {
+    let n: u64 = name.len()
+    let i: u64 = 0u64
+    while i < n {
+        if name.byte(i) == XREF_DEP_SEP {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+pub fn normalize_path(path: str) -> str {
+    let n: u64 = path.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = path.byte(i)
+        if b == 92u8 {
+            out.push_byte(47u8)
+        } else {
+            out.push_byte(ascii_lower(b))
+        }
+        i = i + 1u64
+    }
+    out.to_str() ?? path
+}
+
+pub fn split_name(name: str) -> Option<(str, str)> {
+    let n: u64 = name.len()
+    let i: u64 = 0u64
+    while i < n {
+        if name.byte(i) == XREF_DEP_SEP {
+            let left: std.bytes.Bytes = std.bytes.Bytes.with_capacity(i)
+            let k: u64 = 0u64
+            while k < i {
+                left.push_byte(name.byte(k))
+                k = k + 1u64
+            }
+            let right_len: u64 = n - i - 1u64
+            let right: std.bytes.Bytes = std.bytes.Bytes.with_capacity(right_len)
+            k = i + 1u64
+            while k < n {
+                right.push_byte(name.byte(k))
+                k = k + 1u64
+            }
+            let l_str: str = left.to_str() ?? ""
+            let r_str: str = right.to_str() ?? ""
+            return .Some((l_str, r_str))
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn bind_symbol(xref_name: str, symbol_name: str, index: u32) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        xref_name.len() + symbol_name.len() + 12u64,
+    )
+    out.push_str(xref_name)
+    out.push_byte(XREF_BIND_SEP)
+    out.push_u64(index.to_u64())
+    out.push_byte(XREF_BIND_SEP)
+    out.push_str(symbol_name)
+    out.to_str() ?? symbol_name
+}
+
+pub fn bind_checked(xref_name: str, symbol_name: str, index: u32) -> str {
+    if symbol_name == "0" || str_eq_ascii_ci(symbol_name, "Defpoints") {
+        return symbol_name.clone()
+    }
+    bind_symbol(xref_name, symbol_name, index)
+}
+
+pub fn bind_dependent(qualified: str, index: u32) -> str {
+    match split_name(qualified) {
+        .Some((prefix, sym)) => bind_checked(prefix, sym, index)
+        .None => qualified.clone()
+    }
+}
+
+pub fn Graph.new() -> Graph {
+    Graph {
+        nodes: Vec.new<Node>(),
+        edges: Edge.SoA.new(),
+    }
+}
+
+pub fn Graph.find_node(g: Graph, name: str) -> Option<u32> {
+    let n: u64 = g.nodes.len()
+    let i: u64 = 0u64
+    while i < n {
+        if str_eq_ascii_ci(g.nodes[i].name, name) {
+            return .Some(g.nodes[i].id)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn Graph.add_node(
+    mut g: Graph,
+    name: str,
+    path: str,
+    flags: u16,
+    handle: u64,
+) -> u32 {
+    if g.find_node(name) is .Some(existing) {
+        return existing
+    }
+    let id: u32 = g.nodes.len().to_u32()
+    g.nodes.push(move Node {
+        id: id,
+        name: name.clone(),
+        path: path.clone(),
+        flags: flags,
+        is_overlay: (flags & BLOCK_FLAG_XREF_OVERLAY) != 0u16,
+        is_resolved: (flags & BLOCK_FLAG_XREF_RESOLVED) != 0u16,
+        is_external: (flags & BLOCK_FLAG_XREF_DEPENDENT) != 0u16,
+        handle: handle,
+    })
+    id
+}
+
+pub fn Graph.add_edge(mut g: Graph, from_id: u32, to_id: u32) {
+    let n: u64 = g.nodes.len()
+    if from_id.to_u64() >= n || to_id.to_u64() >= n {
+        return
+    }
+    let en: u64 = g.edges.len()
+    let i: u64 = 0u64
+    while i < en {
+        if g.edges.from_id[i] == from_id && g.edges.to_id[i] == to_id {
+            return
+        }
+        i = i + 1u64
+    }
+    g.edges.push(move Edge { from_id: from_id, to_id: to_id })
+}
+
+pub fn Graph.add_named(mut g: Graph, from_name: str, to_name: str) -> bool {
+    let f_opt: Option<u32> = g.find_node(from_name)
+    let t_opt: Option<u32> = g.find_node(to_name)
+    match (f_opt, t_opt) {
+        (.Some(fid), .Some(tid)) => {
+            g.add_edge(fid, tid)
+            true
+        }
+        _ => false
+    }
+}
+
+pub fn scan(d: model.doc.CadDocument) -> Graph {
+    let g: Graph = Graph.new()
+    let n: u64 = d.tables.block_records.len()
+    let i: u64 = 0u64
+    while i < n {
+        if d.tables.block_records.get_view(model.tables.BlockId { id: i.to_u32() }) is .Some(br) {
+            if is_block(br.flags) {
+                let _ = g.add_node(br.name.clone(), "", br.flags, br.handle)
+            }
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < n {
+        if d.tables.block_records.get_view(model.tables.BlockId { id: i.to_u32() }) is .Some(br) {
+            if is_block(br.flags) {
+                if split_name(br.name) is .Some((parent_name, _child_name)) {
+                    let _ = g.add_named(parent_name, br.name.clone())
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    g
+}
+
+pub fn Graph.sort(g: Graph) -> Order {
+    let n: u64 = g.nodes.len()
+    let en: u64 = g.edges.len()
+
+    let dep_count: Vec<u32> = Vec.with_capacity<u32>(n)
+    let placed: Vec<bool> = Vec.with_capacity<bool>(n)
+    let i: u64 = 0u64
+    while i < n {
+        dep_count.push(0u32)
+        placed.push(false)
+        i = i + 1u64
+    }
+
+    let e: u64 = 0u64
+    while e < en {
+        let u: u64 = g.edges.from_id[e].to_u64()
+        let v: u64 = g.edges.to_id[e].to_u64()
+        if u < n && v < n {
+            dep_count[u] = dep_count[u] + 1u32
+        }
+        e = e + 1u64
+    }
+
+    let order: Vec<u32> = Vec.with_capacity<u32>(n)
+    let step: u64 = 0u64
+    while step < n {
+        let pick: i32 = -1i32
+        let k: u64 = 0u64
+        while k < n {
+            if !placed[k] && dep_count[k] == 0u32 {
+                pick = k.to_i32()
+                break
+            }
+            k = k + 1u64
+        }
+        if pick < 0i32 {
+            break
+        }
+        let pid: u32 = pick.to_u32()
+        placed[pick.to_u64()] = true
+        order.push(pid)
+        e = 0u64
+        while e < en {
+            if g.edges.to_id[e] == pid {
+                let dep_of: u64 = g.edges.from_id[e].to_u64()
+                if dep_of < n && dep_count[dep_of] > 0u32 {
+                    dep_count[dep_of] = dep_count[dep_of] - 1u32
+                }
+            }
+            e = e + 1u64
+        }
+        step = step + 1u64
+    }
+
+    let has_cycle: bool = order.len() != n
+    let cycle_nodes: Vec<u32> = Vec.new<u32>()
+    if has_cycle {
+        let index: Vec<i32> = Vec.with_capacity<i32>(n)
+        let lowlink: Vec<i32> = Vec.with_capacity<i32>(n)
+        let on_stack: Vec<bool> = Vec.with_capacity<bool>(n)
+        let in_cycle: Vec<bool> = Vec.with_capacity<bool>(n)
+        let has_self: Vec<bool> = Vec.with_capacity<bool>(n)
+        i = 0u64
+        while i < n {
+            index.push(-1i32)
+            lowlink.push(0i32)
+            on_stack.push(false)
+            in_cycle.push(false)
+            has_self.push(false)
+            i = i + 1u64
+        }
+        e = 0u64
+        while e < en {
+            if g.edges.from_id[e] == g.edges.to_id[e] {
+                let sid: u64 = g.edges.from_id[e].to_u64()
+                if sid < n {
+                    has_self[sid] = true
+                }
+            }
+            e = e + 1u64
+        }
+
+        let next_idx: i32 = 0i32
+        let tarjan_stack: Vec<u32> = Vec.new<u32>()
+        let call_node: Vec<u32> = Vec.new<u32>()
+        let call_edge: Vec<u64> = Vec.new<u64>()
+
+        let root: u64 = 0u64
+        while root < n {
+            if index[root] < 0i32 {
+                index[root] = next_idx
+                lowlink[root] = next_idx
+                next_idx = next_idx + 1i32
+                tarjan_stack.push(root.to_u32())
+                on_stack[root] = true
+                call_node.push(root.to_u32())
+                call_edge.push(0u64)
+
+                while call_node.len() > 0u64 {
+                    let top_i: u64 = call_node.len() - 1u64
+                    let v: u32 = call_node[top_i]
+                    let ei: u64 = call_edge[top_i]
+                    let found_next: bool = false
+                    while ei < en {
+                        if g.edges.from_id[ei] == v {
+                            let w: u32 = g.edges.to_id[ei]
+                            let wu: u64 = w.to_u64()
+                            call_edge[top_i] = ei + 1u64
+                            if index[wu] < 0i32 {
+                                index[wu] = next_idx
+                                lowlink[wu] = next_idx
+                                next_idx = next_idx + 1i32
+                                tarjan_stack.push(w)
+                                on_stack[wu] = true
+                                call_node.push(w)
+                                call_edge.push(0u64)
+                                found_next = true
+                                break
+                            } else if on_stack[wu] {
+                                let vu: u64 = v.to_u64()
+                                if index[wu] < lowlink[vu] {
+                                    lowlink[vu] = index[wu]
+                                }
+                            }
+                        }
+                        ei = ei + 1u64
+                    }
+                    if !found_next {
+                        call_edge[top_i] = en
+                        let _ = call_node.pop() ?? 0u32
+                        let _ = call_edge.pop() ?? 0u64
+                        let vu: u64 = v.to_u64()
+                        if call_node.len() > 0u64 {
+                            let pu: u64 = call_node[call_node.len() - 1u64].to_u64()
+                            if lowlink[vu] < lowlink[pu] {
+                                lowlink[pu] = lowlink[vu]
+                            }
+                        }
+                        if lowlink[vu] == index[vu] {
+                            let scc: Vec<u32> = Vec.new<u32>()
+                            let done: bool = false
+                            while !done && tarjan_stack.len() > 0u64 {
+                                let popped: u32 = tarjan_stack.pop() ?? v
+                                on_stack[popped.to_u64()] = false
+                                scc.push(popped)
+                                if popped == v {
+                                    done = true
+                                }
+                            }
+                            if scc.len() >= 2u64 || (scc.len() == 1u64 && has_self[scc[0u64].to_u64()]) {
+                                let si: u64 = 0u64
+                                while si < scc.len() {
+                                    in_cycle[scc[si].to_u64()] = true
+                                    si = si + 1u64
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            root = root + 1u64
+        }
+
+        i = 0u64
+        while i < n {
+            if in_cycle[i] {
+                cycle_nodes.push(i.to_u32())
+            }
+            i = i + 1u64
+        }
+    }
+
+    Order {
+        order: move order,
+        has_cycle: has_cycle,
+        cycle_nodes: move cycle_nodes,
+    }
+}
+
+pub fn layer_renames(
+    d: model.doc.CadDocument,
+    xref_name: str,
+    index: u32,
+) -> Vec<(str, str)> {
+    let renames: Vec<(str, str)> = Vec.new<(str, str)>()
+    let n: u64 = d.tables.layers.len()
+    let i: u64 = 0u64
+    while i < n {
+        if d.tables.layers.get_view(model.tables.LayerId { id: i.to_u32() }) is .Some(layer) {
+            if str_starts_with_ci_sep(layer.name, xref_name, XREF_DEP_SEP) {
+                let bound: str = bind_dependent(layer.name.clone(), index)
+                if bound != layer.name {
+                    renames.push((layer.name.clone(), bound))
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    renames
+}
+
+pub fn block_renames(
+    d: model.doc.CadDocument,
+    xref_name: str,
+    index: u32,
+) -> Vec<(str, str)> {
+    let renames: Vec<(str, str)> = Vec.new<(str, str)>()
+    let n: u64 = d.tables.block_records.len()
+    let i: u64 = 0u64
+    while i < n {
+        if d.tables.block_records.get_view(model.tables.BlockId { id: i.to_u32() }) is .Some(br) {
+            if str_starts_with_ci_sep(br.name, xref_name, XREF_DEP_SEP) {
+                let bound: str = bind_dependent(br.name.clone(), index)
+                if bound != br.name {
+                    renames.push((br.name.clone(), bound))
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    renames
+}

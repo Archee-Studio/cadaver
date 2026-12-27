@@ -1,0 +1,139 @@
+namespace dwg.objects
+
+priv fn linked_style(mut r: bits.stream.MergedCursor, data: [u8], mut styles: Vec<model.cells.Style>) -> model.cells.StyleRef {
+    let v = read_cell_style(mut r, data, true)
+    if v.data_flags == 0i16 { return .Inherited(v.style_type) }
+    let idx = styles.len()
+    if idx >= 100000u64 { r.main.has_error = true; return .Inherited(0i32) }
+    styles.push(move v)
+    .Explicit(idx.to_u32())
+}
+
+priv fn read_item(mut r: bits.stream.MergedCursor, data: [u8], mut formats: Vec<model.cells.ContentFormat>) -> model.cells.ContentItem {
+    let code = r.read_bl(data)
+    let item: model.cells.Item = if code == 1i32 { .Value(read_cell_value(mut r, data)) }
+    else if code == 2i32 { .Field(r.read_resolved(data)) }
+    else if code == 4i32 { .Block(r.read_resolved(data)) }
+    else { .Unknown(code) }
+    let n = object_count(mut r, data, 2u64, 65536u64)
+    let attrs = Vec.new<model.cells.Attribute>()
+    while attrs.len() < n && !truncated(r) {
+        attrs.push(model.cells.Attribute { definition: r.read_resolved(data), value: r.read_text(data), index: r.read_bl(data) })
+    }
+    let content = model.cells.ContentItem { item: move item, attributes: move attrs }
+    if r.read_bs(data) != 0i16 {
+        if formats.len() >= 100000u64 { r.main.has_error = true; return content }
+        content.format_index = .Some(formats.len().to_u32())
+        formats.push(content_format(mut r, data))
+    }
+    content
+}
+
+priv fn cell_geometry(mut r: bits.stream.MergedCursor, data: [u8]) -> model.cells.Geometry {
+    let g = model.cells.Geometry {
+        flags: r.read_bl(data),
+        width_with_gap: r.read_bd(data),
+        height_with_gap: r.read_bd(data),
+        handle: r.read_resolved(data),
+        entries: Vec.new<model.cells.ContentGeometry>(),
+    }
+    let n = object_count(mut r, data, 22u64, 65536u64)
+    while g.entries.len() < n && !truncated(r) {
+        g.entries.push(model.cells.ContentGeometry {
+            top_left: r.read_3bd(data),
+            center: r.read_3bd(data),
+            width: r.read_bd(data),
+            height: r.read_bd(data),
+            outer_width: r.read_bd(data),
+            outer_height: r.read_bd(data),
+            flags: r.read_bl(data),
+        })
+    }
+    g
+}
+
+priv fn table_cell(mut r: bits.stream.MergedCursor, data: [u8], mut styles: Vec<model.cells.Style>, mut formats: Vec<model.cells.ContentFormat>) -> model.cells.TableCell {
+    let state = r.read_bl(data)
+    let tooltip = r.read_text(data)
+    let custom = custom_data(mut r, data)
+    let link_flags = r.read_bl(data)
+    let link: Option<model.cells.Link> = if (link_flags & 1i32) != 0i32 {
+        .Some(model.cells.Link { handle: r.read_resolved(data), rows: r.read_bl(data), columns: r.read_bl(data), marker: r.read_bl(data) })
+    } else { .None }
+    let n = object_count(mut r, data, 6u64, 65536u64)
+    let contents = Vec.new<model.cells.ContentItem>()
+    while contents.len() < n && !truncated(r) {
+        contents.push(read_item(mut r, data, mut formats))
+    }
+    model.cells.TableCell {
+        state, tooltip, custom: move custom, link_flags, link, contents: move contents,
+        style: linked_style(mut r, data, mut styles),
+        style_id: r.read_bl(data),
+        geometry: if r.read_bl(data) != 0i32 { .Some(cell_geometry(mut r, data)) } else { .None },
+    }
+}
+
+fn table_content(mut r: bits.stream.MergedCursor, data: [u8], template: bool) -> Option<Decoded> {
+    let name = r.read_text(data)
+    let description = r.read_text(data)
+    let columns = Vec.new<model.cells.TableColumn>()
+    let rows = Vec.new<model.cells.TableRow>()
+    let styles = Vec.new<model.cells.Style>()
+    let formats = Vec.new<model.cells.ContentFormat>()
+    let nc = object_count(mut r, data, 12u64, 65536u64)
+    while columns.len() < nc && !truncated(r) {
+        columns.push(model.cells.TableColumn {
+            name: r.read_text(data),
+            custom: custom_data(mut r, data),
+            style: linked_style(mut r, data, mut styles),
+            style_id: r.read_bl(data),
+            width: r.read_bd(data),
+        })
+    }
+    let nr = object_count(mut r, data, 14u64, 1000000u64)
+    let remaining = 1000000u64
+    while rows.len() < nr && !truncated(r) {
+        let n = object_count(mut r, data, 18u64, remaining)
+        remaining = remaining - n
+        let cells = Vec.new<model.cells.TableCell>()
+        while cells.len() < n && !truncated(r) {
+            cells.push(table_cell(mut r, data, mut styles, mut formats))
+        }
+        rows.push(model.cells.TableRow {
+            cells: move cells,
+            custom: custom_data(mut r, data),
+            style: linked_style(mut r, data, mut styles),
+            style_id: r.read_bl(data),
+            height: r.read_bd(data),
+        })
+    }
+    let fields = Vec.new<u64>()
+    let nf = r.read_bl(data)
+    if nf < 0i32 || nf > 1000000i32 || nf.to_u64() > r.handle.remaining() / 8u64 { return .None }
+    while fields.len() < nf.to_u64() && !truncated(r) { fields.push(r.read_resolved(data)) }
+    let base = linked_style(mut r, data, mut styles)
+    let n = object_count(mut r, data, 8u64, 1000000u64)
+    let merged_ranges = Vec.new<model.cells.Range>()
+    while merged_ranges.len() < n && !truncated(r) {
+        merged_ranges.push(model.cells.Range { top: r.read_bl(data), left: r.read_bl(data), bottom: r.read_bl(data), right: r.read_bl(data) })
+    }
+    let style_handle = r.read_resolved(data)
+    if truncated(r) { return .None }
+    let t = model.cells.TableContent {
+        name, description, columns: move columns, rows: move rows, fields: move fields, base,
+        merged_ranges: move merged_ranges, style_handle, styles: move styles, formats: move formats,
+    }
+    if template { .Some(.TableTemplate(move t)) } else { .Some(.TableContent(move t)) }
+}
+
+
+priv fn table_geometry(mut r: bits.stream.MergedCursor, data: [u8]) -> Option<Decoded> {
+    let rows = r.read_bl(data)
+    let columns = r.read_bl(data)
+    if rows < 0i32 || columns < 0i32 { return .None }
+    let n = object_count(mut r, data, 8u64, 1000000u64)
+    let cells = Vec.new<model.cells.Geometry>()
+    while cells.len() < n && !truncated(r) { cells.push(cell_geometry(mut r, data)) }
+    if truncated(r) { return .None }
+    .Some(.TableGeometry(rows, columns, move cells))
+}

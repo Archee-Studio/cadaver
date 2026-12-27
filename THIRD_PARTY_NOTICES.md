@@ -32,7 +32,7 @@ SOFTWARE.
 
 ## WHATWG Encoding Standard
 
-The Windows, ISO, Macintosh, KOI8 and East Asian character maps in `pkg/bits/legacy_pages.blood` and `pkg/bits/cjk_pages.blood` derive from the [WHATWG encoding indexes](https://encoding.spec.whatwg.org/indexes.json) through encoding_rs 0.8.44.
+The Windows, ISO, Macintosh, KOI8 and East Asian character maps in `pkg/bits/legacy/pages.blood` and `pkg/bits/cjk/pages.blood` derive from the [WHATWG encoding indexes](https://encoding.spec.whatwg.org/indexes.json) through encoding_rs 0.8.44.
 
 Copyright © WHATWG (Apple, Google, Mozilla, Microsoft).
 
@@ -63,7 +63,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## Unicode mapping data
 
-The DOS 437, 850, 852, 855, 857, 860, 861, 863, 864, 865 and 869 tables in `pkg/bits/legacy_pages.blood` derive from the [Microsoft PC mappings published by Unicode](https://www.unicode.org/Public/MAPPINGS/VENDORS/MICSFT/PC/).
+The DOS 437, 850, 852, 855, 857, 860, 861, 863, 864, 865 and 869 tables in `pkg/bits/legacy/pages.blood` derive from the [Microsoft PC mappings published by Unicode](https://www.unicode.org/Public/MAPPINGS/VENDORS/MICSFT/PC/).
 
 UNICODE LICENSE V3
 

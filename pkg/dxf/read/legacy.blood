@@ -1,0 +1,215 @@
+namespace dxf.read
+
+priv const R12_MODEL_SPACE: u64 = 0x15u64
+const R12_PAPER_SPACE: u64 = 0x18u64
+priv const R12_FIRST_DYNAMIC_HANDLE: u64 = 0x32u64
+
+priv struct LegacyBlock {
+    rec: model.tables.BlockRecord
+    start: u64
+    end: u64
+}
+
+priv struct LegacyHandles {
+    next: u64 = R12_FIRST_DYNAMIC_HANDLE
+    high: Map<u64, u8>
+}
+
+priv fn reserve(mut ids: LegacyHandles) -> u64 {
+    let h = ids.next
+    ids.next = h + 1u64
+    while ids.high.contains(ids.next) { ids.next = ids.next + 1u64 }
+    h
+}
+
+priv fn assign_missing(mut d: model.doc.CadDocument, mut ids: LegacyHandles, ord: u64) {
+    if d.handle_at(ord) == 0u64 {
+        model.entities.bind_identity(mut d, ord, reserve(mut ids), 0u64)
+    }
+}
+
+pub fn restore_blocks(src: [u8], mut d: model.doc.CadDocument) {
+    if !d.raw_entities.is_empty() { restore_commands(src, mut d) }
+    let legacy = d.version == .AC1009
+    let unlisted = d.tables.block_records.len() == 0u64
+    if !legacy && !unlisted && d.inserts.len() == 0u64 && d.tables.block_records.len() <= 2u64 { return }
+    let cur = annotation_cursor(src)
+    cur.page = source_page(src)
+    if !legacy && !unlisted && d.entities_section_start != 0u32 { cur.len = d.entities_section_start.to_u64() }
+    let blocks = Vec.new<LegacyBlock>()
+    let ids = LegacyHandles { high: Map.new<u64, u8>() }
+    let section = false
+    let header = false
+    let ending = false
+    let seed = false
+    let declared = 0u64
+    while true {
+        let p = next_pair(src, mut cur)
+        if !p.valid { break }
+        let c = p.code
+        if seed && c == 5i64 { declared = pair_handle(src, p) }
+        if c == 0i64 {
+            if pair_trimmed_eq(src, p, KW_EOF) { break }
+            if pair_trimmed_eq(src, p, KW_SECTION) {
+                let q = next_pair(src, mut cur)
+                section = q.valid && q.code == 2i64 && pair_trimmed_eq(src, q, KW_BLOCKS)
+            }
+            if pair_trimmed_eq(src, p, KW_ENDSEC) {
+                if section && !legacy && !unlisted { break }
+                section = false
+            }
+            header = section && pair_trimmed_eq(src, p, KW_BLOCK)
+            ending = section && pair_trimmed_eq(src, p, KW_ENDBLK) && !blocks.is_empty()
+            if header {
+                blocks.push(LegacyBlock { rec: model.tables.BlockRecord {}, start: p.pair_start, end: p.pair_start })
+            } else if ending {
+                blocks[blocks.len() - 1u64].end = p.pair_start
+            }
+        }
+        if (legacy || unlisted) && !seed && (c == 5i64 || c == 105i64 || c == 330i64) {
+            let h = pair_handle(src, p)
+            if h >= 0xFFFFFF0000000000u64 {
+                ids.high.insert(h, 1u8)
+            } else if h >= ids.next {
+                ids.next = h + 1u64
+            }
+        }
+        seed = legacy && c == 9i64 && pair_trimmed_eq(src, p, KW_HANDSEED)
+        if header {
+            let i = blocks.len() - 1u64
+            if c == 1i64 { blocks[i].rec.xref_path = pair_str_trimmed(src, p) }
+            else if c == 4i64 { blocks[i].rec.description = pair_str_trimmed(src, p) }
+            else if c == 2i64 { blocks[i].rec.name = pair_str_trimmed(src, p) }
+            else if c == 5i64 { blocks[i].rec.block_entity_handle = pair_handle(src, p) }
+            else if c == 330i64 { blocks[i].rec.handle = pair_handle(src, p) }
+            else if c == 70i64 {
+                let flags = pair_i64(src, p).to_u16()
+                blocks[i].rec.flags = if (flags & 8u16) != 0u16 { flags | 4u16 } else { flags }
+            }
+            else if c == 71i64 { blocks[i].rec.xref_unloaded = (pair_i64(src, p) & 1i64) != 0i64 }
+            else if c == 10i64 { blocks[i].rec.base_point.x = pair_f64(src, p) }
+            else if c == 20i64 { blocks[i].rec.base_point.y = pair_f64(src, p) }
+            else if c == 30i64 { blocks[i].rec.base_point.z = pair_f64(src, p) }
+        } else if ending && c == 5i64 {
+            blocks[blocks.len() - 1u64].rec.block_end_handle = pair_handle(src, p)
+        }
+    }
+    let loose = legacy || (unlisted && !blocks.is_empty())
+    if legacy && !blocks.is_empty() && unlisted && declared > ids.next && declared < 0xFFFFFF0000000000u64 { ids.next = declared }
+    while ids.high.contains(ids.next) { ids.next = ids.next + 1u64 }
+    let ord = 0u64
+    let n = d.order_kind.len()
+    let names = Map.new<str, u64>()
+    let index = 0u64
+    while index < d.tables.block_records.len() {
+        if d.tables.block_records.get_view(model.tables.BlockId { id: index.to_u32() }) is .Some(r) {
+            names.insert(model.blocks.key(r.name), index)
+        }
+        index = index + 1u64
+    }
+    for b in move blocks {
+        if b.rec.name == "" || b.end <= b.start { continue }
+        while ord < n && d.span_at(ord).start.to_u64() < b.start {
+            if loose { assign_missing(mut d, mut ids, ord) }
+            ord = ord + 1u64
+        }
+        let first = ord
+        while ord < n && d.span_at(ord).start.to_u64() < b.end {
+            if loose { assign_missing(mut d, mut ids, ord) }
+            ord = ord + 1u64
+        }
+        if (b.rec.flags & 12u16) == 0u16 { b.rec.xref_unloaded = false }
+        let key = model.blocks.key(b.rec.name)
+        if key == "*MODEL_SPACE" || key == "*PAPER_SPACE" || key == "$$MODEL_SPACE" || key == "$$PAPER_SPACE" {
+            if loose && b.rec.block_entity_handle == 0u64 { let _ = reserve(mut ids) }
+            continue
+        }
+        let id = names.lookup(key)
+        if id is .Some(pos) {
+            if d.tables.block_records.get_view(model.tables.BlockId { id: pos.to_u32() }) is .Some(r) {
+                b.rec.handle = r.handle
+                b.rec.layout = r.layout
+                b.rec.units = r.units
+                b.rec.explodable = r.explodable
+                b.rec.scale_uniformly = r.scale_uniformly
+                b.rec.preview = r.preview.clone()
+            }
+        } else {
+            if loose {
+                if b.rec.handle == 0u64 { b.rec.handle = reserve(mut ids) }
+                if b.rec.block_entity_handle == 0u64 { b.rec.block_entity_handle = reserve(mut ids) }
+            }
+            if b.rec.handle == 0u64 { continue }
+            names.insert(key, d.tables.block_records.len())
+        }
+        let i = first
+        while i < ord {
+            model.entities.bind_identity(mut d, i, 0u64, b.rec.handle)
+            i = i + 1u64
+        }
+        if id is .Some(pos) {
+            d.tables.block_records.set_at(model.tables.BlockId { id: pos.to_u32() }, move b.rec)
+        } else {
+            let _ = d.tables.block_records.alloc(move b.rec)
+        }
+    }
+    model.entities.resolve_blocks(mut d, names)
+    if !loose { restore_filters(src, mut d); return }
+    while ord < n {
+        assign_missing(mut d, mut ids, ord)
+        ord = ord + 1u64
+    }
+    ord = 0u64
+    while ord < n {
+        model.entities.bind_identity(mut d, ord, 0u64, R12_MODEL_SPACE)
+        ord = ord + 1u64
+    }
+    if ids.next > d.handseed { d.handseed = ids.next }
+}
+
+pub fn bind_legacy(src: [u8], d: model.doc.CadDocument, mut ext: model.extended.Entities) {
+    let records = Map.new<u64, u64>()
+    for row in d.raw_entities {
+        if row.owner != 0u64 { records.insert(row.span_start.to_u64(), row.owner) }
+    }
+    let inserts = d.inserts.view_of()
+    let starts = Vec.new<u32>()
+    let ends = Vec.new<u32>()
+    let handles = Vec.new<u64>()
+    let i = 0u64
+    while i < d.inserts.len() {
+        starts.push(inserts.span_start[i])
+        ends.push(inserts.span_end[i])
+        handles.push(inserts.handle[i])
+        i = i + 1u64
+    }
+    ext.adopt_owners(records, starts.view_of(), ends.view_of(), handles.view_of())
+    i = 0u64
+    while i < ext.viewports.len() {
+        let cur = annotation_cursor(src)
+        cur.at = ext.viewports.view_of().span_start[i].to_u64()
+        let end = ext.viewports.view_of().span_end[i].to_u64()
+        if end < cur.len { cur.len = end }
+        let points = Vec.new<model.types.Vec3>()
+        let reals = Vec.new<f64>()
+        let shorts = Vec.new<i16>()
+        let found = false
+        let frozen = Vec.new<u64>()
+        while cur.at < cur.len {
+            let p = next_pair(src, mut cur)
+            if !p.valid { break }
+            if p.code == 1000i64 && pair_trimmed_eq(src, p, "MVIEW") { found = true }
+            if found && p.code == 1003i64 && d.tables.find_layer(pair_str_trimmed(src, p)) is .Some(id)
+                && d.tables.layers.get_view(id) is .Some(layer) && layer.handle != 0u64 { frozen.push(layer.handle) }
+            if !found { continue }
+            if p.code == 1010i64 { points.push(model.types.Vec3 { x: pair_f64(src, p) }) }
+            else if p.code == 1020i64 && !points.is_empty() { points[points.len() - 1u64].y = pair_f64(src, p) }
+            else if p.code == 1030i64 && !points.is_empty() { points[points.len() - 1u64].z = pair_f64(src, p) }
+            else if p.code == 1040i64 { reals.push(pair_f64(src, p)) }
+            else if p.code == 1070i64 { shorts.push(pair_i64(src, p).to_i16()) }
+        }
+        ext.apply_mview(i, points.view_of(), reals.view_of(), shorts.view_of(), true)
+        if !frozen.is_empty() { ext.freeze_viewport(i, frozen.view_of()) }
+        i = i + 1u64
+    }
+}

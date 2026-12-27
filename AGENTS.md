@@ -14,6 +14,8 @@ Change the documentation in the same pull request when a decision changes.
 | `pkg/bits` | bits, checksums and compression |
 | `pkg/model` | the drawing in memory |
 | `pkg/dwg`, `pkg/dxf` | the two file formats, read and written |
+| `pkg/civil` | the roads, terrain, parcels and pipes stored inside a DWG |
+| `pkg/arch` | the walls, doors and windows stored inside a DWG |
 | `pkg/solid` | the solids stored inside a drawing |
 | `pkg/edit` | every change a person can make to a drawing |
 | `pkg/plot` | the drawing as it prints |

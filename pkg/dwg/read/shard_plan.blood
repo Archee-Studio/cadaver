@@ -1,0 +1,202 @@
+namespace dwg.read
+
+const OWNER_DEPTH: u64 = 8u64
+
+pub struct ShardPlan {
+    count: u64
+    offsets: Vec<u64>
+    shards: Vec<u64>
+}
+
+pub fn ShardPlan.len(p: ShardPlan) -> u64 { p.count }
+
+fn ShardPlan.elsewhere(p: ShardPlan, index: u64) -> Map<u64, bool> {
+    let out = Map.new<u64, bool>()
+    for i in 0u64..p.offsets.len() {
+        if p.shards[i] != index { out.insert(p.offsets[i], true) }
+    }
+    move out
+}
+
+priv fn whole() -> ShardPlan { ShardPlan { count: 1u64, offsets: Vec.new<u64>(), shards: Vec.new<u64>() } }
+
+fn plan_shards(sec: dwg.headers.Sections, max_entities: u64) -> ShardPlan {
+    if !is_r2004_plus(sec.version) { return whole() }
+    let classes: Vec<dwg.sections.Class> = dwg.sections.read_class_page(sec.classes.view_of(), sec.version, sec.maintenance_version, sec.code_page)
+    let entity_class = Map.new<i16, bool>()
+    for cls in classes {
+        if cls.class_number >= 500i16 { entity_class.insert(cls.class_number, cls.item_class_id == 498i16) }
+    }
+    let handles: dwg.sections.HandleEntry.SoA = dwg.sections.read_handles(sec.handles.view_of())
+    let order = dwg.sections.sorted_indices(handles.handle)
+    let objects: [u8] = sec.objects.view_of()
+    let scratch = model.doc.CadDocument.with_capacity(16u64)
+    scratch.version = sec.version
+    let offset_of = Map.new<u64, u64>()
+    let block_list = Map.new<u64, u64>()
+    let block_members = Vec.new<Vec<u64>>()
+    let model_list = Vec.new<u64>()
+    let has_model_list = false
+    let entities = Vec.new<u64>()
+    let raw_types = Vec.new<i16>()
+    for at in order {
+        let handle = handles.handle[at]
+        let offset = handles.offset[at]
+        let (tc, ok) = read_object_type_at(objects, offset, sec.version)
+        if !ok { continue }
+        if tc == OBJ_BLOCK_HEADER {
+            let rec = read_object_record_at(objects, offset, sec.version)
+            if !rec.ok { continue }
+            let owned = Vec.new<u64>()
+            let before = scratch.tables.block_records.len()
+            let _ = decode_block(mut rec.mr, objects, sec.version, mut scratch, mut owned)
+            if scratch.tables.block_records.len() > before
+                && scratch.tables.block_records.get_view(model.tables.BlockId { id: before.to_u32() }) is .Some(block)
+                && ascii_upper(block.name) == "*MODEL_SPACE" && !has_model_list {
+                for h in owned { model_list.push(h) }
+                has_model_list = true
+            }
+            block_list.insert(handle, block_members.len())
+            block_members.push(move owned)
+        } else if tc == OBJ_APPID {
+            let rec = read_record_page(objects, offset, sec.version, sec.code_page)
+            if rec.ok { decode_appid_entry(mut rec.mr, objects, sec.version, mut scratch) }
+        } else {
+            let entity = if tc >= 500i16 { entity_class.lookup(tc) ?? false }
+                else { is_standalone_entity_type(tc) || tc == 2i16 || tc == 6i16 || (tc >= 10i16 && tc <= 14i16) }
+            if entity {
+                offset_of.insert(handle, offset)
+                entities.push(handle)
+                raw_types.push(tc)
+            }
+        }
+    }
+    if !has_model_list { return whole() }
+
+    let apps = annotation_apps(scratch.tables)
+    let first = Vec.new<u64>()
+    let in_model = Map.new<u64, bool>()
+    let owner_of = Map.new<u64, u64>()
+    let owned = Vec.new<u64>()
+    let copy_of = Map.new<u64, u64>()
+    let texts = Vec.new<u64>()
+    let text_columns = Vec.new<Vec<u64>>()
+    let text_set = Map.new<u64, bool>()
+    for k in 0u64..entities.len() {
+        let handle = entities[k]
+        let offset = offset_of.lookup(handle) ?? continue
+        let rec = read_record_page(objects, offset, sec.version, sec.code_page)
+        if !rec.ok {
+            first.push(handle)
+            continue
+        }
+        let mr = rec.mr
+        let (_, mode, owner) = entity_prefix(mut mr, objects, sec.version)
+        if mode == 2u8 {
+            in_model.insert(handle, true)
+            let tc = raw_types[k]
+            if tc == OBJ_INSERT && apps.decomposition + apps.mtext != 0u64 {
+                let meta = meta_at(objects, offset, sec.version, apps, false, true)
+                if meta.decomposed && block_list.lookup(meta.block) is .Some(slot) {
+                    for copy in block_members[slot] { copy_of.insert(copy, handle) }
+                }
+            }
+            if tc == OBJ_MTEXT {
+                let meta = meta_at(objects, offset, sec.version, apps, true, false)
+                text_set.insert(handle, true)
+                if !meta.columns.is_empty() {
+                    texts.push(handle)
+                    text_columns.push(meta.columns.clone())
+                }
+            }
+        } else if mode == 0u8 && owner != 0u64 {
+            owner_of.insert(handle, owner)
+            owned.push(handle)
+        } else {
+            first.push(handle)
+        }
+    }
+
+    let top_of = Map.new<u64, u64>()
+    let children = Map.new<u64, u64>()
+    let kids = Vec.new<u64>()
+    for handle in owned {
+        let owner = owner_of.lookup(handle) ?? 0u64
+        let top = owner
+        let with_insert = copy_of.lookup(handle) ?? copy_of.lookup(owner) ?? 0u64
+        for _ in 0u64..OWNER_DEPTH {
+            let up = owner_of.lookup(top) ?? break
+            if with_insert == 0u64 { with_insert = copy_of.lookup(up) ?? 0u64 }
+            top = up
+        }
+        if with_insert != 0u64 { top = with_insert }
+        else if !(offset_of.contains(owner) && in_model.contains(top)) {
+            first.push(handle)
+            continue
+        }
+        top_of.insert(handle, top)
+        kids.push(handle)
+        children.insert(top, (children.lookup(top) ?? 0u64) + 1u64)
+    }
+
+    let named = Map.new<u64, bool>()
+    for text in texts { named.insert(text, true) }
+    let moved = Map.new<u64, bool>()
+    for k in 0u64..texts.len() {
+        let text = texts[k]
+        for column in text_columns[k] {
+            if text_set.contains(column) && !named.contains(column) && !moved.contains(column) {
+                moved.insert(column, true)
+                top_of.insert(column, text)
+                kids.push(column)
+                children.insert(text, (children.lookup(text) ?? 0u64) + 1u64)
+            }
+        }
+    }
+
+    let ordered = Vec.new<u64>()
+    let placed = Map.new<u64, bool>()
+    for handle in model_list {
+        if in_model.contains(handle) && !moved.contains(handle) && !placed.contains(handle) {
+            placed.insert(handle, true)
+            ordered.push(handle)
+        }
+    }
+    for handle in entities {
+        if in_model.contains(handle) && !moved.contains(handle) && !placed.contains(handle) {
+            placed.insert(handle, true)
+            ordered.push(handle)
+        }
+    }
+
+    let limit = std.num.max(max_entities, 1u64)
+    let shard_of = Map.new<u64, u64>()
+    let shard = 0u64
+    let size = 0u64
+    for handle in ordered {
+        let own = 1u64 + (children.lookup(handle) ?? 0u64)
+        if size > 0u64 && size + own > limit {
+            shard = shard + 1u64
+            size = 0u64
+        }
+        size = size + own
+        shard_of.insert(handle, shard)
+    }
+    if shard == 0u64 { return whole() }
+
+    let offsets = Vec.new<u64>()
+    let shards = Vec.new<u64>()
+    for handle in ordered {
+        offsets.push(offset_of.lookup(handle) ?? 0u64)
+        shards.push(shard_of.lookup(handle) ?? 0u64)
+    }
+    for handle in kids {
+        offsets.push(offset_of.lookup(handle) ?? 0u64)
+        shards.push(shard_of.lookup(top_of.lookup(handle) ?? 0u64) ?? 0u64)
+    }
+    for handle in first {
+        offsets.push(offset_of.lookup(handle) ?? 0u64)
+        shards.push(0u64)
+    }
+    ShardPlan { count: shard + 1u64, offsets: move offsets, shards: move shards }
+}

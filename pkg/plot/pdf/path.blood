@@ -1,0 +1,138 @@
+namespace plot.pdf
+
+priv struct Path {
+    points: Vec<model.types.Vec2> = Vec.new<model.types.Vec2>()
+    starts: Vec<u64> = Vec.new<u64>()
+    origin: model.types.Vec2
+    matrix: model.transform.Mat4 = model.transform.Mat4.identity()
+    cursor: model.types.Vec2 = model.types.Vec2 { x: 0.0, y: 0.0 }
+}
+
+priv fn Path.point(p: Path, x: f64, y: f64) -> model.types.Vec2 {
+    let v = p.matrix.transform_point(model.types.Vec3 { x, y })
+    model.types.Vec2 { x: v.x - p.origin.x, y: v.y - p.origin.y }
+}
+
+priv fn Path.append(mut p: Path, pt: model.types.Vec2) {
+    p.cursor = pt
+    p.points.push(pt)
+}
+
+priv fn Path.close(mut p: Path) {
+    if p.starts.is_empty() || p.starts[p.starts.len() - 1u64] == p.points.len() { return }
+    let first = p.points[p.starts[p.starts.len() - 1u64]]
+    p.append(first)
+}
+
+priv fn Path.curve(mut p: Path, a: model.types.Vec2, b: model.types.Vec2, c: model.types.Vec2) {
+    let start = p.cursor
+    let i = 1u64
+    while i <= 8u64 {
+        let t = i.to_f64() / 8.0
+        let u = 1.0 - t
+        let w = u * u * u
+        let x = 3.0 * u * u * t
+        let y = 3.0 * u * t * t
+        let z = t * t * t
+        p.append(model.types.Vec2 {
+            x: w * start.x + x * a.x + y * b.x + z * c.x,
+            y: w * start.y + x * a.y + y * b.y + z * c.y,
+        })
+        i = i + 1u64
+    }
+}
+
+priv fn Path.paint(mut p: Path, stroke: bool, fill: bool, mut page: model.extended.UnderlayPage) {
+    p.starts.push(p.points.len())
+    let j = 1u64
+    while j < p.starts.len() {
+        let start = p.starts[j - 1u64]
+        let end = p.starts[j]
+        let i = start + 1u64
+        while i < end {
+            let a = p.points[i - 1u64]
+            let b = p.points[i]
+            if stroke { page.lines.push(model.extended.UnderlayLine { x0: a.x, y0: a.y, x1: b.x, y1: b.y }) }
+            if fill && i > start + 1u64 {
+                let c = p.points[start]
+                if (b.x - c.x) * (a.y - c.y) != (b.y - c.y) * (a.x - c.x) { page.fills.push([c, a, b]) }
+            }
+            i = i + 1u64
+        }
+        j = j + 1u64
+    }
+    p.points.clear()
+    p.starts.clear()
+}
+
+priv fn interpret(data: [u8], origin: model.types.Vec2, mut budget: u64) -> model.extended.UnderlayPage fails { Error } {
+    let out = model.extended.UnderlayPage {}
+    let path = Path { origin }
+    let matrices = Vec.new<model.transform.Mat4>()
+    let args = [0.0f64; 6]
+    let count = 0u64
+    let pos = 0u64
+    while pos < data.len() {
+        let word = token(data, mut pos)
+        if word == "" { continue }
+        let parsed: Option<f64> = try { .Some(std.num.parse_f64(word)?) } catch { std.Malformed { .. } => .None }
+        if parsed is .Some(value) {
+            if !std.f64.is_finite(value) { fail Error { msg: "Nonfinite PDF coordinate" } }
+            if count < 6u64 { args[count] = value; count = count + 1u64 }
+            continue
+        }
+        let a = args[0u64]
+        let b = args[1u64]
+        let c = args[2u64]
+        let d = args[3u64]
+        let e = args[4u64]
+        let f = args[5u64]
+        let before = path.points.len()
+        if word == "q" {
+            if matrices.len() >= 4096u64 { fail Error { msg: "PDF graphics state nesting too deep" } }
+            matrices.push(path.matrix.clone())
+        } else if word == "Q" {
+            path.matrix = matrices.pop() ?? path.matrix.clone()
+        } else if word == "cm" && count == 6u64 {
+            path.matrix = path.matrix.mul(model.transform.Mat4 { m00: a, m10: b, m01: c, m11: d, m03: e, m13: f })
+        } else if (word == "m" || word == "l") && count == 2u64 {
+            if word == "m" || path.starts.is_empty() { path.starts.push(path.points.len()) }
+            let pt = path.point(a, b)
+            path.append(pt)
+        } else if word == "c" && count == 6u64 {
+            if path.starts.is_empty() { path.starts.push(path.points.len()) }
+            let u = path.point(a, b)
+            let v = path.point(c, d)
+            let w = path.point(e, f)
+            path.curve(u, v, w)
+        } else if word == "re" && count == 4u64 {
+            path.starts.push(path.points.len())
+            path.points.push(path.point(a, b))
+            path.points.push(path.point(a + c, b))
+            path.points.push(path.point(a + c, b + d))
+            path.points.push(path.point(a, b + d))
+            path.close()
+            path.starts.push(path.points.len())
+        } else if word == "h" { path.close() }
+        else if word == "n" { path.starts.clear(); path.points.clear() }
+        else {
+            let both = word == "B" || word == "B*" || word == "b" || word == "b*"
+            let stroke = both || word == "S" || word == "s"
+            let fill = both || word == "f" || word == "f*" || word == "F"
+            if word == "b" || word == "b*" || word == "s" { path.close() }
+            if stroke || fill { path.paint(stroke, fill, mut out) }
+        }
+        count = 0u64
+        if path.points.len() > before {
+            let delta = path.points.len() - before
+            if delta > budget { fail Error { msg: "PDF geometry limit exceeded" } }
+            budget = budget - delta
+            let i = before
+            while i < path.points.len() {
+                if !(std.f64.abs(path.points[i].x) < 1e38 && std.f64.abs(path.points[i].y) < 1e38) { fail Error { msg: "Invalid PDF path" } }
+                i = i + 1u64
+            }
+        }
+    }
+    out
+}

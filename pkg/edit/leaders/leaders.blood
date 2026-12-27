@@ -1,0 +1,239 @@
+namespace edit.leaders
+
+@derive(Copy, Eq, Show)
+pub enum Source {
+    Leader(u64),
+    MultiLeader(u64),
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Native,
+    Flatten,
+}
+
+pub struct Parts {
+    pub doc: model.doc.CadDocument = model.doc.CadDocument.new()
+    pub geometry: model.extended.Entities = model.extended.Entities.new()
+    pub spline_positions: Vec<u64> = Vec.new<u64>()
+}
+
+@derive(Copy)
+priv struct Pen {
+    layer: u32
+    owner: u64
+    flags: u16
+    aci: i16
+    rgb: i32
+    weight: i16
+    normal: model.types.Vec3 = model.types.Vec3.z_axis()
+}
+
+priv fn Pen.paint(p: Pen, packed: i32, weight: i16) -> Pen {
+    let q = p
+    let method = packed.to_u32() >> 24u32
+    if method == 0xC2u32 { q.aci = 256i16; q.rgb = packed & 0xFFFFFFi32 }
+    else if method == 0xC3u32 { q.aci = (packed & 0xFFFFi32).to_i16(); q.rgb = -1i32 }
+    else if method == 0xC0u32 { q.aci = 256i16; q.rgb = -1i32 }
+    if weight != -2i16 { q.weight = weight }
+    q
+}
+
+priv fn offset(a: model.types.Vec3, b: model.types.Vec3, k: f64) -> model.types.Vec3 {
+    model.types.Vec3 { x: a.x+b.x*k, y: a.y+b.y*k, z: a.z+b.z*k }
+}
+
+priv fn length(v: model.types.Vec3) -> f64 {
+    std.f64.sqrt(v.x*v.x + v.y*v.y + v.z*v.z)
+}
+
+pub fn Parts.count(p: Parts) -> u64 { p.doc.order_kind.len() + p.spline_positions.len() }
+
+priv fn Pen.line(p: Pen, a: model.types.Vec3, b: model.types.Vec3, mut out: Parts) {
+    let _ = out.doc.push_line(move model.entities.LineRow {
+        owner: p.owner, layer: p.layer, flags: p.flags, color_aci: p.aci, color_rgb: p.rgb, line_weight: p.weight,
+        nx: p.normal.x, ny: p.normal.y, nz: p.normal.z, x1: a.x, y1: a.y, z1: a.z, x2: b.x, y2: b.y, z2: b.z,
+    })
+}
+
+priv fn Pen.polyline(p: Pen, path: [model.types.Vec3], closed: bool, mut out: Parts) {
+    let start = out.doc.lw_verts.len()
+    for v in path { out.doc.lw_verts.push(model.entities.LwVertex { x: v.x, y: v.y }) }
+    let _ = out.doc.push_lwpolyline(move model.entities.LwPolyline {
+        owner: p.owner, layer: p.layer, flags: p.flags, color_aci: p.aci, color_rgb: p.rgb, line_weight: p.weight,
+        nx: p.normal.x, ny: p.normal.y, nz: p.normal.z, vert_start: start.to_u32(), vert_len: path.len().to_u32(),
+        poly_flags: if closed { 1u16 } else { 0u16 },
+    })
+}
+
+priv fn Pen.spline(p: Pen, path: [model.types.Vec3], mut out: Parts) -> bool {
+    let n = path.len()
+    let degree = if n > 3u64 { 3u64 } else { 2u64 }
+    let first = out.geometry.spline_ctrls.len()
+    let start = out.geometry.spline_knots.len()
+    let knots = n + degree + 1u64
+    if n < 3u64 || start + knots > 0xFFFFFFFFu64 || first + n > 0xFFFFFFFFu64 { return false }
+    out.spline_positions.push(out.count())
+    for v in path { out.geometry.spline_ctrls.push(move model.extended.SplineControl { x: v.x, y: v.y, z: v.z }) }
+    let i = 0u64
+    while i < knots {
+        let t = if i <= degree { 0.0 } else if i >= n { 1.0 } else { (i-degree).to_f64() / (n-degree).to_f64() }
+        out.geometry.spline_knots.push(t)
+        i = i + 1u64
+    }
+    out.geometry.splines.push(move model.extended.SplineRow {
+        owner: p.owner, layer: p.layer, flags: p.flags, color_aci: p.aci, color_rgb: p.rgb, line_weight: p.weight,
+        nx: p.normal.x, ny: p.normal.y, nz: p.normal.z, degree: degree.to_i32(),
+        ctrl_start: first.to_u32(), ctrl_len: n.to_u32(), knot_start: start.to_u32(), knot_len: knots.to_u32(),
+    })
+    true
+}
+
+priv fn Pen.arrow(p: Pen, tip: model.types.Vec3, next: model.types.Vec3, size: f64, multi: bool, mode: Mode, mut out: Parts) -> model.types.Vec3 {
+    let delta = offset(next, tip, -1.0)
+    let distance = length(delta)
+    if size <= 0.0 || (multi && distance < size) { return tip }
+    let (base, b, c) = model.extended.arrow_corners(tip, next, size, p.normal, multi)
+    if multi && mode == .Native {
+        p.polyline([tip,b,c], true, mut out)
+    } else {
+        let _ = out.doc.push_solid(move model.entities.SolidRow {
+            owner: p.owner, layer: p.layer, flags: p.flags, color_aci: p.aci, color_rgb: p.rgb, line_weight: p.weight,
+            x1: tip.x, y1: tip.y, z1: tip.z, x2: b.x, y2: b.y, z2: b.z, x3: c.x, y3: c.y, z3: c.z, x4: c.x, y4: c.y, z4: c.z,
+        })
+    }
+    base
+}
+
+priv fn vertices(points: model.extended.Point3Row.SoA, first: u64, n: u64, hook: Option<model.types.Vec3>) -> Option<Vec<model.types.Vec3>> {
+    if first > points.len() || n > points.len()-first || n > 0xFFFFFFFDu64 { return .None }
+    let path = Vec.with_capacity<model.types.Vec3>(n+1u64)
+    let v = points.view_of()
+    let i = first
+    while i < first+n {
+        if i+1u64 == first+n && hook is .Some(bend) { path.push(bend) }
+        path.push(model.types.Vec3 { x: v.x[i], y: v.y[i], z: v.z[i] })
+        i = i + 1u64
+    }
+    .Some(move path)
+}
+
+priv fn single(e: model.extended.Entities, i: u64, mode: Mode, limit: u64, hook: f64, mut out: Parts) -> bool {
+    if i >= e.leaders.len() { return false }
+    let v = e.leaders.view_of()
+    let pen = Pen {
+        owner: v.owner[i], layer: v.layer[i], flags: v.flags[i], aci: v.color_aci[i], rgb: v.color_rgb[i], weight: v.line_weight[i],
+        normal: model.types.Vec3 { x: v.nx[i], y: v.ny[i], z: v.nz[i] },
+    }
+    let size = if v.arrow_size[i] > 1e-9 { v.arrow_size[i] } else { 0.18 }
+    let start = v.vert_start[i].to_u64()
+    let count = v.vert_len[i].to_u64()
+    let path = vertices(e.leader_verts, start, count, e.hook_start(i, if hook > 0.0 { hook } else { size })) ?? return false
+    if path.len() < 2u64 { return true }
+    if mode == .Flatten {
+        if path.len()-1u64 > limit { return false }
+        let j = 1u64
+        while j < path.len() { pen.line(path[j-1u64],path[j],mut out); j = j + 1u64 }
+        return true
+    }
+    if v.arrow_enabled[i] { path[0u64] = pen.arrow(path[0u64],path[1u64],size,false,mode,mut out) }
+    if out.count() >= limit { return false }
+    if v.path_type[i] == 1u8 && path.len() >= 3u64 { return pen.spline(path.view_of(),mut out) }
+    pen.polyline(path.view_of(),false,mut out)
+    true
+}
+
+priv fn branch(
+    vertices_soa: model.extended.Point3Row.SoA, root: model.extended.LeaderRoot,
+    line: model.extended.LeaderLine, base: Pen, context: model.extended.LeaderContext, arrow: u64,
+    mode: Mode, limit: u64, mut out: Parts,
+) -> bool {
+    let path = vertices(vertices_soa, line.first, line.count, .None) ?? return false
+    if path.is_empty() { return true }
+    if length(offset(path[path.len()-1u64], root.connection, -1.0)) > 2.220446049250313e-16 { path.push(root.connection) }
+    if path.len() < 2u64 { return true }
+    let pen = base.paint(
+        if (line.overrides & 2i32) != 0i32 { line.color } else { context.line_color },
+        if (line.overrides & 8i32) != 0i32 { line.weight } else { context.weight },
+    )
+    let custom = if (line.overrides & 32i32) != 0i32 { line.arrow } else { arrow }
+    let length_override = if (line.overrides & 16i32) != 0i32 { line.arrow_size } else { context.arrow_size }
+    if custom == 0u64 { path[0u64] = pen.arrow(path[0u64],path[1u64],length_override,true,mode,mut out) }
+    if out.count() > limit { return false }
+    if line.path == 2i16 && path.len() >= 3u64 { return out.count() < limit && pen.spline(path.view_of(),mut out) }
+    let cuts = model.extended.LeaderCuts.new(line.breaks.view_of())
+    let j = 0u64
+    while j + 1u64 < path.len() {
+        cuts.split(line.breaks.view_of(), j, path[j], path[j+1u64])
+        for part in cuts.visible {
+            if mode == .Native && length(offset(part.start,root.connection,-1.0)) <= 1e-9 { continue }
+            if out.count() >= limit { return false }
+            pen.line(part.start,part.end,mut out)
+        }
+        j = j + 1u64
+    }
+    true
+}
+
+priv fn multiple(e: model.extended.Entities, i: u64, c: model.extended.LeaderContext, mode: Mode, limit: u64, mut out: Parts) -> bool {
+    let v = e.multileaders.view_of()
+    let base = Pen { owner: v.owner[i], layer: v.layer[i], flags: v.flags[i], aci: v.color_aci[i], rgb: v.color_rgb[i], weight: v.line_weight[i] }
+    if v.path_type[i] != 0u8 {
+        let pen = base.paint(c.line_color, c.weight)
+        for root in c.roots {
+            for line in root.lines {
+                if !branch(e.mleader_verts,root,line,base,c,v.arrowhead_handle[i],mode,limit,mut out) { return false }
+            }
+            if mode == .Flatten && v.enable_dogleg[i] && root.landing_end() is .Some(end) {
+                if out.count() >= limit { return false }
+                pen.line(root.connection,end,mut out)
+            }
+        }
+    }
+    if c.has_text && v.text[i] != "" {
+        if out.count() >= limit { return false }
+        let pen = base.paint(c.text_color,-2i16)
+        let held = c.attachment
+        let attachment = if held == 3i16 || held == 6i16 || held == 9i16 { 3i16 }
+            else if c.alignment == 1i16 && (held == 2i16 || held == 5i16 || held == 8i16) { 2i16 }
+            else { 1i16 }
+        let angle = if c.normal.z > 0.99 && (std.f64.abs(c.direction.y) > 1e-9 || c.direction.x < -1e-9) {
+            std.f64.atan2(c.direction.y, c.direction.x)
+        } else { v.text_rotation[i] }
+        let _ = out.doc.push_mtext(move model.entities.MText {
+            owner: pen.owner, layer: pen.layer, flags: pen.flags, color_aci: pen.aci, color_rgb: pen.rgb, line_weight: pen.weight,
+            x: v.content_x[i], y: v.content_y[i], z: v.content_z[i], value: v.text[i].clone(), height: v.text_height[i],
+            rect_width: v.text_width[i], rotation: angle * 57.29577951308232, attachment,
+            frame: model.entities.MTextFrame { nx: c.normal.x, ny: c.normal.y, nz: c.normal.z },
+            layout: model.entities.MTextColumns { spacing_factor: c.spacing },
+        })
+    }
+    true
+}
+
+pub fn explode(e: model.extended.Entities, source: Source, mode: Mode, limit: u64) -> Option<Parts> {
+    exploded(e, source, mode, limit, 0.0)
+}
+
+pub fn explode_styled(t: model.tables.Tables, e: model.extended.Entities, source: Source, limit: u64) -> Option<Parts> {
+    let hook = if source is .Leader(i) && i < e.leaders.len() {
+        let v = e.leaders.view_of()
+        t.arrow_size(v.dimstyle[i], e.leader_xdata.get_view(v.handle[i]))
+    } else { 0.0 }
+    exploded(e, source, .Native, limit, hook)
+}
+
+priv fn exploded(e: model.extended.Entities, source: Source, mode: Mode, limit: u64, hook: f64) -> Option<Parts> {
+    let parts = Parts {}
+    let ok = match source {
+        .Leader(i) => single(e,i,mode,limit,hook,mut parts)
+        .MultiLeader(i) => {
+            if i >= e.multileaders.len() { return .None }
+            let k = e.multileaders.view_of().context_index[i].to_u64()
+            if k == 0u64 { multiple(e,i,e.default_context(i),mode,limit,mut parts) }
+            else if k <= e.leader_contexts.len() { multiple(e,i,e.leader_contexts[k-1u64],mode,limit,mut parts) }
+            else { false }
+        }
+    }
+    if ok { .Some(move parts) } else { .None }
+}

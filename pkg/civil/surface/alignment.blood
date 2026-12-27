@@ -1,0 +1,191 @@
+namespace civil.surface
+
+const STYLE_TREE_KEY: i32 = 31i32
+const ALIGNMENT_STYLES_KEY: i32 = 93i32
+const SITELESS_KEY: i32 = 336i32
+const DEFAULT_FEATURE_KEY: i32 = 30i32
+const PROFILE_ANCHOR: i32 = 32763i32
+pub struct HeldAlignment {
+    design: model.civil.AlignmentDesign
+    name: str
+    profiles: Vec<u64>
+    views: Vec<u64>
+    groups: Vec<u64>
+}
+
+pub fn deny(msg: str) -> civil.record.Error { civil.record.Error { msg: msg.clone() } }
+
+fn default_alignment_style(s: civil.record.Stored) -> Option<u64> {
+    let node = s.node(s.root_entry(STYLE_TREE_KEY)?) ?? return .None
+    let styles = s.node(node.find(ALIGNMENT_STYLES_KEY)?) ?? return .None
+    for child in styles.children { if child.handle != 0u64 { return .Some(child.handle) } }
+    .None
+}
+
+pub fn alignment_tree(mut s: civil.record.Stored) fails { civil.record.Error } {
+    if default_alignment_style(s) is .Some(_) && siteless_node(s) is .Some(_) { return }
+    s.alignment_tree()?
+}
+
+fn siteless_node(s: civil.record.Stored) -> Option<u64> {
+    let node = s.node(s.root_entry(SITELESS_KEY)?) ?? return .None
+    node.find(DEFAULT_FEATURE_KEY)
+}
+
+fn free_tag(s: civil.record.Stored, node: u64) -> Option<u32> {
+    let held = s.node(node) ?? return .None
+    let taken = Map.new<i32, bool>()
+    for child in held.children { taken.insert(child.key, true) }
+    let tag = 0x80030001u32
+    while taken.contains(tag.to_i32()) { tag = tag + 1u32 }
+    .Some(tag)
+}
+
+pub fn design_of(s: civil.record.Stored, handle: u64) -> Option<model.civil.AlignmentDesign> {
+    for design in s.scan.civil.designs { if design.handle == handle { return .Some(design.clone()) } }
+    .None
+}
+
+priv fn name_in(b: dwg.write.Body, design: model.civil.AlignmentDesign) -> Option<str> {
+    let strings = civil.record.style_strings(b) ?? return .None
+    let at = 3u64
+    if design.curb is .Some(c) {
+        if c.approach is .Spirals(_, _, _) { at = 4u64 }
+    }
+    if at >= strings.len() { return .None }
+    .Some(strings[at].clone())
+}
+
+pub fn same_bits(a: bits.stream.BitWriter, b: bits.stream.BitWriter) -> bool {
+    a.bit_position() == b.bit_position() && civil.record.materialize(a) == civil.record.materialize(b)
+}
+
+pub fn written_alignment(s: civil.record.Stored, handle: u64) -> HeldAlignment fails { civil.record.Error } {
+    if s.class_of(handle) != "AECC_ALIGNMENT" { fail deny("Not an alignment") }
+    let design = design_of(s, handle) ?? fail deny("The alignment is not one this library writes")
+    let body = s.body(handle) ?? fail deny("The alignment cannot be read")
+    let name = name_in(body, design) ?? fail deny("The alignment name cannot be read")
+    let links = body.links()
+    let profiles = Vec.new<u64>()
+    let views = Vec.new<u64>()
+    let groups = Vec.new<u64>()
+    for n in design.related { if n < 0i32 || n.to_u64() > links.len() { fail deny("The alignment links cannot be read") } }
+    let first = 6u64 + design.related[0u64].to_u64()
+    let second = first + design.related[1u64].to_u64()
+    let end = second + design.related[2u64].to_u64()
+    if end > links.len() { fail deny("The alignment links cannot be read") }
+    for i in 6u64..first { profiles.push(links[i]) }
+    for i in first..second { views.push(links[i]) }
+    for i in second..end { groups.push(links[i]) }
+    let again = linked_alignment(design, name, profiles.view_of(), views.view_of(), groups.view_of())
+        ?? fail deny("The alignment is not one this library writes")
+    if !same_bits(again.main, body.main) { fail deny("The alignment holds data this library does not write") }
+    HeldAlignment { design: move design, name, profiles: move profiles, views: move views, groups: move groups }
+}
+
+pub fn put_alignment(mut s: civil.record.Stored, mut held: HeldAlignment) -> bool {
+    held.design.related = [held.profiles.len().to_i32(), held.views.len().to_i32(), held.groups.len().to_i32()]
+    let made = linked_alignment(held.design, held.name, held.profiles.view_of(), held.views.view_of(), held.groups.view_of()) ?? return false
+    let body = s.body(held.design.handle) ?? return false
+    body.main = made.main.clone()
+    body.text = made.text.clone()
+    body.references = made.references.clone()
+    s.put(move body)
+}
+
+pub fn segment_point(p: model.civil.SegmentRow, along: f64) -> model.types.Vec2 {
+    if p.seg_kind == model.civil.SEG_SPIRAL { return p.spiral_point(along) ?? model.types.Vec2 { x: p.x1, y: p.y1 } }
+    parallel_at(p, along, 0.0)
+}
+
+pub fn plan_length(plan: Solution) -> f64 {
+    let total = 0.0
+    for v in plan.ends { if v > total { total = v } }
+    total
+}
+
+pub fn anchor_on(d: model.civil.AlignmentDesign, plan: Solution, order: [u64], kind: i32, id: [u8; 16], station: f64) -> Option<model.civil.Anchor> {
+    let total = plan_length(plan)
+    let tol = 1e-9 * if total > 1.0 { total } else { 1.0 }
+    let s = station - plan.start
+    if !(s >= -tol && s <= total + tol) { return .None }
+    let i = order.len()
+    let from = 0.0
+    while i > 0u64 {
+        i = i - 1u64
+        from = if i == 0u64 { 0.0 } else { plan.ends[order[i - 1u64]] }
+        if s >= from - tol { break }
+    }
+    let first = if i == 0u64 { 0u64 } else { plan.boundaries[i - 1u64] }
+    let end = plan.boundaries[i]
+    if first >= end { return .None }
+    let length = plan.ends[order[i]] - from
+    let along = s - from
+    if along < 0.0 { along = 0.0 }
+    if along > length { along = length }
+    let at = first
+    let left = along
+    while at + 1u64 < end && left > plan.segments[at].length {
+        left = left - plan.segments[at].length
+        at = at + 1u64
+    }
+    if left > plan.segments[at].length { left = plan.segments[at].length }
+    let e = d.elements[order[i]]
+    let head = plan.segments[first]
+    let tail = plan.segments[end - 1u64]
+    .Some(move model.civil.Anchor {
+        id, flag: true, kind, value: 0.0, station, along, remaining: length - along,
+        element: e.id, previous: e.previous, next: e.next, start: model.types.Vec2 { x: head.x1, y: head.y1 },
+        end: model.types.Vec2 { x: tail.x2, y: tail.y2 }, point: segment_point(plan.segments[at], left),
+    })
+}
+
+pub fn place_companion(mut s: civil.record.Stored, design: model.civil.AlignmentDesign, plan: Solution, node: u64) -> bool {
+    let tag = free_tag(s, node) ?? return false
+    let held = companion(design, plan, node, tag)
+    let label = held.key.clone()
+    s.add(move held, Vec.new<u64>()) && s.node_add(node, tag, design.companion, label)
+}
+
+pub fn place_alignment(mut s: civil.record.Stored, design: model.civil.AlignmentDesign, name: str, plan: Solution, node: u64, on: u64) -> bool {
+    if !place_companion(mut s, design, plan, node) { return false }
+    let body = civil.alignment.body(design, name) ?? return false
+    s.add_entity(move body, on)
+}
+
+pub fn alignment_layer(s: civil.record.Stored, layer: str) -> u64 fails { civil.record.Error } { s.layer_named(layer)? }
+
+pub fn listed(items: [u64], wanted: u64) -> bool {
+    for item in items { if item == wanted { return true } }
+    false
+}
+
+pub fn referrers(s: civil.record.Stored, record: u64, except: u64, mut companions: Vec<u64>) -> u64 {
+    let others = 0u64
+    for h in s.civil_records() {
+        if h == record || h == except { continue }
+        let b = s.body(h) ?? continue
+        if b.owner == record { continue }
+        let links = b.links()
+        if !listed(links.view_of(), record) { continue }
+        if b.dxf_name == "AECC_FEATURE_STYLE" && links[0u64] == record { companions.push(h) }
+        else { others = others + 1u64 }
+    }
+    others
+}
+
+pub fn drop_record(mut s: civil.record.Stored, record: u64, companions: [u64]) -> bool {
+    for feature in companions {
+        let owner = s.body(feature) ?? return false
+        let _ = s.node_remove(owner.owner, feature)
+        if !s.remove(feature) { return false }
+    }
+    let owned = Vec.new<u64>()
+    for h in s.civil_records() {
+        if s.body(h) is .Some(b) {
+            if b.owner == record { owned.push(h) }
+        }
+    }
+    for h in owned { if !s.remove(h) { return false } }
+    s.remove(record)
+}

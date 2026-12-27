@@ -1,0 +1,967 @@
+namespace dwg.write
+
+const EED_LIMIT: u64 = 16000u64
+
+priv struct Patch {
+    handle: u64
+    entity: bool
+    eed: Vec<(u64, Vec<u8>, bool)> = Vec.new<(u64, Vec<u8>, bool)>()
+    reactors: Vec<u64> = Vec.new<u64>()
+    extension: u64 = 0u64
+}
+
+priv struct Carry {
+    moved: Map<u64, u64> = Map.new<u64, u64>()
+    entities: Map<u64, bool> = Map.new<u64, bool>()
+    slots: Map<u64, u64> = Map.new<u64, u64>()
+    apps: Map<str, u64> = Map.new<str, u64>()
+    names: dwg.eed.Names = dwg.eed.Names {}
+    created: Vec<(u64, u64, u64)> = Vec.new<(u64, u64, u64)>()
+    copied: Map<u64, bool> = Map.new<u64, bool>()
+    casts: Map<u64, u64> = Map.new<u64, u64>()
+    recasts: Vec<(dwg.dynamic.Encoded, Vec<u8>, u64)> = Vec.new<(dwg.dynamic.Encoded, Vec<u8>, u64)>()
+    patches: Vec<Patch> = Vec.new<Patch>()
+    patched: Map<u64, u64> = Map.new<u64, u64>()
+    keep: Map<u64, bool> = Map.new<u64, bool>()
+    columned: Map<u64, bool> = Map.new<u64, bool>()
+    seed: u64
+    raw: bool = false
+}
+
+priv struct Shape {
+    terminator: u64 = 0u64
+    count_at: u64 = 0u64
+    tail: u64 = 0u64
+    split: u64 = 0u64
+    size_at: u64 = 0u64
+    sized: bool = false
+    added_from: u64 = 0u64
+    reactors_end: u64 = 0u64
+    handles_end: u64 = 0u64
+    extension: u64 = 0u64
+    reactors: Vec<u64> = Vec.new<u64>()
+    apps: Vec<(u64, u64, u64)> = Vec.new<(u64, u64, u64)>()
+}
+
+priv fn add_app_names(mut names: Vec<str>, a: model.attached.Attached) {
+    if a.items.is_empty() { return }
+    let seen = Map.new<str, bool>()
+    seen.insert("ACAD", true)
+    for name in names { seen.insert(std.text.upper(name), true) }
+    for name in a.app_names() {
+        let key = std.text.upper(name)
+        if seen.contains(key) || !app_name(name) { continue }
+        seen.insert(move key, true)
+        names.push(name.clone())
+    }
+}
+
+priv fn layer_list(names: [str], handles: [u64]) -> Vec<(str, u64)> {
+    let out = Vec.new<(str, u64)>()
+    let i = 0u64
+    while i < names.len() && i < handles.len() {
+        out.push((names[i].clone(), handles[i]))
+        i = i + 1u64
+    }
+    out
+}
+
+fn record_bounds(data: [u8], offset: u64, measured: bool) -> (u64, u64, u64) {
+    let low = data[offset].to_u64() | (data[offset + 1u64].to_u64() << 8u64)
+    let size = low & 0x7FFFu64
+    let start = offset + 2u64
+    if (low & 0x8000u64) != 0u64 {
+        size = size | ((data[start].to_u64() | (data[start + 1u64].to_u64() << 8u64)) << 15u64)
+        start = start + 2u64
+    }
+    let handle_bits = 0u64
+    if measured {
+        let shift = 0u64
+        while true {
+            let byte = data[start]
+            start = start + 1u64
+            handle_bits = handle_bits | ((byte & 127u8).to_u64() << shift)
+            if byte < 128u8 { break }
+            shift = shift + 7u64
+        }
+    }
+    (start, size, handle_bits)
+}
+
+priv fn record_shape(body: [u8], handle_bits: u64, version: bits.version.Version, entity: bool) -> Option<Shape> {
+    let r = bits.stream.BitCursor.slice(0u64, body.len(), version)
+    let _ = r.read_type(body)
+    let s = Shape { sized: version < .AC1024 }
+    let total = body.len() * 8u64
+    s.size_at = r.bit_position()
+    s.split = if s.sized { r.read_rl(body).to_u64() }
+        else if handle_bits <= total { total - handle_bits } else { return .None }
+    let own = r.read_handle(body).1
+    while !r.has_error {
+        let before = r.bit_position()
+        let n = r.read_bs(body)
+        if n <= 0i16 {
+            s.terminator = before
+            break
+        }
+        let app = r.read_handle(body)
+        if n.to_u64() > r.remaining() / 8u64 { return .None }
+        r.seek(body, r.bit_position() + n.to_u64() * 8u64)
+        s.apps.push((app.1, before, r.bit_position()))
+    }
+    let mode = 0u8
+    if entity {
+        if r.read_bit(body) {
+            let size = if version < .AC1024 { r.read_rl(body).to_i64() } else { r.read_bll(body) }
+            if size < 0i64 || size.to_u64() > r.remaining() / 8u64 { return .None }
+            r.seek(body, r.bit_position() + size.to_u64() * 8u64)
+        }
+        mode = r.read_2bits(body)
+    }
+    s.count_at = r.bit_position()
+    let count = r.read_bl(body)
+    let linked = version < .AC1018 || !r.read_bit(body)
+    s.tail = r.bit_position()
+    if r.has_error || own == 0u64 || count < 0i32 || s.split > total || s.split < s.tail || count.to_u64() > (total - s.split) / 8u64 { return .None }
+    r.seek(body, s.split)
+    if !entity || mode == 0u8 { let _ = r.read_handle(body) }
+    s.added_from = r.bit_position()
+    let i = 0i32
+    while i < count && !r.has_error {
+        let pair = r.read_handle(body)
+        s.reactors.push(bits.stream.resolve_handle(pair.0, pair.1, own))
+        i = i + 1i32
+    }
+    s.reactors_end = r.bit_position()
+    if linked {
+        let pair = r.read_handle(body)
+        s.extension = bits.stream.resolve_handle(pair.0, pair.1, own)
+    }
+    s.handles_end = r.bit_position()
+    if r.has_error { return .None }
+    .Some(move s)
+}
+
+priv fn patched_record(body: [u8], s: Shape, p: Patch, version: bits.version.Version) -> (Vec<u8>, u64) {
+    let w = bits.stream.BitWriter.new(version)
+    let present = Map.new<u64, bool>()
+    for app in s.apps { present.insert(app.0, true) }
+    let replaced = Map.new<u64, bool>()
+    for item in p.eed { if item.2 { replaced.insert(item.0, true) } }
+    let done = 0u64
+    for app in s.apps {
+        if !replaced.contains(app.0) { continue }
+        dwg.delta.copy_bit_range(mut w, body, done, app.1)
+        done = app.2
+    }
+    dwg.delta.copy_bit_range(mut w, body, done, s.terminator)
+    for item in p.eed {
+        if present.contains(item.0) && !item.2 { continue }
+        w.write_bs(item.1.len().to_i16())
+        w.write_handle(REF_HARD_PTR, item.0)
+        w.write_bytes(item.1.view_of())
+    }
+    let held = Map.new<u64, bool>()
+    for h in s.reactors { held.insert(h, true) }
+    let more = Vec.new<u64>()
+    for h in p.reactors {
+        if held.contains(h) { continue }
+        held.insert(h, true)
+        more.push(h)
+    }
+    let extension = if s.extension != 0u64 { s.extension } else { p.extension }
+    dwg.delta.copy_bit_range(mut w, body, s.terminator, s.count_at)
+    w.write_bl((s.reactors.len() + more.len()).to_i32())
+    if version >= .AC1018 { w.write_bit(extension == 0u64) }
+    dwg.delta.copy_bit_range(mut w, body, s.tail, s.split)
+    let split = w.bit_position()
+    dwg.delta.copy_bit_range(mut w, body, s.split, s.reactors_end)
+    for h in more { w.write_handle(REF_SOFT_PTR, h) }
+    if version < .AC1018 || extension != 0u64 { w.write_handle(REF_HARD_OWN, extension) }
+    dwg.delta.copy_bit_range(mut w, body, s.handles_end, body.len() * 8u64)
+    w.pad_ones()
+    let out = w.into_bytes()
+    if s.sized { patch_raw_i32_at_bit(mut out, s.size_at, split.to_i32()) }
+    let bits = out.len() * 8u64 - split
+    (move out, bits)
+}
+
+priv fn Carry.patch(mut c: Carry, handle: u64) -> u64 {
+    if c.patched.lookup(handle) is .Some(at) { return at }
+    let at = c.patches.len()
+    c.patched.insert(handle, at)
+    c.patches.push(Patch { handle, entity: c.entities.contains(handle) })
+    at
+}
+
+priv fn worth(a: model.attached.Attached, h: u64, mut keep: Map<u64, bool>, depth: u64, raw: bool) -> bool {
+    if keep.lookup(h) is .Some(known) { return known }
+    let at = a.find(h) ?? return false
+    if depth > 32u64 { return false }
+    keep.insert(h, false)
+    let found = false
+    if a.items[at].body is .Record(r) { found = r.entries_complete }
+    if a.items[at].body is .Stored(_) { found = raw }
+    if a.items[at].body is .Scale(_) { found = true }
+    if a.items[at].body is .Variable(_, _) { found = true }
+    if a.items[at].body is .Wipeout(_) { found = true }
+    if a.items[at].body is .Group(_) || a.items[at].body is .Order(_) { found = true }
+    if a.items[at].body is .Dictionary(d) {
+        found = d.entries.is_empty()
+        for e in d.entries { if worth(a, e.1, mut keep, depth + 1u64, raw) { found = true } }
+    }
+    keep.insert(h, found)
+    found
+}
+
+priv fn Carry.recast_all(mut c: Carry, a: model.attached.Attached, from: model.types.DxfVersion, to: bits.version.Version) {
+    for i in 0u64..a.items.len() {
+        if !(a.items[i].body is .Stored) { continue }
+        let made = dwg.objects.recast(a, i, from, to) ?? continue
+        c.casts.insert(a.items[i].handle, c.recasts.len())
+        c.keep.insert(a.items[i].handle, true)
+        c.recasts.push(move made)
+    }
+}
+
+priv fn emit_recast(mut out: ObjectStream32, made: (dwg.dynamic.Encoded, Vec<u8>, u64), code: i16, h: u64, owner: u64, extension: u64, reactors: [u64]) {
+    let b = out.builder()
+    ob_common_reactors(mut b, code, h, owner, extension, reactors)
+    append_stream(mut b.main, made.0.main)
+    append_stream(mut b.text, made.0.text)
+    for i in 0u64..made.0.references.len() { b.handle.write_handle(made.1[i], made.0.references[i]) }
+    out.emit(h, move b)
+}
+
+pub fn seal(move def: dwg.dynamic.DefinitionRecord, entry: model.classes.Entry, handle: u64, owner: u64, extension: u64, reactors: [u64], from: model.types.DxfVersion) -> Option<model.attached.Stored> {
+    let version = dwg.convert.to_bits(from)
+    if version < .AC1015 { return .None }
+    let ready: dwg.dynamic.DefinitionRecord = match move def {
+        .Group(g) => {
+            dwg.objects.regroup(mut g, version < .AC1027)
+            .Group(move g)
+        }
+        other => move other,
+    }
+    let made = dwg.dynamic.encode_definition(ready, version) ?? return .None
+    sealed(move made, 4u8, entry, handle, owner, extension, reactors, version)
+}
+
+pub fn seal_context(leaf: model.context.Leaf, entry: model.classes.Entry, handle: u64, owner: u64, extension: u64, reactors: [u64], from: model.types.DxfVersion) -> Option<model.attached.Stored> {
+    let version = dwg.convert.to_bits(from)
+    if version < .AC1015 { return .None }
+    let (main, references) = dwg.delta.encode_leaf(leaf, version) ?? return .None
+    let made = dwg.dynamic.Encoded { main: move main, text: bits.stream.BitWriter.new(version), references: move references }
+    sealed(move made, 5u8, entry, handle, owner, extension, reactors, version)
+}
+
+priv fn sealed(move made: dwg.dynamic.Encoded, kind: u8, entry: model.classes.Entry, handle: u64, owner: u64, extension: u64, reactors: [u64], version: bits.version.Version) -> Option<model.attached.Stored> {
+    let kinds = Vec.with_capacity<u8>(made.references.len())
+    let refs = Vec.new<u64>()
+    if owner != 0u64 { refs.push(owner) }
+    for r in reactors { if r != 0u64 { refs.push(r) } }
+    if extension != 0u64 { refs.push(extension) }
+    for r in made.references {
+        kinds.push(kind)
+        if r != 0u64 { refs.push(r) }
+    }
+    let side = ObjectStream32 { data: Vec.new<u8>(), handle_map: Vec.new<dwg.sections.HandleEntry>() }
+    side.version = version
+    emit_recast(mut side, (move made, move kinds, 0u64), 500i16, handle, owner, extension, reactors)
+    let bounds = record_bounds(side.data.view_of(), 0u64, version >= .AC1024)
+    if bounds.1 == 0u64 || bounds.0 + bounds.1 > side.data.len() { return .None }
+    .Some(model.attached.Stored {
+        class: 500i16, bytes: side.data[bounds.0..bounds.0 + bounds.1].to_vec(), handle_bits: bounds.2, refs: move refs,
+        proxy_flags: entry.registration.flags, app_name: entry.registration.app.clone(), cpp_name: entry.registration.cpp.clone(),
+        dxf_name: entry.registration.dxf.clone(), item_class: entry.kind,
+    })
+}
+
+priv fn emit_group(mut out: ObjectStream32, g: model.objects.Group, h: u64, owner: u64, extension: u64, reactors: [u64], members: [u64]) {
+    let b = out.builder()
+    ob_common_reactors(mut b, 72i16, h, owner, extension, reactors)
+    if b.version < .AC1021 { b.main.write_text(g.description) }
+    else { b.text.write_text(g.description) }
+    b.main.write_bs(if g.unnamed { 1i16 } else { 0i16 })
+    b.main.write_bs(if g.selectable { 1i16 } else { 0i16 })
+    b.main.write_bl(members.len().to_i32())
+    for member in members { b.handle.write_handle(REF_HARD_PTR, member) }
+    out.emit(h, move b)
+}
+
+priv fn emit_order(mut out: ObjectStream32, code: i16, h: u64, owner: u64, extension: u64, reactors: [u64], block: u64, rows: [(u64, u64)]) {
+    let b = out.builder()
+    ob_common_reactors(mut b, code, h, owner, extension, reactors)
+    b.main.write_bl(rows.len().to_i32())
+    for row in rows { b.main.write_handle(0u8, row.0) }
+    b.handle.write_handle(REF_SOFT_PTR, block)
+    for row in rows { b.handle.write_handle(REF_SOFT_PTR, row.1) }
+    out.emit(h, move b)
+}
+
+priv fn Carry.claim(mut c: Carry, source: u64) -> u64 {
+    let h = if source != 0u64 && source < HANDLE_LIMIT && !c.slots.contains(source) { source } else { c.seed }
+    if h >= c.seed { c.seed = h + 1u64 }
+    h
+}
+
+priv fn Carry.adopt(mut c: Carry, a: model.attached.Attached, source: u64, owner: u64) -> u64 {
+    if c.moved.contains(source) || !worth(a, source, mut c.keep, 0u64, c.raw) { return 0u64 }
+    let at = a.find(source) ?? return 0u64
+    if a.items[at].body is .Stored(_) && c.slots.contains(source) { return 0u64 }
+    let h = c.claim(source)
+    c.slots.insert(h, 0u64)
+    c.moved.insert(source, h)
+    c.created.push((at, h, owner))
+    h
+}
+
+priv fn stored_dictionary(data: [u8], offset: u64, version: bits.version.Version) -> Option<model.objects.Dictionary> {
+    let ver = dwg.convert.from_bits(version)
+    let rec = dwg.objects.read_object_record_at(data, offset, ver)
+    let kind = dwg.objects.read_object_type_at(data, offset, ver)
+    if !rec.ok || !kind.1 || (kind.0 != OBJ_DICTIONARY && kind.0 != OBJ_DICTIONARYWDFLT) { return .None }
+    let common = dwg.objects.read_common_non_entity_data(mut rec.mr, data, ver)
+    let d = dwg.objects.read_dictionary_obj(mut rec.mr, data, ver, common, kind.0 == OBJ_DICTIONARYWDFLT)
+    if d.default_handle is .Some(_) { return .None }
+    .Some(move d)
+}
+
+priv fn write_attached_entry(mut raw: bits.stream.BitWriter, code: i32, value: model.objects.XRecordValue, version: bits.version.Version, page: u16) {
+    if version < .AC1021 && value is .Str(s) {
+        let bytes = bits.legacy.encode(s, page)
+        raw.write_rs(code.to_i16())
+        raw.write_rus(bytes.len().to_u16())
+        raw.write_byte((page & 255u16).to_u8())
+        raw.write_bytes(bytes.view_of())
+        return
+    }
+    write_entry(mut raw, code, value)
+}
+
+priv fn emit_attached_record(mut out: ObjectStream32, r: model.objects.XRecord, h: u64, owner: u64, extension: u64, moved: Map<u64, u64>) {
+    let b = out.builder()
+    ob_common_reactors(mut b, 79i16, h, owner, extension, [owner])
+    let raw = bits.stream.BitWriter.new(.AC1032)
+    for entry in r.entries {
+        let (code, value) = entry
+        if value is .Handle(old) {
+            let target = moved.lookup(old) ?? 0u64
+            write_attached_entry(mut raw, code, model.objects.XRecordValue.Handle(target), out.version, out.page)
+            if code >= 330i32 && code <= 369i32 {
+                let kind = if code < 340i32 { REF_SOFT_PTR } else if code < 350i32 { REF_HARD_PTR } else if code < 360i32 { REF_SOFT_OWN } else { REF_HARD_OWN }
+                b.handle.write_handle(kind, target)
+            }
+        } else { write_attached_entry(mut raw, code, value, out.version, out.page) }
+    }
+    let payload = raw.into_bytes()
+    b.main.write_bl(payload.len().to_i32())
+    b.main.write_bytes(payload.view_of())
+    b.main.write_bs(r.cloning_flags)
+    out.emit(h, move b)
+}
+
+priv fn emit_stored(mut out: ObjectStream32, found: model.attached.Stored, code: i16, h: u64) {
+    let body = found.bytes.view_of()
+    let r = bits.stream.BitCursor.slice(0u64, body.len(), out.version)
+    let _ = r.read_type(body)
+    let after = r.bit_position()
+    let sized = out.version < .AC1024
+    let total = body.len() * 8u64
+    let split = if sized { r.read_rl(body).to_u64() } else { total - found.handle_bits }
+    r.seek(body, split)
+    let end = split
+    while r.remaining() >= 8u64 {
+        let _ = r.read_handle(body)
+        if r.has_error { break }
+        end = r.bit_position()
+    }
+    if end < after || end > total { return }
+    let w = bits.stream.BitWriter.new(out.version)
+    w.write_type(code)
+    let type_end = w.bit_position()
+    dwg.delta.copy_bit_range(mut w, body, after, end)
+    w.pad_ones()
+    let bytes = w.into_bytes()
+    let new_split = split - after + type_end
+    if sized { patch_raw_i32_at_bit(mut bytes, type_end, new_split.to_i32()) }
+    let measured = !sized
+    let pos = out.data.len()
+    push_modular_short(mut out.data, bytes.len())
+    if measured { push_modular_char_unsigned(mut out.data, bytes.len() * 8u64 - new_split) }
+    append_slice(mut out.data, bytes)
+    let crc = bits.crc.crc16(bits.crc.CRC16_SEED, out.data[pos..out.data.len()])
+    push_u16_le(mut out.data, crc)
+    out.handle_map.push(dwg.sections.HandleEntry { handle: h, offset: pos })
+}
+
+priv fn class_number(
+    mut numbers: Map<str, i16>, mut last: i16, mut extra: Vec<model.attached.Stored>, dxf: str, cpp: str, flags: i16,
+) -> i16 {
+    if numbers.lookup(dxf.clone()) is .Some(known) { return known }
+    last = last + 1i16
+    numbers.insert(dxf.clone(), last)
+    extra.push(model.attached.Stored {
+        class: last, bytes: Vec.new<u8>(), handle_bits: 0u64, refs: Vec.new<u64>(), proxy_flags: flags,
+        app_name: "ObjectDBX Classes", cpp_name: cpp.clone(), dxf_name: dxf.clone(), item_class: 499i16,
+    })
+    last
+}
+
+priv fn emit_scale(mut out: ObjectStream32, scale: model.objects.Scale, code: i16, h: u64, owner: u64) {
+    let b = out.builder()
+    ob_common_reactors(mut b, code, h, owner, 0u64, [owner])
+    b.main.write_bs(scale.reserved)
+    b.say(scale.name)
+    b.main.write_bd(scale.paper_units)
+    b.main.write_bd(scale.drawing_units)
+    b.main.write_bit(scale.is_unit_scale)
+    out.emit(h, move b)
+}
+
+priv fn emit_variable(mut out: ObjectStream32, schema: u8, value: str, code: i16, h: u64, owner: u64) {
+    let b = out.builder()
+    ob_common_reactors(mut b, code, h, owner, 0u64, [owner])
+    b.main.write_byte(schema)
+    b.say(value)
+    out.emit(h, move b)
+}
+
+priv fn emit_frame(mut out: ObjectStream32, frame: i16, code: i16, h: u64, owner: u64) {
+    let b = out.builder()
+    ob_common_reactors(mut b, code, h, owner, 0u64, [owner])
+    b.main.write_bs(frame)
+    out.emit(h, move b)
+}
+
+priv fn emit_attached_dictionary(mut out: ObjectStream32, d: model.objects.Dictionary, h: u64, owner: u64, extension: u64, entries: [(str, u64)]) {
+    let b = out.builder()
+    ob_common_reactors(mut b, OBJ_DICTIONARY, h, owner, extension, [owner])
+    b.main.write_bl(entries.len().to_i32())
+    b.main.write_bs(d.duplicate_cloning)
+    b.main.write_byte(if d.hard_owner { 1u8 } else { 0u8 })
+    for e in entries { dictionary_entry(mut b, e.0, e.1) }
+    out.emit(h, move b)
+}
+
+priv fn Carry.encoded(c: Carry, app: model.xdata.AppXData, version: bits.version.Version, page: u16) -> Option<Vec<u8>> {
+    let values = Vec.with_capacity<model.xdata.Value>(app.values.len())
+    for value in app.values {
+        if value is .DatabaseHandle(h) { values.push(.DatabaseHandle(c.moved.lookup(h) ?? 0u64)) }
+        else if value is .LayerName(name) {
+            let known = c.names.by_layer.contains(dwg.objects.ascii_upper(name))
+            values.push(.LayerName(if known { name.clone() } else { "0" }))
+        } else { values.push(value.clone()) }
+    }
+    let bytes = if version >= .AC1021 { dwg.eed.encode(values.view_of(), c.names) }
+        else { dwg.eed.encode_legacy(values.view_of(), c.names, page) }
+    let out = bytes ?? return .None
+    if out.is_empty() || out.len() > EED_LIMIT { return .None }
+    .Some(move out)
+}
+
+priv fn proxy_round_trip(app: model.xdata.AppXData) -> bool {
+    for value in app.values {
+        if value is .Str(s) { return s == "AcadProxyRoundTripData" }
+    }
+    false
+}
+
+priv fn version_mark(app: model.xdata.AppXData) -> bool {
+    for value in app.values {
+        if value is .Str(s) && s == "AcDbSavedByObjectVersion" { return true }
+    }
+    false
+}
+
+priv fn column_values(layout: model.entities.MTextColumns, heights: [f64]) -> Vec<model.xdata.Value> {
+    let manual = layout.column_type == 2i16 && !layout.auto_height
+    let stated = if layout.column_count > 0i16 { layout.column_count.to_i32() } else { 0i32 }
+    let count = if manual { std.num.min(heights.len(), 32767u64).to_i32().to_i16() } else { stated.to_i16() }
+    let values = Vec.new<model.xdata.Value>()
+    values.push(.Str("ACAD_MTEXT_COLUMN_INFO_BEGIN"))
+    let shorts = [(75i16, layout.column_type), (79i16, if layout.auto_height { 1i16 } else { 0i16 }), (76i16, count), (78i16, if layout.flow_reversed { 1i16 } else { 0i16 })]
+    for pair in shorts {
+        values.push(.Int16(pair.0))
+        values.push(.Int16(pair.1))
+    }
+    values.push(.Int16(48i16))
+    values.push(.Real(layout.column_width))
+    values.push(.Int16(49i16))
+    values.push(.Real(layout.column_gutter))
+    values.push(.Int16(50i16))
+    values.push(.Int16(if manual { count } else { 0i16 }))
+    let i = 0u64
+    while manual && i < count.to_i32().to_u64() {
+        values.push(.Real(heights[i]))
+        i = i + 1u64
+    }
+    values.push(.Str("ACAD_MTEXT_COLUMN_INFO_END"))
+    values
+}
+
+priv fn holds_columns(values: [model.xdata.Value]) -> bool {
+    for value in values {
+        if value is .Str(s) && s == "ACAD_MTEXT_COLUMN_INFO_BEGIN" { return true }
+    }
+    false
+}
+
+priv fn Carry.columns(mut c: Carry, d: model.doc.CadDocument, version: bits.version.Version, page: u16, ordinals: [u64], names: [u64]) {
+    if version < .AC1021 || version >= .AC1032 { return }
+    let v = d.mtexts.view_of()
+    let i = 0u64
+    while i < ordinals.len() {
+        let ord = i
+        i = i + 1u64
+        if ordinals[ord] == 0u64 || d.order_kind[ord] != model.entities.KIND_MTEXT { continue }
+        let row = d.order_index[ord].to_u64()
+        if v.layout[row].column_type == 0i16 { continue }
+        let values = Vec.new<model.xdata.Value>()
+        let source = d.handle_at(ord)
+        if source != 0u64 && d.attached.find(source) is .Some(at) {
+            for app in d.attached.items[at].apps {
+                if std.text.upper(app.app_name) != "ACAD" { continue }
+                for value in app.values { values.push(value.clone()) }
+            }
+        }
+        if holds_columns(values.view_of()) { continue }
+        for value in column_values(v.layout[row], v.heights[row].view_of()) { values.push(value.clone()) }
+        let app = model.xdata.AppXData { app_name: "ACAD", values: move values }
+        let bytes = c.encoded(app, version, page) ?? continue
+        let h = named(names, ordinals[ord])
+        c.entities.insert(h, true)
+        let patch = c.patch(h)
+        c.patches[patch].eed.push((named(names, H_APPID_ACAD), move bytes, true))
+        c.columned.insert(h, true)
+    }
+}
+
+priv fn Carry.decorate(mut c: Carry, item: model.attached.Item, h: u64, version: bits.version.Version, page: u16, same: bool) {
+    if c.copied.contains(item.handle) { return }
+    for app in item.apps {
+        let key = std.text.upper(app.app_name)
+        let target = c.apps.lookup(key) ?? continue
+        if !same && key == "ACAD" && (proxy_round_trip(app) || version >= .AC1024 && version_mark(app)) { continue }
+        if key == "ACAD" && c.columned.contains(h) { continue }
+        let bytes = c.encoded(app, version, page) ?? continue
+        let at = c.patch(h)
+        c.patches[at].eed.push((target, move bytes, key != "ACAD"))
+    }
+    for old in item.reactors {
+        let target = c.moved.lookup(old) ?? continue
+        let at = c.patch(h)
+        c.patches[at].reactors.push(target)
+    }
+}
+
+fn NamedObjects.hold_styles(mut a: NamedObjects, d: model.doc.CadDocument, ext: model.extended.Entities, blocks: model.blocks.Plan, version: bits.version.Version) {
+    let held = ext.styles
+    if !held.scales.is_empty() {
+        let seen = Map.new<str, bool>()
+        let handles = Map.new<u64, bool>()
+        a.scales.clear()
+        for row in held.scales {
+            let key = model.blocks.key(row.0)
+            if row.0 == "" || row.0.len() > 32766u64 || seen.contains(key) || handles.contains(row.1.handle) || !valid_scale(row.1) { continue }
+            seen.insert(move key, true)
+            handles.insert(row.1.handle, true)
+            a.scales.push(row.1.duplicate())
+            a.scale_keys.push(row.0.clone())
+        }
+        for v in ext.view_scales {
+            if handles.contains(v.handle) { continue }
+            a.scales.push(v.duplicate())
+            a.scale_keys.push(v.name.clone())
+        }
+    }
+    if !held.leaders.is_empty() {
+        let fonts = Map.new<u64, bool>()
+        for row in d.tables.text_styles.values_view() { if row.handle != 0u64 { fonts.insert(row.handle, true) } }
+        let lines = Map.new<u64, bool>()
+        for row in d.tables.line_types.values_view() { if row.handle != 0u64 { lines.insert(row.handle, true) } }
+        let seen = Map.new<str, bool>()
+        let styles = Vec.new<model.objects.MLeaderStyle>()
+        for v in held.leaders {
+            let key = model.blocks.key(v.name)
+            if v.name == "" || v.name.len() > 32766u64 || seen.contains(key) { continue }
+            let copy = v.duplicate()
+            copy.class_version = 2i16
+            if !fonts.contains(copy.text_style_handle) { copy.text_style_handle = 0u64 }
+            if !lines.contains(copy.line_type_handle) { copy.line_type_handle = 0u64 }
+            if arrow_handle(blocks, 1u64, copy.arrowhead_handle, "") == 0u64 { copy.arrowhead_handle = 0u64 }
+            if arrow_handle(blocks, 1u64, copy.block_handle, "") == 0u64 { copy.block_handle = 0u64 }
+            if !copy.is_valid() { continue }
+            seen.insert(move key, true)
+            styles.push(move copy)
+        }
+        if !styles.is_empty() { a.mleader_styles = move styles }
+    }
+    if !held.tables.is_empty() {
+        let fonts = Map.new<u64, bool>()
+        for row in d.tables.text_styles.values_view() { if row.handle != 0u64 { fonts.insert(row.handle, true) } }
+        let lines = Map.new<u64, bool>()
+        for row in d.tables.line_types.values_view() { if row.handle != 0u64 { lines.insert(row.handle, true) } }
+        let seen = Map.new<str, bool>()
+        for source in held.tables {
+            let key = model.blocks.key(source.settings.name)
+            if source.settings.name == "" || source.settings.name.len() > 32766u64 || seen.contains(key) { continue }
+            let t = source.modern()
+            if t.settings.flow_direction != 1i16 { t.settings.flow_direction = 0i16 }
+            match std.mem.take(mut t.base) {
+                .Some(base) => {
+                    bind_cell(mut base.style, fonts, lines)
+                    t.base = .Some(move base)
+                }
+                .None => {}
+            }
+            for i in 0u64..t.overrides.len() { bind_cell(mut t.overrides[i].1.style, fonts, lines) }
+            seen.insert(move key, true)
+            a.native_table_styles.push(move t)
+        }
+        if !a.native_table_styles.is_empty() { a.table_styles.clear() }
+    }
+    if version >= .AC1021 {
+        let seen = Map.new<str, bool>()
+        for row in held.visuals {
+            let key = model.blocks.key(row.1.settings.name)
+            if row.1.settings.name == "" || seen.contains(key) { continue }
+            seen.insert(move key, true)
+            a.stored_visuals.push((row.0, copied_visual(row.1, version < .AC1024)))
+        }
+    }
+}
+
+priv fn bind_cell(mut cell: model.cells.Style, fonts: Map<u64, bool>, lines: Map<u64, bool>) {
+    if !fonts.contains(cell.content.text_style) { cell.content.text_style = 0u64 }
+    cell.borders.retain(|edge| edge.mask != 0i32)
+    for i in 0u64..cell.borders.len() {
+        if i >= 6u64 { break }
+        if !lines.contains(cell.borders[i].line_type) { cell.borders[i].line_type = 0u64 }
+    }
+}
+
+priv fn copied_visual(v: model.objects.VisualStyle, older: bool) -> model.objects.VisualStyle {
+    let s = v.settings
+    let properties = Vec.with_capacity<model.objects.VisualProperty>(v.properties.len())
+    let held = if older { v.legacy() } else { v.modern() }
+    for p in move held { properties.push(move p) }
+    model.objects.VisualStyle {
+        settings: model.objects.VisualSettings {
+            name: s.name.clone(), description: s.description.clone(), style_type: s.style_type,
+            face_lighting_model: s.face_lighting_model, face_lighting_quality: s.face_lighting_quality,
+            face_color_mode: s.face_color_mode, face_modifier: s.face_modifier, edge_model: s.edge_model, edge_style: s.edge_style,
+        },
+        extended_lighting_model: v.extended_lighting_model, internal_use_only: v.internal_use_only, restored: v.restored,
+        properties,
+    }
+}
+
+priv fn carry_attached(
+    mut data: Vec<u8>, mut entries: Vec<dwg.sections.HandleEntry>, d: model.doc.CadDocument,
+    version: bits.version.Version, page: u16, ordinals: [u64], origins: [(u64, u64)], names: [u64],
+    app_names: [str], app_first: u64, layers: [(str, u64)], seed: u64, classes: [dwg.sections.Class],
+    mut extra: Vec<model.attached.Stored>,
+) -> u64 {
+    let a = d.attached
+    if a.items.is_empty() && (d.mtexts.len() == 0u64 || version < .AC1021 || version >= .AC1032) { return seed }
+    let c = Carry { seed, raw: version >= .AC1018 && version == dwg.convert.to_bits(d.version) }
+    if !c.raw && dwg.convert.to_bits(d.version) >= .AC1015 { c.recast_all(a, d.version, version) }
+    let i = 0u64
+    while i < entries.len() {
+        c.slots.insert(entries[i].handle, i)
+        if entries[i].handle >= c.seed { c.seed = entries[i].handle + 1u64 }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < ordinals.len() {
+        if ordinals[i] != 0u64 {
+            let source = d.handle_at(i)
+            let h = named(names, ordinals[i])
+            if source != 0u64 {
+                c.moved.insert(source, h)
+                c.entities.insert(h, true)
+            }
+        }
+        i = i + 1u64
+    }
+    for pair in origins {
+        let h = named(names, pair.0)
+        if pair.1 == 0u64 || !c.slots.contains(h) { continue }
+        if !c.moved.contains(pair.1) || h == pair.1 { c.moved.insert(pair.1, h) }
+    }
+    for item in a.items {
+        if item.body is .Host && !c.moved.contains(item.handle) && c.slots.contains(item.handle) && named(names, item.handle) == item.handle {
+            c.moved.insert(item.handle, item.handle)
+        }
+    }
+    for item in a.items {
+        if item.entity && c.moved.lookup(item.handle) is .Some(h) { c.entities.insert(h, true) }
+    }
+    c.apps.insert("ACAD", named(names, H_APPID_ACAD))
+    i = 0u64
+    while i < app_names.len() {
+        c.apps.insert(std.text.upper(app_names[i]), named(names, app_first + i))
+        i = i + 1u64
+    }
+    for layer in layers {
+        let h = named(names, layer.1)
+        c.names.by_layer.insert(dwg.objects.ascii_upper(layer.0), h)
+    }
+
+    let side = ObjectStream32 { data: Vec.new<u8>(), handle_map: Vec.new<dwg.sections.HandleEntry>() }
+    side.version = version
+    side.page = page
+    let merges = Vec.new<(u64, u64, Vec<(str, u64)>)>()
+    let grow = Vec.new<(u64, u64, u64)>()
+    let measured = version >= .AC1024
+    if c.slots.contains(named(names, H_NOD)) { grow.push((named(names, H_NOD), a.root, 0u64)) }
+    i = 0u64
+    while i < a.items.len() {
+        let item = a.items[i]
+        i = i + 1u64
+        if !(item.body is .Host) || item.extension == 0u64 { continue }
+        let h = c.moved.lookup(item.handle) ?? continue
+        let slot = c.slots.lookup(h) ?? continue
+        let bounds = record_bounds(data.view_of(), entries[slot].offset, measured)
+        let shape = record_shape(data[bounds.0..bounds.0 + bounds.1], bounds.2, version, c.entities.contains(h)) ?? continue
+        if shape.extension == 0u64 {
+            let target = c.adopt(a, item.extension, h)
+            if target != 0u64 {
+                let at = c.patch(h)
+                c.patches[at].extension = target
+            }
+        } else { grow.push((shape.extension, item.extension, 0u64)) }
+    }
+    let grown = Map.new<u64, bool>()
+    i = 0u64
+    while i < grow.len() {
+        let (output, from, depth) = grow[i]
+        i = i + 1u64
+        if depth > 8u64 || grown.contains(output) { continue }
+        grown.insert(output, true)
+        let own = c.slots.lookup(output) ?? continue
+        let held = stored_dictionary(data.view_of(), entries[own].offset, version) ?? continue
+        let source = a.find(from) ?? continue
+        if !(a.items[source].body is .Dictionary) { continue }
+        c.moved.insert(from, output)
+        if a.items[source].body is .Dictionary(found) {
+            let keys = Map.new<str, u64>()
+            for e in held.entries { keys.insert(dwg.objects.ascii_upper(e.0), e.1) }
+            let more = Vec.new<(str, u64)>()
+            for e in found.entries {
+                if keys.lookup(dwg.objects.ascii_upper(e.0)) is .Some(there) {
+                    if c.slots.contains(there) {
+                        grow.push((there, e.1, depth + 1u64))
+                        if !c.moved.contains(e.1) { c.moved.insert(e.1, there) }
+                    }
+                    continue
+                }
+                let target = c.adopt(a, e.1, output)
+                if target != 0u64 { more.push((e.0.clone(), e.1)) }
+            }
+            if !more.is_empty() { merges.push((own, source, move more)) }
+        }
+    }
+    for item in a.items {
+        if item.body is .Host || item.body is .Dictionary || item.extension == 0u64 { continue }
+        let h = c.moved.lookup(item.handle) ?? continue
+        let slot = c.slots.lookup(h) ?? continue
+        let bounds = record_bounds(data.view_of(), entries[slot].offset, measured)
+        let shape = record_shape(data[bounds.0..bounds.0 + bounds.1], bounds.2, version, false) ?? continue
+        if shape.extension != 0u64 { continue }
+        let target = c.adopt(a, item.extension, h)
+        if target != 0u64 {
+            let at = c.patch(h)
+            c.patches[at].extension = target
+        }
+    }
+    i = 0u64
+    while i < c.created.len() {
+        let (at, _, owner) = c.created[i]
+        let h = c.created[i].1
+        i = i + 1u64
+        let item = a.items[at]
+        if item.extension != 0u64 { let _ = c.adopt(a, item.extension, h) }
+        if item.body is .Dictionary(found) {
+            for e in found.entries { let _ = c.adopt(a, e.1, h) }
+        }
+        if item.body is .Stored(found) {
+            for target in found.refs {
+                let child = a.find(target) ?? continue
+                if a.items[child].owner == item.handle { let _ = c.adopt(a, target, h) }
+            }
+        }
+    }
+    let dropped = Map.new<u64, bool>()
+    let changed = true
+    while changed {
+        changed = false
+        for made in c.created {
+            if dropped.contains(made.1) { continue }
+            let item = a.items[made.0]
+            let lost = dropped.contains(made.2)
+            if item.body is .Stored(found) {
+                for target in found.refs {
+                    if (c.moved.lookup(target) ?? 0u64) != target { lost = true }
+                }
+            }
+            if !lost { continue }
+            dropped.insert(made.1, true)
+            let _ = c.moved.remove(item.handle)
+            changed = true
+        }
+    }
+    let numbers = Map.new<str, i16>()
+    let last = 499i16
+    for class in classes {
+        numbers.insert(std.text.upper(class.dxf_name), class.class_number)
+        if class.class_number > last { last = class.class_number }
+    }
+    for made in c.created {
+        if dropped.contains(made.1) { continue }
+        let item = a.items[made.0]
+        if item.body is .Stored(found) {
+            let code = found.class
+            if code >= 500i16 {
+                let key = std.text.upper(found.dxf_name)
+                if numbers.lookup(key) is .Some(known) { code = known }
+                else {
+                    last = last + 1i16
+                    code = last
+                    numbers.insert(move key, code)
+                    extra.push(model.attached.Stored {
+                        class: code, bytes: Vec.new<u8>(), handle_bits: 0u64, refs: Vec.new<u64>(), proxy_flags: found.proxy_flags,
+                        app_name: found.app_name.clone(), cpp_name: found.cpp_name.clone(), dxf_name: found.dxf_name.clone(),
+                        item_class: found.item_class,
+                    })
+                }
+            }
+            if c.casts.lookup(item.handle) is .Some(at) {
+                let reactors = Vec.with_capacity<u64>(item.reactors.len())
+                for r in item.reactors { if c.moved.lookup(r) is .Some(target) { reactors.push(target) } }
+                let extension = c.moved.lookup(item.extension) ?? 0u64
+                let owner = if c.recasts[at].2 == item.owner { made.2 } else { c.moved.lookup(c.recasts[at].2) ?? made.2 }
+                emit_recast(mut side, c.recasts[at], code, made.1, owner, extension, reactors.view_of())
+            } else {
+                emit_stored(mut side, found, code, made.1)
+                c.copied.insert(item.handle, true)
+            }
+            continue
+        }
+        if item.body is .Scale(scale) {
+            let code = class_number(mut numbers, mut last, mut extra, "SCALE", "AcDbScale", 1153i16)
+            emit_scale(mut side, scale, code, made.1, made.2)
+            continue
+        }
+        if item.body is .Wipeout(frame) {
+            let code = class_number(mut numbers, mut last, mut extra, "WIPEOUTVARIABLES", "AcDbWipeoutVariables", 0i16)
+            emit_frame(mut side, frame, code, made.1, made.2)
+            continue
+        }
+        if item.body is .Variable(schema, value) {
+            let code = class_number(mut numbers, mut last, mut extra, "DICTIONARYVAR", "AcDbDictionaryVar", 0i16)
+            emit_variable(mut side, schema, value, code, made.1, made.2)
+            continue
+        }
+        let extension = if item.extension == 0u64 { 0u64 } else { c.moved.lookup(item.extension) ?? 0u64 }
+        if item.body is .Group(g) {
+            let members = Vec.with_capacity<u64>(g.entity_handles.len())
+            for old in g.entity_handles {
+                let target = c.moved.lookup(old) ?? continue
+                if !c.slots.contains(target) { continue }
+                members.push(target)
+                let at = c.patch(target)
+                c.patches[at].reactors.push(made.1)
+            }
+            let reactors = Vec.with_capacity<u64>(item.reactors.len())
+            for r in item.reactors { if c.moved.lookup(r) is .Some(target) { reactors.push(target) } }
+            emit_group(mut side, g, made.1, made.2, extension, reactors.view_of(), members.view_of())
+        }
+        if item.body is .Order(table) {
+            let code = class_number(mut numbers, mut last, mut extra, "SORTENTSTABLE", "AcDbSortentsTable", 0i16)
+            let block = c.moved.lookup(table.block_owner_handle) ?? 0u64
+            if block != 0u64 {
+                let rows = Vec.with_capacity<(u64, u64)>(table.entries.len())
+                for row in table.entries {
+                    let target = c.moved.lookup(row.1) ?? continue
+                    if !c.slots.contains(target) { continue }
+                    rows.push((c.moved.lookup(row.0) ?? row.0, target))
+                }
+                let reactors = Vec.with_capacity<u64>(item.reactors.len())
+                for r in item.reactors { if c.moved.lookup(r) is .Some(target) { reactors.push(target) } }
+                emit_order(mut side, code, made.1, made.2, extension, reactors.view_of(), block, rows.view_of())
+            }
+        }
+        if item.body is .Record(r) { emit_attached_record(mut side, r, made.1, made.2, extension, c.moved) }
+        if item.body is .Dictionary(found) {
+            let members = Vec.new<(str, u64)>()
+            for e in found.entries {
+                if c.moved.lookup(e.1) is .Some(target) { members.push((e.0.clone(), target)) }
+            }
+            emit_attached_dictionary(mut side, found, made.1, made.2, extension, members.view_of())
+        }
+    }
+    for merge in merges {
+        let held = stored_dictionary(data.view_of(), entries[merge.0].offset, version) ?? continue
+        let members = held.entries.clone()
+        for e in merge.2 {
+            if c.moved.lookup(e.1) is .Some(target) { members.push((e.0.clone(), target)) }
+        }
+        let h = entries[merge.0].handle
+        let start = side.data.len()
+        emit_attached_dictionary(mut side, held, h, held.owner, held.extension, members.view_of())
+        entries[merge.0].offset = data.len() + start
+    }
+
+    c.columns(d, version, page, ordinals, names)
+    for item in a.items {
+        let h = c.moved.lookup(item.handle) ?? continue
+        c.decorate(item, h, version, page, version == dwg.convert.to_bits(d.version))
+    }
+    if side.data.is_empty() && c.patches.is_empty() { return c.seed }
+
+    let base = data.len()
+    for entry in side.handle_map {
+        if c.slots.lookup(entry.handle) is .Some(slot) && slot < entries.len() && entries[slot].handle == entry.handle && entries[slot].offset >= base { continue }
+        entries.push(dwg.sections.HandleEntry { handle: entry.handle, offset: base + entry.offset })
+    }
+    append_slice(mut data, side.data)
+
+    let keys = Vec.with_capacity<u64>(entries.len())
+    for entry in entries { keys.push(entry.handle) }
+    let order = dwg.sections.sorted_indices(keys.view_of())
+    let out = Vec.with_capacity<u8>(data.len() + data.len() / 16u64 + 64u64)
+    dwg.delta.append_range(mut out, data.view_of(), 0u64, 4u64)
+    let sorted = Vec.with_capacity<dwg.sections.HandleEntry>(entries.len())
+    for k in order {
+        let h = entries[k].handle
+        let bounds = record_bounds(data.view_of(), entries[k].offset, measured)
+        let body = data[bounds.0..bounds.0 + bounds.1]
+        let pos = out.len()
+        let made = Option<(Vec<u8>, u64)>.None
+        if c.patched.lookup(h) is .Some(at) {
+            if record_shape(body, bounds.2, version, c.patches[at].entity) is .Some(shape) {
+                made = .Some(patched_record(body, shape, c.patches[at], version))
+            }
+        }
+        match made {
+            .Some(pair) => {
+                dwg.delta.push_modular_short(mut out, pair.0.len())
+                if measured { dwg.delta.push_modular_char_unsigned(mut out, pair.1) }
+                dwg.delta.append_range(mut out, pair.0.view_of(), 0u64, pair.0.len())
+            }
+            .None => {
+                dwg.delta.push_modular_short(mut out, bounds.1)
+                if measured { dwg.delta.push_modular_char_unsigned(mut out, bounds.2) }
+                dwg.delta.append_range(mut out, body, 0u64, bounds.1)
+            }
+        }
+        let crc = bits.crc.crc16(bits.crc.CRC16_SEED, out[pos..out.len()])
+        dwg.delta.push_u16_le(mut out, crc)
+        sorted.push(dwg.sections.HandleEntry { handle: h, offset: pos })
+    }
+    data = move out
+    entries = move sorted
+    c.seed
+}

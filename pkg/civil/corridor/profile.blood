@@ -1,0 +1,527 @@
+namespace civil.corridor
+
+pub fn skip(mut r: bits.stream.BitCursor, data: [u8], n: u64) {
+    if n > r.remaining() {
+        r.has_error = true
+        return
+    }
+    let end = r.bit_position() + n
+    r.seek(data, end)
+}
+
+pub fn word(mut r: bits.stream.BitCursor, data: [u8], n: u64) -> u32 {
+    let x = 0u32
+    let i = 0u64
+    while i < n {
+        x = (x << 1u32) | if r.read_bit(data) { 1u32 } else { 0u32 }
+        i = i + 1u64
+    }
+    x
+}
+
+pub fn bl(mut r: bits.stream.BitCursor, data: [u8]) -> i32 {
+    let tag = r.read_2bits(data)
+    if tag == 0u8 { return r.read_rl(data) }
+    if tag == 1u8 { return r.read_byte(data).to_i32() }
+    if tag == 3u8 { r.has_error = true }
+    0i32
+}
+
+pub fn bd(mut r: bits.stream.BitCursor, data: [u8]) -> f64 {
+    let tag = r.read_2bits(data)
+    if tag == 0u8 {
+        let x = r.read_rd(data)
+        if !std.f64.is_finite(x) { r.has_error = true }
+        return x
+    }
+    if tag == 1u8 { return 1.0 }
+    if tag == 3u8 { r.has_error = true }
+    0.0
+}
+
+pub fn count(mut r: bits.stream.BitCursor, data: [u8], minimum: u64) -> u64 {
+    let n = bl(mut r, data)
+    if n < 0i32 || n.to_u64() > r.remaining() / minimum {
+        r.has_error = true
+        return 0u64
+    }
+    n.to_u64()
+}
+
+pub fn longs(mut r: bits.stream.BitCursor, data: [u8], n: u64) {
+    let i = 0u64
+    while i < n && !r.has_error {
+        let _ = bl(mut r, data)
+        i = i + 1u64
+    }
+}
+
+pub fn doubles(mut r: bits.stream.BitCursor, data: [u8], n: u64) {
+    let i = 0u64
+    while i < n && !r.has_error {
+        let _ = bd(mut r, data)
+        i = i + 1u64
+    }
+}
+
+fn keys(mut r: bits.stream.BitCursor, data: [u8], n: u64) {
+    let i = 0u64
+    while i < n && !r.has_error {
+        let key = bl(mut r, data)
+        let tag = key >> 24i32
+        if tag == 1i32 || tag == 10i32 || tag == 13i32 {
+            let _ = bl(mut r, data)
+        } else if tag == 2i32 {
+            let _ = bd(mut r, data)
+        } else if tag == 3i32 || tag == 26i32 {
+            skip(mut r, data, 8u64)
+        } else if tag == 6i32 || tag == 21i32 {
+            skip(mut r, data, 128u64)
+        } else if tag == 9i32 {
+            doubles(mut r, data, 3u64)
+        } else if tag == 11i32 || tag == 25i32 || tag == 12i32 {
+            let size = count(mut r, data, 2u64)
+            if tag == 12i32 { doubles(mut r, data, size) } else { longs(mut r, data, size) }
+        } else if tag == 14i32 {
+            let _ = r.read_bs(data)
+            let _ = bl(mut r, data)
+            skip(mut r, data, 8u64)
+        } else if tag == 19i32 || tag == 22i32 {
+            skip(mut r, data, 64u64)
+        } else if tag == 24i32 {
+            let size = count(mut r, data, 8u64)
+            if size % 2u64 != 0u64 { r.has_error = true }
+            skip(mut r, data, size * 8u64)
+        } else if tag != 4i32 && tag != 15i32 && tag != 16i32 && tag != 18i32 {
+            r.has_error = true
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn point(mut r: bits.stream.BitCursor, data: [u8]) -> model.types.Vec2 {
+    let x = bd(mut r, data)
+    let y = bd(mut r, data)
+    model.types.Vec2 { x, y }
+}
+
+pub fn point3(mut r: bits.stream.BitCursor, data: [u8]) -> model.types.Vec3 {
+    let x = bd(mut r, data)
+    let y = bd(mut r, data)
+    let z = bd(mut r, data)
+    model.types.Vec3 { x, y, z }
+}
+
+pub fn read_anchor(mut r: bits.stream.BitCursor, data: [u8], allow_z: bool) -> model.types.Vec2 {
+    let pt = point(mut r, data)
+    let z = bd(mut r, data)
+    if !allow_z && z != 0.0 { r.has_error = true }
+    pt
+}
+
+struct FrameSpans {
+    capture: bool = false
+    bands: Vec<[u64; 4]> = Vec.new<[u64; 4]>()
+    scale: u64 = 0u64
+    anchors: [u64; 3] = [0u64; 3]
+    items: u64 = 0u64
+    count_at: u64 = 0u64
+}
+
+fn frame(mut r: bits.stream.BitCursor, data: [u8], handle: u64, section: bool, mut span: FrameSpans) -> Option<model.profile.Frame> {
+    if bl(mut r, data) != 80i32 { return .None }
+    skip(mut r, data, 2u64)
+    longs(mut r, data, 2u64)
+    skip(mut r, data, 2u64)
+    let version = r.read_byte(data)
+    if version == 5u8 {
+        let n = count(mut r, data, 2u64)
+        keys(mut r, data, n)
+    } else if version != 4u8 { return .None }
+    let _ = bl(mut r, data)
+    skip(mut r, data, if version == 5u8 { 121u64 } else { 128u64 })
+    span.anchors[0u64] = r.bit_position()
+    let origin = read_anchor(mut r, data, section)
+    doubles(mut r, data, if section { 9u64 } else { 10u64 })
+    span.count_at = r.bit_position()
+    let items = if section { count(mut r, data, 5u64) } else { r.read_byte(data).to_u64() }
+    span.items = items
+    if items > 1000u64 { return .None }
+    skip(mut r, data, items * 5u64)
+    let rows = Vec.new<model.profile.Band>()
+    let bands = count(mut r, data, 16u64)
+    let i = 0u64
+    while i < bands && !r.has_error {
+        let start = r.bit_position()
+        let gap = bd(mut r, data)
+        let after_gap = r.bit_position()
+        if section {
+            longs(mut r, data, 3u64)
+            let _ = bd(mut r, data)
+            let _ = bl(mut r, data)
+            doubles(mut r, data, 2u64)
+        } else {
+            let flags = bl(mut r, data)
+            let weeding = bd(mut r, data)
+            let stagger = bl(mut r, data)
+            let stagger_height = bd(mut r, data)
+            skip(mut r, data, 258u64)
+            let first = count(mut r, data, 2u64)
+            longs(mut r, data, first)
+            let second = count(mut r, data, 2u64)
+            longs(mut r, data, second)
+            let id = bl(mut r, data)
+            let intervals = r.bit_position()
+            let major = bd(mut r, data)
+            let minor = bd(mut r, data)
+            if span.capture { span.bands.push([start, after_gap, intervals, r.bit_position()]) }
+            if flags < 0i32 || r.has_error { return .None }
+            rows.push(model.profile.Band {
+                gap, top: (flags & 1i32) == 0i32, label_at_start: (flags & 16i32) != 0i32, label_at_end: (flags & 32i32) != 0i32,
+                show_labels: (flags & 256i32) != 0i32, weeding, stagger, stagger_height, id, major, minor,
+            })
+        }
+        i = i + 1u64
+    }
+    skip(mut r, data, 1u64)
+    span.anchors[1u64] = r.bit_position()
+    if read_anchor(mut r, data, section) != origin { return .None }
+    longs(mut r, data, 2u64)
+    let low = read_anchor(mut r, data, false)
+    let copy = read_anchor(mut r, data, false)
+    let high = read_anchor(mut r, data, false)
+    if (!section && low != copy) || high.x <= low.x || high.y <= low.y { return .None }
+    i = 0u64
+    while i < 3u64 {
+        let _ = read_anchor(mut r, data, false)
+        i = i + 1u64
+    }
+    let _ = bl(mut r, data)
+    let title = count(mut r, data, 8u64)
+    skip(mut r, data, title * 8u64)
+    if bl(mut r, data) != 0i32 { return .None }
+    doubles(mut r, data, 7u64)
+    longs(mut r, data, 6u64)
+    span.anchors[2u64] = r.bit_position()
+    if read_anchor(mut r, data, section) != origin { return .None }
+    doubles(mut r, data, 4u64)
+    span.scale = r.bit_position()
+    let vertical_scale = bd(mut r, data)
+    if r.has_error || vertical_scale <= 0.0 { return .None }
+    .Some(model.profile.Frame { items: Vec.new<u64>(), bands: move rows, handle, section, origin, low, high, vertical_scale })
+}
+
+pub fn sample(mut r: bits.stream.BitCursor, data: [u8], handle: u64) -> Option<model.profile.SampleLine> {
+    if !sample_prefix(mut r, data) { return .None }
+    swath(mut r, data, handle)
+}
+
+fn sample_prefix(mut r: bits.stream.BitCursor, data: [u8]) -> bool {
+    if bl(mut r, data) != 0x10025F04i32 { return false }
+    let probe = r
+    if bl(mut probe, data) == 0x40008353i32 {
+        r = probe
+        skip(mut r, data, 132u64)
+        doubles(mut r, data, 12u64)
+    } else {
+        skip(mut r, data, 281u64)
+    }
+    !r.has_error
+}
+
+fn swath(mut r: bits.stream.BitCursor, data: [u8], handle: u64) -> Option<model.profile.SampleLine> {
+    let station = bd(mut r, data)
+    if !std.f64.is_finite(station) { return .None }
+    let vertices = Vec.new<model.types.Vec2>()
+    let left_count = 0u64
+    let side = 0u64
+    while side < 2u64 {
+        let n = count(mut r, data, 6u64)
+        if side == 0u64 { left_count = n }
+        let i = 0u64
+        while i < n && !r.has_error {
+            if bd(mut r, data) != 0.0 { return .None }
+            vertices.push(point(mut r, data))
+            i = i + 1u64
+        }
+        side = side + 1u64
+    }
+    if r.has_error { return .None }
+    .Some(model.profile.SampleLine { handle, station, vertices, left_count, sections: Vec.new<u64>(), views: Vec.new<u64>(), drawings: Vec.new<model.profile.SectionView>() })
+}
+
+pub fn section_geometry(mut r: bits.stream.BitCursor, data: [u8], handle: u64) -> Option<model.profile.Section> {
+    longs(mut r, data, 2u64)
+    skip(mut r, data, 132u64)
+    doubles(mut r, data, 12u64)
+    let n = count(mut r, data, 14u64)
+    let points = Vec.new<model.types.Vec2>()
+    let links = Vec.new<(u32, u32)>()
+    let i = 0u64
+    while i < n && !r.has_error {
+        skip(mut r, data, 8u64)
+        points.push(point(mut r, data))
+        let _ = bl(mut r, data)
+        i = i + 1u64
+    }
+    let m = count(mut r, data, 14u64)
+    i = 0u64
+    while i < m && !r.has_error {
+        skip(mut r, data, 8u64)
+        let a = bl(mut r, data)
+        let b = bl(mut r, data)
+        let _ = bl(mut r, data)
+        if a < 0i32 || b < 0i32 || a.to_u64() >= n || b.to_u64() >= n { return .None }
+        links.push((a.to_u32(), b.to_u32()))
+        i = i + 1u64
+    }
+    if r.has_error { return .None }
+    .Some(model.profile.Section { handle, points, links })
+}
+
+priv fn flags(mut r: bits.stream.BitCursor, data: [u8]) -> Vec<bool> {
+    let n = count(mut r, data, 1u64)
+    let values = Vec.new<bool>()
+    let i = 0u64
+    while i < n && !r.has_error {
+        values.push(r.read_bit(data))
+        i = i + 1u64
+    }
+    values
+}
+
+pub fn corridor(mut r: bits.stream.BitCursor, mut streams: bits.stream.MergedCursor, data: [u8], handle: u64, mut edits: StationSlots) -> Option<model.profile.CorridorHeader> {
+    longs(mut r, data, 2u64)
+    skip(mut r, data, 4u64)
+    let key_count = r.read_byte(data).to_u64()
+    let text_keys = 0u64
+    let key_index = 0u64
+    let along_targets = Vec.new<f64>()
+    let curve_mid = Vec.new<f64>()
+    let target_mid = Vec.new<f64>()
+    while key_index < key_count && !r.has_error {
+        let peek = r
+        let key = bl(mut peek, data)
+        if key >> 24i32 == 4i32 { text_keys = text_keys + 1u64 }
+        if key == 0x0C04A621i32 || key == 0x0C04A61Ei32 || key == 0x0C04A620i32 {
+            r = peek
+            let size = count(mut r, data, 2u64)
+            let j = 0u64
+            while j < size && !r.has_error {
+                let value = bd(mut r, data)
+                if key == 0x0C04A621i32 { along_targets.push(value) }
+                else if key == 0x0C04A61Ei32 { curve_mid.push(value) }
+                else { target_mid.push(value) }
+                j = j + 1u64
+            }
+        } else { keys(mut r, data, 1u64) }
+        key_index = key_index + 1u64
+    }
+    skip_names(mut streams, data, 2u64)
+    let name = next_text(mut streams, data)
+    let description = next_text(mut streams, data)
+    skip_names(mut streams, data, text_keys)
+    skip(mut r, data, 132u64)
+    if r.read_byte(data) != 82u8 { return .None }
+    let code_count = count(mut r, data, 4u64)
+    let i = 0u64
+    while i < code_count && !r.has_error {
+        skip(mut r, data, 2u64)
+        let _ = bl(mut r, data)
+        i = i + 1u64
+    }
+    let codes = take_names(mut streams, data, code_count)
+    skip_refs(mut streams, data, 1u64)
+    let style = next_ref(mut streams, data)
+    let code_set = next_ref(mut streams, data)
+    let code_styles = Vec.new<u64>()
+    while code_styles.len() < code_count && streams.has_handle && !streams.handle.has_error {
+        code_styles.push(next_ref(mut streams, data))
+    }
+    let surfaces = Vec.new<model.profile.Surface>()
+    let n = count(mut r, data, 139u64)
+    if n > 64u64 { return .None }
+    i = 0u64
+    while i < n && !r.has_error {
+        let identifier = corridor_id(mut r, data)
+        skip(mut r, data, 1u64)
+        let build = r.read_bit(data)
+        skip(mut r, data, 1u64)
+        let links = flags(mut r, data)
+        if bl(mut r, data) != 0i32 { return .None }
+        let features = flags(mut r, data)
+        let overhang = bl(mut r, data)
+        let surface = next_ref(mut streams, data)
+        let style = next_ref(mut streams, data)
+        skip_refs(mut streams, data, 1u64)
+        let material = next_ref(mut streams, data)
+        let title = next_text(mut streams, data)
+        let link_codes = take_names(mut streams, data, links.len())
+        let feature_codes = take_names(mut streams, data, features.len())
+        surfaces.push(move model.profile.Surface {
+            identifier, build, links, features, overhang, link_codes, feature_codes, name: title, handle: surface, style, render_material: material,
+        })
+        i = i + 1u64
+    }
+    let max_triangle_side = bd(mut r, data)
+    let boundaries = Vec.new<model.profile.Boundary>()
+    let outline_surfaces = Vec.new<str>()
+    let groups = count(mut r, data, 2u64)
+    let group = 0u64
+    while group < groups && !r.has_error {
+        outline_surfaces.push(next_text(mut streams, data))
+        let lists = count(mut r, data, 4u64)
+        i = 0u64
+        while i < lists && !r.has_error {
+            let kind = bl(mut r, data)
+            let size = count(mut r, data, 6u64)
+            let corners = Vec.new<model.types.Vec3>()
+            let components = Vec.new<model.profile.Component>()
+            let j = 0u64
+            while j < size && !r.has_error {
+                if kind >= 0i32 && kind < 65536i32 {
+                    let baseline = bl(mut r, data)
+                    let feature = bl(mut r, data)
+                    let reversed = r.read_bit(data)
+                    let start = bd(mut r, data)
+                    let end = bd(mut r, data)
+                    let at_start = r.read_bit(data)
+                    let at_end = r.read_bit(data)
+                    skip(mut r, data, 129u64)
+                    components.push(model.profile.Component { baseline, feature, reversed, start, end, at_start, at_end })
+                } else {
+                    corners.push(point3(mut r, data))
+                }
+                j = j + 1u64
+            }
+            boundaries.push(move model.profile.Boundary {
+                group, kind, corners, components, name: next_text(mut streams, data), description: next_text(mut streams, data),
+            })
+            i = i + 1u64
+        }
+        group = group + 1u64
+    }
+    if bl(mut r, data) != 0i32 || r.has_error { return .None }
+    let probe = r
+    let older = probe.read_2bits(data) == 0u8
+    let rebuild_automatic = false
+    if older {
+        if r.read_byte(data) != 32u8 { return .None }
+        skip(mut r, data, 10u64)
+    } else {
+        rebuild_automatic = r.read_bit(data)
+        skip(mut r, data, 1u64)
+        if r.read_byte(data) != 32u8 { return .None }
+    }
+    let bare_probe = r
+    let bare = !older && r.remaining() == 42u64 && word(mut bare_probe, data, 22u64) == 0x155555u32 && word(mut bare_probe, data, 20u64) == 0x0BE04u32
+    let geometry_lock = false
+    let baseline_count = 0u8
+    let first_region_count = 0u32
+    let first_record_count = 0i32
+    if !bare {
+        let layout = r.read_byte(data)
+        if layout != 40u8 && layout != 72u8 { return .None }
+        geometry_lock = layout == 40u8
+        baseline_count = r.read_byte(data) >> 3u8
+        skip(mut r, data, 1u64)
+        first_region_count = word(mut r, data, 6u64)
+        first_record_count = bl(mut r, data)
+        if first_record_count < 0i32 || r.has_error { return .None }
+    }
+    let header = model.profile.CorridorHeader {
+        style, code_set, code_styles, name, description, codes, outline_surfaces, baselines: Vec.new<model.profile.Baseline>(),
+        handle, code_count, surfaces, boundaries, max_triangle_side, rebuild_automatic,
+        geometry_lock, baseline_count, first_region_count, first_record_count,
+    }
+    if older { skip_refs(mut streams, data, 1u64) }
+    for b in header.boundaries {
+        skip_refs(mut streams, data, if first_record_count > 0i32 { 1u64 + b.components.len() } else { 1u64 })
+    }
+    if baselines(mut r, mut streams, data, header, mut edits) is .Some(lines) {
+        let index = 0u64
+        let line = 0u64
+        while line < lines.len() {
+            let j = 0u64
+            while j < lines[line].regions.len() {
+                if index < along_targets.len() { lines[line].regions[j].frequency.target_curves = along_targets[index] }
+                if index < curve_mid.len() { lines[line].regions[j].frequency.curve_mid_ordinate = curve_mid[index] }
+                if index < target_mid.len() { lines[line].regions[j].frequency.target_curve_mid_ordinate = target_mid[index] }
+                index = index + 1u64
+                j = j + 1u64
+            }
+            line = line + 1u64
+        }
+        if first_record_count > 0i32 {
+            let probe = r
+            let low = point3(mut probe, data)
+            let high = point3(mut probe, data)
+            if !probe.has_error && civil.record.pt3_finite(low.x, low.y, low.z) && civil.record.pt3_finite(high.x, high.y, high.z) &&
+                low.x <= high.x && low.y <= high.y && low.z <= high.z {
+                header.bounds.expand_point(low.x, low.y, low.z)
+                header.bounds.expand_point(high.x, high.y, high.z)
+            }
+        }
+        header.baselines = move lines
+        header.geometry_complete = true
+    }
+    .Some(move header)
+}
+
+fn read_corridor(mut streams: bits.stream.MergedCursor, data: [u8], handle: u64, mut store: model.profile.Store) -> bool {
+    if streams.has_text && streams.text.text_stream_pos >= 0i64 {
+        streams.text.seek(data, streams.text.text_stream_pos.to_u64())
+        streams.text.text_stream_pos = -1i64
+    }
+    streams.ref_handle = handle
+    if streams.handle.remaining() < 8u64 { streams.has_handle = false }
+    let r = streams.main
+    for expected in [80i32, 0i32, 80i32, 80i32, 0i32] {
+        if bl(mut r, data) != expected { return false }
+    }
+    let edits = StationSlots { slots: Vec.new<(u64, u64)>() }
+    let header = corridor(mut r, mut streams, data, handle, mut edits) ?? return false
+    store.corridors.push(move header)
+    true
+}
+
+fn links(mut r: bits.stream.MergedCursor, data: [u8], mut c: model.profile.Chain) {
+    longs(mut r.main, data, 6u64)
+    if word(mut r.main, data, 6u64) != 21u32 { return }
+    let n = r.main.read_byte(data).to_u64()
+    let i = 0u64
+    let refs = 0u64
+    let texts = 3u64
+    while i < n {
+        let head = r.main
+        let tag = bl(mut head, data) >> 24i32
+        if tag == 4i32 { texts = texts + 1u64 }
+        if tag == 18i32 { refs = refs + 1u64 }
+        keys(mut r.main, data, 1u64)
+        if r.main.has_error { return }
+        i = i + 1u64
+    }
+    if r.has_text {
+        i = 0u64
+        while i < texts && !r.text.has_error {
+            let _ = r.read_text(data)
+            i = i + 1u64
+        }
+        let name = r.read_text(data)
+        if !r.text.has_error { c.name = name }
+    }
+    if !r.has_handle || r.handle.remaining() < (refs + 7u64) * 8u64 { return }
+    i = 0u64
+    while i < refs + 4u64 {
+        let _ = r.read_resolved(data)
+        i = i + 1u64
+    }
+    let style = r.read_resolved(data)
+    let alignment = r.read_resolved(data)
+    let surface = r.read_resolved(data)
+    if !r.handle.has_error {
+        c.style = style
+        c.alignment = alignment
+        c.surface = surface
+    }
+}

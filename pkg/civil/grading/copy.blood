@@ -1,0 +1,177 @@
+namespace civil.grading
+
+priv fn target_code(target: Target) -> i32 {
+    match target {
+        .Surface(_, _, _) => 0i32
+        .Elevation(_, _, _) => 1i32
+        .Relative(_, _) => 2i32
+        .Distance(_, _) => 3i32
+    }
+}
+
+priv fn target_value(target: Target, id: u32) -> Option<f64> {
+    match target {
+        .Distance(d, s) => if id == 0x3004u32 { .Some(d) } else if id == 0x3121u32 || id == 0x3122u32 { .Some(s) } else { .None }
+        .Relative(z, s) => if id == 0x3003u32 { .Some(z) } else if id == 0x3121u32 || id == 0x3122u32 { .Some(s) } else { .None }
+        .Elevation(z, c, f) => if id == 0x3002u32 { .Some(z) } else { slope_value(id, c, f) }
+        .Surface(_, c, f) => slope_value(id, c, f)
+    }
+}
+
+priv fn slope_value(id: u32, cut: f64, fill: f64) -> Option<f64> {
+    if id == 0x3101u32 || id == 0x3102u32 { return .Some(cut) }
+    if id == 0x3111u32 || id == 0x3112u32 { return .Some(fill) }
+    .None
+}
+
+priv fn copy_keys(target: Target) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    if target is .Distance(_, _) || target is .Relative(_, _) {
+        out.push(0x3120u32)
+        if target is .Relative(_, _) { out.push(0x3003u32) }
+        for k in [0x3121u32, 0x1008u32, 0x1010u32, 0x3100u32, 0x101Fu32] { out.push(k) }
+        if target is .Distance(_, _) { out.push(0x3004u32) }
+        out.push(0x3110u32)
+        out.push(0x3122u32)
+    } else {
+        for k in [0x3102u32, 0x3120u32, 0x1008u32, 0x1010u32, 0x3100u32, 0x3112u32, 0x3101u32] { out.push(k) }
+        out.push(if target is .Surface(_, _, _) { 0x3008u32 } else { 0x3002u32 })
+        for k in [0x101Fu32, 0x3110u32, 0x3111u32] { out.push(k) }
+    }
+    out.push(0x101Eu32)
+    out
+}
+
+@derive(Copy)
+priv struct KeySpan {
+    word: u32
+    start: u64
+    end: u64
+}
+
+priv fn copy_payload(mut w: bits.stream.BitWriter, raw: [u8], field: KeySpan, target: Target, ticks: u64) -> bool {
+    let id = field.word & 65535u32
+    let tag = field.word >> 24u32
+    if (id == 0x3100u32 || id == 0x3110u32 || id == 0x3120u32) && (field.word & 0x400000u32) != 0u32 {
+        w.write_bl((field.word | 0x40000000u32).to_i32())
+        return true
+    }
+    w.write_bl(field.word.to_i32())
+    if target_value(target, id) is .Some(v) {
+        if tag != 2u32 { return false }
+        w.write_bd(v)
+    } else if id == 0x101Eu32 || id == 0x101Fu32 {
+        if tag != 22u32 && tag != 19u32 { return false }
+        w.write_rull(ticks)
+    } else { dwg.delta.copy_bit_range(mut w, raw, field.start, field.end) }
+    true
+}
+
+priv fn copy_values(source: dwg.write.Body, after: u64, mut parent: dwg.write.Body, mut child: dwg.write.Body, target: Target, id: i32, ticks: u64) -> bool {
+    let raw = civil.record.materialize(source.main)
+    let data = raw.view_of()
+    let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+    r.set_end(source.main.bit_position())
+    r.seek(data, after)
+    parent.main = bits.stream.BitWriter.new(.AC1032)
+    let i = 0i32
+    let next = r.read_bl(data)
+    if r.has_error || next < 0i32 || next.to_u64() > r.remaining() / 2u64 { return false }
+    i = 0i32
+    while i < next { let _ = r.read_bl(data); i = i + 1i32 }
+    if r.read_bl(data) != 0i32 || !r.read_bit(data) || r.has_error { return false }
+    let size = r.read_byte(data).to_i32()
+    let spans = Map.new<u32, KeySpan>()
+    let code = -1i32
+    let copied = 0u64
+    i = 0i32
+    while i < size {
+        let at = r.bit_position()
+        let word = r.read_bl(data).to_u32()
+        let key = word & 65535u32
+        let payload = r.bit_position()
+        if (word & 0x40000000u32) == 0u32 {
+            if key == 0x3001u32 {
+                if (word >> 24u32) != 13u32 { return false }
+                code = r.read_bl(data)
+            } else {
+                r.seek(data, at)
+                if !civil.surface.key(mut r, data) { return false }
+            }
+            if target_value(target, key) is .Some(v) {
+                if word >> 24u32 != 2u32 { return false }
+                dwg.delta.copy_bit_range(mut parent.main, data, copied, payload)
+                parent.main.write_bd(v)
+                copied = r.bit_position()
+            }
+        }
+        if r.has_error { return false }
+        if spans.lookup(key) is .None { spans.insert(key, KeySpan { word, start: payload, end: r.bit_position() }) }
+        i = i + 1i32
+    }
+    if r.has_error || code != target_code(target) { return false }
+    dwg.delta.copy_bit_range(mut parent.main, data, copied, source.main.bit_position())
+    child.main.write_bs(0x04BEi16)
+    for v in [id, 0i32, 0i32, 0i32] { child.main.write_bl(v) }
+    child.main.write_bit(true)
+    let keys = copy_keys(target)
+    child.main.write_byte(keys.len().to_u8())
+    for key in keys {
+        if key == 0x3008u32 { child.main.write_bl(0x0F033008i32) }
+        else {
+            let span = spans.lookup(key) ?? return false
+            if !copy_payload(mut child.main, data, span, target, ticks) { return false }
+        }
+    }
+    dwg.delta.copy_bit_range(mut child.main, data, r.bit_position(), source.main.bit_position())
+    true
+}
+
+pub fn derive_criteria(mut objects: dwg.write.NamedObjects, source: u64, handle: u64, target: Target, user: str, unix_seconds: f64) -> bool {
+    let ticks = std.f64.round((unix_seconds + 11644473600.0) * 10000000.0)
+    if !std.f64.is_finite(ticks) || ticks < 0.0 || ticks >= 18446744073709551616.0 || user.len() > 32767u64 || !target.is_valid() || handle == 0u64 { return false }
+    let top = 0i32
+    let names = 0u64
+    let index = objects.aec.len()
+    let i = 0u64
+    for body in objects.aec {
+        if body.handle == handle { return false }
+        if body.dxf_name == "AECC_GRADING_CRITERIA" {
+            if body.handle == source { index = i }
+            let c = civil.record.collection(body) ?? return false
+            top = std.num.max(top, c.key & 0x7FFFFFFFi32)
+            for item in c.children { top = std.num.max(top, item.key & 0x7FFFFFFFi32) }
+            for s in c.strings { names = std.num.max(names, std.text.parse_u64(s) ?? 0u64) }
+        }
+        i = i + 1u64
+    }
+    if index == objects.aec.len() || top == 0x7FFFFFFFi32 || names == 0xFFFFFFFFFFFFFFFFu64 { return false }
+    let id = (top + 1i32) | 0x80000000u32.to_i32()
+    let serial = names + 1u64
+    let name = "$serial"
+    let parent = objects.aec[index].clone()
+    let child = dwg.write.Body.new("AECC_GRADING_CRITERIA", handle)
+    child.owner = source
+    let c = civil.record.collection(parent) ?? return false
+    if !copy_values(objects.aec[index], c.main_end, mut parent, mut child, target, id, ticks.to_u64()) { return false }
+    c.children.insert(0u64, move civil.record.Member { key: id, handle, name: name.clone() }) ?? return false
+    if !c.store(mut parent, false) { return false }
+    if target is .Surface(h, _, _) { child.references.write_handle(4u8, h) }
+    child.references.write_handle(4u8, 0u64)
+    child.text.write_text(name)
+    child.text.write_text("")
+    child.text.write_text(user)
+    child.text.write_text(user)
+    objects.aec[index] = move parent
+    objects.aec.push(move child)
+    true
+}
+
+pub fn remove_derived(mut objects: dwg.write.NamedObjects, handle: u64) -> bool {
+    let items = objects.aec.view_of()
+    let tree = civil.record.style_tree(items) ?? return false
+    let i = tree.indices.lookup(handle) ?? return false
+    let (_, owner, c, at) = civil.record.member_location(items, tree, i) ?? return false
+    if items[i].dxf_name != "AECC_GRADING_CRITERIA" || items[owner].dxf_name != "AECC_GRADING_CRITERIA" { return false }
+    civil.record.remove_member(mut objects, handle, owner, move c, at, false)
+}

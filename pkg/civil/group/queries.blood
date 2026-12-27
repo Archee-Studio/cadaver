@@ -1,0 +1,248 @@
+namespace civil.group
+
+priv struct Term {
+    text: str
+    lo: f64 = 0.0
+    hi: f64 = 0.0
+    range: bool = false
+    group: bool = false
+}
+
+priv struct Clause {
+    kind: u8
+    flags: u8 = 80u8
+    op: u8 = 1u8
+    terms: Vec<Term>
+    excluded: bool = false
+}
+
+priv fn comparison(op: model.cogo.Comparison) -> u8 {
+    match op {
+        .Equal => 1u8,
+        .Greater => 3u8,
+        .Less => 4u8,
+        .AtLeast => 5u8,
+        .AtMost => 6u8,
+    }
+}
+
+priv fn compare_name(op: u8) -> str {
+    match op {
+        3u8 => "AeccQueryNodeGT",
+        4u8 => "AeccQueryNodeLT",
+        5u8 => "AeccQueryNodeGTE",
+        6u8 => "AeccQueryNodeLTE",
+        _ => "AeccQueryNodeEQ",
+    }
+}
+
+priv fn number_terms(mut c: Clause, numbers: [u32]) -> bool {
+    let i = 0u64
+    while i < numbers.len() {
+        let lo = numbers[i]
+        let hi = lo
+        i = i + 1u64
+        while i < numbers.len() && (numbers[i] == hi || numbers[i] == hi + 1u32) {
+            hi = numbers[i]
+            i = i + 1u64
+        }
+        if lo == 0u32 || hi > 2147483647u32 || c.terms.len() == 255u64 { return false }
+        let text = if lo == hi { "$lo" } else { "$lo-$hi" }
+        c.terms.push(move Term { text, lo: lo.to_f64(), hi: hi.to_f64(), range: lo != hi })
+    }
+    true
+}
+
+priv fn patterns(mut c: Clause, values: [str]) -> bool {
+    if values.len() > 255u64 { return false }
+    for s in values {
+        if s == "" { return false }
+        let b = std.bytes.Bytes.with_capacity(s.len())
+        let i = 0u64
+        while i < s.len() {
+            let ch = s.byte(i)
+            if ch == 35u8 || ch == 64u8 || ch == 46u8 || ch == 126u8 || ch == 91u8 || ch == 93u8 || ch == 96u8 || ch == 44u8 { return false }
+            b.push_byte(if c.flags == 16u8 { std.text.ascii_lower(ch) } else { ch })
+            i = i + 1u64
+        }
+        c.terms.push(move Term { text: b.to_str() ?? return false })
+    }
+    true
+}
+
+fn decimal(x: f64) -> str {
+    let s = "$x"
+    let n = s.len()
+    if n < 3u64 || s.byte(n - 2u64) != 46u8 || s.byte(n - 1u64) != 48u8 { return s }
+    let b = std.bytes.Bytes.with_capacity(n - 2u64)
+    let i = 0u64
+    while i < n - 2u64 {
+        b.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+    b.to_str() ?? s
+}
+
+priv fn clause(rule: model.cogo.Rule, excluded: bool) -> Option<Clause> {
+    let c = Clause { kind: 1u8, excluded, terms: Vec.new<Term>() }
+    match rule {
+        .Numbers(values) => { if !number_terms(mut c, values.view_of()) { return .None } }
+        .Names(values) => {
+            c.kind = 3u8
+            c.flags = 16u8
+            if !patterns(mut c, values.view_of()) { return .None }
+        }
+        .RawDescription(values) => {
+            c.kind = 3u8
+            if !patterns(mut c, values.view_of()) { return .None }
+        }
+        .FullDescription(values) => {
+            c.kind = 4u8
+            if !patterns(mut c, values.view_of()) { return .None }
+        }
+        .Elevation(op, z) => {
+            if !std.f64.is_finite(z) { return .None }
+            c.kind = 2u8
+            c.op = comparison(op)
+            c.terms.push(move Term { text: decimal(z), lo: z })
+        }
+        .ElevationRange(lo, hi) => {
+            if !std.f64.is_finite(lo) || !std.f64.is_finite(hi) || lo > hi { return .None }
+            c.kind = 2u8
+            let a = decimal(lo)
+            let b = decimal(hi)
+            c.terms.push(move Term { text: "$a-$b", lo, hi, range: true })
+        }
+    }
+    if c.terms.len() == 0u64 { return .None }
+    .Some(move c)
+}
+
+priv fn header(mut w: bits.stream.BitWriter, c: Clause, group: bool) {
+    civil.point.digits(mut w, if group { "0000010" } else { "0000000" })
+    w.write_3bits(if group { 5u8 } else { c.kind })
+    w.write_byte(if group { 80u8 } else { c.flags })
+    civil.point.digits(mut w, "00000000000")
+    w.write_bit(group)
+    w.write_3bits(if group || c.kind == 1u8 { 0u8 } else if c.kind == 2u8 { 1u8 } else if c.kind == 3u8 { 5u8 } else { 2u8 })
+    w.write_bit(!group && c.kind == 1u8)
+}
+
+priv fn leaf(mut b: dwg.write.Body, c: Clause, op: u8, term: Term, value: f64, range_text: bool) {
+    for text in [compare_name(op), "AeccQueryNodeATTRID", "", "", "AeccQueryNodeCONST", "", ""] {
+        b.text.write_text(text)
+    }
+    header(mut b.main, c, term.group)
+    if term.group || range_text || c.kind >= 3u8 {
+        b.main.write_bl(8i32)
+        b.text.write_text(term.text)
+    } else if term.range || c.kind == 2u8 {
+        b.main.write_bl(if c.kind == 1u8 { 19i32 } else { 5i32 })
+        b.main.write_bd(value)
+    } else {
+        b.main.write_bl(19i32)
+        b.main.write_bl(value.to_i32())
+    }
+}
+
+priv fn nodes(mut b: dwg.write.Body, c: Clause, both: bool) {
+    if c.excluded && both { b.text.write_text("") }
+    let i = 0u64
+    for term in c.terms {
+        b.text.write_text(term.text)
+        header(mut b.main, c, term.group)
+        b.main.write_bit(i == 0u64)
+        b.main.write_bit(i + 1u64 == c.terms.len())
+        b.main.write_byte(if c.terms.len() == 1u64 { c.op } else { 1u8 })
+        b.main.write_byte(if i > 0u64 { 3u8 } else if c.excluded { 2u8 } else { 0u8 })
+        i = i + 1u64
+    }
+    if both && !c.excluded { civil.point.digits(mut b.main, "0011111111111111111111111100000000000000000000000001") }
+}
+
+priv fn leaves(mut b: dwg.write.Body, c: Clause, taken: [(str, model.cogo.Query)], depth: u32) -> bool {
+    if c.excluded {
+        b.text.write_text("AeccQueryNodeNOT")
+        b.text.write_text("")
+    }
+    b.text.write_text("AeccQueryNodePARENS")
+    b.text.write_text("")
+    let i = 1u64
+    while i < c.terms.len() {
+        b.text.write_text("AeccQueryNodeOR")
+        i = i + 1u64
+    }
+    for term in c.terms {
+        if term.group {
+            if depth > 8u32 { return false }
+            let at = 0u64
+            while at < taken.len() && taken[at].0 != term.text { at = at + 1u64 }
+            if at == taken.len() { return false }
+            b.text.write_text("AeccQueryNodeGENERATED_PARENS")
+            b.text.write_text("")
+            let parts = clauses(taken[at].1, false) ?? return false
+            if parts.len() == 2u64 { b.text.write_text("AeccQueryNodeAND") }
+            for part in parts { if !leaves(mut b, part, taken, depth + 1u32) { return false } }
+            leaf(mut b, c, 1u8, term, 0.0, false)
+            continue
+        }
+        if term.range {
+            for s in ["AeccQueryNodeGENERATED_PARENS", "", "AeccQueryNodeAND"] { b.text.write_text(s) }
+            leaf(mut b, c, 5u8, term, term.lo, false)
+            leaf(mut b, c, 6u8, term, term.hi, false)
+        }
+        leaf(mut b, c, c.op, term, term.lo, term.range)
+    }
+    true
+}
+
+priv fn clauses(q: model.cogo.Query, all: bool) -> Option<Vec<Clause>> {
+    let parts = Vec.new<Clause>()
+    if q.custom is .Some(_) { return .None }
+    if all {
+        let c = Clause { kind: 1u8, op: 3u8, terms: Vec.new<Term>() }
+        c.terms.push(move Term { text: "0" })
+        parts.push(move c)
+        return .Some(move parts)
+    }
+    if q.include is .Some(rule) { parts.push(move (clause(rule, false) ?? return .None)) }
+    if q.groups.len() > 0u64 {
+        if parts.len() == 0u64 { parts.push(move Clause { kind: 5u8, terms: Vec.new<Term>() }) }
+        for name in q.groups {
+            if name == "" || parts[0u64].terms.len() == 255u64 { return .None }
+            parts[0u64].terms.push(move Term { text: name.clone(), group: true })
+        }
+    }
+    if q.exclude is .Some(rule) { parts.push(move (clause(rule, true) ?? return .None)) }
+    .Some(move parts)
+}
+
+pub fn statement(handle: u64, owner: u64, tag: i32, title: str, q: model.cogo.Query, all: bool, taken: [(str, model.cogo.Query)]) -> Option<dwg.write.Body> {
+    if q.custom is .Some(e) {
+        if q.include is .Some(_) || q.exclude is .Some(_) || q.groups.len() > 0u64 { return .None }
+        if q.case_sensitive { for node in e.nodes { if node is .Compare(a, _, _) { if a == .Name { return .None } } } }
+        return custom_statement(handle, owner, tag, title, e, q.case_sensitive)
+    }
+    let parts = clauses(q, all) ?? return .None
+    let both = parts.len() == 2u64
+    let n = if both { 1u64 } else { 0u64 }
+    for c in parts {
+        if q.case_sensitive && (c.flags == 16u8 || c.excluded) { return .None }
+        n = n + c.terms.len()
+    }
+    if n < 1u64 || n > 255u64 { return .None }
+    let b = dwg.write.Body.new("AECC_QUERY_STATEMENT", handle)
+    b.owner = owner
+    b.main.write_bs(0x04BEi16)
+    b.main.write_bl(tag)
+    b.main.write_bl(0i32)
+    b.main.write_bl(0i32)
+    civil.point.digits(mut b.main, if q.case_sensitive { "01001" } else { "01000" })
+    b.main.write_bl(n.to_i32())
+    b.text.write_text(title)
+    b.text.write_text("")
+    for c in parts { nodes(mut b, c, both) }
+    if both { b.text.write_text("AeccQueryNodeAND") }
+    for c in parts { if !leaves(mut b, c, taken, 0u32) { return .None } }
+    .Some(move b)
+}

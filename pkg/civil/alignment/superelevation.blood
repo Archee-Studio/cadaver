@@ -1,0 +1,277 @@
+namespace civil.alignment
+
+priv fn read_node_id(mut r: bits.stream.BitCursor, data: [u8]) -> i32 {
+    let e = civil.surface.bl(mut r, data)
+    if e < 1i32 || e > 32767i32 || civil.surface.bl(mut r, data) != -1i32 || civil.surface.bl(mut r, data) != e || civil.surface.bl(mut r, data) != -1i32 { return 0i32 }
+    e
+}
+
+priv fn verify_block(mut r: bits.stream.BitCursor, data: [u8], move block: bits.stream.BitWriter) -> bool {
+    let length = block.bit_position()
+    if r.remaining() < length { return false }
+    let bytes = block.into_bytes()
+    let i = 0u64
+    while i + 8u64 <= length {
+        if r.read_byte(data) != bytes[i / 8u64] { return false }
+        i = i + 8u64
+    }
+    while i < length {
+        if r.read_bit(data) != ((bytes[i / 8u64] & (128u8 >> (i % 8u64).to_u8())) != 0u8) { return false }
+        i = i + 1u64
+    }
+    !r.has_error
+}
+
+priv fn critical_station(mut r: bits.stream.BitCursor, data: [u8], e: i32, plain: bool) -> Option<model.civil.CriticalStation> {
+    if civil.surface.bl(mut r, data) != 3i32 { return .None }
+    let kind = civil.surface.bl(mut r, data)
+    let station = civil.surface.bd(mut r, data)
+    let zone = civil.surface.bd(mut r, data)
+    if kind < 1i32 || kind > 10i32 || !std.f64.is_finite(station) || (zone != 0.0 && zone != 1.0) || r.read_bit(data) { return .None }
+    if read_node_id(mut r, data) != e { return .None }
+    let n = civil.surface.bl(mut r, data)
+    if n < 1i32 || n > 8i32 || (plain && n != 8i32) { return .None }
+    let row = model.civil.CriticalStation { kind, station, ending: zone == 1.0 }
+    let seen = 0u8
+    let i = 0i32
+    while i < n {
+        let side = civil.surface.bl(mut r, data)
+        let inside = civil.surface.bl(mut r, data)
+        let lane = civil.surface.bl(mut r, data)
+        if side < 1i32 || side > 2i32 || inside < 0i32 || inside > 1i32 || lane < 1i32 || lane > 2i32 { return .None }
+        let at = 4i32 * (lane - 1i32) + 2i32 * (side - 1i32) + inside
+        let bit = 1u8 << at.to_u8()
+        if (plain && at != i) || (bit & seen) != 0u8 { return .None }
+        seen = seen | bit
+        if civil.surface.bl(mut r, data) != 3i32 || civil.surface.bl(mut r, data) != kind || civil.surface.bd(mut r, data) != station { return .None }
+        let end = civil.surface.bd(mut r, data)
+        if (end != 0.0 && end != 1.0) || (plain && end != zone) || r.read_bit(data) || read_node_id(mut r, data) != e { return .None }
+        if plain {
+            if civil.surface.bl(mut r, data) != 0i32 { return .None }
+        } else if !std.f64.is_finite(civil.surface.bd(mut r, data)) { return .None }
+        let slope = civil.surface.bd(mut r, data)
+        if r.has_error || !std.f64.is_finite(slope) { return .None }
+        row.slopes[at.to_u64()] = slope
+        i = i + 1i32
+    }
+    .Some(move row)
+}
+
+priv fn critical_list(mut r: bits.stream.BitCursor, data: [u8], element: i32, plain: bool) -> Option<model.civil.Superelevation> {
+    let n = civil.surface.bl(mut r, data)
+    if n < 1i32 || n > 1000i32 || n.to_u64() > r.remaining() / 220u64 { return .None }
+    let c = model.civil.Superelevation { element }
+    while c.stations.len() < n.to_u64() {
+        let station = critical_station(mut r, data, element, plain) ?? return .None
+        c.stations.push(move station)
+    }
+    if civil.surface.bl(mut r, data) != 0i32 || r.has_error { return .None }
+    .Some(move c)
+}
+
+priv fn plain_curve(mut r: bits.stream.BitCursor, data: [u8], e: i32) -> Option<model.civil.Superelevation> {
+    if r.read_bit(data) { return .None }
+    let manual = r.read_bit(data)
+    if manual {
+        let block = bits.stream.BitWriter.new(.AC1032)
+        civil.record.style_run(mut block, 582u64, MANUAL_SETTINGS)
+        if !verify_block(mut r, data, move block) { return .None }
+    }
+    if r.read_byte(data) != 20u8 || r.read_2bits(data) != 0u8 || civil.surface.bl(mut r, data) != 0i32 { return .None }
+    let c = critical_list(mut r, data, e, true) ?? return .None
+    let found = false
+    for s in c.stations { if s.kind == 10i32 { found = true } }
+    if manual != found { return .None }
+    .Some(move c)
+}
+
+priv fn custom_curve(mut r: bits.stream.BitCursor, data: [u8], e: i32, hint: u64) -> Option<(model.civil.Superelevation, u64)> {
+    let i = 0u64
+    while i <= 16385u64 {
+        let k = if i == 0u64 { hint } else { i - 1u64 }
+        i = i + 1u64
+        if i > 1u64 && k == hint { continue }
+        let probe = r
+        if !civil.surface.skip(mut probe, data, k + 10u64) {
+            if i == 1u64 { continue }
+            break
+        }
+        let head = probe
+        if civil.surface.bl(mut head, data) == 0i32 { probe = head }
+        let curve = critical_list(mut probe, data, e, false) ?? continue
+        r = probe
+        return .Some(move (move curve, k))
+    }
+    .None
+}
+
+priv fn read_crossfalls(mut r: bits.stream.BitCursor, data: [u8], plain: bool) -> Option<Vec<model.civil.Superelevation>> {
+    if r.read_bit(data) { return .None }
+    let count = civil.surface.bl(mut r, data)
+    if count < 0i32 || count > 1000i32 || r.read_bit(data) { return .None }
+    let result = Vec.new<model.civil.Superelevation>()
+    if count == 0i32 {
+        if plain || !civil.surface.skip(mut r, data, 1u64) { return .None }
+        return .Some(move result)
+    }
+    let ids = Vec.new<i32>()
+    while ids.len() < count.to_u64() {
+        let e = read_node_id(mut r, data)
+        if e == 0i32 || civil.surface.bl(mut r, data) != 0i32 || r.read_bit(data) { return .None }
+        ids.push(e)
+        if ids.len() == count.to_u64() && civil.surface.bl(mut r, data) != count { return .None }
+        if r.read_bit(data) { return .None }
+    }
+    let hint = 0u64
+    for e in ids {
+        if read_node_id(mut r, data) != e || r.read_bit(data) || read_node_id(mut r, data) != e { return .None }
+        if plain {
+            let curve = plain_curve(mut r, data, e) ?? return .None
+            result.push(move curve)
+        } else {
+            let (curve, length) = custom_curve(mut r, data, e, hint) ?? return .None
+            hint = length
+            result.push(move curve)
+        }
+        if result.len() < count.to_u64() && r.read_bit(data) { return .None }
+    }
+    if plain {
+        let table = bits.stream.BitWriter.new(.AC1032)
+        lane_table(mut table)
+        if !verify_block(mut r, data, move table) { return .None }
+    }
+    .Some(move result)
+}
+
+priv fn load_superelevation(mut r: bits.stream.BitCursor, data: [u8], mut d: model.civil.AlignmentDesign) -> bool {
+    let plain = r
+    d.custom_attainment = true
+    let solution = civil.surface.solve(d) ?? return false
+    let simple = read_crossfalls(mut plain, data, true)
+    let standard = simple is .Some(_)
+    let curves = if simple is .Some(rows) {
+        r = plain
+        move rows
+    } else {
+        let rows = read_crossfalls(mut r, data, false) ?? return false
+        move rows
+    }
+    let order = civil.surface.super_order(d, curves.view_of()) ?? return false
+    for item in order {
+        let lo = solution.start + (if item.1 == solution.ends.len() { 0.0 } else { solution.ends[item.1] })
+        let hi = solution.start + solution.ends[item.2]
+        let i = 0u64
+        while i < curves[item.0].stations.len() {
+            let v = curves[item.0].stations[i]
+            let station = v.station + (if v.ending { hi } else { lo })
+            if !std.f64.is_finite(station) { return false }
+            curves[item.0].stations[i].station = station
+            i = i + 1u64
+        }
+    }
+    d.custom_attainment = !standard
+    d.superelevation = move curves
+    standard
+}
+
+priv fn matched_pair(mut r: bits.stream.BitCursor, data: [u8]) -> bool {
+    let a = civil.surface.bl(mut r, data)
+    let b = civil.surface.bl(mut r, data)
+    civil.surface.bl(mut r, data) == a && civil.surface.bl(mut r, data) == b && !r.has_error
+}
+
+priv fn skip_station(mut r: bits.stream.BitCursor, data: [u8]) {
+    let _ = civil.surface.bl(mut r, data)
+    let _ = civil.surface.bd(mut r, data)
+    let _ = civil.surface.bd(mut r, data)
+    let _ = r.read_bit(data)
+}
+
+priv fn skip_entry(mut r: bits.stream.BitCursor, data: [u8], fields: u64) -> bool {
+    if civil.surface.bl(mut r, data) == 0i32 { let _ = civil.surface.bd(mut r, data) }
+    for _ in 0u64..fields { let _ = civil.surface.bl(mut r, data) }
+    if civil.surface.bl(mut r, data) != 0i32 || civil.surface.bl(mut r, data) != 0i32 { return false }
+    let _ = civil.surface.bd(mut r, data)
+    let _ = civil.surface.bd(mut r, data)
+    let _ = r.read_bit(data)
+    let _ = civil.surface.bl(mut r, data)
+    let _ = r.read_bit(data)
+    let _ = r.read_bit(data)
+    let _ = civil.surface.bl(mut r, data)
+    !r.has_error
+}
+
+priv fn walk_crossfalls(mut r: bits.stream.BitCursor, data: [u8]) -> Option<i32> {
+    let _ = r.read_bit(data)
+    let curves = civil.surface.bl(mut r, data)
+    if curves < 0i32 || curves > 1000i32 { return .None }
+    let cross_table = !r.read_bit(data)
+    if curves == 0i32 { let _ = r.read_bit(data) }
+    for index in 0i32..curves {
+        if !matched_pair(mut r, data) || civil.surface.bl(mut r, data) != 0i32 { return .None }
+        let _ = r.read_bit(data)
+        if index + 1i32 == curves { let _ = civil.surface.bl(mut r, data) }
+        let _ = r.read_bit(data)
+    }
+    for index in 0i32..curves {
+        if !matched_pair(mut r, data) { return .None }
+        let _ = r.read_bit(data)
+        if !matched_pair(mut r, data) || r.read_bit(data) { return .None }
+        if r.read_bit(data) && !civil.surface.skip(mut r, data, 582u64) { return .None }
+        if !civil.surface.skip(mut r, data, 10u64) { return .None }
+        let _ = civil.surface.bl(mut r, data)
+        let _ = civil.surface.bl(mut r, data)
+        let v = civil.surface.bl(mut r, data)
+        while v != 0i32 {
+            if v != 3i32 {
+                let _ = civil.surface.bl(mut r, data)
+                let _ = civil.surface.bl(mut r, data)
+                if civil.surface.bl(mut r, data) != 3i32 { return .None }
+            }
+            skip_station(mut r, data)
+            if !matched_pair(mut r, data) { return .None }
+            if civil.surface.bl(mut r, data) == 0i32 { let _ = civil.surface.bd(mut r, data) }
+            v = civil.surface.bl(mut r, data)
+            if r.has_error { return .None }
+        }
+        if index + 1i32 < curves { let _ = r.read_bit(data) }
+    }
+    let lanes = 0i32
+    for _ in 0u64..4u64 {
+        let n = civil.surface.bl(mut r, data)
+        if n < 0i32 || n > 16i32 { return .None }
+        for _ in 0i32..3i32 * n { let _ = civil.surface.bl(mut r, data) }
+        lanes = lanes + n
+    }
+    for _ in 0i32..lanes {
+        if !skip_entry(mut r, data, 4u64) || !skip_entry(mut r, data, 1u64) { return .None }
+    }
+    if civil.surface.bl(mut r, data) != 0i32 || civil.surface.bl(mut r, data) != 0i32 { return .None }
+    if cross_table {
+        let n = civil.surface.bl(mut r, data)
+        if n < 0i32 || n > 64i32 { return .None }
+        for _ in 0i32..3i32 * n { let _ = civil.surface.bl(mut r, data) }
+    }
+    if r.has_error { return .None }
+    .Some(curves)
+}
+
+priv fn raw_crossfalls(mut r: bits.stream.BitCursor, data: [u8], mut d: model.civil.AlignmentDesign) -> bool {
+    let plain = r
+    if read_crossfalls(mut plain, data, true) is .Some(rows) {
+        d.superelevation = rows.clone()
+    } else {
+        let custom = r
+        if read_crossfalls(mut custom, data, false) is .Some(rows) { d.superelevation = rows.clone() }
+        else { d.custom_attainment = true }
+    }
+    let walk = r
+    let curves = walk_crossfalls(mut walk, data) ?? return false
+    if curves > 0i32 {
+        let n = civil.surface.bl(mut walk, data)
+        if n < 0i32 || n > 10000i32 { return false }
+        for _ in 0i32..n { let _ = civil.surface.bd(mut walk, data) }
+    }
+    r = walk
+    !r.has_error
+}

@@ -1,0 +1,147 @@
+namespace civil.profile
+
+priv fn linked_order(c: model.profile.Chain) -> Option<Vec<u64>> {
+    let out = Vec.with_capacity<u64>(c.elements.len())
+    let at = 0u64
+    while at < c.elements.len() && c.elements[at].previous != 0i32 { at = at + 1u64 }
+    while at < c.elements.len() && out.len() < c.elements.len() {
+        out.push(at)
+        let next = c.elements[at].next
+        if next == 0i32 { break }
+        at = c.by_id.lookup(next) ?? return .None
+    }
+    if out.len() != c.elements.len() { return .None }
+    .Some(move out)
+}
+
+priv fn chain_positions(c: model.profile.Chain, tangents: u64) -> Vec<u64> {
+    let curve_after = Map.new<i32, u64>()
+    let i = tangents
+    while i < c.elements.len() {
+        curve_after.insert(c.elements[i].previous, i)
+        i = i + 1u64
+    }
+    let chain = Vec.with_capacity<u64>(c.elements.len())
+    i = 0u64
+    while i < tangents {
+        chain.push(i)
+        if curve_after.lookup(c.elements[i].id) is .Some(at) { chain.push(at) }
+        i = i + 1u64
+    }
+    move chain
+}
+
+priv fn carried_curves(old: model.profile.Chain, order: [u64], mut next: model.profile.Chain) {
+    let before = Map.new<i32, model.profile.Element>()
+    let tangent = 0i32
+    let i = 0u64
+    while i < order.len() {
+        if old.elements[order[i]].form == 2u32 {
+            tangent = tangent + 1i32
+            if i + 1u64 < order.len() && old.elements[order[i + 1u64]].form != 2u32 { before.insert(tangent, old.elements[order[i + 1u64]].clone()) }
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < next.elements.len() {
+        let e = next.elements[i]
+        if e.form == 6u32 && before.lookup(e.previous) is .Some(was) {
+            next.elements[i].opener = was.opener
+            if was.form == 6u32 {
+                if e.constraint != 7i32 && (was.crest == 4096i32 || was.crest == 4097i32) { next.elements[i].crest = was.crest }
+                next.elements[i].form_bits = was.form_bits
+                next.elements[i].minimum_k = was.minimum_k
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn kept_layout(old: model.profile.Chain, order: [u64], mut next: model.profile.Chain, tangents: u64) -> Vec<model.profile.Element> {
+    let chain = chain_positions(next, tangents)
+    let i = 0u64
+    while i < order.len() && i < chain.len() {
+        if (old.elements[order[i]].form != 2u32) != (chain[i] >= tangents) { return next.elements.clone() }
+        i = i + 1u64
+    }
+    carried_curves(old, order, mut next)
+    if old.elements.len() != next.elements.len() { return next.elements.clone() }
+    let position = Vec.with_capacity<u64>(order.len())
+    for _ in order { position.push(0u64) }
+    i = 0u64
+    while i < order.len() {
+        position[order[i]] = i
+        i = i + 1u64
+    }
+    let out = Vec.with_capacity<model.profile.Element>(next.elements.len())
+    i = 0u64
+    while i < old.elements.len() {
+        let slot = old.elements[i]
+        let e = next.elements[chain[position[i]]]
+        e.id = slot.id
+        e.previous = slot.previous
+        e.next = slot.next
+        out.push(move e)
+        i = i + 1u64
+    }
+    move out
+}
+
+priv fn reshaped_profile(data: [u8], row: civil.record.DwgRecord, pvis: [model.types.Vec2], curves: [model.profile.Curve]) -> Option<Vec<u8>> {
+    let rec = civil.record.read_object_record_at(data, row.span_start.to_u64(), .AC1032)
+    let refs = rec.mr.handle.bit_position()
+    let text = rec.mr.text.bit_position()
+    if !rec.ok || rec.type_code != row.class_number || rec.span_end != row.span_end || !civil.record.native_start(mut rec.mr, data, row, .AC1032) { return .None }
+    let raw = data[rec.mr.main.base..row.span_end.to_u64()]
+    let r = rec.mr.main
+    for expected in [80i32, 0i32, 80i32, 80i32, 0i32] { if r.read_bl(data) != expected { return .None } }
+    let span = ChainSpan {}
+    let old = chain(mut r, data, row.handle, mut span) ?? return .None
+    if old.kind != 0i32 || old.offset != 0.0 || old.identifier == [0u8; 16] || span.end > text { return .None }
+    let order = linked_order(old) ?? return .None
+    if old.start_station != 0.0 || old.end_station != 0.0 {
+        if pvis.len() < 2u64 || old.elements[order[0u64]].a.x != pvis[0u64].x || old.elements[order[order.len() - 1u64]].b.x != pvis[pvis.len() - 1u64].x { return .None }
+    }
+    let next = model.profile.Chain.relayout(row.handle, pvis, curves) ?? return .None
+    let elements = kept_layout(old, order.view_of(), mut next, pvis.len() - 1u64)
+    let b = dwg.write.ObjBuilder32.new()
+    dwg.delta.copy_bit_range(mut b.main, raw, 0u64, span.count)
+    b.main.write_bl(elements.len().to_i32())
+    for e in elements { if !civil.corridor.write_element(mut b.main, e) { return .None } }
+    dwg.delta.copy_bit_range(mut b.main, raw, span.end, text)
+    let strings = Vec.new<u64>()
+    let end = rec.mr.text.text_stream_end_pos.to_u64()
+    while rec.mr.text.text_stream_pos >= 0i64 && rec.mr.text.text_stream_pos.to_u64() < end && !rec.mr.text.has_error {
+        strings.push(rec.mr.text.text_stream_pos.to_u64())
+        let _ = rec.mr.text.read_text(data)
+    }
+    let blanks = 4u64
+    for e in old.elements { if e.form == 6u32 { blanks = blanks + 1u64 } }
+    if rec.mr.text.has_error || strings.len() <= blanks { return .None }
+    dwg.delta.copy_bit_range(mut b.text, raw, text, strings[strings.len() - blanks])
+    blanks = 4u64
+    for e in elements { if e.form == 6u32 { blanks = blanks + 1u64 } }
+    while blanks > 0u64 { b.text.write_text(""); blanks = blanks - 1u64 }
+    let handles = Vec.new<u64>()
+    while rec.mr.handle.remaining() >= 8u64 {
+        let (_, h) = rec.mr.handle.read_handle(data)
+        if rec.mr.handle.has_error { return .None }
+        handles.push(h)
+    }
+    if handles.len() != 17u64 || handles[13u64] != 0u64 { return .None }
+    dwg.delta.copy_bit_range(mut b.handle, raw, refs, rec.mr.handle.bit_position())
+    let (payload, tail) = b.finish_three_stream()
+    let start = payload.len() * 8u64 - tail
+    .Some(dwg.delta.wrap_body(move payload, start))
+}
+
+pub fn set_pvis(data: [u8], handle: u64, pvis: [model.types.Vec2], curves: [model.profile.Curve]) -> Vec<u8> fails { civil.record.Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail civil.record.Error { msg: "Profile edits require R2018" } }
+    let scan = civil.record.scan(data)?
+    let index = civil.record.record_index(scan, handle) ?? fail civil.record.Error { msg: "Missing profile" }
+    if scan.records[index].dxf_name != "AECC_PROFILE" { fail civil.record.Error { msg: "Not a profile" } }
+    let record = reshaped_profile(scan.object_bytes.view_of(), scan.records[index], pvis, curves) ??
+        fail civil.record.Error { msg: "Invalid profile points or curves, or unsupported profile layout" }
+    try { dwg.delta.patch_records(data, [dwg.delta.PatchOp { handle }], [move record])? }
+    catch { dwg.delta.Error { msg: m } => fail civil.record.Error { msg: m } }
+}

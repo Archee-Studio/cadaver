@@ -1,0 +1,393 @@
+namespace solid.drawing
+
+@derive(Show)
+pub struct Error {
+    pub msg: str
+}
+
+pub struct Import {
+    pub doc: model.doc.CadDocument
+    pub ext: model.extended.Entities
+    layers: Map<str, u32>
+    prefix: str
+    scale: f64
+    merge: bool
+    tolerance: f64
+    budget: u64
+}
+
+pub fn Import.new() -> Import {
+    let layers = Map.new<str, u32>()
+    layers.insert("0", 0u32)
+    Import {
+        doc: model.doc.CadDocument.new(),
+        ext: model.extended.Entities.new(),
+        layers,
+        prefix: "imported",
+        scale: 1.0,
+        merge: true,
+        tolerance: 0.000000001,
+        budget: 4000000u64,
+    }
+}
+
+pub fn Import.into_parts(move imp: Import) -> (model.doc.CadDocument, model.extended.Entities) {
+    let Import { doc, ext, layers: _, prefix: _, scale: _, merge: _, tolerance: _, budget: _ } = move imp
+    (move doc, move ext)
+}
+
+fn identity() -> [f64; 16] {
+    [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+}
+
+fn multiply(a: [f64; 16], b: [f64; 16]) -> [f64; 16] {
+    let out = [0.0f64; 16]
+    let col = 0u64
+    while col < 4u64 {
+        let row = 0u64
+        while row < 4u64 {
+            out[col * 4u64 + row] = a[row] * b[col * 4u64] + a[4u64 + row] * b[col * 4u64 + 1u64] + a[8u64 + row] * b[col * 4u64 + 2u64] + a[12u64 + row] * b[col * 4u64 + 3u64]
+            row = row + 1u64
+        }
+        col = col + 1u64
+    }
+    out
+}
+
+fn place(points: [model.types.Vec3], m: [f64; 16]) -> Vec<model.types.Vec3> {
+    let still = identity()
+    let same = true
+    let k = 0u64
+    while k < 16u64 {
+        if !(std.f64.abs(m[k] - still[k]) < 0.000000000000001) { same = false }
+        k = k + 1u64
+    }
+    let out = Vec.with_capacity<model.types.Vec3>(points.len())
+    for p in points {
+        if same {
+            out.push(p)
+        } else {
+            out.push(model.types.Vec3 {
+                x: m[0u64] * p.x + m[4u64] * p.y + m[8u64] * p.z + m[12u64],
+                y: m[1u64] * p.x + m[5u64] * p.y + m[9u64] * p.z + m[13u64],
+                z: m[2u64] * p.x + m[6u64] * p.y + m[10u64] * p.z + m[14u64],
+            })
+        }
+    }
+    out
+}
+
+fn channel(value: f32) -> u8 {
+    if !(value > 0.0f32) { return 0u8 }
+    let clamped = if value > 1.0f32 { 1.0f32 } else { value }
+    std.f64.round((clamped * 255.0f32).to_f64()).to_u64().to_u8()
+}
+
+fn shade(r: f32, g: f32, b: f32) -> model.aci.Color {
+    let value = if std.f32.is_finite(r) { channel(r) } else { 0u8 }
+    let green = if std.f32.is_finite(g) { channel(g) } else { 0u8 }
+    let blue = if std.f32.is_finite(b) { channel(b) } else { 0u8 }
+    .Rgb { r: value, g: green, b: blue }
+}
+
+fn clean_name(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    let i = 0u64
+    while i < name.len() {
+        let c = name.byte(i)
+        if c < 32u8 || c == 127u8 || c == 60u8 || c == 62u8 || c == 47u8 || c == 92u8 || c == 34u8 || c == 58u8 || c == 59u8 || c == 63u8 || c == 42u8 || c == 124u8 || c == 44u8 || c == 61u8 || c == 96u8 {
+            out.push_byte(95u8)
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1u64
+    }
+    if out.len() == 0u64 { return "unnamed" }
+    out.to_str() ?? "unnamed"
+}
+
+fn text(raw: [u8]) -> str {
+    if std.bytes.is_valid_utf8(raw) { return std.bytes.to_str(raw) ?? "" }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i = 0u64
+    while i < raw.len() {
+        let next: u64 = try { std.bytes.utf8_step(raw, i)? } catch { std.Malformed { .. } => i }
+        if next > i && next <= raw.len() {
+            out.push_bytes(raw[i..next])
+            i = next
+        } else {
+            out.push_byte(239u8)
+            out.push_byte(191u8)
+            out.push_byte(189u8)
+            i = i + 1u64
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn join(a: str, b: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len() + 1u64)
+    out.push_str(a)
+    out.push_byte(95u8)
+    out.push_str(b)
+    out.to_str() ?? ""
+}
+
+fn is_blank(c: u8) -> bool {
+    c == 32u8 || (c >= 9u8 && c <= 13u8)
+}
+
+fn word(line: [u8], mut at: u64) -> (u64, u64) {
+    while at < line.len() && is_blank(line[at]) { at = at + 1u64 }
+    let start = at
+    while at < line.len() && !is_blank(line[at]) { at = at + 1u64 }
+    (start, at)
+}
+
+fn trim(data: [u8], from: u64, to: u64) -> (u64, u64) {
+    let a = from
+    let b = to
+    while a < b && is_blank(data[a]) { a = a + 1u64 }
+    while b > a && is_blank(data[b - 1u64]) { b = b - 1u64 }
+    (a, b)
+}
+
+fn number(raw: [u8]) -> Option<f64> {
+    try { .Some(std.num.parse_f64_bytes(raw)?) } catch { std.Malformed { .. } => .None }
+}
+
+fn starts(raw: [u8], prefix: str) -> bool {
+    if raw.len() < prefix.len() { return false }
+    let i = 0u64
+    while i < prefix.len() {
+        let c = raw[i]
+        let lower = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        if lower != prefix.byte(i) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn local_reference(name: str) -> str fails { Error } {
+    if name.len() == 0u64 { fail Error { msg: "Import reference is empty" } }
+    if name.byte(0u64) == 47u8 { fail Error { msg: "Import reference escapes the source directory" } }
+    let i = 0u64
+    let start = 0u64
+    while i <= name.len() {
+        if i == name.len() || name.byte(i) == 47u8 {
+            if i - start == 2u64 && name.byte(start) == 46u8 && name.byte(start + 1u64) == 46u8 {
+                fail Error { msg: "Import reference escapes the source directory" }
+            }
+            start = i + 1u64
+        } else if name.byte(i) == 0u8 {
+            fail Error { msg: "Import reference is empty" }
+        }
+        i = i + 1u64
+    }
+    name.clone()
+}
+
+fn Import.layer(mut imp: Import, name: str, color: model.aci.Color) -> u32 {
+    let full = join(imp.prefix, clean_name(name))
+    let key = model.blocks.key(full)
+    if imp.layers.lookup(key) is .Some(id) { return id }
+    let layer = model.tables.Layer { name: full, handle: imp.doc.handseed }
+    imp.doc.handseed = imp.doc.handseed + 1u64
+    if model.aci.Color.to_packed(color) is .Some(packed) {
+        layer.color_rgb = packed
+        layer.color_aci = model.aci.Color.approximate_index(color)
+    }
+    let id = model.tables.Tables.upsert_layer(mut imp.doc.tables, move layer)
+    imp.layers.insert(key, id.id)
+    id.id
+}
+
+@derive(Copy, Eq, Hash)
+struct Cell {
+    x: i64
+    y: i64
+    z: i64
+}
+
+struct Assembler {
+    merge: bool
+    tolerance: f64
+    inverse: f64
+    points: Vec<model.types.Vec3>
+    faces: Vec<u32>
+    cells: Map<Cell, Vec<u32>>
+}
+
+fn Assembler.new(imp: Import) -> Assembler {
+    let tolerance = if std.f64.is_finite(imp.tolerance) { imp.tolerance } else { 0.0 }
+    Assembler {
+        merge: imp.merge,
+        tolerance,
+        inverse: if tolerance > 0.0 { 1.0 / tolerance } else { 1000000000.0 },
+        points: Vec.new<model.types.Vec3>(),
+        faces: Vec.new<u32>(),
+        cells: Map.new<Cell, Vec<u32>>(),
+    }
+}
+
+priv fn quantize(value: f64, inverse: f64) -> i64 {
+    let scaled = std.f64.round(value * inverse)
+    if !std.f64.is_finite(scaled) { return 0i64 }
+    if scaled >= 9223372036854775807.0 { return 9223372036854775807i64 }
+    if scaled <= -9223372036854775807.0 { return -9223372036854775807i64 - 1i64 }
+    scaled.to_i64()
+}
+
+priv fn nudge(value: i64, step: i64) -> i64 {
+    if step > 0i64 && value == 9223372036854775807i64 { return value }
+    if step < 0i64 && value == -9223372036854775807i64 - 1i64 { return value }
+    value + step
+}
+
+priv fn Assembler.weld(mut a: Assembler, p: model.types.Vec3) -> u32 {
+    let key = Cell { x: quantize(p.x, a.inverse), y: quantize(p.y, a.inverse), z: quantize(p.z, a.inverse) }
+    if a.tolerance > 0.0 {
+        let limit = a.tolerance * a.tolerance
+        let found = false
+        let best = 0u32
+        let distance = 0.0
+        let dz = -1i64
+        while dz <= 1i64 {
+            let dy = -1i64
+            while dy <= 1i64 {
+                let dx = -1i64
+                while dx <= 1i64 {
+                    let near = Cell { x: nudge(key.x, dx), y: nudge(key.y, dy), z: nudge(key.z, dz) }
+                    if a.cells.get_view(near) is .Some(bucket) {
+                        for index in bucket {
+                            let q = a.points[index.to_u64()]
+                            let ex = q.x - p.x
+                            let ey = q.y - p.y
+                            let ez = q.z - p.z
+                            let d = ex * ex + ey * ey + ez * ez
+                            if d <= limit && (!found || d < distance) {
+                                found = true
+                                best = index
+                                distance = d
+                            }
+                        }
+                    }
+                    dx = dx + 1i64
+                }
+                dy = dy + 1i64
+            }
+            dz = dz + 1i64
+        }
+        if found { return best }
+    } else if a.cells.get_view(key) is .Some(bucket) {
+        if bucket.len() > 0u64 { return bucket[0u64] }
+    }
+    let index = a.points.len().to_u32()
+    a.points.push(p)
+    a.cells.push_entry(key, index)
+    index
+}
+
+pub fn finite(p: model.types.Vec3) -> bool {
+    std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.is_finite(p.z)
+}
+
+fn Assembler.triangle(mut a: Assembler, p: model.types.Vec3, q: model.types.Vec3, r: model.types.Vec3) {
+    if !finite(p) || !finite(q) || !finite(r) { return }
+    if a.merge {
+        let i = a.weld(p)
+        let j = a.weld(q)
+        let k = a.weld(r)
+        if i != j && j != k && i != k {
+            a.faces.push(i)
+            a.faces.push(j)
+            a.faces.push(k)
+        }
+    } else {
+        let base = a.points.len().to_u32()
+        a.points.push(p)
+        a.points.push(q)
+        a.points.push(r)
+        a.faces.push(base)
+        a.faces.push(base + 1u32)
+        a.faces.push(base + 2u32)
+    }
+}
+
+fn Import.spend(mut imp: Import, triangles: u64) fails { Error } {
+    if triangles > imp.budget { fail Error { msg: "Import exceeds the triangle budget" } }
+    imp.budget = imp.budget - triangles
+}
+
+fn Import.indexed(mut imp: Import, points: [model.types.Vec3], corners: [u64]) -> Assembler fails { Error } {
+    imp.spend(corners.len() / 3u64)?
+    let out = Assembler.new(imp)
+    let i = 0u64
+    while i + 3u64 <= corners.len() {
+        if corners[i] >= points.len() || corners[i + 1u64] >= points.len() || corners[i + 2u64] >= points.len() {
+            fail Error { msg: "Face cites a vertex that does not exist" }
+        }
+        let p = points[corners[i]]
+        let q = points[corners[i + 1u64]]
+        let r = points[corners[i + 2u64]]
+        out.triangle(
+            model.types.Vec3 { x: p.x * imp.scale, y: p.y * imp.scale, z: p.z * imp.scale },
+            model.types.Vec3 { x: q.x * imp.scale, y: q.y * imp.scale, z: q.z * imp.scale },
+            model.types.Vec3 { x: r.x * imp.scale, y: r.y * imp.scale, z: r.z * imp.scale },
+        )
+        i = i + 3u64
+    }
+    out
+}
+
+fn Import.mesh(mut imp: Import, shape: Assembler, layer: u32, color: model.aci.Color) {
+    if shape.faces.len() == 0u64 { return }
+    let row = model.extended.MeshRow {
+        handle: imp.doc.handseed,
+        layer,
+        blend_crease: true,
+        vert_start: imp.ext.mesh_verts.len().to_u32(),
+        vert_len: shape.points.len().to_u32(),
+        face_start: imp.ext.mesh_face_indices.len().to_u32(),
+        edge_start: imp.ext.mesh_edges.len().to_u32(),
+    }
+    imp.doc.handseed = imp.doc.handseed + 1u64
+    if model.aci.Color.to_packed(color) is .Some(packed) {
+        row.color_rgb = packed
+        row.color_aci = model.aci.Color.approximate_index(color)
+    }
+    for p in shape.points { imp.ext.mesh_verts.push(model.extended.Point3Row { x: p.x, y: p.y, z: p.z }) }
+    let keys = Vec.with_capacity<u64>(shape.faces.len())
+    let i = 0u64
+    while i < shape.faces.len() {
+        imp.ext.mesh_face_indices.push(3i32)
+        let k = 0u64
+        while k < 3u64 {
+            let a = shape.faces[i + k]
+            let b = shape.faces[i + (k + 1u64) % 3u64]
+            imp.ext.mesh_face_indices.push(a.to_i32())
+            let low = if a < b { a } else { b }
+            let high = if a < b { b } else { a }
+            keys.push((low.to_u64() << 32u32) | high.to_u64())
+            k = k + 1u64
+        }
+        i = i + 3u64
+    }
+    row.face_len = (shape.faces.len() / 3u64 * 4u64).to_u32()
+    keys.sort()
+    let edges = 0u32
+    let j = 0u64
+    while j < keys.len() {
+        if j == 0u64 || keys[j] != keys[j - 1u64] {
+            imp.ext.mesh_edges.push(model.extended.MeshEdge { start: (keys[j] >> 32u32).to_i32(), end: (keys[j] & 4294967295u64).to_i32() })
+            edges = edges + 1u32
+        }
+        j = j + 1u64
+    }
+    row.edge_len = edges
+    imp.ext.meshes.push(move row)
+}
+
+fn little(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() | (data[at + 1u64].to_u32() << 8u32) | (data[at + 2u64].to_u32() << 16u32) | (data[at + 3u64].to_u32() << 24u32)
+}

@@ -1,0 +1,2871 @@
+namespace dxf.extended
+
+pub struct Doc {
+    byblock_material: u64 = 0u64
+    dwg_flags: bool = false
+    pub header: model.header.Variables
+    pub classes: model.classes.Registry = model.classes.Registry {}
+    pub tables: model.tables.Tables
+    pub ext_entities: model.extended.Entities
+    pub objects: model.objects.Store
+    pub xdata_by_handle: Map<u64, model.xdata.ExtendedData>
+    pub extensions: Map<u64, u64> = Map.new<u64, u64>()
+    pub attribute_extensions: Map<u64, u64> = Map.new<u64, u64>()
+    pub attribute_blocks: Map<u64, str>
+    pub attribute_inserts: Map<u64, Vec<u8>>
+    pub attribute_ends: Map<u64, Vec<u8>>
+    pub geodata: Vec<GeoRecord> = Vec.new<GeoRecord>()
+    dictionary_extra: Map<u64,Vec<u8>> = Map.new<u64,Vec<u8>>()
+    source_page: dxf.codepage.CodePage = .Utf8
+    legacy_records: Map<u64,Vec<u8>> = Map.new<u64,Vec<u8>>()
+    linked_slots: Map<u64,DefinitionSlot> = Map.new<u64,DefinitionSlot>()
+    record_sources: Map<u64,Vec<u8>> = Map.new<u64,Vec<u8>>()
+    pub field_groups: Map<u64, Vec<u8>> = Map.new<u64, Vec<u8>>()
+    pub leader_tags: Map<u64, LeaderTags> = Map.new<u64, LeaderTags>()
+    paper_viewports: Map<u64,bool> = Map.new<u64,bool>()
+    pub plot_extra: Map<u64, Vec<u8>> = Map.new<u64, Vec<u8>>()
+    pub table_objects: Vec<TableObject> = Vec.new<TableObject>()
+    templates: Map<u64,model.cells.TableContent> = Map.new<u64,model.cells.TableContent>()
+    split_contents: Map<u64,model.cells.TableContent> = Map.new<u64,model.cells.TableContent>()
+    pub named_table_styles: Vec<model.cells.TableStyle> = Vec.new<model.cells.TableStyle>()
+    table_lengths: Map<u64,u64> = Map.new<u64,u64>()
+    pub table_issues: Vec<(u64,str)> = Vec.new<(u64,str)>()
+    pub associations: Map<u64, AssocRecord> = Map.new<u64, AssocRecord>()
+    app_objects: AppObjects = AppObjects {}
+    pub stored_objects: std.bytes.Bytes
+}
+
+pub fn Doc.new() -> Doc {
+    Doc {
+        header: model.header.Variables.new(),
+        tables: model.tables.Tables.new(),
+        ext_entities: model.extended.Entities.new(),
+        objects: model.objects.Store.new(),
+        xdata_by_handle: Map.new<u64, model.xdata.ExtendedData>(),
+        attribute_blocks: Map.new<u64, str>(),
+        attribute_inserts: Map.new<u64, Vec<u8>>(),
+        attribute_ends: Map.new<u64, Vec<u8>>(),
+        stored_objects: std.bytes.Bytes.new(),
+    }
+}
+
+@derive(Copy)
+priv struct ExtPair {
+    page: dxf.codepage.CodePage = .Utf8
+    valid: bool = false
+    code: i64 = 0i64
+    pair_start: u64 = 0u64
+    val_start: u64 = 0u64
+    val_end: u64 = 0u64
+}
+
+@derive(Copy)
+priv struct ExtCursor {
+    insert: u64 = 0u64
+    at: u64 = 0u64
+    len: u64 = 0u64
+    peek: ExtPair = ExtPair {}
+    verbatim: bool = false
+}
+
+@inline
+fn read_line_span(src: [u8], mut cur: ExtCursor) -> (bool, u64, u64) {
+    if cur.at >= cur.len {
+        return (false, cur.at, cur.at)
+    }
+    let start: u64 = cur.at
+    let p: u64 = start
+    while p < cur.len && src[p] != 10u8 && src[p] != 13u8 {
+        p = p + 1u64
+    }
+    let end: u64 = p
+    if p < cur.len && src[p] == 13u8 {
+        p = p + 1u64
+    }
+    if p < cur.len && src[p] == 10u8 {
+        p = p + 1u64
+    }
+    cur.at = p
+    (true, start, end)
+}
+
+@inline
+fn next_pair(src: [u8], mut cur: ExtCursor) -> ExtPair {
+    if cur.peek.valid {
+        let p = cur.peek
+        cur.peek.valid = false
+        return p
+    }
+    let (ok1, cs, ce) = read_line_span(src, mut cur)
+    if !ok1 {
+        return ExtPair { valid: false }
+    }
+    let code: i64 = model.types.parse_i64(src[cs..ce])
+    let (ok2, vs, ve) = read_line_span(src, mut cur)
+    if !ok2 {
+        return ExtPair { valid: false }
+    }
+    if !cur.verbatim && code >= 10i64 && dxf.read.numberless(src, code, vs, ve) { code = -1i64 }
+    ExtPair {
+        valid: true,
+        code, page: cur.peek.page,
+        pair_start: cs,
+        val_start: vs,
+        val_end: ve,
+    }
+}
+
+@inline
+fn unread_pair(mut cur: ExtCursor, p: ExtPair) {
+    cur.peek = p
+}
+
+@inline
+fn pair_bytes(src: [u8], p: ExtPair) -> [u8] {
+    model.types.trim_ascii(src[p.val_start..p.val_end])
+}
+
+@inline
+fn pair_str(src: [u8], p: ExtPair) -> str {
+    let t: [u8] = pair_bytes(src, p)
+    let value = dxf.read.text_bytes(t, p.page)
+    if p.page == .Utf8 { return value }
+    bits.cjk.decoded(move value)
+}
+
+@inline
+fn pair_raw_str(src: [u8], p: ExtPair) -> str {
+    let e: u64 = p.val_end
+    if e > p.val_start && src[e - 1u64] == 13u8 {
+        e = e - 1u64
+    }
+    dxf.read.text_bytes(src[p.val_start..e], p.page)
+}
+
+@inline
+fn pair_i64(src: [u8], p: ExtPair) -> i64 {
+    model.types.parse_i64(src[p.val_start..p.val_end])
+}
+
+@inline
+fn pair_f64(src: [u8], p: ExtPair) -> f64 {
+    model.types.parse_f64(src[p.val_start..p.val_end])
+}
+
+@inline
+fn pair_handle(src: [u8], p: ExtPair) -> u64 {
+    model.types.Handle.parse_bytes(src[p.val_start..p.val_end]).raw
+}
+
+@inline
+fn is_brace_open(raw: [u8]) -> bool {
+    raw.len() > 0u64 && raw[0u64] == 123u8
+}
+
+@inline
+fn is_brace_close(raw: [u8]) -> bool {
+    raw.len() == 1u64 && raw[0u64] == 125u8
+}
+
+@inline
+fn eq_kw(a: [u8], b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    let n: u64 = a.len()
+    while i < n {
+        let x = a[i]
+        let y = b.byte(i)
+        if x != y {
+            let u = if x >= 97u8 && x <= 122u8 { x - 32u8 } else { x }
+            let v = if y >= 97u8 && y <= 122u8 { y - 32u8 } else { y }
+            if u != v { return false }
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+@inline
+fn record_xdata_pair(mut xd: model.xdata.ExtendedData, mut has_xd: bool, pair: ExtPair, raw: [u8]) -> bool {
+    if pair.code >= 1000i64 && pair.code <= 1071i64 {
+        dxf.read.push_xdata(mut xd, pair.code, raw, pair.page)
+        has_xd = true
+        return true
+    }
+    false
+}
+
+@inline
+fn flush_xdata(mut doc: Doc, handle: u64, has_xd: bool, move xd: model.xdata.ExtendedData) {
+    if has_xd && handle != 0u64 && !model.xdata.ExtendedData.is_empty(xd) {
+        doc.xdata_by_handle.insert(handle, move xd)
+    }
+}
+
+@inline
+fn intern_layer(mut doc: Doc, name: str) -> u32 {
+    model.tables.Tables.intern_layer(mut doc.tables, name).id
+}
+
+@inline
+fn parse_hex_bytes_vec(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let hi_set: bool = false
+    let hi: u8 = 0u8
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        let c: u8 = raw[i]
+        let nib: i32 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_i32()
+        } else if c >= 65u8 && c <= 70u8 {
+            (c - 55u8).to_i32()
+        } else if c >= 97u8 && c <= 102u8 {
+            (c - 87u8).to_i32()
+        } else {
+            -1i32
+        }
+        if nib >= 0i32 {
+            let nb: u8 = nib.to_u8()
+            if !hi_set {
+                hi = nb
+                hi_set = true
+            } else {
+                out.push((hi << 4u8) | nb)
+                hi_set = false
+            }
+        }
+        i = i + 1u64
+    }
+    if hi_set {
+        out.push(hi << 4u8)
+    }
+    out
+}
+
+@inline
+fn append_str_bytes(mut dst: Vec<u8>, s: [u8]) {
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        dst.push(s[i])
+        i = i + 1u64
+    }
+}
+
+@inline
+fn append_hex_bytes(mut dst: Vec<u8>, raw: [u8]) {
+    let decoded: Vec<u8> = parse_hex_bytes_vec(raw)
+    let i: u64 = 0u64
+    let n: u64 = decoded.len()
+    while i < n {
+        dst.push(decoded[i])
+        i = i + 1u64
+    }
+}
+
+fn parse_header_ext(src: [u8], mut cur: ExtCursor, mut doc: Doc) {
+    let cur_var: str = ""
+    let has_var: bool = false
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { return }
+        if p.code == 0i64 {
+            let tv: [u8] = pair_bytes(src, p)
+            if eq_kw(tv, "ENDSEC") {
+                return
+            }
+            continue
+        }
+        if p.code == 9i64 {
+            cur_var = pair_str(src, p)
+            has_var = true
+        } else if has_var {
+            let val: str = pair_str(src, p)
+            model.header.Variables.set_dxf(mut doc.header, cur_var, p.code.to_i32(), val)
+        }
+    }
+}
+
+fn parse_layer_record(src: [u8], mut cur: ExtCursor, mut doc: Doc) {
+    let layer: model.tables.Layer = model.tables.Layer {}
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let link = ExtensionLink {}
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { break }
+        if p.code == 0i64 {
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if extension_pair(mut link, src, p) { continue }
+        if p.code == 5i64 { layer.handle = pair_handle(src, p) }
+        else if p.code == 347i64 { layer.material_handle = pair_handle(src, p) }
+        else if p.code == 330i64 { layer.owner = pair_handle(src, p) }
+        else if p.code == 2i64 { layer.name = pair_str(src, p) }
+        else if p.code == 70i64 { layer.flags = pair_i64(src, p).to_u16() }
+        else if p.code == 62i64 {
+            let c: i64 = pair_i64(src, p)
+            if c < 0i64 {
+                layer.is_on = false
+                layer.color_aci = (0i64 - c).to_i16()
+            } else {
+                layer.is_on = true
+                layer.color_aci = c.to_i16()
+            }
+        }
+        else if p.code == 420i64 { layer.color_rgb = pair_i64(src, p).to_i32() }
+        else if p.code == 6i64 { layer.line_type = pair_str(src, p) }
+        else if p.code == 370i64 { layer.line_weight = pair_i64(src, p).to_i16() }
+        else if p.code == 290i64 { layer.is_plottable = pair_i64(src, p) != 0i64 }
+    }
+    let h: u64 = layer.handle
+    if link.handle != 0u64 && h != 0u64 { doc.extensions.insert(h, link.handle) }
+    let _ = model.tables.Tables.upsert_layer(mut doc.tables, move layer)
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+priv fn read_application(src: [u8], mut cur: ExtCursor, mut doc: Doc) {
+    let app = model.tables.AppId { name: "" }
+    while true {
+        let p = next_pair(src,mut cur)
+        if !p.valid { break }
+        if p.code == 0i64 { unread_pair(mut cur,p); break }
+        if p.code == 2i64 { app.name = pair_str(src,p) }
+        else if p.code == 5i64 { app.handle = pair_handle(src,p) }
+        else if p.code == 70i64 { app.flags = pair_i64(src,p).to_u16() }
+    }
+    if app.name != "" { let _ = doc.tables.app_ids.alloc(move app) }
+}
+
+fn parse_tables_ext(src: [u8], mut cur: ExtCursor, mut doc: Doc) {
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { return }
+        if p.code == 0i64 {
+            let tv: [u8] = pair_bytes(src, p)
+            if eq_kw(tv, "ENDSEC") {
+                return
+            }
+            if !eq_kw(tv, "LAYER") {
+                let scan = cur
+                scan_xdata_only(src, mut scan, mut doc)
+            }
+            if eq_kw(tv, "LAYER") {
+                parse_layer_record(src, mut cur, mut doc)
+            } else if eq_kw(tv, "DIMSTYLE") { read_dimension_style(src, mut cur, mut doc) }
+            else if eq_kw(tv, "APPID") { read_application(src,mut cur,mut doc) }
+            else if eq_kw(tv, "UCS") { cur.at = ucs_record(src, cur.at, cur.len, cur.peek.page, mut doc.tables) }
+            else if eq_kw(tv, "VPORT") { cur.at = vport_record(src, cur.at, cur.len, cur.peek.page, mut doc.tables) }
+            else if eq_kw(tv, "VIEW") { cur.at = view_record(src, cur.at, cur.len, cur.peek.page, mut doc.tables) }
+            else if eq_kw(tv, "BLOCK_RECORD") { read_block_record(src, mut cur, mut doc) }
+            else if eq_kw(tv, "LTYPE") { read_line_type(src, mut cur, mut doc) }
+            else if eq_kw(tv, "STYLE") { read_text_style(src, mut cur, mut doc) }
+        }
+    }
+}
+
+fn parse_spline(src: [u8], mut cur: ExtCursor, mut doc: Doc, start_off: u64, embedded: bool) {
+    let row: model.extended.SplineRow = model.extended.SplineRow {
+        span_start: start_off.to_u32(),
+    }
+    let knot_start: u32 = doc.ext_entities.spline_knots.len().to_u32()
+    let ctrl_start: u32 = doc.ext_entities.spline_ctrls.len().to_u32()
+    let fit_start: u32 = doc.ext_entities.spline_fits.len().to_u32()
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let in_brace: bool = false
+    let end_off: u64 = start_off
+
+    let cur_cx: f64 = 0.0
+    let cur_cy: f64 = 0.0
+    let cur_cz: f64 = 0.0
+    let ctrl_open: bool = false
+    let cur_fx: f64 = 0.0
+    let cur_fy: f64 = 0.0
+    let cur_fz: f64 = 0.0
+    let fit_open: bool = false
+    let ctrl_xs: Vec<f64> = Vec.new<f64>()
+    let ctrl_ys: Vec<f64> = Vec.new<f64>()
+    let ctrl_zs: Vec<f64> = Vec.new<f64>()
+    let ctrl_ws: Vec<f64> = Vec.new<f64>()
+
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { end_off = cur.len; break }
+        if p.code == 0i64 {
+            end_off = p.pair_start
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if p.code == 102i64 {
+            let t: [u8] = model.types.trim_ascii(raw)
+            if is_brace_open(t) { in_brace = true }
+            else if is_brace_close(t) { in_brace = false }
+            continue
+        }
+        if in_brace { continue }
+        if embedded && p.code == 100i64 && eq_kw(raw, "AcDbHelix") { end_off = p.pair_start; break }
+        if p.code == 5i64 { row.handle = pair_handle(src, p) }
+        else if p.code == 330i64 { row.owner = pair_handle(src, p) }
+        else if p.code == 8i64 { row.layer = intern_layer(mut doc, pair_str(src, p)) }
+        else if p.code == 62i64 { row.color_aci = dxf.read.entity_colour(pair_i64(src, p)) }
+        else if p.code == 420i64 { row.color_rgb = pair_i64(src, p).to_i32() }
+        else if p.code == 370i64 { row.line_weight = pair_i64(src, p).to_i16() }
+        else if p.code == 60i64 { row.flags = pair_i64(src, p).to_u16() }
+        else if p.code == 70i64 { read_spline_flags(mut row, pair_i64(src, p).to_u16()) }
+        else if p.code == 71i64 { row.degree = pair_i64(src, p).to_i32() }
+        else if p.code == 42i64 { row.knot_tol = pair_f64(src, p) }
+        else if p.code == 43i64 { row.ctrl_tol = pair_f64(src, p) }
+        else if p.code == 44i64 { row.fit_tol = pair_f64(src, p) }
+        else if p.code == 210i64 { row.nx = pair_f64(src, p) }
+        else if p.code == 220i64 { row.ny = pair_f64(src, p) }
+        else if p.code == 230i64 { row.nz = pair_f64(src, p) }
+        else if p.code == 12i64 { row.begin_tx = pair_f64(src, p) }
+        else if p.code == 22i64 { row.begin_ty = pair_f64(src, p) }
+        else if p.code == 32i64 { row.begin_tz = pair_f64(src, p) }
+        else if p.code == 13i64 { row.end_tx = pair_f64(src, p) }
+        else if p.code == 23i64 { row.end_ty = pair_f64(src, p) }
+        else if p.code == 33i64 { row.end_tz = pair_f64(src, p) }
+        else if p.code == 40i64 { doc.ext_entities.spline_knots.push(pair_f64(src, p)) }
+        else if p.code == 10i64 {
+            if ctrl_open {
+                ctrl_xs.push(cur_cx); ctrl_ys.push(cur_cy); ctrl_zs.push(cur_cz)
+            }
+            cur_cx = pair_f64(src, p); cur_cy = 0.0; cur_cz = 0.0; ctrl_open = true
+        }
+        else if p.code == 20i64 { cur_cy = pair_f64(src, p) }
+        else if p.code == 30i64 { cur_cz = pair_f64(src, p) }
+        else if p.code == 41i64 {
+            ctrl_ws.push(pair_f64(src, p))
+        }
+        else if p.code == 11i64 {
+            if fit_open {
+                doc.ext_entities.spline_fits.push(move model.extended.Point3Row {
+                    x: cur_fx, y: cur_fy, z: cur_fz,
+                })
+            }
+            cur_fx = pair_f64(src, p); cur_fy = 0.0; cur_fz = 0.0; fit_open = true
+        }
+        else if p.code == 21i64 { cur_fy = pair_f64(src, p) }
+        else if p.code == 31i64 { cur_fz = pair_f64(src, p) }
+    }
+    if ctrl_open {
+        ctrl_xs.push(cur_cx); ctrl_ys.push(cur_cy); ctrl_zs.push(cur_cz)
+    }
+    let ci: u64 = 0u64
+    let cn: u64 = ctrl_xs.len()
+    while ci < cn {
+        let w: f64 = if ci < ctrl_ws.len() { ctrl_ws[ci] } else { 1.0 }
+        doc.ext_entities.spline_ctrls.push(move model.extended.SplineControl {
+            x: ctrl_xs[ci], y: ctrl_ys[ci], z: ctrl_zs[ci], w,
+        })
+        ci = ci + 1u64
+    }
+    if fit_open {
+        doc.ext_entities.spline_fits.push(move model.extended.Point3Row {
+            x: cur_fx, y: cur_fy, z: cur_fz,
+        })
+    }
+    row.knot_start = knot_start
+    row.knot_len = (doc.ext_entities.spline_knots.len() - knot_start.to_u64()).to_u32()
+    row.ctrl_start = ctrl_start
+    row.ctrl_len = (doc.ext_entities.spline_ctrls.len() - ctrl_start.to_u64()).to_u32()
+    row.fit_start = fit_start
+    row.fit_len = (doc.ext_entities.spline_fits.len() - fit_start.to_u64()).to_u32()
+    row.span_end = end_off.to_u32()
+    let h: u64 = row.handle
+    if embedded { doc.ext_entities.helix_splines.push(move row) }
+    else { doc.ext_entities.splines.push(move row) }
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+priv fn hatch_angle(angle: f64, ratio: f64, reading: bool) -> f64 {
+    if ratio <= 0.0 || ratio == 1.0 || !std.f64.is_finite(ratio) || !std.f64.is_finite(angle) { return angle }
+    let (sn, cs) = std.f64.sin_cos(angle)
+    let a = std.f64.atan2(if reading { sn / ratio } else { sn * ratio }, cs)
+    let turn = 6.283185307179586
+    a + std.f64.round((angle - a) / turn) * turn
+}
+
+priv fn finish_hatch_edge(mut e: model.extended.Entities, move edge: model.extended.HatchEdge, ks: u32, cs: u32, fs: u32) {
+    if edge.edge_type == model.extended.HATCH_EDGE_ELLIPSE {
+        edge.start_angle = hatch_angle(edge.start_angle, edge.ratio, true)
+        edge.end_angle = hatch_angle(edge.end_angle, edge.ratio, true)
+    } else if edge.edge_type == model.extended.HATCH_EDGE_SPLINE {
+        edge.knot_start = ks
+        edge.knot_len = (e.hatch_knots.len() - ks.to_u64()).to_u32()
+        edge.ctrl_start = cs
+        edge.ctrl_len = (e.hatch_ctrls.len() - cs.to_u64()).to_u32()
+        edge.fit_start = fs
+        edge.fit_len = (e.hatch_pts.len() - fs.to_u64()).to_u32()
+    }
+    e.hatch_edges.push(move edge)
+}
+
+priv fn fit_data_follows(src: [u8], mut cur: ExtCursor) -> bool {
+    let next: ExtPair = next_pair(src, mut cur)
+    if !next.valid { return false }
+    unread_pair(mut cur, next)
+    next.code == 11i64 || next.code == 97i64 || next.code == 72i64
+}
+
+priv fn hatch_gradient_pair(src: [u8], p: ExtPair, mut g: model.extended.HatchGradient) -> bool {
+    if p.code == 451i64 { g.reserved = pair_i64(src, p).to_i32() }
+    else if p.code == 452i64 { g.single_color = pair_i64(src, p) != 0i64 }
+    else if p.code == 453i64 {}
+    else if p.code == 460i64 { g.angle = pair_f64(src, p) }
+    else if p.code == 461i64 { g.shift = pair_f64(src, p) }
+    else if p.code == 462i64 { g.tint = pair_f64(src, p) }
+    else if p.code == 463i64 {
+        if g.colors.len() < 32767u64 {
+            g.colors.push(move model.extended.GradientColor { value: pair_f64(src, p), color: bits.stream.CmColor.by_layer() })
+        }
+    } else if p.code == 63i64 {
+        if g.colors.len() == 0u64 { return false }
+        let last = g.colors.len() - 1u64
+        if !g.colors[last].color.has_rgb { g.colors[last].color = bits.stream.CmColor.from_index(pair_i64(src, p).to_i16()) }
+    } else if p.code == 421i64 {
+        if g.colors.len() == 0u64 { return false }
+        let rgb = pair_i64(src, p).to_u32()
+        g.colors[g.colors.len() - 1u64].color = bits.stream.CmColor.from_rgb(((rgb >> 16u32) & 255u32).to_u8(), ((rgb >> 8u32) & 255u32).to_u8(), (rgb & 255u32).to_u8())
+    } else if p.code == 470i64 { g.name = pair_str(src, p) }
+    else { return false }
+    true
+}
+
+fn parse_hatch(src: [u8], mut cur: ExtCursor, mut doc: Doc, start_off: u64, is_mpolygon: bool) {
+    let row: model.extended.HatchRow = model.extended.HatchRow {
+        is_mpolygon,
+        span_start: start_off.to_u32(),
+    }
+    let path_start: u32 = doc.ext_entities.hatch_paths.len().to_u32()
+    let seed_start: u32 = doc.ext_entities.hatch_pts.len().to_u32()
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let in_brace: bool = false
+    let end_off: u64 = start_off
+
+    let phase: u8 = 0u8
+    let paths_remaining: i64 = 0i64
+    let cur_path_active: bool = false
+    let cur_path: model.extended.HatchPath = model.extended.HatchPath {}
+    let cur_is_poly: bool = false
+    let poly_closed: bool = false
+    let poly_edge_active: bool = false
+    let poly_ctrl_start: u32 = 0u32
+    let poly_pt_open: bool = false
+    let poly_px: f64 = 0.0
+    let poly_py: f64 = 0.0
+    let poly_bulge: f64 = 0.0
+
+    let edges_remaining: i64 = 0i64
+    let cur_edge_active: bool = false
+    let cur_edge: model.extended.HatchEdge = model.extended.HatchEdge {}
+    let cur_edge_ks: u32 = 0u32
+    let cur_edge_cs: u32 = 0u32
+    let cur_edge_fs: u32 = 0u32
+    let sp_cx: f64 = 0.0
+    let sp_cy: f64 = 0.0
+    let sp_open: bool = false
+    let sp_fx: f64 = 0.0
+    let sp_fy: f64 = 0.0
+    let sp_fopen: bool = false
+
+    let seed_x: f64 = 0.0
+    let seed_open: bool = false
+    let expect_handles: i64 = 0i64
+    let handle_start: u32 = 0u32
+    let has_seed_count: bool = false
+    row.pattern_start = doc.ext_entities.hatch_lines.len().to_u32()
+    let reading_lines = false
+    let gradient = model.extended.HatchGradient { colors: Vec.new<model.extended.GradientColor>() }
+    let in_gradient = false
+    let inside_polygon = false
+    let polygon_first = false
+    let hatch_order = false
+
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { end_off = cur.len; break }
+        if p.code == 0i64 {
+            end_off = p.pair_start
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if p.code == 102i64 {
+            let t: [u8] = model.types.trim_ascii(raw)
+            if is_brace_open(t) { in_brace = true }
+            else if is_brace_close(t) { in_brace = false }
+            continue
+        }
+        if in_brace { continue }
+
+        if p.code == 450i64 {
+            in_gradient = true
+            gradient.enabled = pair_i64(src, p) != 0i64
+            continue
+        }
+        if in_gradient && hatch_gradient_pair(src, p, mut gradient) { continue }
+        if is_mpolygon {
+            if polygon_first {
+                polygon_first = false
+                hatch_order = p.code == 75i64
+            }
+            if p.code == 100i64 && pair_str(src, p) == "AcDbMPolygon" {
+                inside_polygon = true
+                polygon_first = true
+                continue
+            }
+            if inside_polygon && !cur_edge_active {
+                if (p.code == 70i64 || p.code == 71i64) && !hatch_order {
+                    if p.code == 71i64 { row.is_solid = pair_i64(src, p) != 0i64 }
+                    continue
+                }
+                if p.code == 62i64 || p.code == 63i64 {
+                    row.fill_aci = dxf.read.entity_colour(pair_i64(src, p))
+                    continue
+                }
+                if p.code == 11i64 {
+                    row.shift_x = pair_f64(src, p)
+                    continue
+                }
+                if p.code == 21i64 {
+                    row.shift_y = pair_f64(src, p)
+                    continue
+                }
+            }
+        }
+
+        if p.code == 78i64 { reading_lines = true }
+        else if reading_lines {
+            if p.code == 53i64 {
+                if row.pattern_len >= 32767u32 { reading_lines = false; continue }
+                doc.ext_entities.hatch_lines.push(move model.extended.PatternLine {
+                    angle: pair_f64(src, p) * 0.017453292519943295,
+                    dashes: Vec.new<f64>(),
+                })
+                row.pattern_len = row.pattern_len + 1u32
+                continue
+            }
+            if row.pattern_len > 0u32 {
+                let line = doc.ext_entities.hatch_lines.len() - 1u64
+                if p.code == 43i64 { doc.ext_entities.hatch_lines[line].base.x = pair_f64(src, p); continue }
+                if p.code == 44i64 { doc.ext_entities.hatch_lines[line].base.y = pair_f64(src, p); continue }
+                if p.code == 45i64 { doc.ext_entities.hatch_lines[line].offset.x = pair_f64(src, p); continue }
+                if p.code == 46i64 { doc.ext_entities.hatch_lines[line].offset.y = pair_f64(src, p); continue }
+                if p.code == 79i64 { continue }
+                if p.code == 49i64 {
+                    if doc.ext_entities.hatch_lines[line].dashes.len() < 32767u64 {
+                        doc.ext_entities.hatch_lines[line].dashes.push(pair_f64(src, p))
+                    }
+                    continue
+                }
+            }
+            reading_lines = false
+        }
+
+        if phase == 0u8 {
+            if p.code == 5i64 { row.handle = pair_handle(src, p) }
+            else if p.code == 330i64 { row.owner = pair_handle(src, p) }
+            else if p.code == 8i64 { row.layer = intern_layer(mut doc, pair_str(src, p)) }
+            else if p.code == 62i64 { row.color_aci = dxf.read.entity_colour(pair_i64(src, p)) }
+            else if p.code == 420i64 { row.color_rgb = pair_i64(src, p).to_i32() }
+            else if p.code == 370i64 { row.line_weight = pair_i64(src, p).to_i16() }
+            else if p.code == 60i64 { row.flags = pair_i64(src, p).to_u16() }
+            else if p.code == 30i64 { row.elevation = pair_f64(src, p) }
+            else if p.code == 210i64 { row.nx = pair_f64(src, p) }
+            else if p.code == 220i64 { row.ny = pair_f64(src, p) }
+            else if p.code == 230i64 { row.nz = pair_f64(src, p) }
+            else if p.code == 2i64 { row.pattern_name = pair_str(src, p) }
+            else if p.code == 70i64 { row.is_solid = pair_i64(src, p) != 0i64 }
+            else if p.code == 71i64 { row.is_associative = pair_i64(src, p) != 0i64 }
+            else if p.code == 75i64 { row.style = pair_i64(src, p).to_u8() }
+            else if p.code == 76i64 { row.pattern_type = pair_i64(src, p).to_u8() }
+            else if p.code == 52i64 { row.pattern_angle = pair_f64(src, p) }
+            else if p.code == 41i64 { row.pattern_scale = pair_f64(src, p) }
+            else if p.code == 77i64 { row.is_double = pair_i64(src, p) != 0i64 }
+            else if p.code == 47i64 { row.pixel_size = pair_f64(src, p) }
+            else if p.code == 91i64 {
+                paths_remaining = pair_i64(src, p)
+                if paths_remaining > 0i64 {
+                    phase = 1u8
+                } else {
+                    phase = 2u8
+                }
+            }
+            continue
+        }
+
+        if phase == 1u8 {
+            if p.code == 92i64 {
+                if sp_open {
+                    doc.ext_entities.hatch_ctrls.push(move model.extended.SplineControl { x: sp_cx, y: sp_cy, z: 0.0, w: 1.0 })
+                    sp_open = false
+                }
+                if sp_fopen {
+                    doc.ext_entities.hatch_pts.push(move model.extended.Point2Row { x: sp_fx, y: sp_fy })
+                    sp_fopen = false
+                }
+                if cur_edge_active {
+                    finish_hatch_edge(mut doc.ext_entities, move cur_edge, cur_edge_ks, cur_edge_cs, cur_edge_fs)
+                    cur_edge = model.extended.HatchEdge {}
+                    cur_edge_active = false
+                }
+                if poly_pt_open {
+                    doc.ext_entities.hatch_ctrls.push(move model.extended.SplineControl { x: poly_px, y: poly_py, z: 0.0, w: poly_bulge })
+                    poly_pt_open = false
+                }
+                if poly_edge_active {
+                    let pe: model.extended.HatchEdge = model.extended.HatchEdge {
+                        edge_type: model.extended.HATCH_EDGE_POLYLINE,
+                        ccw: poly_closed,
+                        ctrl_start: poly_ctrl_start,
+                        ctrl_len: (doc.ext_entities.hatch_ctrls.len() - poly_ctrl_start.to_u64()).to_u32(),
+                    }
+                    doc.ext_entities.hatch_edges.push(move pe)
+                    poly_edge_active = false
+                }
+                if cur_path_active {
+                    cur_path.edge_len = (doc.ext_entities.hatch_edges.len() - cur_path.edge_start.to_u64()).to_u32()
+                    cur_path.handle_start = handle_start
+                    cur_path.handle_len = (doc.ext_entities.hatch_boundary_handles.len() - handle_start.to_u64()).to_u32()
+                    doc.ext_entities.hatch_paths.push(move cur_path)
+                    cur_path = model.extended.HatchPath {}
+                    paths_remaining = paths_remaining - 1i64
+                }
+                let pf: u32 = pair_i64(src, p).to_u32()
+                cur_is_poly = (pf & 2u32) != 0u32
+                poly_closed = false
+                poly_edge_active = cur_is_poly
+                poly_ctrl_start = doc.ext_entities.hatch_ctrls.len().to_u32()
+                handle_start = doc.ext_entities.hatch_boundary_handles.len().to_u32()
+                cur_path = model.extended.HatchPath {
+                    path_flags: pf,
+                    edge_start: doc.ext_entities.hatch_edges.len().to_u32(),
+                    handle_start,
+                }
+                cur_path_active = true
+                edges_remaining = 0i64
+                expect_handles = 0i64
+                continue
+            }
+            let fit_count = p.code == 97i64 && cur_edge_active && cur_edge.edge_type == model.extended.HATCH_EDGE_SPLINE && fit_data_follows(src, mut cur)
+            if p.code == 97i64 && expect_handles == 0i64 && !fit_count {
+                if sp_open {
+                    doc.ext_entities.hatch_ctrls.push(move model.extended.SplineControl { x: sp_cx, y: sp_cy, z: 0.0, w: 1.0 })
+                    sp_open = false
+                }
+                if sp_fopen {
+                    doc.ext_entities.hatch_pts.push(move model.extended.Point2Row { x: sp_fx, y: sp_fy })
+                    sp_fopen = false
+                }
+                if cur_edge_active {
+                    finish_hatch_edge(mut doc.ext_entities, move cur_edge, cur_edge_ks, cur_edge_cs, cur_edge_fs)
+                    cur_edge = model.extended.HatchEdge {}
+                    cur_edge_active = false
+                }
+                if poly_pt_open {
+                    doc.ext_entities.hatch_ctrls.push(move model.extended.SplineControl { x: poly_px, y: poly_py, z: 0.0, w: poly_bulge })
+                    poly_pt_open = false
+                }
+                expect_handles = pair_i64(src, p)
+                handle_start = doc.ext_entities.hatch_boundary_handles.len().to_u32()
+                continue
+            }
+            if expect_handles > 0i64 && p.code == 330i64 {
+                doc.ext_entities.hatch_boundary_handles.push(pair_handle(src, p))
+                expect_handles = expect_handles - 1i64
+                continue
+            }
+            if p.code == 75i64 || p.code == 76i64 || p.code == 52i64 || p.code == 41i64 || p.code == 77i64 || p.code == 78i64 || p.code == 47i64 || p.code == 98i64 {
+                if sp_open {
+                    doc.ext_entities.hatch_ctrls.push(move model.extended.SplineControl { x: sp_cx, y: sp_cy, z: 0.0, w: 1.0 })
+                    sp_open = false
+                }
+                if sp_fopen {
+                    doc.ext_entities.hatch_pts.push(move model.extended.Point2Row { x: sp_fx, y: sp_fy })
+                    sp_fopen = false
+                }
+                if cur_edge_active {
+                    finish_hatch_edge(mut doc.ext_entities, move cur_edge, cur_edge_ks, cur_edge_cs, cur_edge_fs)
+                    cur_edge = model.extended.HatchEdge {}
+                    cur_edge_active = false
+                }
+                if poly_pt_open {
+                    doc.ext_entities.hatch_ctrls.push(move model.extended.SplineControl { x: poly_px, y: poly_py, z: 0.0, w: poly_bulge })
+                    poly_pt_open = false
+                }
+                if poly_edge_active {
+                    let pe: model.extended.HatchEdge = model.extended.HatchEdge {
+                        edge_type: model.extended.HATCH_EDGE_POLYLINE,
+                        ccw: poly_closed,
+                        ctrl_start: poly_ctrl_start,
+                        ctrl_len: (doc.ext_entities.hatch_ctrls.len() - poly_ctrl_start.to_u64()).to_u32(),
+                    }
+                    doc.ext_entities.hatch_edges.push(move pe)
+                    poly_edge_active = false
+                }
+                if cur_path_active {
+                    cur_path.edge_len = (doc.ext_entities.hatch_edges.len() - cur_path.edge_start.to_u64()).to_u32()
+                    cur_path.handle_start = handle_start
+                    cur_path.handle_len = (doc.ext_entities.hatch_boundary_handles.len() - handle_start.to_u64()).to_u32()
+                    doc.ext_entities.hatch_paths.push(move cur_path)
+                    cur_path = model.extended.HatchPath {}
+                    cur_path_active = false
+                }
+                if p.code == 75i64 { row.style = pair_i64(src, p).to_u8(); phase = 2u8 }
+                else if p.code == 76i64 { row.pattern_type = pair_i64(src, p).to_u8(); phase = 2u8 }
+                else if p.code == 52i64 { row.pattern_angle = pair_f64(src, p); phase = 2u8 }
+                else if p.code == 41i64 { row.pattern_scale = pair_f64(src, p); phase = 2u8 }
+                else if p.code == 77i64 { row.is_double = pair_i64(src, p) != 0i64; phase = 2u8 }
+                else if p.code == 47i64 { row.pixel_size = pair_f64(src, p); phase = 2u8 }
+                else if p.code == 98i64 { seed_start = doc.ext_entities.hatch_pts.len().to_u32(); has_seed_count = true; phase = 3u8 }
+                else { phase = 2u8 }
+                continue
+            }
+
+            if cur_is_poly {
+                if p.code == 73i64 { poly_closed = pair_i64(src, p) != 0i64 }
+                else if p.code == 10i64 {
+                    if poly_pt_open {
+                        doc.ext_entities.hatch_ctrls.push(move model.extended.SplineControl { x: poly_px, y: poly_py, z: 0.0, w: poly_bulge })
+                    }
+                    poly_px = pair_f64(src, p); poly_py = 0.0; poly_bulge = 0.0; poly_pt_open = true
+                }
+                else if p.code == 20i64 { poly_py = pair_f64(src, p) }
+                else if p.code == 42i64 { poly_bulge = pair_f64(src, p) }
+                else if p.code == 97i64 {
+                    if poly_pt_open {
+                        doc.ext_entities.hatch_ctrls.push(move model.extended.SplineControl { x: poly_px, y: poly_py, z: 0.0, w: poly_bulge })
+                        poly_pt_open = false
+                    }
+                    expect_handles = pair_i64(src, p)
+                    handle_start = doc.ext_entities.hatch_boundary_handles.len().to_u32()
+                }
+                continue
+            }
+
+            if p.code == 93i64 {
+                edges_remaining = pair_i64(src, p)
+            } else if p.code == 72i64 {
+                if sp_open {
+                    doc.ext_entities.hatch_ctrls.push(move model.extended.SplineControl { x: sp_cx, y: sp_cy, z: 0.0, w: 1.0 })
+                    sp_open = false
+                }
+                if sp_fopen {
+                    doc.ext_entities.hatch_pts.push(move model.extended.Point2Row { x: sp_fx, y: sp_fy })
+                    sp_fopen = false
+                }
+                if cur_edge_active {
+                    finish_hatch_edge(mut doc.ext_entities, move cur_edge, cur_edge_ks, cur_edge_cs, cur_edge_fs)
+                }
+                let et: u8 = pair_i64(src, p).to_u8()
+                cur_edge = model.extended.HatchEdge { edge_type: et }
+                cur_edge_active = true
+                if et == model.extended.HATCH_EDGE_SPLINE {
+                    cur_edge_ks = doc.ext_entities.hatch_knots.len().to_u32()
+                    cur_edge_cs = doc.ext_entities.hatch_ctrls.len().to_u32()
+                    cur_edge_fs = doc.ext_entities.hatch_pts.len().to_u32()
+                }
+                if edges_remaining > 0i64 { edges_remaining = edges_remaining - 1i64 }
+            } else if cur_edge_active {
+                let et: u8 = cur_edge.edge_type
+                if et == model.extended.HATCH_EDGE_LINE {
+                    if p.code == 10i64 { cur_edge.x1 = pair_f64(src, p) }
+                    else if p.code == 20i64 { cur_edge.y1 = pair_f64(src, p) }
+                    else if p.code == 11i64 { cur_edge.x2 = pair_f64(src, p) }
+                    else if p.code == 21i64 { cur_edge.y2 = pair_f64(src, p) }
+                } else if et == model.extended.HATCH_EDGE_ARC {
+                    if p.code == 10i64 { cur_edge.cx = pair_f64(src, p) }
+                    else if p.code == 20i64 { cur_edge.cy = pair_f64(src, p) }
+                    else if p.code == 40i64 { cur_edge.radius = pair_f64(src, p) }
+                    else if p.code == 50i64 { cur_edge.start_angle = pair_f64(src, p) * DEG_TO_RAD }
+                    else if p.code == 51i64 { cur_edge.end_angle = pair_f64(src, p) * DEG_TO_RAD }
+                    else if p.code == 73i64 { cur_edge.ccw = pair_i64(src, p) != 0i64 }
+                } else if et == model.extended.HATCH_EDGE_ELLIPSE {
+                    if p.code == 10i64 { cur_edge.cx = pair_f64(src, p) }
+                    else if p.code == 20i64 { cur_edge.cy = pair_f64(src, p) }
+                    else if p.code == 11i64 { cur_edge.mx = pair_f64(src, p) }
+                    else if p.code == 21i64 { cur_edge.my = pair_f64(src, p) }
+                    else if p.code == 40i64 { cur_edge.ratio = pair_f64(src, p) }
+                    else if p.code == 50i64 { cur_edge.start_angle = pair_f64(src, p) * DEG_TO_RAD }
+                    else if p.code == 51i64 { cur_edge.end_angle = pair_f64(src, p) * DEG_TO_RAD }
+                    else if p.code == 73i64 { cur_edge.ccw = pair_i64(src, p) != 0i64 }
+                } else if et == model.extended.HATCH_EDGE_SPLINE {
+                    if p.code == 94i64 { cur_edge.degree = pair_i64(src, p).to_i32() }
+                    else if p.code == 40i64 { doc.ext_entities.hatch_knots.push(pair_f64(src, p)) }
+                    else if p.code == 10i64 {
+                        if sp_open {
+                            doc.ext_entities.hatch_ctrls.push(move model.extended.SplineControl { x: sp_cx, y: sp_cy, z: 0.0, w: 1.0 })
+                        }
+                        sp_cx = pair_f64(src, p); sp_cy = 0.0; sp_open = true
+                    }
+                    else if p.code == 20i64 { sp_cy = pair_f64(src, p) }
+                    else if p.code == 42i64 {
+                        if sp_open {
+                            doc.ext_entities.hatch_ctrls.push(move model.extended.SplineControl { x: sp_cx, y: sp_cy, z: 0.0, w: pair_f64(src, p) })
+                            sp_open = false
+                        }
+                    }
+                    else if p.code == 11i64 {
+                        if sp_fopen {
+                            doc.ext_entities.hatch_pts.push(move model.extended.Point2Row { x: sp_fx, y: sp_fy })
+                        }
+                        sp_fx = pair_f64(src, p); sp_fy = 0.0; sp_fopen = true
+                    }
+                    else if p.code == 21i64 { sp_fy = pair_f64(src, p) }
+                    else if p.code == 73i64 { cur_edge.rational = pair_i64(src, p) != 0i64 }
+                    else if p.code == 74i64 { cur_edge.periodic = pair_i64(src, p) != 0i64 }
+                    else if p.code == 12i64 { cur_edge.x1 = pair_f64(src, p) }
+                    else if p.code == 22i64 { cur_edge.y1 = pair_f64(src, p) }
+                    else if p.code == 13i64 { cur_edge.x2 = pair_f64(src, p) }
+                    else if p.code == 23i64 { cur_edge.y2 = pair_f64(src, p) }
+                }
+            }
+            continue
+        }
+
+        if phase == 2u8 {
+            if p.code == 75i64 { row.style = pair_i64(src, p).to_u8() }
+            else if p.code == 76i64 { row.pattern_type = pair_i64(src, p).to_u8() }
+            else if p.code == 52i64 { row.pattern_angle = pair_f64(src, p) }
+            else if p.code == 41i64 { row.pattern_scale = pair_f64(src, p) }
+            else if p.code == 77i64 { row.is_double = pair_i64(src, p) != 0i64 }
+            else if p.code == 47i64 { row.pixel_size = pair_f64(src, p) }
+            else if p.code == 98i64 {
+                seed_start = doc.ext_entities.hatch_pts.len().to_u32()
+                has_seed_count = true
+                phase = 3u8
+            }
+            continue
+        }
+
+        if phase == 3u8 && has_seed_count {
+            if p.code == 10i64 {
+                if seed_open {
+                    doc.ext_entities.hatch_pts.push(move model.extended.Point2Row { x: seed_x, y: 0.0 })
+                }
+                seed_x = pair_f64(src, p)
+                seed_open = true
+            } else if p.code == 20i64 && seed_open {
+                doc.ext_entities.hatch_pts.push(move model.extended.Point2Row { x: seed_x, y: pair_f64(src, p) })
+                seed_open = false
+            }
+        }
+    }
+
+    if sp_open {
+        doc.ext_entities.hatch_ctrls.push(move model.extended.SplineControl { x: sp_cx, y: sp_cy, z: 0.0, w: 1.0 })
+    }
+    if sp_fopen {
+        doc.ext_entities.hatch_pts.push(move model.extended.Point2Row { x: sp_fx, y: sp_fy })
+    }
+    if cur_edge_active {
+        finish_hatch_edge(mut doc.ext_entities, move cur_edge, cur_edge_ks, cur_edge_cs, cur_edge_fs)
+    }
+    if poly_pt_open {
+        doc.ext_entities.hatch_ctrls.push(move model.extended.SplineControl { x: poly_px, y: poly_py, z: 0.0, w: poly_bulge })
+    }
+    if poly_edge_active {
+        let pe: model.extended.HatchEdge = model.extended.HatchEdge {
+            edge_type: model.extended.HATCH_EDGE_POLYLINE,
+            ccw: poly_closed,
+            ctrl_start: poly_ctrl_start,
+            ctrl_len: (doc.ext_entities.hatch_ctrls.len() - poly_ctrl_start.to_u64()).to_u32(),
+        }
+        doc.ext_entities.hatch_edges.push(move pe)
+    }
+    if cur_path_active {
+        cur_path.edge_len = (doc.ext_entities.hatch_edges.len() - cur_path.edge_start.to_u64()).to_u32()
+        cur_path.handle_start = handle_start
+        cur_path.handle_len = (doc.ext_entities.hatch_boundary_handles.len() - handle_start.to_u64()).to_u32()
+        doc.ext_entities.hatch_paths.push(move cur_path)
+    }
+    if seed_open {
+        doc.ext_entities.hatch_pts.push(move model.extended.Point2Row { x: seed_x, y: 0.0 })
+    }
+
+    row.path_start = path_start
+    row.path_len = (doc.ext_entities.hatch_paths.len() - path_start.to_u64()).to_u32()
+    if !has_seed_count { seed_start = doc.ext_entities.hatch_pts.len().to_u32() }
+    row.seed_start = seed_start
+    row.seed_len = (doc.ext_entities.hatch_pts.len() - seed_start.to_u64()).to_u32()
+    row.span_end = end_off.to_u32()
+    let h: u64 = row.handle
+    doc.ext_entities.hatches.push(move row)
+    doc.ext_entities.set_gradient(doc.ext_entities.hatches.len() - 1u64, move gradient)
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+fn parse_dimension(src: [u8], mut cur: ExtCursor, mut doc: Doc, start_off: u64, kind: u8) {
+    let arc = false
+    let row: model.extended.DimensionRow = model.extended.DimensionRow {
+        span_start: start_off.to_u32(),
+    }
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let in_brace: bool = false
+    let end_off: u64 = start_off
+
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { end_off = cur.len; break }
+        if p.code == 0i64 {
+            end_off = p.pair_start
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if p.code == 102i64 {
+            let t: [u8] = model.types.trim_ascii(raw)
+            if is_brace_open(t) { in_brace = true }
+            else if is_brace_close(t) { in_brace = false }
+            continue
+        }
+        if in_brace { continue }
+        if p.code == 5i64 { row.handle = pair_handle(src, p) }
+        else if p.code == 330i64 { row.owner = pair_handle(src, p) }
+        else if p.code == 8i64 { row.layer = intern_layer(mut doc, pair_str(src, p)) }
+        else if p.code == 62i64 { row.color_aci = dxf.read.entity_colour(pair_i64(src, p)) }
+        else if p.code == 420i64 { row.color_rgb = pair_i64(src, p).to_i32() }
+        else if p.code == 370i64 { row.line_weight = pair_i64(src, p).to_i16() }
+        else if p.code == 60i64 { row.flags = pair_i64(src, p).to_u16() }
+        else if p.code == 280i64 { row.version = pair_i64(src, p).to_u8() }
+        else if p.code == 2i64 { row.block_name = pair_str(src, p) }
+        else if p.code == 1i64 { row.text_override = pair_str(src, p) }
+        else if p.code == 3i64 { row.style_name = pair_str(src, p) }
+        else if p.code == 100i64 { arc = eq_kw(pair_bytes(src, p), "AcDbArcDimension") }
+        else if arc && p.code == 70i64 { row.partial_arc = pair_i64(src, p) != 0i64 }
+        else if arc && p.code == 71i64 { row.arc_leader = pair_i64(src, p) != 0i64 }
+        else if arc && p.code == 40i64 { row.arc_start = pair_f64(src, p) }
+        else if arc && p.code == 41i64 { row.arc_end = pair_f64(src, p) }
+        else if kind == model.extended.DIM_LARGE_RADIAL && p.code == 40i64 { row.jog_angle = pair_f64(src, p) }
+        else if p.code == 72i64 { row.line_spacing_style = pair_i64(src, p).to_i16() }
+        else if p.code == 74i64 { row.flip_arrow1 = pair_i64(src, p) != 0i64 }
+        else if p.code == 75i64 { row.flip_arrow2 = pair_i64(src, p) != 0i64 }
+        else if p.code == 54i64 { row.insertion_rotation = pair_f64(src, p) }
+        else if p.code == 17i64 { row.d6x = pair_f64(src, p) }
+        else if p.code == 27i64 { row.d6y = pair_f64(src, p) }
+        else if p.code == 37i64 { row.d6z = pair_f64(src, p) }
+        else if p.code == 70i64 {
+            let raw_t: u8 = pair_i64(src, p).to_u8()
+            row.dim_type = raw_t & 15u8
+            row.dim_flags = raw_t & 240u8
+        }
+        else if p.code == 71i64 { row.attachment = pair_i64(src, p).to_u8() }
+        else if p.code == 10i64 { row.d1x = pair_f64(src, p) }
+        else if p.code == 20i64 { row.d1y = pair_f64(src, p) }
+        else if p.code == 30i64 { row.d1z = pair_f64(src, p) }
+        else if p.code == 11i64 { row.text_x = pair_f64(src, p) }
+        else if p.code == 21i64 { row.text_y = pair_f64(src, p) }
+        else if p.code == 31i64 { row.text_z = pair_f64(src, p) }
+        else if p.code == 12i64 { row.ins_x = pair_f64(src, p) }
+        else if p.code == 22i64 { row.ins_y = pair_f64(src, p) }
+        else if p.code == 32i64 { row.ins_z = pair_f64(src, p) }
+        else if p.code == 13i64 { row.d2x = pair_f64(src, p) }
+        else if p.code == 23i64 { row.d2y = pair_f64(src, p) }
+        else if p.code == 33i64 { row.d2z = pair_f64(src, p) }
+        else if p.code == 14i64 { row.d3x = pair_f64(src, p) }
+        else if p.code == 24i64 { row.d3y = pair_f64(src, p) }
+        else if p.code == 34i64 { row.d3z = pair_f64(src, p) }
+        else if p.code == 15i64 { row.d4x = pair_f64(src, p) }
+        else if p.code == 25i64 { row.d4y = pair_f64(src, p) }
+        else if p.code == 35i64 { row.d4z = pair_f64(src, p) }
+        else if p.code == 16i64 { row.d5x = pair_f64(src, p) }
+        else if p.code == 26i64 { row.d5y = pair_f64(src, p) }
+        else if p.code == 36i64 { row.d5z = pair_f64(src, p) }
+        else if p.code == 40i64 { row.leader_length = pair_f64(src, p) }
+        else if p.code == 41i64 || p.code == 44i64 { row.line_spacing_factor = pair_f64(src, p) }
+        else if p.code == 42i64 { row.actual_measurement = pair_f64(src, p) }
+        else if p.code == 50i64 { row.rotation = pair_f64(src, p) }
+        else if p.code == 51i64 { row.horiz_dir = pair_f64(src, p) }
+        else if p.code == 52i64 { row.oblique = pair_f64(src, p) }
+        else if p.code == 53i64 { row.text_rotation = pair_f64(src, p) }
+        else if p.code == 210i64 { row.nx = pair_f64(src, p) }
+        else if p.code == 220i64 { row.ny = pair_f64(src, p) }
+        else if p.code == 230i64 { row.nz = pair_f64(src, p) }
+    }
+    if kind != 0u8 { row.dim_type = kind }
+    row.span_end = end_off.to_u32()
+    let h: u64 = row.handle
+    if h != 0u64 && has_xd { doc.ext_entities.dimension_xdata.insert(h, xd.clone()) }
+    doc.ext_entities.dimensions.push(move row)
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+fn parse_leader(src: [u8], mut cur: ExtCursor, mut doc: Doc, start_off: u64) {
+    let row: model.extended.LeaderRow = model.extended.LeaderRow {
+        span_start: start_off.to_u32(), hookline_dir: 1u8,
+    }
+    let vert_start: u32 = doc.ext_entities.leader_verts.len().to_u32()
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let in_brace: bool = false
+    let end_off: u64 = start_off
+    let vx: f64 = 0.0
+    let vy: f64 = 0.0
+    let vz: f64 = 0.0
+    let vopen: bool = false
+    let prior = model.extended.Point3Row {}
+    let pending = false
+
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { end_off = cur.len; break }
+        if p.code == 0i64 {
+            end_off = p.pair_start
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if p.code == 102i64 {
+            let t: [u8] = model.types.trim_ascii(raw)
+            if is_brace_open(t) { in_brace = true }
+            else if is_brace_close(t) { in_brace = false }
+            continue
+        }
+        if in_brace { continue }
+        if p.code == 5i64 { row.handle = pair_handle(src, p) }
+        else if p.code == 330i64 { row.owner = pair_handle(src, p) }
+        else if p.code == 8i64 { row.layer = intern_layer(mut doc, pair_str(src, p)) }
+        else if p.code == 62i64 { row.color_aci = dxf.read.entity_colour(pair_i64(src, p)) }
+        else if p.code == 420i64 { row.color_rgb = pair_i64(src, p).to_i32() }
+        else if p.code == 370i64 { row.line_weight = pair_i64(src, p).to_i16() }
+        else if p.code == 60i64 { row.flags = pair_i64(src, p).to_u16() }
+        else if p.code == 3i64 { row.dimstyle = pair_str(src, p) }
+        else if p.code == 71i64 { row.arrow_enabled = pair_i64(src, p) != 0i64 }
+        else if p.code == 72i64 { row.path_type = pair_i64(src, p).to_u8() }
+        else if p.code == 73i64 { row.creation_type = pair_i64(src, p).to_u8() }
+        else if p.code == 74i64 { row.hookline_dir = pair_i64(src, p).to_u8() }
+        else if p.code == 75i64 { row.hookline_enabled = pair_i64(src, p) != 0i64 }
+        else if p.code == 40i64 { row.text_height = pair_f64(src, p) }
+        else if p.code == 41i64 { row.text_width = pair_f64(src, p) }
+        else if p.code == 340i64 { row.annotation_handle = pair_handle(src, p) }
+        else if p.code == 210i64 { row.nx = pair_f64(src, p) }
+        else if p.code == 220i64 { row.ny = pair_f64(src, p) }
+        else if p.code == 230i64 { row.nz = pair_f64(src, p) }
+        else if p.code == 211i64 { row.hx = pair_f64(src, p) }
+        else if p.code == 221i64 { row.hy = pair_f64(src, p) }
+        else if p.code == 231i64 { row.hz = pair_f64(src, p) }
+        else if p.code == 212i64 { row.ox = pair_f64(src, p) }
+        else if p.code == 222i64 { row.oy = pair_f64(src, p) }
+        else if p.code == 232i64 { row.oz = pair_f64(src, p) }
+        else if p.code == 213i64 { row.annotation_offset.x = pair_f64(src, p) }
+        else if p.code == 223i64 { row.annotation_offset.y = pair_f64(src, p) }
+        else if p.code == 233i64 { row.annotation_offset.z = pair_f64(src, p) }
+        else if p.code == 77i64 { row.override_aci = pair_i64(src, p).to_i16() }
+        else if p.code == 10i64 {
+            if vopen {
+                if pending { doc.ext_entities.leader_verts.push(prior) }
+                prior = model.extended.Point3Row { x: vx, y: vy, z: vz }
+                pending = true
+            }
+            vx = pair_f64(src, p); vy = 0.0; vz = 0.0; vopen = true
+        }
+        else if p.code == 20i64 { vy = pair_f64(src, p) }
+        else if p.code == 30i64 { vz = pair_f64(src, p) }
+    }
+    row.arrow_size = leader_size(doc.tables, row.dimstyle, xd, 0.0)
+    if vopen {
+        let last = model.extended.Point3Row { x: vx, y: vy, z: vz }
+        if pending && (doc.ext_entities.leader_verts.len() == vert_start.to_u64() || !hook_present(prior, last, row)) {
+            doc.ext_entities.leader_verts.push(prior)
+        }
+        doc.ext_entities.leader_verts.push(last)
+    }
+    row.vert_start = vert_start
+    row.vert_len = (doc.ext_entities.leader_verts.len() - vert_start.to_u64()).to_u32()
+    row.span_end = end_off.to_u32()
+    let h: u64 = row.handle
+    if h != 0u64 && has_xd {
+        if xd.overrides_only() is .Some(kept) { doc.ext_entities.leader_xdata.insert(h, move kept) }
+    }
+    doc.ext_entities.leaders.push(move row)
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+fn parse_multileader(src: [u8], mut cur: ExtCursor, mut doc: Doc, start_off: u64) {
+    let row: model.extended.MLeaderRow = model.extended.MLeaderRow {
+        span_start: start_off.to_u32(),
+    }
+    let vert_start: u32 = doc.ext_entities.mleader_verts.len().to_u32()
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let in_brace: bool = false
+    let in_ctx: bool = false
+    let context = model.extended.LeaderContext {}
+    let after = false
+    let end_off: u64 = start_off
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { end_off = cur.len; break }
+        if p.code == 0i64 {
+            end_off = p.pair_start
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if p.code == 102i64 {
+            let t: [u8] = model.types.trim_ascii(raw)
+            if is_brace_open(t) { in_brace = true }
+            else if is_brace_close(t) { in_brace = false }
+            continue
+        }
+        if in_brace { continue }
+
+        if p.code == 300i64 && eq_kw(pair_bytes(src, p), "CONTEXT_DATA{") { in_ctx = true; continue }
+        if p.code == 301i64 { in_ctx = false; after = true; continue }
+        if in_ctx {
+            read_context_field(src, mut cur, p, mut row, mut context, mut doc.ext_entities.mleader_verts)
+            continue
+        }
+        if after && p.code == 330i64 {
+            context.attributes.push(move model.extended.LeaderAttribute { definition: pair_handle(src, p) })
+            continue
+        }
+        if p.code == 5i64 { row.handle = pair_handle(src, p) }
+        else if p.code == 330i64 { row.owner = pair_handle(src, p) }
+        else if p.code == 8i64 { row.layer = intern_layer(mut doc, pair_str(src, p)) }
+        else if p.code == 62i64 { row.color_aci = dxf.read.entity_colour(pair_i64(src, p)) }
+        else if p.code == 420i64 { row.color_rgb = pair_i64(src, p).to_i32() }
+        else if p.code == 370i64 { row.line_weight = pair_i64(src, p).to_i16() }
+        else if p.code == 60i64 { row.flags = pair_i64(src, p).to_u16() }
+        else { read_leader_tag(src, mut cur, p, mut row, mut context) }
+    }
+    if !context.roots.is_empty() {
+        let axis = context.roots[0u64].direction
+        row.dogleg_x = axis.x
+        row.dogleg_y = axis.y
+        row.dogleg_z = axis.z
+    }
+    row.context_index = doc.ext_entities.leader_contexts.len().to_u32() + 1u32
+    doc.ext_entities.leader_contexts.push(move context)
+    row.vert_start = vert_start
+    row.vert_len = (doc.ext_entities.mleader_verts.len() - vert_start.to_u64()).to_u32()
+    row.span_end = end_off.to_u32()
+    let h: u64 = row.handle
+    doc.ext_entities.multileaders.push(move row)
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+priv fn viewport_setting(mut s: model.extended.ViewportSettings, src: [u8], p: ExtPair) -> bool {
+    let c = p.code
+    if c == 13i64 { s.snap_base.x = pair_f64(src, p) }
+    else if c == 23i64 { s.snap_base.y = pair_f64(src, p) }
+    else if c == 14i64 { s.snap_spacing.x = pair_f64(src, p) }
+    else if c == 24i64 { s.snap_spacing.y = pair_f64(src, p) }
+    else if c == 15i64 { s.grid_spacing.x = pair_f64(src, p) }
+    else if c == 25i64 { s.grid_spacing.y = pair_f64(src, p) }
+    else if c == 72i64 { s.circle_sides = pair_i64(src, p).to_i16() }
+    else if c == 61i64 { s.grid_major = pair_i64(src, p).to_i16() }
+    else if c == 71i64 { s.ucs_per_viewport = pair_i64(src, p) != 0i64 }
+    else if c == 74i64 { s.ucs_at_origin = pair_i64(src, p) != 0i64 }
+    else if c == 110i64 { s.ucs_origin.x = pair_f64(src, p) }
+    else if c == 120i64 { s.ucs_origin.y = pair_f64(src, p) }
+    else if c == 130i64 { s.ucs_origin.z = pair_f64(src, p) }
+    else if c == 111i64 { s.ucs_x.x = pair_f64(src, p) }
+    else if c == 121i64 { s.ucs_x.y = pair_f64(src, p) }
+    else if c == 131i64 { s.ucs_x.z = pair_f64(src, p) }
+    else if c == 112i64 { s.ucs_y.x = pair_f64(src, p) }
+    else if c == 122i64 { s.ucs_y.y = pair_f64(src, p) }
+    else if c == 132i64 { s.ucs_y.z = pair_f64(src, p) }
+    else if c == 79i64 { s.ucs_ortho = pair_i64(src, p).to_i16() }
+    else if c == 170i64 { s.shade_plot = pair_i64(src, p).to_i16() }
+    else if c == 292i64 { s.default_lighting = pair_i64(src, p) != 0i64 }
+    else if c == 282i64 { s.lighting_type = pair_i64(src, p).to_u8() }
+    else if c == 141i64 { s.brightness = pair_f64(src, p) }
+    else if c == 142i64 { s.contrast = pair_f64(src, p) }
+    else if c == 63i64 { s.ambient_aci = pair_i64(src, p).to_i16() }
+    else if c == 421i64 { s.ambient_rgb = pair_i64(src, p).to_i32() }
+    else { return false }
+    true
+}
+
+fn parse_viewport(src: [u8], mut cur: ExtCursor, mut doc: Doc, start_off: u64) {
+    let row: model.extended.ViewportRow = model.extended.ViewportRow {
+        span_start: start_off.to_u32(),
+    }
+    let paper = false
+    let frozen_start: u32 = doc.ext_entities.vp_frozen_layers.len().to_u32()
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let link = ExtensionLink {}
+    let end_off: u64 = start_off
+
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { end_off = cur.len; break }
+        if p.code == 0i64 {
+            end_off = p.pair_start
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if extension_pair(mut link, src, p) { continue }
+        if p.code == 5i64 { row.handle = pair_handle(src, p) }
+        else if p.code == 330i64 { row.owner = pair_handle(src, p) }
+        else if p.code == 8i64 { row.layer = intern_layer(mut doc, pair_str(src, p)) }
+        else if p.code == 62i64 { row.color_aci = dxf.read.entity_colour(pair_i64(src, p)) }
+        else if p.code == 420i64 { row.color_rgb = pair_i64(src, p).to_i32() }
+        else if p.code == 370i64 { row.line_weight = pair_i64(src, p).to_i16() }
+        else if p.code == 60i64 { row.flags = pair_i64(src, p).to_u16() }
+        else if p.code == 67i64 { paper = pair_i64(src,p) == 1i64 }
+        else if p.code == 68i64 { row.dxf_status = .Some(pair_i64(src, p).to_i16()) }
+        else if p.code == 69i64 { row.vp_id = pair_i64(src, p).to_i16() }
+        else if p.code == 90i64 { row.status_flags = pair_i64(src, p).to_u32() }
+        else if p.code == 281i64 { row.render_mode = pair_i64(src, p).to_u8() }
+        else if viewport_setting(mut row.settings, src, p) { continue }
+        else if p.code == 10i64 { row.cx = pair_f64(src, p) }
+        else if p.code == 20i64 { row.cy = pair_f64(src, p) }
+        else if p.code == 30i64 { row.cz = pair_f64(src, p) }
+        else if p.code == 40i64 { row.width = pair_f64(src, p) }
+        else if p.code == 41i64 { row.height = pair_f64(src, p) }
+        else if p.code == 12i64 { row.view_cx = pair_f64(src, p) }
+        else if p.code == 22i64 { row.view_cy = pair_f64(src, p) }
+        else if p.code == 45i64 { row.view_height = pair_f64(src, p) }
+        else if p.code == 17i64 { row.target_x = pair_f64(src, p) }
+        else if p.code == 27i64 { row.target_y = pair_f64(src, p) }
+        else if p.code == 37i64 { row.target_z = pair_f64(src, p) }
+        else if p.code == 16i64 { row.dir_x = pair_f64(src, p) }
+        else if p.code == 26i64 { row.dir_y = pair_f64(src, p) }
+        else if p.code == 36i64 { row.dir_z = pair_f64(src, p) }
+        else if p.code == 51i64 { row.twist_angle = pair_f64(src, p) }
+        else if p.code == 50i64 { row.snap_angle = pair_f64(src, p) }
+        else if p.code == 42i64 { row.lens_length = pair_f64(src, p) }
+        else if p.code == 43i64 { row.front_clip_z = pair_f64(src, p) }
+        else if p.code == 44i64 { row.back_clip_z = pair_f64(src, p) }
+        else if p.code == 146i64 { row.elevation = pair_f64(src, p) }
+        else if p.code == 340i64 { row.clip_handle = pair_handle(src, p) }
+        else if p.code == 345i64 { row.ucs_handle = pair_handle(src, p) }
+        else if p.code == 348i64 { row.visual_style_handle = pair_handle(src, p) }
+        else if p.code == 346i64 { row.settings.base_ucs = pair_handle(src, p) }
+        else if p.code == 332i64 { row.settings.background = pair_handle(src, p) }
+        else if p.code == 333i64 { row.settings.shade_style = pair_handle(src, p) }
+        else if p.code == 361i64 { row.settings.sun = pair_handle(src, p) }
+        else if p.code == 1i64 { row.style_sheet = pair_str(src, p) }
+        else if p.code == 331i64 { doc.ext_entities.vp_frozen_layers.push(pair_handle(src, p)) }
+    }
+    if (row.status_flags & 0x20000u32) == 0u32 && row.dxf_status != .Some(0i16) { row.status_flags = row.status_flags | 0x8000u32 }
+    if row.vp_id > 0i16 && row.dxf_status == .Some(row.vp_id) { row.dxf_status = .None }
+    if row.view_height > 1e-12 {
+        row.custom_scale = row.height / row.view_height
+    }
+    row.frozen_start = frozen_start
+    row.frozen_len = (doc.ext_entities.vp_frozen_layers.len() - frozen_start.to_u64()).to_u32()
+    row.span_end = end_off.to_u32()
+    let h: u64 = row.handle
+    if link.handle != 0u64 && h != 0u64 { doc.extensions.insert(h, link.handle) }
+    if paper && row.handle != 0u64 { doc.paper_viewports.insert(row.handle,true) }
+    if paper && row.owner == 0u64 { row.flags = row.flags | 1u16 }
+    doc.ext_entities.viewports.push(move row)
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+fn parse_polyline_ext(src: [u8], mut cur: ExtCursor, mut doc: Doc, start_off: u64) {
+    let row: model.extended.PolylineRow = model.extended.PolylineRow {
+        span_start: start_off.to_u32(),
+    }
+    let vert_start: u32 = doc.ext_entities.poly_verts.len().to_u32()
+    let face_start: u32 = doc.ext_entities.poly_faces.len().to_u32()
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let in_brace: bool = false
+    let end_off: u64 = start_off
+
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { end_off = cur.len; break }
+        if p.code == 0i64 {
+            end_off = p.pair_start
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if p.code == 102i64 {
+            let t: [u8] = model.types.trim_ascii(raw)
+            if is_brace_open(t) { in_brace = true }
+            else if is_brace_close(t) { in_brace = false }
+            continue
+        }
+        if in_brace { continue }
+        if p.code == 5i64 { row.handle = pair_handle(src, p) }
+        else if p.code == 330i64 { row.owner = pair_handle(src, p) }
+        else if p.code == 8i64 { row.layer = intern_layer(mut doc, pair_str(src, p)) }
+        else if p.code == 62i64 { row.color_aci = dxf.read.entity_colour(pair_i64(src, p)) }
+        else if p.code == 420i64 { row.color_rgb = pair_i64(src, p).to_i32() }
+        else if p.code == 370i64 { row.line_weight = pair_i64(src, p).to_i16() }
+        else if p.code == 60i64 { row.flags = pair_i64(src, p).to_u16() }
+        else if p.code == 70i64 { row.poly_flags = pair_i64(src, p).to_u16() }
+        else if p.code == 75i64 { row.smooth_type = pair_i64(src, p).to_u8() }
+        else if p.code == 30i64 { row.elevation = pair_f64(src, p) }
+        else if p.code == 40i64 { row.start_width = pair_f64(src, p) }
+        else if p.code == 41i64 { row.end_width = pair_f64(src, p) }
+        else if p.code == 39i64 { row.thickness = pair_f64(src, p) }
+        else if p.code == 71i64 { row.m_count = pair_i64(src, p).to_u16() }
+        else if p.code == 72i64 { row.n_count = pair_i64(src, p).to_u16() }
+        else if p.code == 73i64 { row.m_smooth = pair_i64(src, p).to_u16() }
+        else if p.code == 74i64 { row.n_smooth = pair_i64(src, p).to_u16() }
+        else if p.code == 210i64 { row.nx = pair_f64(src, p) }
+        else if p.code == 220i64 { row.ny = pair_f64(src, p) }
+        else if p.code == 230i64 { row.nz = pair_f64(src, p) }
+    }
+
+    if (row.poly_flags & 64u16) != 0u16 {
+        row.poly_kind = model.extended.POLY_POLYFACE
+    } else if (row.poly_flags & 16u16) != 0u16 {
+        row.poly_kind = model.extended.POLY_POLYGON_MESH
+    } else if (row.poly_flags & 8u16) != 0u16 {
+        row.poly_kind = model.extended.POLY_3D
+    } else {
+        row.poly_kind = model.extended.POLY_2D
+    }
+
+    while true {
+        let ep: ExtPair = next_pair(src, mut cur)
+        if !ep.valid { break }
+        if ep.code != 0i64 { continue }
+        let tv: [u8] = pair_bytes(src, ep)
+        if eq_kw(tv, "VERTEX") {
+            let vrow: model.extended.PolyVertex = model.extended.PolyVertex {}
+            let frow: model.extended.PolyFace = model.extended.PolyFace {}
+            let vxd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+            let has_vxd: bool = false
+            let vib: bool = false
+            let line_type = ""
+            while true {
+                let vp: ExtPair = next_pair(src, mut cur)
+                if !vp.valid { end_off = cur.len; break }
+                if vp.code == 0i64 {
+                    end_off = vp.pair_start
+                    unread_pair(mut cur, vp)
+                    break
+                }
+                let vraw: [u8] = src[vp.val_start..vp.val_end]
+                if record_xdata_pair(mut vxd, mut has_vxd, vp, vraw) { continue }
+                if vp.code == 102i64 {
+                    let t: [u8] = model.types.trim_ascii(vraw)
+                    if is_brace_open(t) { vib = true }
+                    else if is_brace_close(t) { vib = false }
+                    continue
+                }
+                if vib { continue }
+                if vp.code == 5i64 { let vh: u64 = pair_handle(src, vp); vrow.handle = vh; frow.handle = vh }
+                else if vp.code == 8i64 { let id = intern_layer(mut doc, pair_str(src, vp)); vrow.layer = id; frow.layer = id }
+                else if vp.code == 6i64 { line_type = pair_str(src, vp).clone() }
+                else if vp.code == 62i64 { frow.color_aci = dxf.read.entity_colour(pair_i64(src, vp)); vrow.color_aci = frow.color_aci }
+                else if vp.code == 420i64 { frow.color_rgb = pair_i64(src, vp).to_i32(); vrow.color_rgb = frow.color_rgb }
+                else if vp.code == 10i64 { vrow.x = pair_f64(src, vp) }
+                else if vp.code == 20i64 { vrow.y = pair_f64(src, vp) }
+                else if vp.code == 30i64 { vrow.z = pair_f64(src, vp) }
+                else if vp.code == 40i64 { vrow.start_width = pair_f64(src, vp) }
+                else if vp.code == 41i64 { vrow.end_width = pair_f64(src, vp) }
+                else if vp.code == 42i64 { vrow.bulge = pair_f64(src, vp) }
+                else if vp.code == 50i64 { vrow.curve_tangent = pair_f64(src, vp) }
+                else if vp.code == 70i64 { let vf: u16 = pair_i64(src, vp).to_u16(); vrow.vert_flags = vf; frow.face_flags = vf }
+                else if vp.code == 71i64 { frow.index1 = pair_i64(src, vp).to_i16() }
+                else if vp.code == 72i64 { frow.index2 = pair_i64(src, vp).to_i16() }
+                else if vp.code == 73i64 { frow.index3 = pair_i64(src, vp).to_i16() }
+                else if vp.code == 74i64 { frow.index4 = pair_i64(src, vp).to_i16() }
+                else if vp.code == 91i64 { vrow.id = pair_i64(src, vp).to_i32() }
+            }
+            let vh: u64 = vrow.handle
+            if line_type != "" { doc.ext_entities.appearance.set_linetype(vh, line_type) }
+            if (vrow.vert_flags & 128u16) != 0u16 && (vrow.vert_flags & 64u16) == 0u16 {
+                doc.ext_entities.poly_faces.push(move frow)
+            } else {
+                doc.ext_entities.poly_verts.push(move vrow)
+            }
+            flush_xdata(mut doc, vh, has_vxd, move vxd)
+        } else if eq_kw(tv, "SEQEND") {
+            let sxd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+            let has_sxd: bool = false
+            let sh: u64 = 0u64
+            while true {
+                let sp: ExtPair = next_pair(src, mut cur)
+                if !sp.valid { end_off = cur.len; break }
+                if sp.code == 0i64 {
+                    end_off = sp.pair_start
+                    unread_pair(mut cur, sp)
+                    break
+                }
+                let sraw: [u8] = src[sp.val_start..sp.val_end]
+                if record_xdata_pair(mut sxd, mut has_sxd, sp, sraw) { continue }
+                if sp.code == 5i64 { sh = pair_handle(src, sp); row.seqend_handle = sh }
+            }
+            flush_xdata(mut doc, sh, has_sxd, move sxd)
+            break
+        } else {
+            unread_pair(mut cur, ep)
+            break
+        }
+    }
+
+    row.vert_start = vert_start
+    row.vert_len = (doc.ext_entities.poly_verts.len() - vert_start.to_u64()).to_u32()
+    row.face_start = face_start
+    row.face_len = (doc.ext_entities.poly_faces.len() - face_start.to_u64()).to_u32()
+    row.span_end = end_off.to_u32()
+    let h: u64 = row.handle
+    doc.ext_entities.polylines.push(move row)
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+fn parse_attdef(src: [u8], mut cur: ExtCursor, mut doc: Doc, start_off: u64) {
+    let row: model.extended.AttDef = model.extended.AttDef {
+        span_start: start_off.to_u32(),
+    }
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let in_brace: bool = false
+    let end_off: u64 = start_off
+
+    let dictionary = false
+    let extension = 0u64
+    let attribute = false
+    let reader = AttributeReader {}
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { end_off = cur.len; break }
+        if p.code == 0i64 {
+            end_off = p.pair_start
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if p.code == 102i64 {
+            let t: [u8] = model.types.trim_ascii(raw)
+            if is_brace_open(t) { in_brace = true; dictionary = eq_kw(t, "{ACAD_XDICTIONARY") }
+            else if is_brace_close(t) { in_brace = false }
+            continue
+        }
+        if in_brace {
+            if dictionary && p.code == 360i64 { extension = pair_handle(src, p) }
+            continue
+        }
+        if p.code == 100i64 {
+            attribute = eq_kw(pair_bytes(src, p), "AcDbAttributeDefinition")
+            continue
+        }
+        if p.code == 101i64 && eq_kw(pair_bytes(src, p), "Embedded Object") {
+            reader.active = true
+            if row.mtext_flag == 0u8 { row.mtext_flag = 4u8 }
+            continue
+        }
+        if reader.active {
+            embedded_pair(mut reader, src, p)
+            continue
+        }
+        if attribute && p.code == 71i64 { row.mtext_flag = pair_i64(src, p).to_u8(); continue }
+        if attribute && (p.code == 11i64 || p.code == 21i64 || p.code == 31i64 || p.code == 72i64) { continue }
+        if p.code == 5i64 { row.handle = pair_handle(src, p) }
+        else if p.code == 330i64 { row.owner = pair_handle(src, p) }
+        else if p.code == 8i64 { row.layer = intern_layer(mut doc, pair_str(src, p)) }
+        else if p.code == 62i64 { row.color_aci = dxf.read.entity_colour(pair_i64(src, p)) }
+        else if p.code == 420i64 { row.color_rgb = pair_i64(src, p).to_i32() }
+        else if p.code == 370i64 { row.line_weight = pair_i64(src, p).to_i16() }
+        else if p.code == 60i64 { row.flags = pair_i64(src, p).to_u16() }
+        else if p.code == 10i64 { row.x = pair_f64(src, p) }
+        else if p.code == 20i64 { row.y = pair_f64(src, p) }
+        else if p.code == 30i64 { row.z = pair_f64(src, p) }
+        else if p.code == 11i64 { row.ax = pair_f64(src, p) }
+        else if p.code == 21i64 { row.ay = pair_f64(src, p) }
+        else if p.code == 31i64 { row.az = pair_f64(src, p) }
+        else if p.code == 40i64 { row.height = pair_f64(src, p) }
+        else if p.code == 39i64 { row.thickness = pair_f64(src, p) }
+        else if p.code == 50i64 { row.rotation = pair_f64(src, p) }
+        else if p.code == 41i64 { row.width_factor = pair_f64(src, p) }
+        else if p.code == 51i64 { row.oblique = pair_f64(src, p) }
+        else if p.code == 1i64 { reader.has_value = true; row.default_value = pair_raw_str(src, p) }
+        else if p.code == 2i64 { reader.has_tag = true; row.tag = pair_str(src, p) }
+        else if p.code == 3i64 { row.prompt = pair_str(src, p) }
+        else if p.code == 7i64 { row.style = pair_str(src, p) }
+        else if p.code == 70i64 { row.att_flags = pair_i64(src, p).to_u8() }
+        else if p.code == 71i64 { row.text_gen_flags = pair_i64(src, p).to_i16() }
+        else if p.code == 72i64 { row.halign = pair_i64(src, p).to_i16() }
+        else if p.code == 73i64 { row.field_length = pair_i64(src, p).to_i16() }
+        else if p.code == 74i64 { row.valign = pair_i64(src, p).to_i16() }
+        else if reader.has_tag && p.code == 280i64 { row.lock_position = pair_i64(src, p) != 0i64 }
+        else if p.code == 210i64 { row.nx = pair_f64(src, p) }
+        else if p.code == 220i64 { row.ny = pair_f64(src, p) }
+        else if p.code == 230i64 { row.nz = pair_f64(src, p) }
+    }
+    row.embedded_index = finish_attribute(mut doc, mut row.default_value, move reader)
+    row.span_end = end_off.to_u32()
+    if extension != 0u64 { doc.attribute_extensions.insert(extension, row.handle) }
+    let h: u64 = row.handle
+    doc.ext_entities.attdefs.push(move row)
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+fn parse_attrib(src: [u8], mut cur: ExtCursor, mut doc: Doc, start_off: u64) {
+    let row: model.extended.AttribRow = model.extended.AttribRow {
+        span_start: start_off.to_u32(),
+    }
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let in_brace: bool = false
+    let end_off: u64 = start_off
+
+    let dictionary = false
+    let extension = 0u64
+    let attribute = false
+    let reader = AttributeReader {}
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { end_off = cur.len; break }
+        if p.code == 0i64 {
+            end_off = p.pair_start
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if p.code == 102i64 {
+            let t: [u8] = model.types.trim_ascii(raw)
+            if is_brace_open(t) { in_brace = true; dictionary = eq_kw(t, "{ACAD_XDICTIONARY") }
+            else if is_brace_close(t) { in_brace = false }
+            continue
+        }
+        if in_brace {
+            if dictionary && p.code == 360i64 { extension = pair_handle(src, p) }
+            continue
+        }
+        if p.code == 100i64 {
+            attribute = eq_kw(pair_bytes(src, p), "AcDbAttribute")
+            continue
+        }
+        if p.code == 101i64 && eq_kw(pair_bytes(src, p), "Embedded Object") {
+            reader.active = true
+            if row.mtext_flag == 0u8 { row.mtext_flag = 2u8 }
+            continue
+        }
+        if reader.active {
+            embedded_pair(mut reader, src, p)
+            continue
+        }
+        if attribute && p.code == 71i64 { row.mtext_flag = pair_i64(src, p).to_u8(); continue }
+        if attribute && (p.code == 11i64 || p.code == 21i64 || p.code == 31i64 || p.code == 72i64) { continue }
+        if p.code == 5i64 { row.handle = pair_handle(src, p) }
+        else if p.code == 330i64 { row.owner = pair_handle(src, p) }
+        else if p.code == 8i64 { row.layer = intern_layer(mut doc, pair_str(src, p)) }
+        else if p.code == 62i64 { row.color_aci = dxf.read.entity_colour(pair_i64(src, p)) }
+        else if p.code == 420i64 { row.color_rgb = pair_i64(src, p).to_i32() }
+        else if p.code == 370i64 { row.line_weight = pair_i64(src, p).to_i16() }
+        else if p.code == 60i64 { row.flags = pair_i64(src, p).to_u16() }
+        else if p.code == 10i64 { row.x = pair_f64(src, p) }
+        else if p.code == 20i64 { row.y = pair_f64(src, p) }
+        else if p.code == 30i64 { row.z = pair_f64(src, p) }
+        else if p.code == 11i64 { row.ax = pair_f64(src, p) }
+        else if p.code == 21i64 { row.ay = pair_f64(src, p) }
+        else if p.code == 31i64 { row.az = pair_f64(src, p) }
+        else if p.code == 40i64 { row.height = pair_f64(src, p) }
+        else if p.code == 39i64 { row.thickness = pair_f64(src, p) }
+        else if p.code == 50i64 { row.rotation = pair_f64(src, p) }
+        else if p.code == 41i64 { row.width_factor = pair_f64(src, p) }
+        else if p.code == 51i64 { row.oblique = pair_f64(src, p) }
+        else if p.code == 1i64 { reader.has_value = true; row.value = pair_raw_str(src, p) }
+        else if p.code == 2i64 { reader.has_tag = true; row.tag = pair_str(src, p) }
+        else if p.code == 7i64 { row.style = pair_str(src, p) }
+        else if p.code == 70i64 { row.att_flags = pair_i64(src, p).to_u8() }
+        else if p.code == 71i64 { row.text_gen_flags = pair_i64(src, p).to_i16() }
+        else if p.code == 72i64 { row.halign = pair_i64(src, p).to_i16() }
+        else if p.code == 73i64 { row.field_length = pair_i64(src, p).to_i16() }
+        else if p.code == 74i64 { row.valign = pair_i64(src, p).to_i16() }
+        else if reader.has_tag && p.code == 280i64 { row.lock_position = pair_i64(src, p) != 0i64 }
+        else if p.code == 210i64 { row.nx = pair_f64(src, p) }
+        else if p.code == 220i64 { row.ny = pair_f64(src, p) }
+        else if p.code == 230i64 { row.nz = pair_f64(src, p) }
+    }
+    row.embedded_index = finish_attribute(mut doc, mut row.value, move reader)
+    if cur.insert != 0u64 { row.owner = cur.insert }
+    row.span_end = end_off.to_u32()
+    if extension != 0u64 { doc.attribute_extensions.insert(extension, row.handle) }
+    let h: u64 = row.handle
+    doc.ext_entities.attribs.push(move row)
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+fn parse_mesh(src: [u8], mut cur: ExtCursor, mut doc: Doc, start_off: u64) {
+    let row: model.extended.MeshRow = model.extended.MeshRow {
+        span_start: start_off.to_u32(),
+    }
+    let vert_start: u32 = doc.ext_entities.mesh_verts.len().to_u32()
+    let face_start: u32 = doc.ext_entities.mesh_face_indices.len().to_u32()
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let link = ExtensionLink {}
+    let end_off: u64 = start_off
+    let vx: f64 = 0.0
+    let vy: f64 = 0.0
+    let vz: f64 = 0.0
+    let vopen: bool = false
+    let phase = 0u8
+    let remaining = 0i64
+    let edge_start = doc.ext_entities.mesh_edges.len()
+    let first: Option<i32> = .None
+    let crease = edge_start
+
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { end_off = cur.len; break }
+        if p.code == 0i64 {
+            end_off = p.pair_start
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if extension_pair(mut link, src, p) { continue }
+        if p.code == 5i64 { row.handle = pair_handle(src, p) }
+        else if p.code == 330i64 { row.owner = pair_handle(src, p) }
+        else if p.code == 8i64 { row.layer = intern_layer(mut doc, pair_str(src, p)) }
+        else if p.code == 62i64 { row.color_aci = dxf.read.entity_colour(pair_i64(src, p)) }
+        else if p.code == 420i64 { row.color_rgb = pair_i64(src, p).to_i32() }
+        else if p.code == 370i64 { row.line_weight = pair_i64(src, p).to_i16() }
+        else if p.code == 60i64 { row.flags = pair_i64(src, p).to_u16() }
+        else if p.code == 71i64 { row.version = pair_i64(src, p).to_i16() }
+        else if p.code == 72i64 { row.blend_crease = pair_i64(src, p) != 0i64 }
+        else if p.code == 91i64 { row.subdiv_level = pair_i64(src, p).to_i32() }
+        else if p.code == 93i64 && phase == 0u8 {
+            if vopen {
+                doc.ext_entities.mesh_verts.push(move model.extended.Point3Row { x: vx, y: vy, z: vz })
+                vopen = false
+            }
+            phase = 1u8
+            remaining = pair_i64(src, p)
+        }
+        else if p.code == 94i64 && phase < 2u8 { phase = 2u8; remaining = pair_i64(src, p) }
+        else if p.code == 95i64 && phase < 3u8 { phase = 3u8; remaining = pair_i64(src, p) }
+        else if p.code == 90i64 && phase == 1u8 && remaining > 0i64 {
+            remaining = remaining - 1i64
+            doc.ext_entities.mesh_face_indices.push(pair_i64(src, p).to_i32())
+        }
+        else if p.code == 90i64 && phase == 2u8 && remaining > 0i64 {
+            let value = pair_i64(src, p).to_i32()
+            if first is .Some(a) {
+                doc.ext_entities.mesh_edges.push(model.extended.MeshEdge { start: a, end: value })
+                remaining = remaining - 1i64
+                first = .None
+            } else { first = .Some(value) }
+        }
+        else if p.code == 140i64 && phase == 3u8 && remaining > 0i64 && crease < doc.ext_entities.mesh_edges.len() {
+            doc.ext_entities.mesh_edges[crease].crease = pair_f64(src, p)
+            crease = crease + 1u64
+            remaining = remaining - 1i64
+        }
+        else if p.code == 90i64 && phase == 3u8 { row.override_option = pair_i64(src, p).to_i32(); phase = 4u8 }
+        else if p.code == 10i64 && phase == 0u8 {
+            if vopen {
+                doc.ext_entities.mesh_verts.push(move model.extended.Point3Row { x: vx, y: vy, z: vz })
+            }
+            vx = pair_f64(src, p); vy = 0.0; vz = 0.0; vopen = true
+        }
+        else if p.code == 20i64 { vy = pair_f64(src, p) }
+        else if p.code == 30i64 { vz = pair_f64(src, p) }
+    }
+    if vopen {
+        doc.ext_entities.mesh_verts.push(move model.extended.Point3Row { x: vx, y: vy, z: vz })
+    }
+    row.vert_start = vert_start
+    row.vert_len = (doc.ext_entities.mesh_verts.len() - vert_start.to_u64()).to_u32()
+    model.extended.compact_faces(mut doc.ext_entities.mesh_face_indices, face_start.to_u64(), row.vert_len.to_u64())
+    row.face_start = face_start
+    row.face_len = (doc.ext_entities.mesh_face_indices.len() - face_start.to_u64()).to_u32()
+    row.edge_start = edge_start.to_u32()
+    row.edge_len = (doc.ext_entities.mesh_edges.len() - edge_start).to_u32()
+    row.span_end = end_off.to_u32()
+    let h: u64 = row.handle
+    if link.handle != 0u64 && h != 0u64 { doc.extensions.insert(h, link.handle) }
+    doc.ext_entities.meshes.push(move row)
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+fn parse_mline(src: [u8], mut cur: ExtCursor, mut doc: Doc, start_off: u64) {
+    let row: model.extended.MLineRow = model.extended.MLineRow {
+        span_start: start_off.to_u32(),
+    }
+    let vert_start: u32 = doc.ext_entities.mline_verts.len().to_u32()
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let in_brace: bool = false
+    let end_off: u64 = start_off
+    let vx: f64 = 0.0
+    let vy: f64 = 0.0
+    let vz: f64 = 0.0
+    let vopen = false
+    let vi = doc.ext_entities.mline_vertices.len()
+    let remaining = 0i64
+    let filling = false
+
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { end_off = cur.len; break }
+        if p.code == 0i64 {
+            end_off = p.pair_start
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if p.code == 102i64 {
+            let t: [u8] = model.types.trim_ascii(raw)
+            if is_brace_open(t) { in_brace = true }
+            else if is_brace_close(t) { in_brace = false }
+            continue
+        }
+        if in_brace { continue }
+        if p.code == 5i64 { row.handle = pair_handle(src, p) }
+        else if p.code == 330i64 { row.owner = pair_handle(src, p) }
+        else if p.code == 8i64 { row.layer = intern_layer(mut doc, pair_str(src, p)) }
+        else if p.code == 62i64 { row.color_aci = dxf.read.entity_colour(pair_i64(src, p)) }
+        else if p.code == 420i64 { row.color_rgb = pair_i64(src, p).to_i32() }
+        else if p.code == 370i64 { row.line_weight = pair_i64(src, p).to_i16() }
+        else if p.code == 60i64 { row.flags = pair_i64(src, p).to_u16() }
+        else if p.code == 2i64 { row.style_name = pair_str(src, p) }
+        else if p.code == 340i64 { row.style_handle = pair_handle(src, p) }
+        else if p.code == 40i64 { row.scale_factor = pair_f64(src, p) }
+        else if p.code == 70i64 { row.justification = pair_i64(src, p).to_u8() }
+        else if p.code == 71i64 { row.mline_flags = pair_i64(src, p).to_i16() }
+        else if p.code == 73i64 { let n = pair_i64(src, p); if n > 0i64 && n <= 255i64 { row.element_count = n.to_u8() } }
+        else if p.code == 10i64 { row.start_x = pair_f64(src, p) }
+        else if p.code == 20i64 { row.start_y = pair_f64(src, p) }
+        else if p.code == 30i64 { row.start_z = pair_f64(src, p) }
+        else if p.code == 210i64 { row.nx = pair_f64(src, p) }
+        else if p.code == 220i64 { row.ny = pair_f64(src, p) }
+        else if p.code == 230i64 { row.nz = pair_f64(src, p) }
+        else if p.code == 11i64 {
+            if vopen {
+                doc.ext_entities.mline_verts.push(move model.extended.Point3Row { x: vx, y: vy, z: vz })
+            }
+            vi = doc.ext_entities.mline_vertices.len()
+            doc.ext_entities.mline_vertices.push(move model.extended.MLineVertex.new())
+            vx = pair_f64(src, p); vy = 0.0; vz = 0.0; vopen = true
+        }
+        else if p.code == 21i64 { vy = pair_f64(src, p) }
+        else if p.code == 31i64 { vz = pair_f64(src, p) }
+        else if vopen {
+            if p.code == 12i64 { doc.ext_entities.mline_vertices[vi].direction.x = pair_f64(src, p) }
+            else if p.code == 22i64 { doc.ext_entities.mline_vertices[vi].direction.y = pair_f64(src, p) }
+            else if p.code == 32i64 { doc.ext_entities.mline_vertices[vi].direction.z = pair_f64(src, p) }
+            else if p.code == 13i64 { doc.ext_entities.mline_vertices[vi].miter.x = pair_f64(src, p) }
+            else if p.code == 23i64 { doc.ext_entities.mline_vertices[vi].miter.y = pair_f64(src, p) }
+            else if p.code == 33i64 { doc.ext_entities.mline_vertices[vi].miter.z = pair_f64(src, p) }
+            else if p.code == 74i64 {
+                remaining = pair_i64(src, p)
+                filling = false
+                if doc.ext_entities.mline_vertices[vi].elements.len() < 255u64 {
+                    doc.ext_entities.mline_vertices[vi].elements.push(move model.extended.MLineElement.new())
+                } else { remaining = 0i64 }
+            } else if p.code == 75i64 { remaining = pair_i64(src, p); filling = true }
+            else if remaining > 0i64 && doc.ext_entities.mline_vertices[vi].elements.len() > 0u64 {
+                let k = doc.ext_entities.mline_vertices[vi].elements.len() - 1u64
+                if p.code == 41i64 && !filling {
+                    doc.ext_entities.mline_vertices[vi].elements[k].parameters.push(pair_f64(src, p))
+                    remaining = remaining - 1i64
+                } else if p.code == 42i64 && filling {
+                    doc.ext_entities.mline_vertices[vi].elements[k].fill.push(pair_f64(src, p))
+                    remaining = remaining - 1i64
+                }
+            }
+        }
+    }
+    if vopen {
+        doc.ext_entities.mline_verts.push(move model.extended.Point3Row { x: vx, y: vy, z: vz })
+    }
+    row.vert_start = vert_start
+    row.vert_len = (doc.ext_entities.mline_verts.len() - vert_start.to_u64()).to_u32()
+    if row.vert_len > 0u32 {
+        let n = doc.ext_entities.mline_vertices[vert_start.to_u64()].elements.len()
+        if n > 0u64 { row.element_count = n.to_u8() }
+    }
+    row.span_end = end_off.to_u32()
+    let h: u64 = row.handle
+    doc.ext_entities.mlines.push(move row)
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+fn parse_solid3d(
+    src: [u8],
+    mut cur: ExtCursor,
+    mut doc: Doc,
+    start_off: u64,
+    acis_kind: u8,
+    surface_kind: u8,
+) {
+    let row: model.extended.Solid3D = model.extended.Solid3D {
+        acis_kind,
+        surface_kind,
+        span_start: start_off.to_u32(),
+    }
+    let surface = SurfaceParser { version: doc.header.version }
+    if acis_kind == model.extended.ACIS_SURFACE {
+        row.u_isolines = 4i16
+        row.v_isolines = 4i16
+    }
+    let acis_start: u32 = doc.ext_entities.acis_bytes.len().to_u32()
+    let text = std.bytes.Bytes.new()
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let link = ExtensionLink {}
+    let end_off: u64 = start_off
+
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { end_off = cur.len; break }
+        if p.code == 0i64 {
+            end_off = p.pair_start
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if extension_pair(mut link, src, p) { continue }
+        if acis_kind == model.extended.ACIS_SURFACE {
+            if p.code == 100i64 && eq_kw(raw, model.surfaces.class_name(surface_kind)) && surface_kind > 1u8 { surface.active = true }
+            if surface.active { surface.pair(src, p, surface_kind); continue }
+        }
+        if p.code == 5i64 { row.handle = pair_handle(src, p) }
+        else if p.code == 330i64 { row.owner = pair_handle(src, p) }
+        else if p.code == 8i64 { row.layer = intern_layer(mut doc, pair_str(src, p)) }
+        else if p.code == 62i64 { row.color_aci = dxf.read.entity_colour(pair_i64(src, p)) }
+        else if p.code == 420i64 { row.color_rgb = pair_i64(src, p).to_i32() }
+        else if p.code == 370i64 { row.line_weight = pair_i64(src, p).to_i16() }
+        else if p.code == 60i64 { row.flags = pair_i64(src, p).to_u16() }
+        else if p.code == 70i64 { row.acis_version = pair_i64(src, p).to_u8() }
+        else if p.code == 2i64 { row.uid = pair_str(src, p) }
+        else if p.code == 350i64 { row.history_handle = pair_handle(src, p) }
+        else if p.code == 71i64 { row.u_isolines = pair_i64(src, p).to_i16() }
+        else if p.code == 72i64 { row.v_isolines = pair_i64(src, p).to_i16() }
+        else if p.code == 1i64 || p.code == 3i64 {
+            let e: u64 = p.val_end
+            if e > p.val_start && src[e - 1u64] == 13u8 { e = e - 1u64 }
+            if p.code == 1i64 && text.len() > 0u64 { text.push_byte(10u8) }
+            dxf.text.push_decoded(mut text, src[p.val_start..e])
+        }
+        else if p.code == 310i64 {
+            row.is_binary = true
+            append_hex_bytes(mut doc.ext_entities.acis_bytes, raw)
+        }
+    }
+    if !row.is_binary && text.len() > 0u64 {
+        text.push_byte(10u8)
+        let raw = text.view_of()
+        let head = model.types.trim_ascii(raw)
+        if row.acis_version == 1u8 && head.len() > 0u64 && (head[0u64] < 48u8 || head[0u64] > 57u8) {
+            let plain = solid.acis.decrypt_sat(raw)
+            append_str_bytes(mut doc.ext_entities.acis_bytes, std.bytes.of_str(plain).view_of())
+        } else { append_str_bytes(mut doc.ext_entities.acis_bytes, raw) }
+    }
+    row.acis_start = acis_start
+    row.acis_len = (doc.ext_entities.acis_bytes.len() - acis_start.to_u64()).to_u32()
+    row.span_end = end_off.to_u32()
+    let h: u64 = row.handle
+    if acis_kind == model.extended.ACIS_SURFACE {
+        surface.finish()
+        row.surface_index = doc.ext_entities.surfaces.len()
+        doc.ext_entities.surfaces.push(move surface.data)
+    }
+    if link.handle != 0u64 && h != 0u64 { doc.extensions.insert(h, link.handle) }
+    doc.ext_entities.solid3ds.push(move row)
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+fn parse_wipeout(src: [u8], mut cur: ExtCursor, mut doc: Doc, start_off: u64) {
+    let row: model.extended.WipeoutRow = model.extended.WipeoutRow {
+        span_start: start_off.to_u32(),
+    }
+    let clip_start: u32 = doc.ext_entities.clip_verts.len().to_u32()
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let in_brace: bool = false
+    let end_off: u64 = start_off
+    let cx: f64 = 0.0
+    let copen: bool = false
+
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { end_off = cur.len; break }
+        if p.code == 0i64 {
+            end_off = p.pair_start
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if p.code == 102i64 {
+            let t: [u8] = model.types.trim_ascii(raw)
+            if is_brace_open(t) { in_brace = true }
+            else if is_brace_close(t) { in_brace = false }
+            continue
+        }
+        if in_brace { continue }
+        if p.code == 5i64 { row.handle = pair_handle(src, p) }
+        else if p.code == 330i64 { row.owner = pair_handle(src, p) }
+        else if p.code == 8i64 { row.layer = intern_layer(mut doc, pair_str(src, p)) }
+        else if p.code == 62i64 { row.color_aci = dxf.read.entity_colour(pair_i64(src, p)) }
+        else if p.code == 420i64 { row.color_rgb = pair_i64(src, p).to_i32() }
+        else if p.code == 370i64 { row.line_weight = pair_i64(src, p).to_i16() }
+        else if p.code == 60i64 { row.flags = pair_i64(src, p).to_u16() }
+        else if p.code == 90i64 { row.class_version = pair_i64(src, p).to_i32() }
+        else if p.code == 10i64 { row.x = pair_f64(src, p) }
+        else if p.code == 20i64 { row.y = pair_f64(src, p) }
+        else if p.code == 30i64 { row.z = pair_f64(src, p) }
+        else if p.code == 11i64 { row.ux = pair_f64(src, p) }
+        else if p.code == 21i64 { row.uy = pair_f64(src, p) }
+        else if p.code == 31i64 { row.uz = pair_f64(src, p) }
+        else if p.code == 12i64 { row.vx = pair_f64(src, p) }
+        else if p.code == 22i64 { row.vy = pair_f64(src, p) }
+        else if p.code == 32i64 { row.vz = pair_f64(src, p) }
+        else if p.code == 13i64 { row.size_u = pair_f64(src, p) }
+        else if p.code == 23i64 { row.size_v = pair_f64(src, p) }
+        else if p.code == 70i64 { row.display_flags = pair_i64(src, p).to_i16() }
+        else if p.code == 280i64 { row.clipping_enabled = pair_i64(src, p) != 0i64 }
+        else if p.code == 281i64 { row.brightness = pair_i64(src, p).to_u8() }
+        else if p.code == 282i64 { row.contrast = pair_i64(src, p).to_u8() }
+        else if p.code == 283i64 { row.fade = pair_i64(src, p).to_u8() }
+        else if p.code == 340i64 { row.def_handle = pair_handle(src, p) }
+        else if p.code == 360i64 { row.reactor_handle = pair_handle(src, p) }
+        else if p.code == 71i64 { row.clip_type = pair_i64(src, p).to_u8() }
+        else if p.code == 290i64 { row.clip_mode = pair_i64(src, p).to_u8() }
+        else if p.code == 14i64 {
+            if copen {
+                doc.ext_entities.clip_verts.push(move model.extended.Point2Row { x: cx, y: 0.0 })
+            }
+            cx = pair_f64(src, p); copen = true
+        }
+        else if p.code == 24i64 && copen {
+            doc.ext_entities.clip_verts.push(move model.extended.Point2Row { x: cx, y: pair_f64(src, p) })
+            copen = false
+        }
+    }
+    if copen {
+        doc.ext_entities.clip_verts.push(move model.extended.Point2Row { x: cx, y: 0.0 })
+    }
+    row.clip_start = clip_start
+    row.clip_len = (doc.ext_entities.clip_verts.len() - clip_start.to_u64()).to_u32()
+    row.span_end = end_off.to_u32()
+    let h: u64 = row.handle
+    doc.ext_entities.wipeouts.push(move row)
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+fn parse_image(src: [u8], mut cur: ExtCursor, mut doc: Doc, start_off: u64) {
+    let row: model.extended.ImageRow = model.extended.ImageRow {
+        span_start: start_off.to_u32(),
+    }
+    let clip_start: u32 = doc.ext_entities.clip_verts.len().to_u32()
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let in_brace: bool = false
+    let end_off: u64 = start_off
+    let cx: f64 = 0.0
+    let copen: bool = false
+
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { end_off = cur.len; break }
+        if p.code == 0i64 {
+            end_off = p.pair_start
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if p.code == 102i64 {
+            let t: [u8] = model.types.trim_ascii(raw)
+            if is_brace_open(t) { in_brace = true }
+            else if is_brace_close(t) { in_brace = false }
+            continue
+        }
+        if in_brace { continue }
+        if p.code == 5i64 { row.handle = pair_handle(src, p) }
+        else if p.code == 330i64 { row.owner = pair_handle(src, p) }
+        else if p.code == 8i64 { row.layer = intern_layer(mut doc, pair_str(src, p)) }
+        else if p.code == 62i64 { row.color_aci = dxf.read.entity_colour(pair_i64(src, p)) }
+        else if p.code == 420i64 { row.color_rgb = pair_i64(src, p).to_i32() }
+        else if p.code == 370i64 { row.line_weight = pair_i64(src, p).to_i16() }
+        else if p.code == 60i64 { row.flags = pair_i64(src, p).to_u16() }
+        else if p.code == 90i64 { row.class_version = pair_i64(src, p).to_i32() }
+        else if p.code == 10i64 { row.x = pair_f64(src, p) }
+        else if p.code == 20i64 { row.y = pair_f64(src, p) }
+        else if p.code == 30i64 { row.z = pair_f64(src, p) }
+        else if p.code == 11i64 { row.ux = pair_f64(src, p) }
+        else if p.code == 21i64 { row.uy = pair_f64(src, p) }
+        else if p.code == 31i64 { row.uz = pair_f64(src, p) }
+        else if p.code == 12i64 { row.vx = pair_f64(src, p) }
+        else if p.code == 22i64 { row.vy = pair_f64(src, p) }
+        else if p.code == 32i64 { row.vz = pair_f64(src, p) }
+        else if p.code == 13i64 { row.size_u = pair_f64(src, p) }
+        else if p.code == 23i64 { row.size_v = pair_f64(src, p) }
+        else if p.code == 70i64 { row.display_flags = pair_i64(src, p).to_i16() }
+        else if p.code == 280i64 { row.clipping_enabled = pair_i64(src, p) != 0i64 }
+        else if p.code == 281i64 { row.brightness = pair_i64(src, p).to_u8() }
+        else if p.code == 282i64 { row.contrast = pair_i64(src, p).to_u8() }
+        else if p.code == 283i64 { row.fade = pair_i64(src, p).to_u8() }
+        else if p.code == 340i64 { row.def_handle = pair_handle(src, p) }
+        else if p.code == 360i64 { row.reactor_handle = pair_handle(src, p) }
+        else if p.code == 71i64 { row.clip_type = pair_i64(src, p).to_u8() }
+        else if p.code == 290i64 { row.clip_mode = pair_i64(src, p).to_u8() }
+        else if p.code == 14i64 {
+            if copen {
+                doc.ext_entities.clip_verts.push(move model.extended.Point2Row { x: cx, y: 0.0 })
+            }
+            cx = pair_f64(src, p); copen = true
+        }
+        else if p.code == 24i64 && copen {
+            doc.ext_entities.clip_verts.push(move model.extended.Point2Row { x: cx, y: pair_f64(src, p) })
+            copen = false
+        }
+    }
+    if copen {
+        doc.ext_entities.clip_verts.push(move model.extended.Point2Row { x: cx, y: 0.0 })
+    }
+    row.clip_start = clip_start
+    row.clip_len = (doc.ext_entities.clip_verts.len() - clip_start.to_u64()).to_u32()
+    row.span_end = end_off.to_u32()
+    let h: u64 = row.handle
+    if row.clip_len > 3u32 {
+        let a = row.clip_start.to_u64()
+        let b = a + row.clip_len.to_u64() - 1u64
+        let pts = doc.ext_entities.clip_verts.view_of()
+        if pts.x[a] == pts.x[b] && pts.y[a] == pts.y[b] { row.clip_len = row.clip_len - 1u32 }
+    }
+    doc.ext_entities.raster_images.push(move row)
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+fn parse_tolerance(src: [u8], mut cur: ExtCursor, mut doc: Doc, start_off: u64) {
+    let row: model.extended.ToleranceRow = model.extended.ToleranceRow {
+        span_start: start_off.to_u32(),
+    }
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let in_brace: bool = false
+    let end_off: u64 = start_off
+
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { end_off = cur.len; break }
+        if p.code == 0i64 {
+            end_off = p.pair_start
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if p.code == 102i64 {
+            let t: [u8] = model.types.trim_ascii(raw)
+            if is_brace_open(t) { in_brace = true }
+            else if is_brace_close(t) { in_brace = false }
+            continue
+        }
+        if in_brace { continue }
+        if p.code == 5i64 { row.handle = pair_handle(src, p) }
+        else if p.code == 330i64 { row.owner = pair_handle(src, p) }
+        else if p.code == 8i64 { row.layer = intern_layer(mut doc, pair_str(src, p)) }
+        else if p.code == 62i64 { row.color_aci = dxf.read.entity_colour(pair_i64(src, p)) }
+        else if p.code == 420i64 { row.color_rgb = pair_i64(src, p).to_i32() }
+        else if p.code == 370i64 { row.line_weight = pair_i64(src, p).to_i16() }
+        else if p.code == 60i64 { row.flags = pair_i64(src, p).to_u16() }
+        else if p.code == 3i64 { row.dimstyle_name = pair_str(src, p) }
+        else if p.code == 1i64 { row.text = pair_str(src, p) }
+        else if p.code == 10i64 { row.x = pair_f64(src, p) }
+        else if p.code == 20i64 { row.y = pair_f64(src, p) }
+        else if p.code == 30i64 { row.z = pair_f64(src, p) }
+        else if p.code == 11i64 { row.dx = pair_f64(src, p) }
+        else if p.code == 21i64 { row.dy = pair_f64(src, p) }
+        else if p.code == 31i64 { row.dz = pair_f64(src, p) }
+        else if p.code == 210i64 { row.nx = pair_f64(src, p) }
+        else if p.code == 220i64 { row.ny = pair_f64(src, p) }
+        else if p.code == 230i64 { row.nz = pair_f64(src, p) }
+    }
+    row.span_end = end_off.to_u32()
+    let h: u64 = row.handle
+    dxf.text.decode(mut row.text, false, cur.peek.page)
+    doc.ext_entities.tolerances.push(move row)
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+fn parse_helix(src: [u8], mut cur: ExtCursor, mut doc: Doc, start_off: u64) {
+    let row: model.extended.HelixRow = model.extended.HelixRow {
+        span_start: start_off.to_u32(),
+    }
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let in_brace: bool = false
+    let end_off: u64 = start_off
+
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { end_off = cur.len; break }
+        if p.code == 0i64 {
+            end_off = p.pair_start
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if p.code == 102i64 {
+            let t: [u8] = model.types.trim_ascii(raw)
+            if is_brace_open(t) { in_brace = true }
+            else if is_brace_close(t) { in_brace = false }
+            continue
+        }
+        if in_brace { continue }
+        if p.code == 100i64 && !row.has_spline && eq_kw(raw, "AcDbSpline") {
+            row.spline_index = doc.ext_entities.helix_splines.len().to_u32()
+            parse_spline(src, mut cur, mut doc, start_off, true)
+            row.has_spline = true
+            continue
+        }
+        if p.code == 5i64 { row.handle = pair_handle(src, p) }
+        else if p.code == 330i64 { row.owner = pair_handle(src, p) }
+        else if p.code == 8i64 { row.layer = intern_layer(mut doc, pair_str(src, p)) }
+        else if p.code == 62i64 { row.color_aci = dxf.read.entity_colour(pair_i64(src, p)) }
+        else if p.code == 420i64 { row.color_rgb = pair_i64(src, p).to_i32() }
+        else if p.code == 370i64 { row.line_weight = pair_i64(src, p).to_i16() }
+        else if p.code == 60i64 { row.flags = pair_i64(src, p).to_u16() }
+        else if p.code == 90i64 { row.major_version = pair_i64(src, p).to_i32() }
+        else if p.code == 91i64 { row.maint_version = pair_i64(src, p).to_i32() }
+        else if p.code == 10i64 { row.axis_x = pair_f64(src, p) }
+        else if p.code == 20i64 { row.axis_y = pair_f64(src, p) }
+        else if p.code == 30i64 { row.axis_z = pair_f64(src, p) }
+        else if p.code == 11i64 { row.start_x = pair_f64(src, p) }
+        else if p.code == 21i64 { row.start_y = pair_f64(src, p) }
+        else if p.code == 31i64 { row.start_z = pair_f64(src, p) }
+        else if p.code == 12i64 { row.dir_x = pair_f64(src, p) }
+        else if p.code == 22i64 { row.dir_y = pair_f64(src, p) }
+        else if p.code == 32i64 { row.dir_z = pair_f64(src, p) }
+        else if p.code == 40i64 { row.radius = pair_f64(src, p) }
+        else if p.code == 41i64 { row.turns = pair_f64(src, p) }
+        else if p.code == 42i64 { row.turn_height = pair_f64(src, p) }
+        else if p.code == 290i64 { row.handedness = pair_i64(src, p) != 0i64 }
+        else if p.code == 280i64 { row.constraint = pair_i64(src, p).to_u8() }
+    }
+    row.span_end = end_off.to_u32()
+    let h: u64 = row.handle
+    doc.ext_entities.helixes.push(move row)
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+fn scan_xdata_only(src: [u8], mut cur: ExtCursor, mut doc: Doc) {
+    let handle: u64 = 0u64
+    let link = ExtensionLink {}
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { break }
+        if p.code == 0i64 {
+            unread_pair(mut cur, p)
+            break
+        }
+        if extension_pair(mut link,src,p) { continue }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if (p.code == 5i64 || p.code == 105i64) && handle == 0u64 { handle = pair_handle(src, p) }
+    }
+    if link.handle != 0u64 && handle != 0u64 { doc.extensions.insert(handle,link.handle) }
+    flush_xdata(mut doc, handle, has_xd, move xd)
+}
+
+priv fn restore_gradients(mut doc: Doc) {
+    if doc.header.version >= .AC1018 || doc.header.version == .Unknown { return }
+    for row in 0u64..doc.ext_entities.hatches.len() {
+        let handle = doc.ext_entities.hatches.view_of().handle[row]
+        let dictionary = doc.extensions.lookup(handle) ?? continue
+        let xd = doc.xdata_by_handle.get_view(handle) ?? continue
+        let colours = model.extended.roundtrip_colors(xd.apps) ?? continue
+        let record = model.objects.Store.resolve_entry(doc.objects, dictionary, "ACAD_XREC_ROUNDTRIP") ?? continue
+        let xrecord = doc.objects.xrecord(record) ?? continue
+        doc.ext_entities.restore_gradient(row, colours, xrecord.entries)
+    }
+}
+
+priv fn read_appearance(src: [u8], mut scan: ExtCursor, mut doc: Doc) {
+    let link = ExtensionLink {}
+    let handle = 0u64
+    while true {
+        let p = next_pair(src, mut scan)
+        if !p.valid || p.code == 0i64 { break }
+        if extension_pair(mut link,src,p) { continue }
+        if p.code == 5i64 { handle = pair_handle(src, p) }
+        else if p.code == 100i64 && !eq_kw(pair_bytes(src, p), "AcDbEntity") { break }
+        else if p.code == 347i64 { doc.ext_entities.appearance.set_material(handle, pair_handle(src, p)) }
+        else if p.code == 284i64 { doc.ext_entities.appearance.set_shadow(handle, pair_i64(src, p)) }
+        else if p.code == 6i64 { doc.ext_entities.appearance.set_linetype(handle, pair_str(src, p)) }
+        else if p.code == 48i64 { doc.ext_entities.appearance.set_scale(handle, pair_f64(src, p)) }
+        else if p.code == 430i64 { doc.ext_entities.appearance.set_book(handle, pair_str(src, p)) }
+        else if p.code == 440i64 { doc.ext_entities.appearance.set_transparency(handle, pair_i64(src, p)) }
+        else if p.code == 380i64 { doc.ext_entities.appearance.set_plot(handle, pair_i64(src, p), 0u64) }
+        else if p.code == 390i64 { doc.ext_entities.appearance.set_plot(handle, 3i64, pair_handle(src, p)) }
+    }
+    if link.handle != 0u64 && handle != 0u64 { doc.extensions.insert(handle,link.handle) }
+}
+
+fn dispatch_ext_entity(src: [u8], mut cur: ExtCursor, mut doc: Doc, kw: [u8], start_off: u64) {
+    let scan = cur
+    if cur.insert != 0u64 && !eq_kw(kw, "ATTRIB") && !eq_kw(kw, "SEQEND") { cur.insert = 0u64 }
+    if eq_kw(kw, "INSERT") { read_attribute_owner(src, mut cur, mut doc, start_off) }
+    else if cur.insert != 0u64 && eq_kw(kw, "SEQEND") { read_attribute_end(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "SPLINE") { parse_spline(src, mut cur, mut doc, start_off, false) }
+    else if eq_kw(kw, "HATCH") { parse_hatch(src, mut cur, mut doc, start_off, false) }
+    else if eq_kw(kw, "MPOLYGON") { parse_hatch(src, mut cur, mut doc, start_off, true) }
+    else if eq_kw(kw, "DIMENSION") { parse_dimension(src, mut cur, mut doc, start_off, 0u8) }
+    else if eq_kw(kw, "ARC_DIMENSION") { parse_dimension(src, mut cur, mut doc, start_off, model.extended.DIM_ARC_LENGTH) }
+    else if eq_kw(kw, "LARGE_RADIAL_DIMENSION") { parse_dimension(src, mut cur, mut doc, start_off, model.extended.DIM_LARGE_RADIAL) }
+    else if eq_kw(kw, "LEADER") { parse_leader(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "MULTILEADER") || eq_kw(kw, "MLEADER") { parse_multileader(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "VIEWPORT") { parse_viewport(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "POLYLINE") { parse_polyline_ext(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "ATTDEF") { parse_attdef(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "ATTRIB") { parse_attrib(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "MESH") { parse_mesh(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "MLINE") { parse_mline(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "3DSOLID") { parse_solid3d(src, mut cur, mut doc, start_off, model.extended.ACIS_SOLID3D, model.extended.SURFACE_GENERIC) }
+    else if eq_kw(kw, "REGION") { parse_solid3d(src, mut cur, mut doc, start_off, model.extended.ACIS_REGION, model.extended.SURFACE_GENERIC) }
+    else if eq_kw(kw, "BODY") { parse_solid3d(src, mut cur, mut doc, start_off, model.extended.ACIS_BODY, model.extended.SURFACE_GENERIC) }
+    else if eq_kw(kw, "SURFACE") { parse_solid3d(src, mut cur, mut doc, start_off, model.extended.ACIS_SURFACE, model.extended.SURFACE_GENERIC) }
+    else if eq_kw(kw, "PLANESURFACE") { parse_solid3d(src, mut cur, mut doc, start_off, model.extended.ACIS_SURFACE, model.extended.SURFACE_PLANE) }
+    else if eq_kw(kw, "EXTRUDEDSURFACE") { parse_solid3d(src, mut cur, mut doc, start_off, model.extended.ACIS_SURFACE, model.extended.SURFACE_EXTRUDED) }
+    else if eq_kw(kw, "LOFTEDSURFACE") { parse_solid3d(src, mut cur, mut doc, start_off, model.extended.ACIS_SURFACE, model.extended.SURFACE_LOFTED) }
+    else if eq_kw(kw, "REVOLVEDSURFACE") { parse_solid3d(src, mut cur, mut doc, start_off, model.extended.ACIS_SURFACE, model.extended.SURFACE_REVOLVED) }
+    else if eq_kw(kw, "SWEPTSURFACE") { parse_solid3d(src, mut cur, mut doc, start_off, model.extended.ACIS_SURFACE, model.extended.SURFACE_SWEPT) }
+    else if eq_kw(kw, "NURBSURFACE") { parse_solid3d(src, mut cur, mut doc, start_off, model.extended.ACIS_SURFACE, model.extended.SURFACE_NURB) }
+    else if eq_kw(kw, "WIPEOUT") { parse_wipeout(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "IMAGE") { parse_image(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "POSITIONMARKER") || eq_kw(kw, "GEOPOSITIONMARKER") { parse_marker(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "ARCALIGNEDTEXT") { parse_arc_texts(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "RTEXT") { parse_remote_texts(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "TOLERANCE") { parse_tolerance(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "HELIX") { parse_helix(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "SHAPE") { parse_shapes(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "LIGHT") { parse_lights(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "CAMERA") { parse_camera(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "POINTCLOUD") || eq_kw(kw, "ACDBPOINTCLOUD") { parse_cloud(src, mut cur, mut doc, start_off, false) }
+    else if eq_kw(kw, "POINTCLOUDEX") || eq_kw(kw, "ACDBPOINTCLOUDEX") { parse_cloud(src, mut cur, mut doc, start_off, true) }
+    else if eq_kw(kw, "ACAD_PROXY_ENTITY") || eq_kw(kw, "LAYOUTPRINTCONFIG") || eq_kw(kw, "FORMAT") || registered_index(kw) < 6u64 || marker_index(kw) is .Some(_) {
+        parse_proxy(src, mut cur, mut doc, start_off, kw)
+    }
+    else if eq_kw(kw, "SECTIONLINE") { parse_section_symbol(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "DRAWINGVIEW") { parse_view_border(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "COORDINATION_MODEL") || eq_kw(kw, "NAVISWORKSMODEL") { parse_coordination(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "SECTIONOBJECT") { parse_section_object(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "OLE2FRAME") || eq_kw(kw, "OLEFRAME") { parse_ole2frames(src, mut cur, mut doc, start_off, eq_kw(kw, "OLEFRAME")) }
+    else if eq_kw(kw, "PDFUNDERLAY") || eq_kw(kw, "DGNUNDERLAY") || eq_kw(kw, "DWFUNDERLAY") || eq_kw(kw, "PDFREFERENCE") || eq_kw(kw, "DWFREFERENCE") || eq_kw(kw, "DGNREFERENCE") { parse_underlays(src, mut cur, mut doc, start_off, kw) }
+    else if eq_kw(kw, "ACAD_TABLE") || eq_kw(kw, "TABLE") { parse_tables(src, mut cur, mut doc, start_off) }
+    else {
+        let again = cur
+        parse_cached(src, mut again, mut doc, kw)
+        scan_xdata_only(src, mut cur, mut doc)
+        return
+    }
+    read_appearance(src, mut scan, mut doc)
+}
+
+fn parse_entities_section(src: [u8], mut cur: ExtCursor, mut doc: Doc) {
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { return }
+        if p.code == 0i64 {
+            let tv: [u8] = pair_bytes(src, p)
+            if eq_kw(tv, "ENDSEC") { return }
+            dispatch_ext_entity(src, mut cur, mut doc, tv, p.pair_start)
+        }
+    }
+}
+
+fn parse_blocks_section(src: [u8], mut cur: ExtCursor, mut doc: Doc) {
+    let in_block: bool = false
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { return }
+        if p.code == 0i64 {
+            let tv: [u8] = pair_bytes(src, p)
+            if eq_kw(tv, "ENDSEC") { return }
+            if eq_kw(tv, "BLOCK") {
+                in_block = true
+                scan_xdata_only(src, mut cur, mut doc)
+            } else if eq_kw(tv, "ENDBLK") {
+                in_block = false
+                scan_xdata_only(src, mut cur, mut doc)
+            } else if in_block {
+                dispatch_ext_entity(src, mut cur, mut doc, tv, p.pair_start)
+            }
+        }
+    }
+}
+
+fn parse_group(src: [u8], mut cur: ExtCursor, mut doc: Doc, start: u64) {
+    let obj: model.objects.Group = model.objects.Group.new(0u64, 0u64, "")
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let link = ExtensionLink {}
+
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { break }
+        if p.code == 0i64 {
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if extension_pair(mut link,src,p) { continue }
+        if p.code == 5i64 { obj.handle = pair_handle(src, p) }
+        else if p.code == 330i64 { obj.owner = pair_handle(src, p) }
+        else if p.code == 300i64 { obj.description = object_text(src, p) }
+        else if p.code == 70i64 { obj.unnamed = pair_i64(src, p) != 0i64 }
+        else if p.code == 71i64 { obj.selectable = pair_i64(src, p) != 0i64 }
+        else if p.code == 340i64 { obj.entity_handles.push(pair_handle(src, p)) }
+    }
+    let h: u64 = obj.handle
+    if link.handle != 0u64 { doc.extensions.insert(h,link.handle) }
+    capture_object(src,cur,mut doc,h,start)
+    let _ = model.objects.Store.insert_group(mut doc.objects, move obj)
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+fn write_record_value(mut out: std.bytes.Bytes, ci: i64, val: model.objects.XRecordValue) {
+    match val {
+        .Str(s) => w_str(mut out, ci, s)
+        .Double(f) => w_f64(mut out, ci, f)
+        .I16(v) => w_i64(mut out, ci, v.to_i64())
+        .I32(v) => w_i64(mut out, ci, v.to_i64())
+        .I64(v) => w_i64(mut out, ci, v)
+        .Byte(v) => w_i64(mut out, ci, v.to_i64())
+        .Bool(b) => w_i64(mut out, ci, if b { 1i64 } else { 0i64 })
+        .Handle(h) => w_hex(mut out, ci, h)
+        .Point3D(x, y, z) => {
+            w_f64(mut out, ci, x)
+            w_f64(mut out, ci + 10i64, y)
+            w_f64(mut out, ci + 20i64, z)
+        }
+        .Chunk(bs) => w_binary(mut out, ci, bs.view_of())
+    }
+}
+
+fn classify_xrecord_val(code: i64, raw: [u8], page: dxf.codepage.CodePage) -> model.objects.XRecordValue {
+    if code == 5i64 || code == 105i64 { return .Handle(model.types.Handle.parse_bytes(raw).raw) }
+    match dxf.groups.value_type(code) {
+        .Byte => .Byte(model.types.parse_i64(raw).to_u8())
+        .Handle => .Handle(model.types.Handle.parse_bytes(raw).raw)
+        .Double => .Double(model.types.parse_f64(raw))
+        .Bool => .Bool(model.types.parse_i64(raw) != 0i64)
+        .Int16 => .I16(model.types.parse_i64(raw).to_i16())
+        .Int32 => .I32(model.types.parse_i64(raw).to_i32())
+        .Int64 => .I64(model.types.parse_i64(raw))
+        .BinaryChunk => .Chunk(parse_hex_bytes_vec(raw))
+        _ => .Str(dxf.read.text_bytes(model.types.trim_ascii(raw), page))
+    }
+}
+
+fn parse_scale(src: [u8], mut cur: ExtCursor, mut doc: Doc, start: u64) {
+    let obj: model.objects.Scale = model.objects.Scale.new(0u64, 0u64, "1:1", 1.0, 1.0)
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let link = ExtensionLink {}
+
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { break }
+        if p.code == 0i64 {
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if extension_pair(mut link,src,p) { continue }
+        if p.code == 5i64 { obj.handle = pair_handle(src, p) }
+        else if p.code == 330i64 { obj.owner = pair_handle(src, p) }
+        else if p.code == 70i64 { obj.reserved = pair_i64(src,p).to_i16() }
+        else if p.code == 300i64 { obj.name = object_text(src, p) }
+        else if p.code == 140i64 { obj.paper_units = pair_f64(src, p) }
+        else if p.code == 141i64 { obj.drawing_units = pair_f64(src, p) }
+        else if p.code == 290i64 { obj.is_unit_scale = pair_i64(src, p) != 0i64 }
+    }
+    let h: u64 = obj.handle
+    if link.handle != 0u64 { doc.extensions.insert(h,link.handle) }
+    capture_object(src,cur,mut doc,h,start)
+    let _ = model.objects.Store.insert_scale(mut doc.objects, move obj)
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+fn parse_imagedef(src: [u8], mut cur: ExtCursor, mut doc: Doc, start: u64) {
+    let obj: model.objects.ImageDef = model.objects.ImageDef {}
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let link = ExtensionLink {}
+
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { break }
+        if p.code == 0i64 {
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if extension_pair(mut link,src,p) { continue }
+        if p.code == 5i64 { obj.handle = pair_handle(src, p) }
+        else if p.code == 330i64 { obj.owner = pair_handle(src, p) }
+        else if p.code == 90i64 { obj.class_version = pair_i64(src, p).to_i32() }
+        else if p.code == 1i64 { obj.file_name = object_text(src, p) }
+        else if p.code == 10i64 { obj.pixel_width = pair_f64(src, p).to_u32() }
+        else if p.code == 20i64 { obj.pixel_height = pair_f64(src, p).to_u32() }
+        else if p.code == 11i64 { obj.pixel_size_x = pair_f64(src, p) }
+        else if p.code == 21i64 { obj.pixel_size_y = pair_f64(src, p) }
+        else if p.code == 280i64 { obj.is_loaded = pair_i64(src, p) != 0i64 }
+        else if p.code == 281i64 { obj.resolution_unit = pair_i64(src, p).to_i32() }
+    }
+    let h: u64 = obj.handle
+    if link.handle != 0u64 { doc.extensions.insert(h,link.handle) }
+    capture_object(src,cur,mut doc,h,start)
+    let _ = model.objects.Store.insert_imagedef(mut doc.objects, move obj)
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+fn parse_sortentstable(src: [u8], mut cur: ExtCursor, mut doc: Doc, start: u64) {
+    let obj: model.objects.SortEntsTable = model.objects.SortEntsTable.new(0u64, 0u64, 0u64)
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let link = ExtensionLink {}
+    let in_sub: bool = false
+    let indices = Map.new<u64,u64>()
+    let pending_ent: u64 = 0u64
+    let has_ent: bool = false
+
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { break }
+        if p.code == 0i64 {
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if extension_pair(mut link,src,p) { continue }
+        if p.code == 100i64 {
+            let sub: [u8] = model.types.trim_ascii(raw)
+            if eq_kw(sub, "AcDbSortentsTable") { in_sub = true }
+            continue
+        }
+        if !in_sub {
+            if p.code == 5i64 { obj.handle = pair_handle(src, p) }
+            else if p.code == 330i64 { obj.owner = pair_handle(src, p) }
+        } else {
+            if p.code == 330i64 { obj.block_owner_handle = pair_handle(src, p) }
+            else if p.code == 331i64 {
+                pending_ent = pair_handle(src, p)
+                has_ent = true
+            }
+            else if p.code == 5i64 && has_ent {
+                let entry = (pair_handle(src,p),pending_ent)
+                if indices.lookup(pending_ent) is .Some(i) { obj.entries[i] = entry }
+                else { indices.insert(pending_ent,obj.entries.len()); obj.entries.push(entry) }
+                has_ent = false
+            }
+        }
+    }
+    let h: u64 = obj.handle
+    if link.handle != 0u64 { doc.extensions.insert(h,link.handle) }
+    capture_object(src,cur,mut doc,h,start)
+    let _ = model.objects.Store.insert_sortentstable(mut doc.objects, move obj)
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+fn parse_mlinestyle(src: [u8], mut cur: ExtCursor, mut doc: Doc, start: u64) {
+    let obj: model.objects.MLineStyle = model.objects.MLineStyle.new(0u64, 0u64, "Standard")
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let link = ExtensionLink {}
+    let elem_open: bool = false
+    let cur_elem: model.objects.MLineStyleElement = model.objects.MLineStyleElement {}
+
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { break }
+        if p.code == 0i64 {
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if extension_pair(mut link,src,p) { continue }
+        if p.code == 5i64 { obj.handle = pair_handle(src, p) }
+        else if p.code == 330i64 { obj.owner = pair_handle(src, p) }
+        else if p.code == 2i64 { obj.name = object_text(src, p) }
+        else if p.code == 3i64 { obj.description = object_text(src, p) }
+        else if p.code == 70i64 { obj.flags = pair_i64(src, p).to_i32() }
+        else if p.code == 62i64 {
+            let c: i16 = pair_i64(src, p).to_i16()
+            if elem_open { cur_elem.color_aci = c }
+            else { obj.fill_color_aci = c }
+        }
+        else if p.code == 420i64 {
+            if elem_open { cur_elem.color_rgb = pair_i64(src, p).to_i32() }
+            else { obj.fill_color_rgb = pair_i64(src, p).to_i32() }
+        }
+        else if p.code == 51i64 { obj.start_angle = pair_f64(src, p) }
+        else if p.code == 52i64 { obj.end_angle = pair_f64(src, p) }
+        else if p.code == 49i64 {
+            if elem_open { obj.elements.push(move cur_elem) }
+            cur_elem = model.objects.MLineStyleElement { offset: pair_f64(src, p) }
+            elem_open = true
+        }
+        else if p.code == 6i64 && elem_open {
+            cur_elem.linetype = object_text(src, p)
+        }
+    }
+    if elem_open { obj.elements.push(move cur_elem) }
+    let h: u64 = obj.handle
+    if link.handle != 0u64 { doc.extensions.insert(h,link.handle) }
+    capture_object(src,cur,mut doc,h,start)
+    let _ = model.objects.Store.insert_mlinestyle(mut doc.objects, move obj)
+    if doc.objects.mlinestyle(h) is .Some(style) {
+        doc.ext_entities.mline_styles.push(move style.to_owned())
+    }
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+fn parse_tablestyle(src: [u8], mut cur: ExtCursor, mut doc: Doc) {
+    let obj: model.objects.TableStyle = model.objects.TableStyle {}
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let link = ExtensionLink {}
+    let rows = Vec.new<model.cells.NamedStyle>()
+    let version = 0u8
+    let header = false
+    let pending = 0u64
+    let in_cell: bool = false
+
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { break }
+        if p.code == 0i64 {
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if extension_pair(mut link,src,p) { continue }
+        if p.code == 5i64 { obj.handle = pair_handle(src, p) }
+        else if p.code == 330i64 { obj.owner = pair_handle(src, p) }
+        else if !in_cell {
+            if p.code == 3i64 { obj.description = pair_str(src, p); header = true }
+            else if p.code == 280i64 && !header { version = pair_i64(src,p).to_u8(); header = true }
+            else if p.code == 70i64 { obj.flow_direction = pair_i64(src, p).to_i16(); header = true }
+            else if p.code == 71i64 { obj.flags = pair_i64(src, p).to_i32() }
+            else if p.code == 40i64 { obj.horiz_cell_margin = pair_f64(src, p) }
+            else if p.code == 41i64 { obj.vert_cell_margin = pair_f64(src, p) }
+            else if p.code == 280i64 { obj.title_suppressed = pair_i64(src, p) != 0i64 }
+            else if p.code == 281i64 { obj.header_suppressed = pair_i64(src, p) != 0i64; in_cell = true }
+        } else if p.code == 7i64 {
+            pending = 0u64
+            for font in doc.tables.text_styles.values_view() {
+                if model.objects.eq_ignore_ascii_case(font.name,pair_str(src,p)) { pending = font.handle; break }
+            }
+        } else {
+            legacy_style_pair(src,p,mut rows,pending)
+            if p.code == 140i64 { pending = 0u64 }
+        }
+    }
+    let h: u64 = obj.handle
+    if link.handle != 0u64 { doc.extensions.insert(h,link.handle) }
+    obj.read_annotation(xd)
+    doc.named_table_styles.push(model.cells.TableStyle {
+        settings:obj.duplicate(),
+        marker:101i32,version,legacy_rows:move rows,overrides:Vec.new<(i32,model.cells.NamedStyle)>(),cell_map:Vec.new<model.cells.NamedStyle>() })
+    let _ = model.objects.Store.insert_tablestyle(mut doc.objects, move obj)
+    flush_xdata(mut doc, h, has_xd, move xd)
+}
+
+fn parse_unknown_object(src: [u8], mut cur: ExtCursor, mut doc: Doc, type_kw: [u8], start_off: u64) -> bool {
+    let type_name: str = std.text.from_utf8_slice(type_kw) ?? "UNKNOWN"
+    let handle: u64 = 0u64
+    let owner: u64 = 0u64
+    let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    let has_xd: bool = false
+    let owner_seen = false
+    let object_data = eq_kw(type_kw,"IRD_DSC_RECORD") || eq_kw(type_kw,"IRD_OBJ_RECORD") || eq_kw(type_kw,"IRD_DSC_DICT")
+    let link = ExtensionLink {}
+    let end_off: u64 = start_off
+
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { end_off = cur.len; break }
+        if p.code == 0i64 {
+            end_off = p.pair_start
+            unread_pair(mut cur, p)
+            break
+        }
+        let raw: [u8] = src[p.val_start..p.val_end]
+        if (!object_data || has_xd || p.code == 1001i64) && record_xdata_pair(mut xd, mut has_xd, p, raw) { continue }
+        if extension_pair(mut link,src,p) { continue }
+        if p.code == 5i64 && handle == 0u64 { handle = pair_handle(src, p) }
+        else if p.code == 330i64 && !owner_seen { owner = pair_handle(src, p); owner_seen = true }
+    }
+
+    let obj: model.objects.Unknown = model.objects.Unknown {
+        handle,
+        owner,
+        type_name,
+        span: model.types.Span { start: start_off.to_u32(), end: end_off.to_u32() },
+    }
+    let _ = model.objects.Store.insert_unknown(mut doc.objects, move obj)
+    flush_xdata(mut doc, handle, has_xd, move xd)
+    if link.handle != 0u64 { doc.extensions.insert(handle,link.handle) }
+    !keep_application(mut doc,handle,type_kw,src[start_off..end_off])
+}
+
+fn parse_objects_section(src: [u8], mut cur: ExtCursor, mut doc: Doc) {
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { return }
+        if p.code == 0i64 {
+            let tv: [u8] = pair_bytes(src, p)
+            if eq_kw(tv, "ENDSEC") { return }
+            let store = false
+            if eq_kw(tv, "DICTIONARY") { parse_dictionary(src,mut cur,mut doc,.Ordinary,p.pair_start) }
+            else if eq_kw(tv,"ACDBDICTIONARYWDFLT") { parse_dictionary(src,mut cur,mut doc,.Default,p.pair_start) }
+            else if eq_kw(tv,"DICTIONARYVAR") { parse_dictionary(src,mut cur,mut doc,.Variable,p.pair_start) }
+            else if eq_kw(tv,"ACDBPLACEHOLDER") { parse_dictionary(src,mut cur,mut doc,.Placeholder,p.pair_start) }
+            else if eq_kw(tv, "LAYOUT") { parse_plot_object(src, mut cur, mut doc, true, p.pair_start) }
+            else if eq_kw(tv, "GROUP") { parse_group(src, mut cur, mut doc, p.pair_start) }
+            else if eq_kw(tv, "XRECORD") { parse_xrecord(src, mut cur, mut doc, p.pair_start) }
+            else if eq_kw(tv, "SCALE") { parse_scale(src, mut cur, mut doc, p.pair_start) }
+            else if eq_kw(tv, "PLOTSETTINGS") { parse_plot_object(src, mut cur, mut doc, false, p.pair_start) }
+            else if cloud_object(tv) is .Some(kind) { parse_cloud_object(src, mut cur, mut doc, kind, p.pair_start) }
+            else if eq_kw(tv, "ACDBSECTIONVIEWSTYLE") || eq_kw(tv, "SECTIONVIEWSTYLE") { parse_section_style(src, mut cur, mut doc) }
+            else if eq_kw(tv, "NAVISWORKSMODELDEF") || eq_kw(tv, "COORDINATION_MODEL_DEFINITION") {
+                parse_coordination_def(src, mut cur, mut doc, p.pair_start)
+            }
+            else if eq_kw(tv, "PDFDEFINITION") || eq_kw(tv, "DGNDEFINITION") || eq_kw(tv, "DWFDEFINITION") {
+                parse_underlay_definition(src, mut cur, mut doc, tv, p.pair_start)
+            }
+            else if eq_kw(tv, "IMAGEDEF") { parse_imagedef(src, mut cur, mut doc, p.pair_start) }
+            else if eq_kw(tv, "SORTENTSTABLE") { parse_sortentstable(src, mut cur, mut doc, p.pair_start) }
+            else if eq_kw(tv, "MLINESTYLE") { parse_mlinestyle(src, mut cur, mut doc, p.pair_start) }
+            else if eq_kw(tv, "VISUALSTYLE") {
+                let preview = cur
+                parse_visual(src,mut preview,mut doc)
+                store = parse_unknown_object(src,mut cur,mut doc,tv,p.pair_start)
+            }
+            else if eq_kw(tv, "TABLESTYLE") { store = true; parse_tablestyle(src, mut cur, mut doc) }
+            else if eq_kw(tv, "MLEADERSTYLE") { parse_mleaderstyle(src, mut cur, mut doc, p.pair_start) }
+            else if eq_kw(tv, "GEODATA") { parse_geo(src, mut cur, mut doc, p.pair_start) }
+            else if eq_kw(tv, "FIELD") { parse_field(src, mut cur, mut doc, false, p.pair_start) }
+            else if eq_kw(tv, "FIELDLIST") { parse_field(src, mut cur, mut doc, true, p.pair_start) }
+            else if !parse_assoc(src, mut cur, mut doc, tv) { store = parse_unknown_object(src, mut cur, mut doc, tv, p.pair_start) }
+            if store && !eq_kw(tv, "IMAGEDEF_REACTOR") {
+                let end = if cur.peek.valid { cur.peek.pair_start } else { cur.at }
+                doc.stored_objects.push_bytes(src[p.pair_start..end])
+            }
+        }
+    }
+}
+
+fn skip_section_ext(src: [u8], mut cur: ExtCursor) {
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { return }
+        if p.code == 0i64 && eq_kw(pair_bytes(src, p), "ENDSEC") {
+            return
+        }
+    }
+}
+
+pub fn read(src: [u8]) -> Doc {
+    if dxf.binary.is_binary(src) {
+        let text = try { dxf.binary.to_ascii(src)? }
+            catch { dxf.binary.Error { .. } => return Doc.new() }
+        return read_ascii_extended(text.view_of())
+    }
+    read_ascii_extended(src)
+}
+
+priv fn read_ascii_extended(src: [u8]) -> Doc {
+    let doc: Doc = Doc.new()
+    doc.source_page = dxf.read.source_page(src)
+    let cur: ExtCursor = ExtCursor { at: dxf.read.text_offset(src), len: src.len(), peek: ExtPair { page: doc.source_page } }
+
+    while true {
+        let p: ExtPair = next_pair(src, mut cur)
+        if !p.valid { break }
+        if p.code == 0i64 {
+            let tv: [u8] = pair_bytes(src, p)
+            if eq_kw(tv, "EOF") { break }
+            if eq_kw(tv, "SECTION") {
+                let np: ExtPair = next_pair(src, mut cur)
+                if !np.valid { break }
+                if np.code == 2i64 {
+                    let sname: [u8] = pair_bytes(src, np)
+                    if eq_kw(sname, "HEADER") {
+                        parse_header_ext(src, mut cur, mut doc)
+                    } else if eq_kw(sname, "CLASSES") {
+                        parse_classes(src, mut cur, mut doc.classes)
+                    } else if eq_kw(sname, "TABLES") {
+                        parse_tables_ext(src, mut cur, mut doc)
+                    } else if eq_kw(sname, "BLOCKS") {
+                        parse_blocks_section(src, mut cur, mut doc)
+                    } else if eq_kw(sname, "ENTITIES") {
+                        parse_entities_section(src, mut cur, mut doc)
+                    } else if eq_kw(sname, "ACDSDATA") {
+                        parse_acds(src, mut cur, mut doc)
+                    } else if eq_kw(sname, "OBJECTS") {
+                        parse_objects_section(src, mut cur, mut doc)
+                    } else {
+                        skip_section_ext(src, mut cur)
+                    }
+                }
+            }
+        }
+    }
+    doc.app_objects.bind(doc.classes)
+    if !doc.ext_entities.proxy_entities.is_empty() { bind_classes(mut doc.ext_entities, doc.classes) }
+    if !doc.ext_entities.view_borders.is_empty() {
+        let seen = Map.new<u64, bool>()
+        for border in doc.ext_entities.view_borders {
+            let h = border.scale_handle
+            if h == 0u64 || seen.contains(h) { continue }
+            if doc.objects.scale(h) is .Some(v) {
+                doc.ext_entities.view_scales.push(v.duplicate())
+                seen.insert(h, true)
+            }
+        }
+    }
+    doc.objects.resolve_names()
+    rewire_layouts(mut doc)
+    bind_layout_viewports(mut doc)
+    restore_table_styles(src,mut doc)
+    restore_tables(src,mut doc)
+    if doc.ext_entities.viewports.len() > 0u64 { doc.refresh_annotations() }
+    doc.ext_entities.restore_attributes(doc.objects, doc.attribute_extensions, false)
+    let plot_names = Map.new<u64, str>()
+    for record in doc.ext_entities.appearance.plot_records() {
+        let member = doc.objects.member(record) ?? continue
+        let dictionary = doc.objects.dictionary(member.owner) ?? continue
+        for entry in dictionary.entries {
+            if entry.1 == record { plot_names.insert(record, entry.0.clone()) }
+        }
+    }
+    doc.ext_entities.appearance.bind_plots(plot_names)
+    doc.ext_entities.bind_mline()
+    restore_gradients(mut doc)
+    if doc.ext_entities.section_styles.len() + doc.objects.image_defs.len() + doc.ext_entities.underlay_defs.len() + doc.ext_entities.coordination_defs.len() + doc.ext_entities.cloud_defs.len() > 0u64 { bind_definitions(mut doc) }
+    doc
+}

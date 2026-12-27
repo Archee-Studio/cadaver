@@ -12,7 +12,7 @@ The command checks direct block pointers as well as stored representations. Unkn
 
 ## Library
 
-Read the object section with `dwg.objects_reader.read_dwg_objects`. Build a `dwg.dynamic.Catalog` once per object result. Its `definitions` index maps block record handles to graphs and its `instances` index maps cached representations to definition handles. Rebuild the index after changing the object graph.
+Read the object section with `dwg.objects.read`. Build a `dwg.dynamic.Catalog` once per object result. Its `definitions` index maps block record handles to graphs and its `instances` index maps cached representations to definition handles. Rebuild the index after changing the object graph.
 
 Call `catalog.properties(objects, definition, instance)`. A default `dwg.dynamic.Instance {}` reads the definition. For an insert provide its handle and three scale factors. When representation data supplies the definition, a zero definition handle selects it automatically. An unrelated definition yields no rows. Nonuniform scale also yields no rows. A malformed saved parameter reports its evaluation node.
 
@@ -65,11 +65,11 @@ Unresolved handles do not count, and an existing numeric suffix stays intact.
 
 ## Polyline constraints
 
-A geometric edge dependency names its endpoints by stable vertex identifiers. Set `vertex_id` on each `model.entities.LwVertexRow` before writing a constrained polyline. Zero denotes an unnumbered vertex. Keep IDs with their vertices when changing the order.
+A geometric edge dependency names its endpoints by stable vertex identifiers. Set `vertex_id` on each `model.entities.LwVertex` before writing a constrained polyline. Zero denotes an unnumbered vertex. Keep IDs with their vertices when changing the order.
 
 R2018 writes the native identifier array between bulges and widths. The R2000, R2004 and R2007 writers store the array in `ACAD_XREC_ROUNDTRIP` under the polyline's extension dictionary. The serial and parallel readers prefer native IDs, then a stored array of the right size. They only reconstruct unnumbered polylines. A complete directed chain of geometric dependencies can supply the IDs when a record is missing. At a fork the lowest successor wins. Cycles start at the lowest ID. Partial chains leave the polyline unchanged.
 
-For a document assembled in memory, add directed edges with `model.vertex_ids.Sources.edge` and records with `Sources.record`. Call `sources.restore(mut doc)` to apply them and return the count of restored polylines.
+For a document assembled in memory, add directed edges with `model.vertices.Sources.edge` and records with `Sources.record`. Call `sources.restore(mut doc)` to apply them and return the count of restored polylines.
 
 ## Evaluated anonymous blocks
 
@@ -91,18 +91,18 @@ let distance = dwg.dynamic.Parameter.linear(711u64, 1i32, "Length", origin, end)
 distance.choices.push(5.0)
 distance.choices.push(10.0)
 block.add(move dwg.dynamic.DefinitionRecord.Parameter(move distance))
-let objects = dwg.writer_ac32.NamedObjects.new()
+let objects = dwg.write.NamedObjects.new()
 objects.dynamic_blocks.push(move block)
-let variant = objects.create_evaluated_block(mut doc, 700u64)?
+let variant = objects.create_block(mut doc, 700u64)?
 ```
 
 `Block.add` maintains node order. Set `block.graph.edges` to supply directed links. The writer checks graph endpoints, expression handles and external references. A lookup action can point back to one of its inputs. Such a graph can be stored even when it has no topological evaluation order. It writes native evaluation graphs, geometric parameters, visibility states, grips and actions. Constraint parameters that need separate associative objects and user property tables still require an existing drawing.
 
-`create_evaluated_block` adds a new empty anonymous block with the next `*U` number, sets its representation tag and returns its source handle. Use that handle as the owner of the evaluated geometry. The caller supplies the geometry and any inserts. `objects.copy_evaluated_block_metadata(doc, source, target)` copies application records between declared anonymous blocks in this drawing. Call `write_dwg_ac32_objects(doc, objects)` once to assign final handles and write the drawing.
+`create_block` adds a new empty anonymous block with the next `*U` number, sets its representation tag and returns its source handle. Use that handle as the owner of the evaluated geometry. The caller supplies the geometry and any inserts. `objects.copy_metadata(doc, source, target)` copies application records between declared anonymous blocks in this drawing. Call `objects(doc, objects)` once to assign final handles and write the drawing.
 
 ## Move a definition to another drawing
 
-Call `dwg.writer_ac32.export_block_graph(source_objects, source_block)` on the result of `dwg.objects_reader.read_dwg_objects`. Create the target block and its geometry. Pass a map from old member handles to new handles to `objects.import_block_graph(mut doc, graph, target_block, members)`. Include external references in block XDATA in the map when those records move too. Write with `write_dwg_ac32_objects`.
+Call `dwg.objects.Objects.block_graph(source_objects, source_block)` on the result of `dwg.objects.read`. Create the target block and its geometry. Pass a map from old member handles to new handles to `objects.import_graph(mut doc, graph, target_block, members)`. Include external references in block XDATA in the map when those records move too. Write with `objects`.
 
 One export can supply multiple copies. Each import reserves separate handles for the graph, expressions and optional purge preventer. Graph node numbers and expression IDs stay independent. The copy includes block XDATA, visibility membership, action targets, grip components and link directions. Unmapped external handles keep their values and must resolve when written.
 

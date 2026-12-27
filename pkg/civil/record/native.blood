@@ -1,0 +1,162 @@
+namespace civil.record
+
+pub fn near_dimension(a: f64, b: f64) -> bool {
+    let m = if std.f64.abs(a) > std.f64.abs(b) { std.f64.abs(a) } else { std.f64.abs(b) }
+    std.f64.abs(a - b) <= 0.000001 * (if m > 1.0 { m } else { 1.0 })
+}
+
+pub fn full_double(mut r: bits.stream.BitCursor, data: [u8], base: u64, offset: u64) -> f64 {
+    if r.has_error || base > r.end_bit || offset + 66u64 > r.end_bit - base { r.has_error = true; return 0.0 }
+    r.seek(data, base + offset)
+    if r.read_2bits(data) != 0u8 { r.has_error = true; return 0.0 }
+    let x = r.read_rd(data)
+    if !std.f64.is_finite(x) { r.has_error = true }
+    x
+}
+
+pub fn member_extent(cursor: bits.stream.BitCursor, data: [u8], base: u64) -> Option<(f64, f64, f64, f64)> {
+    let r = cursor
+    let length = full_double(mut r, data, base, 232u64)
+    let breadth = full_double(mut r, data, base, 304u64)
+    let depth = full_double(mut r, data, base, 376u64)
+    if !positive(length) || !positive(breadth) || !positive(depth)
+        || !near_dimension(full_double(mut r, data, base, 934u64), length)
+        || !near_dimension(full_double(mut r, data, base, 100u64), -breadth * 0.5) { return .None }
+    let local_y = full_double(mut r, data, base, 166u64)
+    if r.has_error || (!near_dimension(local_y, -depth * 0.5) && !near_dimension(local_y, -depth)) { return .None }
+    .Some((length, breadth, depth, local_y))
+}
+
+pub fn structural_member(cursor: bits.stream.BitCursor, data: [u8], base: u64, handle: u64) -> Option<model.arch.Member> {
+    let (length, breadth, depth, local_y) = member_extent(cursor, data, base) ?? return .None
+    let r = cursor
+    r.seek(data, base + 453u64)
+    let v = [0.0f64; 12]
+    let i = 0u64
+    while i < 12u64 {
+        let code = r.read_2bits(data)
+        if code == 3u8 { return .None }
+        let x = if code == 0u8 { r.read_rd(data) } else if code == 1u8 { 1.0 } else { 0.0 }
+        if r.has_error || !std.f64.is_finite(x) { return .None }
+        v[i] = x
+        i = i + 1u64
+    }
+    let a = bits.version.Pt3 { x: v[3u64], y: v[4u64], z: v[5u64] }
+    let x = bits.version.Pt3 { x: v[6u64], y: v[7u64], z: v[8u64] }
+    let y = bits.version.Pt3 { x: v[9u64], y: v[10u64], z: v[11u64] }
+    let cross = bits.version.Pt3 { x: x.y * y.z - x.z * y.y, y: x.z * y.x - x.x * y.z, z: x.x * y.y - x.y * y.x }
+    if !unit(a) || !unit(x) || !unit(y) || !near_dimension(dot(a, x), 0.0)
+        || !near_dimension(dot(a, y), 0.0) || !near_dimension(dot(x, y), 0.0)
+        || !near_dimension(dot(cross, a), 1.0) { return .None }
+    .Some(move model.arch.Member {
+        handle, length, breadth, depth, section_offset_y: local_y, origin: model.types.Vec3 { x: v[0u64], y: v[1u64], z: v[2u64] },
+        along: dwg.convert.to_vec3(a), section_x: dwg.convert.to_vec3(x), section_y: dwg.convert.to_vec3(y),
+    })
+}
+
+pub fn stair(cursor: bits.stream.BitCursor, data: [u8], base: u64, frame: Placement, rotation: f64) -> Option<model.arch.StairRow> {
+    let r = cursor
+    let height = full_double(mut r, data, base, 350u64)
+    let run = full_double(mut r, data, base, 482u64)
+    let width = full_double(mut r, data, base, 3040u64)
+    if !positive(height) || !positive(run) || !positive(width)
+        || !near_dimension(full_double(mut r, data, base, 416u64), height)
+        || !near_dimension(full_double(mut r, data, base, 3812u64), run)
+        || !near_dimension(full_double(mut r, data, base, 4224u64), height)
+        || !near_dimension(full_double(mut r, data, base, 4360u64), run)
+        || !near_dimension(full_double(mut r, data, base, 4464u64), width) || r.has_error { return .None }
+    .Some(move model.arch.StairRow {
+        handle: frame.handle, x: frame.origin.x, y: frame.origin.y, z: frame.origin.z,
+        rotation, width, run, height, rise: 0.0, tread: 0.0, riser_count: 0u32,
+    })
+}
+
+priv fn measured_plan(mut r: bits.stream.MergedCursor, data: [u8], frame: Placement, name: str, g: Graphics, base: u64, mut store: model.arch.Store) {
+    if !frame.rigid { return }
+    let a = frame.x_axis
+    let b = frame.y_axis
+    let xlen = std.f64.sqrt(a.x * a.x + a.y * a.y)
+    let ylen = std.f64.sqrt(b.x * b.x + b.y * b.y)
+    if !positive(xlen) || !positive(ylen) { return }
+    let rotation = std.f64.atan2(a.y, a.x) * 57.29577951308232
+    if name == "AEC_STAIR" {
+        if r.version == .AC1032 {
+            if stair(r.main, data, base, frame, rotation) is .Some(row) { store.stairs.push(move row) }
+        }
+        return
+    }
+    let length = extent(g, bits.version.Pt3 { x: a.x / xlen, y: a.y / xlen })
+    if !positive(length) { return }
+    let width = extent(g, bits.version.Pt3 { x: b.x / ylen, y: b.y / ylen })
+    let o = frame.origin
+    if name == "AEC_CURTAIN_WALL_LAYOUT" || name == "AEC_CURTAIN_WALL_UNIT" {
+        let height = extent(g, bits.version.Pt3.z_axis())
+        store.curtain_walls.push(move model.arch.CurtainRow {
+            handle: frame.handle, x: o.x, y: o.y, z: o.z, rotation, length, unit: name == "AEC_CURTAIN_WALL_UNIT",
+            depth: if width > 1.0 { width } else { 1.0 }, inferred_height: height == 0.0,
+            height: if positive(height) { height } else { 2500.0 },
+        })
+    } else if (name == "AEC_COLUMN_GRID" || name == "AEC_CEILING_GRID") && positive(width) {
+        let ceiling = name == "AEC_CEILING_GRID"
+        let span = if width > length { width } else { length }
+        let step = if ceiling { 600.0 } else { 6000.0 }
+        let spacing = if span < 1.0 { 1.0 } else if span < step { span } else { step }
+        store.grids.push(move model.arch.GridRow {
+            handle: frame.handle, x: o.x, y: o.y, z: o.z, rotation, length, width, spacing, ceiling,
+        })
+    } else if name == "AEC_RAILING" {
+        let _ = r.read_resolved(data)
+        if r.read_bs(data) != frame.marker { return }
+        let x = r.read_bd(data)
+        let y = r.read_bd(data)
+        let z = r.read_bd(data)
+        if r.main.has_error || r.handle.has_error || !positive(x) || !positive(y) || !positive(z) { return }
+        let top = if x > y { x } else { y }
+        let low = if x < y { x } else { y }
+        let height = if z > top { z } else { top }
+        let mid = if z > top { top } else if z < low { low } else { z }
+        let step = if mid < length { mid } else { length }
+        store.railings.push(move model.arch.RailingRow {
+            handle: frame.handle, x: o.x, y: o.y, z: o.z, rotation, run: length, height,
+            post_spacing: if step < 1.0 { 1.0 } else { step },
+        })
+    }
+}
+
+fn decode_architecture(source: bits.stream.MergedCursor, data: [u8], handle: u64, kind: ClassKind, name: str, preview: bits.stream.BitCursor, mut store: model.arch.Store, mut placements: Vec<Placement>) -> bool {
+    let r = bits.stream.MergedCursor {
+        main: source.main, text: source.text, handle: source.handle,
+        has_text: source.has_text, has_handle: source.has_handle,
+        is_three_stream: source.is_three_stream, version: source.version, ref_handle: source.ref_handle,
+    }
+    let frame = placement(mut r, data, handle)
+    let decoded = false
+    if kind == .Wall || kind == .Window || kind == .Door || kind == .Opening {
+        let p = frame ?? return false
+        let _ = plan_geometry(mut r, data, mut p, kind, mut store)
+        placements.push(move p)
+        return true
+    } else if preview.end_bit > 0u64 && preview.base == source.main.base && preview.end_bit <= source.main.bit_position() {
+        if read_graphics(preview, data) is .Some(g) {
+            if name == "AECS_MEMBER" && r.version == .AC1032 {
+                if structural_member(source.main, data, preview.end_bit, handle) is .Some(m) {
+                    store.members.push(move m)
+                    decoded = true
+                }
+            } else if kind == .Space || kind == .Slab || kind == .Roof {
+                decoded = outline(g, kind, handle, mut store)
+            } else if kind == .ScheduleTable && g.labels.len() > 0u64 {
+                let origin = if frame is .Some(p) { dwg.convert.to_vec3(p.origin) } else { g.labels[0u64].position }
+                store.schedules.push(move model.arch.Schedule { handle, origin, labels: move g.labels })
+                decoded = true
+            } else if frame is .Some(p) {
+                measured_plan(mut r, data, p, name, g, preview.end_bit, mut store)
+            }
+        }
+    }
+    if frame is .Some(p) {
+        placements.push(move p)
+        return true
+    }
+    decoded
+}

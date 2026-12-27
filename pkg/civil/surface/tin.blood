@@ -1,0 +1,698 @@
+namespace civil.surface
+
+const SURFACE_STYLES_KEY: i32 = 77i32
+
+pub service SurfaceBuild {
+    fn build(definitions: [Definition], crossing: i32, pasted: [Vec<model.tin.Mesh>], metres_per_unit: f64) -> Option<model.tin.Mesh>
+}
+
+pub struct Properties {
+    pub name: str
+    pub description: str = ""
+    pub style: u64 = 0u64
+    pub layer: str = ""
+}
+
+priv fn surface_style_of(s: civil.record.Stored) -> Option<u64> {
+    let node = s.node(s.root_entry(STYLE_TREE_KEY)?) ?? return .None
+    let styles = s.node(node.find(SURFACE_STYLES_KEY)?) ?? return .None
+    for child in styles.children { if child.handle != 0u64 { return .Some(child.handle) } }
+    .None
+}
+
+priv fn surface_tree(mut s: civil.record.Stored) fails { civil.record.Error } {
+    if surface_style_of(s) is .Some(_) { return }
+    s.surface_tree()?
+}
+
+pub fn default_style(data: [u8]) -> u64 fails { civil.record.Error } {
+    surface_style_of(civil.record.open_stored(data)?) ?? fail deny("The drawing has no surface styles")
+}
+
+pub fn texts_of(s: civil.record.Stored, handle: u64) -> Vec<str> {
+    if s.body(handle) is .Some(b) {
+        if civil.record.style_strings(b) is .Some(t) { return move t }
+    }
+    Vec.new<str>()
+}
+
+pub fn command_style(data: [u8], command: str) -> u64 fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    let at = 0u64
+    for h in s.civil_records() {
+        if s.class_of(h) != "AECC_SETTINGS_NODE" { continue }
+        let texts = texts_of(s, h)
+        if !texts.is_empty() && texts[0u64] == command { at = h; break }
+    }
+    let steps = 0u64
+    while at != 0u64 && steps < 64u64 && s.class_of(at) == "AECC_SETTINGS_NODE" {
+        let body = s.body(at) ?? fail deny("The settings cannot be read")
+        for h in body.links() { if s.class_of(h) == "AECC_SURFACE_STYLE" { return h } }
+        at = body.owner
+        steps = steps + 1u64
+    }
+    fail deny("The command sets no surface style")
+}
+
+priv fn empty_shell(handle: u64) -> model.civil.Store {
+    let m = 1.7976931348623157e308
+    let s = model.civil.Store.new()
+    for p in [model.types.Vec3 { x: m, y: m, z: m }, model.types.Vec3 { x: -m, y: m, z: m },
+        model.types.Vec3 { x: -m, y: -m, z: -m }, model.types.Vec3 { x: m, y: -m, z: -m }] {
+        s.tin_verts.push(move model.civil.TinVertex { flags: 0x40i32, triangle: -1i32, x: p.x, y: p.y, z: p.z })
+    }
+    s.tin_surfaces.push(move model.civil.TinSurfaceRow { handle, vert_len: 4u32, tri_len: 0u32, min_z: m, max_z: -m })
+    s
+}
+
+priv fn place_surface(mut s: civil.record.Stored, properties: Properties, store: model.civil.Store, snapshot: Option<u64>, mut history: History) -> civil.record.Added fails { civil.record.Error } {
+    if properties.name == "" { fail deny("A surface needs a name") }
+    let on = alignment_layer(s, properties.layer)?
+    let style = properties.style
+    if style == 0u64 { style = surface_style_of(s) ?? fail deny("The drawing has no surface styles") }
+    if s.class_of(style) != "AECC_SURFACE_STYLE" { fail deny("Not a surface style") }
+    history.style = style
+    let handle = store.tin_surfaces.view_of().handle[0u64]
+    let body = tin_history(store, 0u64, snapshot, properties.name, properties.description, history)
+        ?? fail deny("The surface cannot be encoded")
+    if !s.add_entity(move body, on) { fail deny("The surface cannot be written") }
+    civil.record.Added { drawing: s.finish()?, handle }
+}
+
+priv fn snapshot_history(handle: u64) -> History {
+    let h = History.new()
+    h.definitions.push(move Definition.new(offset_guid(handle, 0x300u32), .Snapshot(0i32)))
+    h
+}
+
+pub fn from_triangles(data: [u8], properties: Properties, vertices: [model.types.Vec3], triangles: [[u32; 3]], hidden: [bool]) -> civil.record.Added fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    surface_tree(mut s)?
+    let handle = s.allocate()
+    let store = model.tin.from_triangles(handle, vertices, triangles, hidden) ?? fail deny("The triangles do not form a surface")
+    let history = snapshot_history(handle)
+    place_surface(mut s, properties, store, .Some(0u64), mut history)?
+}
+
+pub fn add_copy(data: [u8], properties: Properties, source: model.civil.Store, index: u64) -> civil.record.Added fails { civil.record.Error } {
+    let mesh = model.tin.Store.source_mesh(source, index, false) ?? fail deny("The source surface has no triangles")
+    let s = civil.record.open_stored(data)?
+    surface_tree(mut s)?
+    let handle = s.allocate()
+    let store = mesh.store(handle) ?? fail deny("The source surface has no triangles")
+    let history = snapshot_history(handle)
+    place_surface(mut s, properties, store, .Some(0u64), mut history)?
+}
+
+pub fn add_empty(data: [u8], properties: Properties) -> civil.record.Added fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    surface_tree(mut s)?
+    let handle = s.allocate()
+    let history = History.new()
+    place_surface(mut s, properties, empty_shell(handle), .None, mut history)?
+}
+
+priv fn finite3(p: model.types.Vec3) -> bool { std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.is_finite(p.z) }
+
+priv fn finite2(p: model.types.Vec2) -> bool { std.f64.is_finite(p.x) && std.f64.is_finite(p.y) }
+
+priv fn copied_input(l: model.civil.SurfaceInput) -> model.civil.SurfaceInput {
+    model.civil.SurfaceInput {
+        surface: l.surface, kind: l.kind, flags: l.flags, objects: l.objects, offsets: l.offsets.clone(), points: l.points.clone(),
+        mid_ordinate: l.mid_ordinate, maximum_distance: l.maximum_distance, weeding_distance: l.weeding_distance,
+        weeding_angle: l.weeding_angle, boundary_type: l.boundary_type, non_destructive: l.non_destructive,
+    }
+}
+
+priv struct Shapes {
+    doc: model.doc.CadDocument
+    extended: model.extended.Entities
+}
+
+priv fn shapes_of(data: [u8]) -> Shapes fails { civil.record.Error } {
+    let doc = try { dwg.read.bytes(data)? }
+    catch { dwg.read.Error { msg } => fail civil.record.Error { msg } }
+    let extended = try { dwg.extended.read(data)? }
+    catch { _ => fail deny("The drawing's polylines cannot be read") }
+    Shapes { doc: move doc, extended: move extended }
+}
+
+priv fn shape_points(shapes: Shapes, handle: u64) -> Option<Vec<model.types.Vec3>> {
+    let out = Vec.new<model.types.Vec3>()
+    let lines = shapes.doc.lines.view_of()
+    for i in 0u64..lines.handle.len() {
+        if lines.handle[i] != handle { continue }
+        out.push(model.types.Vec3 { x: lines.x1[i], y: lines.y1[i], z: lines.z1[i] })
+        out.push(model.types.Vec3 { x: lines.x2[i], y: lines.y2[i], z: lines.z2[i] })
+        return .Some(move out)
+    }
+    let light = shapes.doc.lwpolylines.view_of()
+    let corners = shapes.doc.lw_verts.view_of()
+    for i in 0u64..light.handle.len() {
+        if light.handle[i] != handle { continue }
+        let start = light.vert_start[i].to_u64()
+        for k in start..start + light.vert_len[i].to_u64() {
+            out.push(model.types.Vec3 { x: corners.x[k], y: corners.y[k], z: light.elevation[i] })
+        }
+        if (light.poly_flags[i] & 1u16) != 0u16 && !out.is_empty() { out.push(out[0u64]) }
+        return .Some(move out)
+    }
+    let heavy = shapes.extended.polylines.view_of()
+    let vertices = shapes.extended.poly_verts.view_of()
+    for i in 0u64..heavy.handle.len() {
+        if heavy.handle[i] != handle || heavy.poly_kind[i] != model.extended.POLY_3D { continue }
+        let start = heavy.vert_start[i].to_u64()
+        for k in start..start + heavy.vert_len[i].to_u64() {
+            out.push(model.types.Vec3 { x: vertices.x[k], y: vertices.y[k], z: vertices.z[k] })
+        }
+        if (heavy.poly_flags[i] & 1u16) != 0u16 && !out.is_empty() { out.push(out[0u64]) }
+        return .Some(move out)
+    }
+    .None
+}
+
+priv fn filled_input(shapes: Shapes, held: model.civil.SurfaceInput, sources: [u64]) -> model.civil.SurfaceInput fails { civil.record.Error } {
+    let out = copied_input(held)
+    out.points = Vec.new<model.types.Vec3>()
+    out.offsets = Vec.new<u64>()
+    out.offsets.push(0u64)
+    for h in sources {
+        let points = shape_points(shapes, h) ?? fail deny("A line source is not a line, a polyline or a 3D polyline")
+        for p in points { out.points.push(p) }
+        out.offsets.push(out.points.len())
+    }
+    move out
+}
+
+priv fn group_positions(s: civil.record.Stored, group: u64) -> Vec<model.types.Vec3> fails { civil.record.Error } {
+    for held in s.scan.civil.groups {
+        if held.handle != group { continue }
+        let out = Vec.new<model.types.Vec3>()
+        if s.scan.civil.database is .Some(db) {
+            let wanted = Map.new<u32, bool>()
+            for n in held.numbers { wanted.insert(n, true) }
+            for p in db.points { if wanted.contains(p.number) { out.push(p.position) } }
+        }
+        return move out
+    }
+    fail deny("A point group source is not a point group")
+}
+
+priv fn resolved_definitions(s: civil.record.Stored, shapes: Shapes, definitions: [Definition]) -> Vec<Definition> fails { civil.record.Error } {
+    let out = Vec.with_capacity<Definition>(definitions.len())
+    for d in definitions {
+        let made = d.clone()
+        if d.sources.len() != definition_sources(d) { fail deny("A definition's sources do not match its kind") }
+        match d.operation {
+            .PointGroup => made.operation = .AddPoints(group_positions(s, d.sources[0u64])?)
+            .Breaklines(l) => made.operation = .Breaklines(filled_input(shapes, l, d.sources.view_of())?)
+            .Contours(l) => made.operation = .Contours(filled_input(shapes, l, d.sources.view_of())?)
+            .Boundary(l) => made.operation = .Boundary(filled_input(shapes, l, d.sources.view_of())?)
+            .DeleteLines(_) | .DeleteVertices(_) | .VerticesElevation(_, _, _) | .WallBreaklines(_, _, _) |
+            .Faces(_, _, _, _) | .TinDemFile(_, _, _) | .Smooth(_, _, _, _) => fail deny("Rebuilding a surface with this definition is not supported")
+            _ => {}
+        }
+        out.push(move made)
+    }
+    move out
+}
+
+priv fn brings_geometry(definitions: [Definition], pasted: [Vec<model.tin.Mesh>]) -> bool {
+    for list in pasted { if !list.is_empty() { return true } }
+    for d in definitions {
+        let found = match d.operation {
+            .AddPoints(p) => !p.is_empty()
+            .DrawingObjects(_, _, p) => !p.is_empty()
+            .Breaklines(l) => !l.points.is_empty()
+            .Contours(l) => !l.points.is_empty()
+            .Boundary(l) => !l.points.is_empty()
+            .AddVertex(_) | .VertexElevation(_) => true
+            _ => false
+        }
+        if found { return true }
+    }
+    false
+}
+
+priv fn all_finite(definitions: [Definition]) -> bool {
+    for d in definitions {
+        match d.operation {
+            .AddPoints(p) => { for v in p { if !finite3(v) { return false } } }
+            .DrawingObjects(_, _, p) => { for v in p { if !finite3(v) { return false } } }
+            .Breaklines(l) => { for v in l.points { if !finite3(v) { return false } } }
+            .Contours(l) => { for v in l.points { if !finite3(v) { return false } } }
+            .Boundary(l) => { for v in l.points { if !finite3(v) { return false } } }
+            .AddVertex(p) => { if !finite3(p) { return false } }
+            .VertexElevation(p) => { if !finite3(p) { return false } }
+            _ => {}
+        }
+    }
+    true
+}
+
+priv fn surface_inputs(s: civil.record.Stored, handle: u64) -> Option<History> {
+    s.scan.surface_history(s.rows.lookup(handle)?)
+}
+
+priv fn pastes_only(h: History) -> bool {
+    if !h.auto_rebuild || h.definitions.is_empty() { return false }
+    for d in h.definitions { if !(d.operation is .PasteSurface) { return false } }
+    true
+}
+
+priv fn paste_leaves(s: civil.record.Stored, handle: u64, mut path: Vec<u64>, mut out: Vec<model.tin.Mesh>) -> bool {
+    if listed(path.view_of(), handle) || path.len() > 64u64 || out.len() > 4096u64 { return false }
+    if surface_inputs(s, handle) is .Some(history) {
+        if pastes_only(history) {
+            path.push(handle)
+            for d in history.definitions {
+                if d.sources.is_empty() || !paste_leaves(s, d.sources[0u64], mut path, mut out) { return false }
+            }
+            let _ = path.pop() ?? 0u64
+            return true
+        }
+    }
+    let surfaces = s.scan.civil.tin_surfaces.view_of()
+    for i in 0u64..surfaces.handle.len() {
+        if surfaces.handle[i] != handle { continue }
+        out.push(model.tin.Store.source_mesh(s.scan.civil, i, true) ?? return false)
+        return true
+    }
+    false
+}
+
+priv fn pasted_meshes(s: civil.record.Stored, definitions: [Definition]) -> Vec<Vec<model.tin.Mesh>> fails { civil.record.Error } {
+    let out = Vec.with_capacity<Vec<model.tin.Mesh>>(definitions.len())
+    for d in definitions {
+        let list = Vec.new<model.tin.Mesh>()
+        if d.operation is .PasteSurface {
+            if d.sources.is_empty() { fail deny("A paste definition names no surface") }
+            let path = Vec.new<u64>()
+            if !paste_leaves(s, d.sources[0u64], mut path, mut list) { fail deny("A pasted surface has no triangles or pastes itself") }
+        }
+        out.push(move list)
+    }
+    move out
+}
+
+priv fn mark_hidden(mut mesh: model.tin.Mesh, hidden: [[model.types.Vec3; 3]]) {
+    if hidden.len() == 0u64 { return }
+    for i in 0u64..mesh.triangles.len() {
+        if i >= mesh.hidden.len() { break }
+        for wanted in hidden {
+            let matched = 0u64
+            for c in mesh.triangles[i] {
+                if c.to_u64() >= mesh.vertices.len() { continue }
+                let v = mesh.vertices[c.to_u64()]
+                for p in wanted {
+                    if std.f64.abs(v.x - p.x) <= 1e-9 && std.f64.abs(v.y - p.y) <= 1e-9 { matched = matched + 1u64; break }
+                }
+            }
+            if matched == 3u64 { mesh.hidden[i] = true }
+        }
+    }
+}
+
+priv fn built_mesh(definitions: [Definition], crossing: i32, pasted: [Vec<model.tin.Mesh>], units: i32, handle: u64, hidden: [[model.types.Vec3; 3]]) -> model.civil.Store needs { SurfaceBuild } fails { civil.record.Error } {
+    if !brings_geometry(definitions, pasted) { return empty_shell(handle) }
+    if !all_finite(definitions) { fail deny("A surface needs finite points") }
+    let mesh = SurfaceBuild.build(definitions, crossing, pasted, model.geo.metres(units))
+        ?? fail deny("A surface needs three or more finite points, distinct in plan, and pasted surfaces that overlay")
+    mark_hidden(mut mesh, hidden)
+    mesh.store(handle) ?? fail deny("The built triangles do not form a surface")
+}
+
+pub fn from_definitions(data: [u8], properties: Properties, definitions: [Definition], auto_rebuild: bool, crossing: i32, hidden: [[model.types.Vec3; 3]], units: i32) -> civil.record.Added needs { SurfaceBuild } fails { civil.record.Error } {
+    if definitions.len() > 31u64 { fail deny("A surface holds at most 31 definitions") }
+    let s = civil.record.open_stored(data)?
+    surface_tree(mut s)?
+    let shapes = shapes_of(data)?
+    let resolved = resolved_definitions(s, shapes, definitions)?
+    let pasted = pasted_meshes(s, resolved.view_of())?
+    let handle = s.allocate()
+    let store = built_mesh(resolved.view_of(), crossing, pasted.view_of(), units, handle, hidden)?
+    let snapshot: Option<u64> = .None
+    let count = 0u64
+    for i in 0u64..definitions.len() {
+        if !(definitions[i].operation is .Snapshot(_)) { continue }
+        count = count + 1u64
+        if count > 1u64 { fail deny("A surface holds one snapshot") }
+        let part = built_mesh(resolved.view_of()[0u64..i], crossing, pasted.view_of()[0u64..i], units, handle, hidden)?
+        if !append_surface(mut store, part) { fail deny("A snapshot needs a surface of three or more points before it") }
+        snapshot = .Some(1u64)
+    }
+    let history = History.new()
+    history.auto_rebuild = auto_rebuild
+    for i in 0u64..definitions.len() {
+        let made = definitions[i].clone()
+        if made.id == [0u8; 16] { made.id = offset_guid(handle, 0x300u32 + i.to_u32()) }
+        history.definitions.push(move made)
+    }
+    place_surface(mut s, properties, store, snapshot, mut history)?
+}
+
+priv fn append_surface(mut into: model.civil.Store, from: model.civil.Store) -> bool {
+    let row = from.tin_surfaces.view_of()
+    if row.handle.len() != 1u64 { return false }
+    let vertices = from.tin_verts.view_of()
+    let triangles = from.tin_tris.view_of()
+    let vert_start = into.tin_verts.len().to_u32()
+    let tri_start = into.tin_tris.len().to_u32()
+    for i in 0u64..vertices.x.len() {
+        into.tin_verts.push(move model.civil.TinVertex { flags: vertices.flags[i], triangle: vertices.triangle[i], x: vertices.x[i], y: vertices.y[i], z: vertices.z[i] })
+    }
+    for i in 0u64..triangles.flags.len() {
+        into.tin_tris.push(move model.civil.TinTriangle {
+            flags: triangles.flags[i], reserved: triangles.reserved[i], neighbor0: triangles.neighbor0[i], neighbor1: triangles.neighbor1[i],
+            neighbor2: triangles.neighbor2[i], i0: triangles.i0[i], i1: triangles.i1[i], i2: triangles.i2[i],
+        })
+    }
+    into.tin_surfaces.push(move model.civil.TinSurfaceRow {
+        handle: row.handle[0u64], vert_start, vert_len: row.vert_len[0u64], tri_start, tri_len: row.tri_len[0u64],
+        min_z: row.min_z[0u64], max_z: row.max_z[0u64],
+    })
+    true
+}
+
+priv struct HeldSurface {
+    history: History
+    name: str
+    description: str
+}
+
+priv fn held_surface(s: civil.record.Stored, surface: u64) -> HeldSurface fails { civil.record.Error } {
+    if s.class_of(surface) != "AECC_TIN_SURFACE" { fail deny("Not a TIN surface") }
+    let history = surface_inputs(s, surface) ?? fail deny("The surface's definitions do not read")
+    let texts = texts_of(s, surface)
+    if texts.len() < 3u64 { fail deny("The surface's name does not read") }
+    let name = texts[texts.len() - 3u64].clone()
+    let description = texts[texts.len() - 2u64].clone()
+    HeldSurface { history: move history, name, description }
+}
+
+priv fn put_surface(mut s: civil.record.Stored, surface: u64, mut held: HeldSurface, store: model.civil.Store, snapshot: Option<u64>) -> bool {
+    if held.history.style == 0u64 { held.history.style = surface_style_of(s) ?? 0u64 }
+    let made = tin_history(store, 0u64, snapshot, held.name, held.description, held.history) ?? return false
+    let body = s.body(surface) ?? return false
+    body.main = made.main.clone()
+    body.text = made.text.clone()
+    body.references = made.references.clone()
+    s.put(move body)
+}
+
+priv fn rebuilt_surface(mut s: civil.record.Stored, shapes: Shapes, surface: u64, mut held: HeldSurface, built: [Definition], units: i32) -> bool needs { SurfaceBuild } fails { civil.record.Error } {
+    let base = 0u64
+    let stored = false
+    for i in 0u64..built.len() {
+        if !(built[i].operation is .Snapshot(_)) { continue }
+        let rebuildable_before = i > 0u64 && all_rebuildable(built[0u64..i])
+        if !rebuildable_before { base = i; stored = true }
+    }
+    let resolved = resolved_definitions(s, shapes, built[if stored { base + 1u64 } else { 0u64 }..built.len()])?
+    let pasted = pasted_meshes(s, resolved.view_of())?
+    let store = model.civil.Store.new()
+    let snapshot: Option<u64> = .None
+    if stored {
+        let kept = model.civil.Store.new()
+        if !s.snapshot(surface, mut kept) { fail deny("The surface's snapshot does not read") }
+        let under = model.tin.Store.source_mesh(kept, 0u64, true) ?? fail deny("The surface's snapshot has no triangles")
+        let all = Vec.new<Definition>()
+        all.push(move Definition.new([0u8; 16], .PasteSurface))
+        for d in resolved { all.push(move d.clone()) }
+        let sheets = Vec.new<Vec<model.tin.Mesh>>()
+        let first = Vec.new<model.tin.Mesh>()
+        first.push(move under)
+        sheets.push(move first)
+        for list in pasted {
+            let copy = Vec.new<model.tin.Mesh>()
+            for m in list { copy.push(model.tin.Mesh { vertices: m.vertices.clone(), triangles: m.triangles.clone(), hidden: m.hidden.clone() }) }
+            sheets.push(move copy)
+        }
+        store = built_mesh(all.view_of(), 0i32, sheets.view_of(), units, surface, [])?
+        if !s.snapshot(surface, mut store) { fail deny("The surface's snapshot does not read") }
+        snapshot = .Some(1u64)
+    } else {
+        store = built_mesh(resolved.view_of(), 0i32, pasted.view_of(), units, surface, [])?
+        for i in 0u64..resolved.len() {
+            if !(resolved[i].operation is .Snapshot(_)) { continue }
+            let part = built_mesh(resolved.view_of()[0u64..i], 0i32, pasted.view_of()[0u64..i], units, surface, [])?
+            if !append_surface(mut store, part) { fail deny("A snapshot needs a surface of three or more points before it") }
+            snapshot = .Some(1u64)
+        }
+    }
+    put_surface(mut s, surface, mut held, store, snapshot)
+}
+
+priv fn rebuildable(op: Operation) -> bool {
+    match op {
+        .AddPoints(_) | .PointGroup | .Breaklines(_) | .Contours(_) | .Boundary(_) | .AddVertex(_) | .DeleteVertex(_) |
+        .MoveVertex(_, _) | .VertexElevation(_) | .SwapEdge(_) | .AddLine(_, _) | .DeleteLine(_) | .Raise(_) | .PasteSurface |
+        .DrawingObjects(_, _, _) => true
+        _ => false
+    }
+}
+
+priv fn all_rebuildable(definitions: [Definition]) -> bool {
+    for d in definitions { if !rebuildable(d.operation) { return false } }
+    true
+}
+
+priv fn copied_definitions(definitions: [Definition]) -> Vec<Definition> {
+    let out = Vec.with_capacity<Definition>(definitions.len())
+    for d in definitions { out.push(move d.clone()) }
+    move out
+}
+
+priv fn update_surface(data: [u8], surface: u64, asked: Definition, points: [model.types.Vec3], units: i32) -> Vec<u8> needs { SurfaceBuild } fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    let held = held_surface(s, surface)?
+    let shapes = shapes_of(data)?
+    let added = asked.clone()
+    added.id = offset_guid(surface, 0x300u32 + held.history.definitions.len().to_u32())
+    let built = copied_definitions(held.history.definitions.view_of())
+    if points.len() == 0u64 { built.push(move added.clone()) }
+    else {
+        let all = Vec.with_capacity<model.types.Vec3>(points.len())
+        for p in points { all.push(p) }
+        built.push(move Definition.new(added.id, .AddPoints(move all)))
+    }
+    held.history.definitions.push(move added)
+    if !rebuilt_surface(mut s, shapes, surface, mut held, built.view_of(), units)? { fail deny("The surface cannot be written") }
+    s.finish()?
+}
+
+priv fn line_definition(move op: Operation, name: str, lines: [u64]) -> Definition {
+    let d = Definition.new([0u8; 16], move op)
+    d.texts.push(name.clone())
+    for h in lines { d.sources.push(h) }
+    if lines.len() > 0u64 && d.kind >= 13i32 && d.kind <= 15i32 { d.flags = d.flags | 4i32 }
+    move d
+}
+
+priv fn held_input(kind: i32, objects: u64, mid_ordinate: f64) -> model.civil.SurfaceInput {
+    let offsets = Vec.new<u64>()
+    offsets.push(0u64)
+    model.civil.SurfaceInput {
+        surface: 0u64, kind, flags: 0i32, objects: objects.to_u32(), offsets: move offsets, points: Vec.new<model.types.Vec3>(),
+        mid_ordinate, maximum_distance: 0.0, weeding_distance: 0.0, weeding_angle: 0.0, boundary_type: 0i32, non_destructive: false,
+    }
+}
+
+priv fn measure(value: f64) -> bool { std.f64.is_finite(value) && value >= 0.0 }
+
+pub fn add_boundary(data: [u8], surface: u64, boundary_type: i32, non_destructive: bool, lines: [u64], mid_ordinate: f64, name: str, units: i32) -> Vec<u8> needs { SurfaceBuild } fails { civil.record.Error } {
+    if lines.len() == 0u64 || lines.len() > 4096u64 { fail deny("A boundary needs a line or a polyline to run along") }
+    if !measure(mid_ordinate) { fail deny("A boundary needs a finite mid-ordinate distance from 0") }
+    if name == "" { fail deny("A boundary needs a name") }
+    let held = held_input(13i32, lines.len(), mid_ordinate)
+    held.boundary_type = boundary_type
+    held.non_destructive = non_destructive
+    update_surface(data, surface, line_definition(.Boundary(move held), name, lines), [], units)?
+}
+
+pub fn add_breakline(data: [u8], surface: u64, kind: i32, lines: [u64], mid_ordinate: f64, maximum_distance: f64, weeding_distance: f64, weeding_angle: f64, name: str, units: i32) -> Vec<u8> needs { SurfaceBuild } fails { civil.record.Error } {
+    if lines.len() == 0u64 || lines.len() > 4096u64 { fail deny("A breakline needs a line or a polyline to run along") }
+    if name == "" { fail deny("A breakline needs a name") }
+    if !measure(mid_ordinate) || !measure(maximum_distance) || !measure(weeding_distance) || !measure(weeding_angle) {
+        fail deny("A breakline needs finite distances and angle from 0")
+    }
+    let held = held_input(kind, lines.len(), mid_ordinate)
+    held.maximum_distance = maximum_distance
+    held.weeding_distance = weeding_distance
+    held.weeding_angle = weeding_angle
+    update_surface(data, surface, line_definition(.Breaklines(move held), name, lines), [], units)?
+}
+
+pub fn add_points(data: [u8], surface: u64, path: str, format: u64, points: [model.types.Vec3], file_time: u64, options: u8, units: i32) -> Vec<u8> needs { SurfaceBuild } fails { civil.record.Error } {
+    if path == "" { fail deny("A point file needs its path") }
+    if options > 7u8 { fail deny("A point file keeps three option bits") }
+    if points.len() == 0u64 { fail deny("A point file needs its parsed points") }
+    let definition = Definition.new([0u8; 16], .PointFile(file_time, options))
+    definition.texts.push(path.clone())
+    definition.sources.push(format)
+    update_surface(data, surface, definition, points, units)?
+}
+
+pub fn add_edit(data: [u8], surface: u64, operation: Operation, units: i32) -> Vec<u8> needs { SurfaceBuild } fails { civil.record.Error } {
+    let valid = match operation {
+        .AddVertex(p) => finite3(p)
+        .VertexElevation(p) => finite3(p)
+        .DeleteVertex(p) => finite2(p)
+        .SwapEdge(p) => finite2(p)
+        .DeleteLine(p) => finite2(p)
+        .MoveVertex(a, b) => finite2(a) && finite2(b)
+        .AddLine(a, b) => finite2(a) && finite2(b)
+        .Raise(d) => std.f64.is_finite(d)
+        _ => false
+    }
+    if !valid { fail deny("Not a surface edit with finite coordinates") }
+    update_surface(data, surface, Definition.new([0u8; 16], operation.clone()), [], units)?
+}
+
+priv fn reaches(s: civil.record.Stored, from: u64, target: u64, mut seen: Map<u64, bool>) -> bool {
+    if from == target { return true }
+    if seen.contains(from) { return false }
+    seen.insert(from, true)
+    if surface_inputs(s, from) is .Some(history) {
+        for d in history.definitions {
+            if d.operation is .PasteSurface && !d.sources.is_empty() && reaches(s, d.sources[0u64], target, mut seen) { return true }
+        }
+    }
+    false
+}
+
+priv fn replaced_surface(data: [u8], surface: u64, definitions: [Definition], auto_rebuild: bool, keep_definitions: bool, units: i32) -> Vec<u8> needs { SurfaceBuild } fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    let held = held_surface(s, surface)?
+    if definitions.len() > 31u64 || !all_rebuildable(definitions) { fail deny("A definition's geometry is not kept in the drawing") }
+    for d in definitions {
+        if !(d.operation is .PasteSurface) { continue }
+        if keep_definitions { fail deny("The surface's geometry is built from lines and boundaries only") }
+        let seen = Map.new<u64, bool>()
+        if d.sources.is_empty() || reaches(s, d.sources[0u64], surface, mut seen) { fail deny("Surfaces paste each other in a cycle") }
+    }
+    let shapes = shapes_of(data)?
+    let resolved = resolved_definitions(s, shapes, definitions)?
+    let pasted = pasted_meshes(s, resolved.view_of())?
+    let store = built_mesh(resolved.view_of(), 0i32, pasted.view_of(), units, surface, [])?
+    if !keep_definitions {
+        held.history.auto_rebuild = auto_rebuild
+        let next = Vec.with_capacity<Definition>(definitions.len())
+        for i in 0u64..definitions.len() {
+            let made = definitions[i].clone()
+            if made.id == [0u8; 16] { made.id = offset_guid(surface, 0x300u32 + i.to_u32()) }
+            next.push(move made)
+        }
+        held.history.definitions = move next
+    }
+    if !put_surface(mut s, surface, mut held, store, .None) { fail deny("The surface cannot be written") }
+    s.finish()?
+}
+
+pub fn set_definitions(data: [u8], surface: u64, definitions: [Definition], auto_rebuild: bool, units: i32) -> Vec<u8> needs { SurfaceBuild } fails { civil.record.Error } {
+    replaced_surface(data, surface, definitions, auto_rebuild, false, units)?
+}
+
+pub fn set_triangles(data: [u8], surface: u64, geometry: [Definition], units: i32) -> Vec<u8> needs { SurfaceBuild } fails { civil.record.Error } {
+    replaced_surface(data, surface, geometry, false, true, units)?
+}
+
+pub fn rebuild(data: [u8], surface: u64, units: i32) -> Vec<u8> needs { SurfaceBuild } fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    let held = held_surface(s, surface)?
+    set_definitions(data, surface, held.history.definitions.view_of(), held.history.auto_rebuild, units)?
+}
+
+pub fn rebuild_pasting(data: [u8], changed: u64, units: i32) -> (Vec<u8>, Vec<u64>) needs { SurfaceBuild } fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    let surfaces = Vec.new<u64>()
+    let sources = Vec.new<Vec<u64>>()
+    for h in s.civil_records() {
+        if s.class_of(h) != "AECC_TIN_SURFACE" { continue }
+        if surface_inputs(s, h) is .Some(history) {
+            if !history.auto_rebuild { continue }
+            let list = Vec.new<u64>()
+            for d in history.definitions { if d.operation is .PasteSurface && !d.sources.is_empty() { list.push(d.sources[0u64]) } }
+            surfaces.push(h)
+            sources.push(move list)
+        }
+    }
+    let reached = Map.new<u64, bool>()
+    let todo = Vec.new<u64>()
+    todo.push(changed)
+    while !todo.is_empty() {
+        let h = todo.pop() ?? break
+        for i in 0u64..surfaces.len() {
+            if listed(sources[i].view_of(), h) && !reached.contains(surfaces[i]) {
+                reached.insert(surfaces[i], true)
+                todo.push(surfaces[i])
+            }
+        }
+    }
+    if reached.contains(changed) { fail deny("Surfaces paste each other in a cycle") }
+    let left = Vec.new<u64>()
+    for i in 0u64..surfaces.len() { if reached.contains(surfaces[i]) { left.push(i) } }
+    let order = Vec.new<u64>()
+    while !left.is_empty() {
+        let waiting = Map.new<u64, bool>()
+        for i in left { waiting.insert(surfaces[i], true) }
+        let next = Vec.new<u64>()
+        let before = order.len()
+        for i in left {
+            let blocked = false
+            for h in sources[i] { if waiting.contains(h) { blocked = true } }
+            if blocked { next.push(i) } else { order.push(surfaces[i]) }
+        }
+        if order.len() == before { fail deny("Surfaces paste each other in a cycle") }
+        left = move next
+    }
+    let drawing = Vec.with_capacity<u8>(data.len())
+    for byte in data { drawing.push(byte) }
+    for h in order { drawing = rebuild(drawing.view_of(), h, units)? }
+    (move drawing, move order)
+}
+
+pub fn add_composite(data: [u8], properties: Properties, members: [u64], units: i32) -> civil.record.Added needs { SurfaceBuild } fails { civil.record.Error } {
+    if members.len() == 0u64 || members.len() > 31u64 { fail deny("A composite needs one to 31 members") }
+    let s = civil.record.open_stored(data)?
+    let seen = Map.new<u64, bool>()
+    let definitions = Vec.new<Definition>()
+    for h in members {
+        if seen.contains(h) { fail deny("A composite member is given twice") }
+        seen.insert(h, true)
+        let held = held_surface(s, h)?
+        let d = Definition.new([0u8; 16], .PasteSurface)
+        d.texts.push(held.name.clone())
+        d.sources.push(h)
+        definitions.push(move d)
+    }
+    from_definitions(data, properties, definitions.view_of(), true, 0i32, [], units)?
+}
+
+priv fn dropped_links(b: dwg.write.Body, gone: u64) -> bits.stream.BitWriter {
+    let out = bits.stream.BitWriter.new(.AC1032)
+    let links = b.links()
+    let raw = b.references.buffer.view_of()
+    let r = bits.stream.BitCursor.slice(0u64, raw.len(), .AC1032)
+    for link in links {
+        let (code, value) = r.read_handle(raw)
+        if link != gone { out.write_handle(code, value) }
+    }
+    out
+}
+
+pub fn remove(data: [u8], surface: u64) -> Vec<u8> fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    if s.class_of(surface) != "AECC_TIN_SURFACE" { fail deny("The TIN surface was not found") }
+    for h in s.civil_records() {
+        if h == surface { continue }
+        let row = s.rows.lookup(h) ?? continue
+        if s.scan.records[row].is_object { continue }
+        let body = s.body(h) ?? continue
+        if !listed(body.links().view_of(), surface) { continue }
+        body.references = dropped_links(body, surface)
+        if !s.put(move body) { fail deny("A record that names the surface cannot be written again") }
+    }
+    if !s.remove(surface) { fail deny("The TIN surface cannot be removed") }
+    s.finish()?
+}

@@ -1,0 +1,236 @@
+namespace arch.style
+
+priv fn batch_rejected(data: [u8], operations: [(u64, civil.record.ArchEdit)]) -> bool {
+    try {
+        let _ = arch.record.patch(data, operations)?
+        false
+    } catch {
+        civil.record.Error { msg: _ } => true
+    }
+}
+
+priv fn rectangle(scan: civil.record.DwgScan, handle: u64) -> Option<civil.record.Graphics> {
+    let i = 0u64
+    while i < scan.records.len() {
+        if scan.records[i].handle == handle { return scan.graphics(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+test "architecture patch rewrites native frames and cached profiles and rejects invalid batches" {
+    let d = model.doc.CadDocument.new()
+    let objects = dwg.write.NamedObjects.new()
+    let styles = standard(mut objects, 500u64, [.Wall, .Door, .Window]) ?? Standard { material: 0u64 }
+    let wall = model.arch.WallRow { handle: 701u64, x2: 5.0, width: 0.25, height: 3.5 }
+    let door = model.arch.DoorRow { handle: 702u64, x: 5.0, y: 8.0, width: 850.0, height: 2010.0, rotation: 90.0 }
+    let window = model.arch.WindowRow { handle: 703u64, width: 1100.0, height: 950.0, sill_height: 600.0 }
+    if styles.wall(wall) is .Some(body) { objects.aec.push(move body) }
+    if styles.door(door) is .Some(body) { objects.aec.push(move body) }
+    if styles.window(window) is .Some(body) { objects.aec.push(move body) }
+    let raw = dwg.write.objects(d, objects)?
+    let before = civil.record.scan(raw.view_of())?
+    let a = before.arch.walls.view_of().handle[0u64]
+    let b = before.arch.doors.view_of().handle[0u64]
+    let c = before.arch.windows.view_of().handle[0u64]
+    let edit = civil.record.ArchEdit.Wall(model.types.Vec2 { x: 2.0, y: 1.0 }, model.types.Vec2 { x: 5.0, y: 5.0 }, 0.5, 4.0)
+    let after = arch.record.patch(raw.view_of(), [(a, edit), (b, civil.record.ArchEdit.Opening(900.0, 2100.0)), (c, civil.record.ArchEdit.Opening(1000.0, 810.0))])?
+    let scan = civil.record.scan(after.view_of())?
+    assert scan.arch.walls.view_of().height[0u64] == 4.0 && scan.arch.walls.view_of().width[0u64] == 0.5
+    assert scan.arch.walls.view_of().x1[0u64] == 2.0 && scan.arch.walls.view_of().y2[0u64] == 5.0
+    assert scan.arch.doors.view_of().width[0u64] == 900.0 && scan.arch.doors.view_of().height[0u64] == 2100.0
+    assert scan.arch.windows.view_of().width[0u64] == 1000.0 && scan.arch.windows.view_of().height[0u64] == 810.0
+    assert scan.placements[0u64].style == before.placements[0u64].style
+    let outline = rectangle(scan, a)
+    assert outline is .Some(_)
+    if outline is .Some(g) {
+        assert civil.record.near_dimension(g.points[0u64].x, 2.2) && civil.record.near_dimension(g.points[0u64].y, 0.85)
+    }
+    let door_plan = rectangle(scan, b)
+    assert door_plan is .Some(_)
+    if door_plan is .Some(g) {
+        assert civil.record.near_dimension(g.points[2u64].x, -1015.0) && civil.record.near_dimension(g.points[2u64].y, 1008.0)
+    }
+    assert batch_rejected(raw.view_of(), [(a, edit), (a, edit)])
+    assert batch_rejected(raw.view_of(), [(a, edit), (c, civil.record.ArchEdit.Opening(0.0, 900.0))])
+    assert batch_rejected(raw.view_of(), [(b, edit)])
+}
+
+test "architecture patch updates both member lengths and requires all eight section corners" {
+    let w = bits.stream.BitWriter.new(.AC1032)
+    measured_double(mut w, 100u64, -50.0)
+    measured_double(mut w, 166u64, -100.0)
+    measured_double(mut w, 232u64, 900.0)
+    measured_double(mut w, 304u64, 100.0)
+    measured_double(mut w, 376u64, 200.0)
+    w.seek(453u64)
+    w.write_3bd(bits.version.Pt3 { x: 25.0 })
+    w.write_3bd(bits.version.Pt3 { x: 1.0 })
+    w.write_3bd(bits.version.Pt3 { y: 1.0 })
+    w.write_3bd(bits.version.Pt3.z_axis())
+    measured_double(mut w, 934u64, 900.0)
+    let bytes = w.into_bytes()
+    let cursor = bits.stream.BitCursor.slice(0u64, bytes.len(), .AC1032)
+    let g = civil.record.Graphics {
+        profiles: Vec.new<(u64, u64)>(), points: Vec.new<bits.version.Pt3>(),
+        labels: Vec.new<model.arch.Label>(), offsets: Vec.new<u64>(),
+    }
+    for x in [25.0f64, 925.0] {
+        for y in [-50.0f64, 50.0] {
+            for z in [-100.0f64, 100.0] {
+                g.points.push(bits.version.Pt3 { x, y, z })
+            }
+        }
+    }
+    let changes = Vec.new<civil.record.Change>()
+    assert civil.record.member_length(bytes.view_of(), cursor, 0u64, 1u64, 1350.0, mut g, mut changes)
+    assert g.points[0u64].x == 25.0 && g.points[7u64].x == 1375.0
+    assert changes.len() == 2u64 && changes[0u64].start == 232u64 && changes[1u64].start == 934u64
+    let record = civil.record.write_changes(g, changes.view_of(), bytes.view_of(), 1000u64)
+    assert record is .Some(_)
+    if record is .Some(raw) {
+        let body = bits.stream.BitCursor.slice(3u64, bytes.len(), .AC1032)
+        let member = civil.record.structural_member(body, raw.view_of(), 0u64, 1u64)
+        assert member is .Some(_)
+        if member is .Some(m) { assert m.length == 1350.0 }
+    }
+    let i = 4u64
+    while i < 8u64 { g.points[i].x = 925.0; i = i + 1u64 }
+    let _ = g.points.pop()?
+    assert !civil.record.member_length(bytes.view_of(), cursor, 0u64, 1u64, 1350.0, mut g, mut changes)
+}
+
+test "architecture patch grows compact dimensions without shifting handle data into the body" {
+    let g = civil.record.Graphics {
+        profiles: Vec.new<(u64, u64)>(), points: Vec.new<bits.version.Pt3>(),
+        labels: Vec.new<model.arch.Label>(), offsets: Vec.new<u64>(),
+    }
+    let edits = [civil.record.Change { start: 0u64, end: 2u64, value: 3600.0 }, civil.record.Change { start: 2u64, end: 4u64, value: 900.0 }]
+    let record = civil.record.write_changes(g, edits, [0x6Au8, 0xBCu8], 4u64)
+    assert record is .Some(_)
+    if record is .Some(raw) {
+        assert raw.len() == 23u64
+        let r = bits.stream.BitCursor.slice(3u64, 18u64, .AC1032)
+        assert r.read_bd(raw.view_of()) == 3600.0
+        assert r.read_bd(raw.view_of()) == 900.0
+        assert r.read_byte(raw.view_of()) == 0xABu8
+        assert raw[2u64] == 12u8
+    }
+}
+
+test "architecture patch changes a chain in one drawing transaction" {
+    let d = model.doc.CadDocument.new()
+    let objects = dwg.write.NamedObjects.new()
+    let styles = standard(mut objects, 500u64, [.Wall]) ?? Standard { material: 0u64 }
+    let a = model.arch.WallRow { handle: 401u64, x2: 5.0 }
+    let b = model.arch.WallRow { handle: 402u64, x1: 5.0, x2: 5.0, y1: 5.0 }
+    if styles.wall(a) is .Some(body) { objects.aec.push(move body) }
+    if styles.wall(b) is .Some(body) { objects.aec.push(move body) }
+    let data = dwg.write.objects(d, objects)?
+    let scan = civil.record.scan(data.view_of())?
+    let chains = scan.arch.continuous_walls()
+    assert chains.len() == 1u64
+    let points = [model.types.Vec2 {}, model.types.Vec2 { x: 7.0 }, model.types.Vec2 { x: 7.0, y: 4.0 }]
+    let out = arch.wall.patch_continuous(data.view_of(), chains[0u64], points, 0.45, 3.5)?
+    let changed_scan = civil.record.scan(out.view_of())?
+    let result = changed_scan.arch.continuous_walls()
+    assert result.len() == 1u64
+    assert result[0u64].height == 3.5 && result[0u64].width == 0.45
+    assert changed_scan.arch.wall_length() == 11.0
+    assert result[0u64].points[1u64].x == 7.0 && result[0u64].points[2u64].y == 4.0
+}
+
+test "architecture bounds follow the original wall direction and reject slanted walls" {
+    let objects = dwg.write.NamedObjects.new()
+    let styles = standard(mut objects, 500u64, [.Wall]) ?? Standard { material: 0u64 }
+    let a = model.arch.WallRow { handle: 401u64, x1: 5.0, height: 4.0 }
+    let b = model.arch.WallRow { handle: 402u64, y1: 5.0 }
+    if styles.wall(a) is .Some(body) { objects.aec.push(move body) }
+    if styles.wall(b) is .Some(body) { objects.aec.push(move body) }
+    let data = dwg.write.objects(model.doc.CadDocument.new(), objects)?
+    let scan = civil.record.scan(data.view_of())?
+    let h = scan.arch.walls.view_of().handle
+    let low = model.types.Vec2 { x: -2.0, y: 1.0 }
+    let high = model.types.Vec2 { x: 4.0, y: 5.0 }
+    let edit = civil.record.ArchEdit.Bounds(low, high)
+    let out = arch.record.patch(data.view_of(), [(h[0u64], edit), (h[1u64], edit)])?
+    let result = civil.record.scan(out.view_of())?
+    let walls = result.arch.walls.view_of()
+    assert walls.x1[0u64] == 4.0 && walls.x2[0u64] == -2.0 && walls.y1[0u64] == 3.0
+    assert walls.y1[1u64] == 5.0 && walls.y2[1u64] == 1.0 && walls.x2[1u64] == 1.0
+    assert walls.width[0u64] == 4.0 && walls.height[0u64] == 4.0 && walls.width[1u64] == 6.0
+    assert batch_rejected(out.view_of(), [(h[0u64], civil.record.ArchEdit.Bounds(high, low))])
+    let edge = civil.record.ArchEdit.Rectangle(model.types.Vec2 {}, model.types.Vec2 { x: 3.0, y: 4.0 }, 2.0)
+    let diagonal = arch.record.patch(out.view_of(), [(h[0u64], edge)])?
+    let updated = civil.record.scan(diagonal.view_of())?
+    let v = updated.arch.walls.view_of()
+    assert civil.record.near_dimension(v.x1[0u64], -0.8) && civil.record.near_dimension(v.y1[0u64], 0.6)
+    assert civil.record.near_dimension(v.x2[0u64], 2.2) && civil.record.near_dimension(v.y2[0u64], 4.6)
+    assert v.width[0u64] == 2.0 && v.height[0u64] == 4.0
+    assert batch_rejected(diagonal.view_of(), [(h[0u64], edit)])
+}
+
+test "architecture profile edits accept only uniform XY shifts and preserve the native frame" {
+    let objects = dwg.write.NamedObjects.new()
+    let styles = standard(mut objects, 500u64, [.Wall]) ?? Standard { material: 0u64 }
+    let wall = model.arch.WallRow { handle: 401u64, x2: 3.0, y2: 4.0 }
+    if styles.wall(wall) is .Some(body) { objects.aec.push(move body) }
+    let data = dwg.write.objects(model.doc.CadDocument.new(), objects)?
+    let scan = civil.record.scan(data.view_of())?
+    let h = scan.arch.walls.view_of().handle[0u64]
+    assert scan.graphics(scan.records.len()) is .None
+    let shape = rectangle(scan, h)
+    assert shape is .Some(_)
+    if shape is .Some(g) {
+        let target = Vec.new<bits.version.Pt3>()
+        for p in g.points { target.push(bits.version.Pt3 { x: p.x + 8.0, y: p.y - 4.0, z: p.z }) }
+        let edit = g.reshape(target.view_of())
+        assert edit is .Some(_)
+        if edit is .Some(action) {
+            let out = arch.record.patch(data.view_of(), [(h, action)])?
+            let result = civil.record.scan(out.view_of())?
+            let v = result.arch.walls.view_of()
+            assert civil.record.near_dimension(v.x1[0u64], 8.0) && civil.record.near_dimension(v.y1[0u64], -4.0)
+            assert civil.record.near_dimension(v.x2[0u64], 11.0) && civil.record.near_dimension(v.y2[0u64], 0.0)
+            let preview = rectangle(result, h)
+            assert preview is .Some(_)
+            if preview is .Some(q) {
+                assert q.profiles.len() == 1u64 && q.points.len() == target.len()
+                let i = 0u64
+                while i < q.points.len() {
+                    assert civil.record.near_dimension(q.points[i].x, target[i].x) && civil.record.near_dimension(q.points[i].y, target[i].y)
+                    i = i + 1u64
+                }
+            }
+        }
+        target[1u64].x = target[1u64].x + 0.001
+        assert g.reshape(target.view_of()) is .None
+        target[1u64].x = g.points[1u64].x + 8.0
+        target[0u64].z = 1.0
+        assert g.reshape(target.view_of()) is .None
+        let _ = target.pop()?
+        assert g.reshape(target.view_of()) is .None
+    }
+}
+
+test "a created wall reports its baseline and body offsets and a tiny width is refused" {
+    let objects = dwg.write.NamedObjects.new()
+    let styles = standard(mut objects, 500u64, [.Wall]) ?? Standard { material: 0u64 }
+    let wall = model.arch.WallRow { handle: 401u64, x1: 1.0, x2: 4.0, y2: 4.0, width: 0.5, height: 3.0 }
+    if styles.wall(wall) is .Some(body) { objects.aec.push(move body) }
+    let data = dwg.write.objects(model.doc.CadDocument.new(), objects)?
+    let scan = civil.record.scan(data.view_of())?
+    let i = 0u64
+    while i < scan.records.len() && scan.records[i].handle != scan.arch.walls.view_of().handle[0u64] { i = i + 1u64 }
+    let shape = arch.wall.geometry(scan, i)
+    assert shape is .Some(_)
+    if shape is .Some(w) {
+        assert w.start.x == 1.0 && w.start.y == 0.0 && civil.record.near_dimension(w.end.x, 4.0) && civil.record.near_dimension(w.end.y, 4.0)
+        assert w.width == 0.5 && w.height == 3.0 && w.justification == -1.0
+        let (low, high) = w.body_offsets()
+        assert low == -0.25 && high == 0.25
+    }
+    assert arch.wall.geometry(scan, scan.records.len()) is .None
+    let thin = civil.record.ArchEdit.Rectangle(model.types.Vec2 {}, model.types.Vec2 { x: 3.0, y: 4.0 }, 1.0e-20)
+    assert batch_rejected(data.view_of(), [(scan.arch.walls.view_of().handle[0u64], thin)])
+}

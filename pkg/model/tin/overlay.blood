@@ -1,0 +1,202 @@
+namespace model.tin
+
+@derive(Copy, Eq)
+pub enum MergeKeep { Minimum, Maximum, Last, Difference }
+
+pub struct Mesh {
+    pub vertices: Vec<model.types.Vec3> = Vec.new<model.types.Vec3>()
+    pub triangles: Vec<[u32; 3]> = Vec.new<[u32; 3]>()
+    pub hidden: Vec<bool> = Vec.new<bool>()
+}
+
+pub fn Mesh.store(m: Mesh, handle: u64) -> Option<model.civil.Store> {
+    from_triangles(handle, m.vertices.view_of(), m.triangles.view_of(), m.hidden.view_of())
+}
+
+priv fn distance2(a: model.types.Vec3, b: model.types.Vec3) -> f64 {
+    let x = a.x - b.x
+    let y = a.y - b.y
+    x * x + y * y
+}
+
+priv fn usable(a: model.types.Vec3, b: model.types.Vec3, c: model.types.Vec3) -> bool {
+    let longest = std.f64.max(distance2(a, b), std.f64.max(distance2(b, c), distance2(c, a)))
+    orient(a, b, c) > longest * 1e-12
+}
+
+pub fn Store.source_mesh(store: model.civil.Store, index: u64, filter: bool) -> Option<Mesh> {
+    let s = store.tin_surfaces.view_of()
+    if index >= s.handle.len() { return .None }
+    let t = store.tin_tris.view_of()
+    let v = store.tin_verts.view_of()
+    let start = s.vert_start[index].to_u64()
+    let count = s.vert_len[index].to_u64()
+    let at = s.tri_start[index].to_u64()
+    let end = at + s.tri_len[index].to_u64()
+    if start + count > v.x.len() || end > t.flags.len() { return .None }
+    let mesh = Mesh {}
+    let ids = Vec.filled<u32>(count, 0xFFFFFFFFu32)
+    while at < end {
+        let i = at
+        at = at + 1u64
+        if (t.flags[i] & 5i32) != 0i32 { continue }
+        let tri = [t.i0[i], t.i1[i], t.i2[i]]
+        let p = [model.types.Vec3 {}; 3]
+        for k in [0u64, 1u64, 2u64] {
+            if tri[k].to_u64() >= count { return .None }
+            let j = start + tri[k].to_u64()
+            p[k] = model.types.Vec3 { x: v.x[j], y: v.y[j], z: v.z[j] }
+            if !std.f64.is_finite(p[k].x) || !std.f64.is_finite(p[k].y) || !std.f64.is_finite(p[k].z) { return .None }
+        }
+        if filter && !usable(p[0u64], p[1u64], p[2u64]) { continue }
+        for k in [0u64, 1u64, 2u64] {
+            let j = tri[k].to_u64()
+            if ids[j] == 0xFFFFFFFFu32 {
+                ids[j] = mesh.vertices.len().to_u32()
+                mesh.vertices.push(p[k])
+            }
+            tri[k] = ids[j]
+        }
+        mesh.triangles.push(tri)
+        mesh.hidden.push(false)
+    }
+    if mesh.triangles.len() == 0u64 { return .None }
+    .Some(move mesh)
+}
+
+pub service SurfaceOverlay {
+    fn apply(sources: [Mesh], keep: MergeKeep, metres_per_unit: f64) -> Option<Mesh>
+}
+
+priv fn xy_key(p: model.types.Vec3) -> u64 {
+    let x = std.f64.to_bits(if p.x == 0.0 { 0.0 } else { p.x })
+    let y = std.f64.to_bits(if p.y == 0.0 { 0.0 } else { p.y })
+    x ^ ((y << 29u64) | (y >> 35u64))
+}
+
+priv fn aligned_z(base: Mesh, other: Mesh) -> Option<Vec<f64>> {
+    let n = base.vertices.len()
+    if n != other.vertices.len() || n > 0xFFFFFFFFu64 || base.triangles.len() != other.triangles.len() { return .None }
+    let heads = Map.new<u64, u64>()
+    let links = Vec.new<u64>()
+    for p in base.vertices {
+        let key = xy_key(p)
+        links.push(heads.lookup(key) ?? n)
+        heads.insert(key, links.len() - 1u64)
+    }
+    let marked = Vec.filled<bool>(n, false)
+    let z = Vec.filled<f64>(n, 0.0)
+    let ids = Vec.new<u64>()
+    for p in other.vertices {
+        let i = heads.lookup(xy_key(p)) ?? return .None
+        while i < n && (base.vertices[i].x != p.x || base.vertices[i].y != p.y) { i = links[i] }
+        if i == n || marked[i] || !std.f64.is_finite(p.z) { return .None }
+        ids.push(i)
+        z[i] = p.z
+        marked[i] = true
+    }
+    let faces = Map.new<u64, u64>()
+    for tri in base.triangles {
+        for i in [0u64, 1u64, 2u64] {
+            if tri[i].to_u64() >= n { return .None }
+            let key = edge(tri[i].to_u64(), tri[(i + 1u64) % 3u64].to_u64())
+            if faces.contains(key) { return .None }
+            faces.insert(key, tri[(i + 2u64) % 3u64].to_u64())
+        }
+    }
+    for tri in other.triangles {
+        for i in [0u64, 1u64, 2u64] { if tri[i].to_u64() >= n { return .None } }
+        for i in [0u64, 1u64, 2u64] {
+            let key = edge(ids[tri[i].to_u64()], ids[tri[(i + 1u64) % 3u64].to_u64()])
+            if faces.lookup(key) != .Some(ids[tri[(i + 2u64) % 3u64].to_u64()]) { return .None }
+            faces.insert(key, n)
+        }
+    }
+    .Some(move z)
+}
+
+priv fn split_edge(mut out: Mesh, mut cuts: Map<u64, u32>, base: Mesh, dz: [f64], a: u64, b: u64) -> Option<u32> {
+    let key = if a < b { edge(a, b) } else { edge(b, a) }
+    if cuts.lookup(key) is .Some(id) { return .Some(id) }
+    let u = std.f64.abs(dz[a])
+    let v = std.f64.abs(dz[b])
+    let t = if u > v { 1.0 / (1.0 + v / u) } else { (u / v) / (1.0 + u / v) }
+    if !(t > 0.0 && t < 1.0) || out.vertices.len() >= 0xFFFFFFFFu64 { return .None }
+    let x = base.vertices[a]
+    let y = base.vertices[b]
+    let id = out.vertices.len().to_u32()
+    out.vertices.push(model.types.Vec3 { x: x.x + t * (y.x - x.x), y: x.y + t * (y.y - x.y), z: x.z + t * (y.z - x.z) })
+    cuts.insert(key, id)
+    .Some(id)
+}
+
+priv fn emit_side(mut out: Mesh, mut cuts: Map<u64, u32>, base: Mesh, dz: [f64], tri: [u32; 3], positive: bool) -> bool {
+    let ring = [0u32; 4]
+    let n = 0u64
+    for i in [0u64, 1u64, 2u64] {
+        let a = tri[i].to_u64()
+        let b = tri[(i + 1u64) % 3u64].to_u64()
+        if dz[a] == 0.0 || (dz[a] > 0.0) == positive { ring[n] = tri[i]; n = n + 1u64 }
+        if dz[a] != 0.0 && dz[b] != 0.0 && (dz[a] > 0.0) != (dz[b] > 0.0) {
+            ring[n] = split_edge(mut out, mut cuts, base, dz, a, b) ?? return false
+            n = n + 1u64
+        }
+    }
+    if n < 3u64 { return false }
+    out.triangles.push([ring[0u64], ring[1u64], ring[2u64]])
+    out.hidden.push(false)
+    if n == 4u64 { out.triangles.push([ring[0u64], ring[2u64], ring[3u64]]); out.hidden.push(false) }
+    true
+}
+
+priv fn combine(base: Mesh, other: Mesh, keep: MergeKeep) -> Option<Mesh> {
+    let dz = aligned_z(base, other) ?? return .None
+    let out = Mesh {}
+    let i = 0u64
+    for vertex in base.vertices {
+        let p = vertex
+        let z = dz[i]
+        dz[i] = z - p.z
+        if !std.f64.is_finite(dz[i]) { return .None }
+        p.z = match keep {
+            .Maximum => std.f64.max(p.z, z)
+            .Minimum => std.f64.min(p.z, z)
+            .Last => z
+            .Difference => dz[i]
+        }
+        out.vertices.push(p)
+        i = i + 1u64
+    }
+    let cuts = Map.new<u64, u32>()
+    for tri in base.triangles {
+        let positive = false
+        let negative = false
+        for v in tri {
+            if dz[v.to_u64()] > 0.0 { positive = true }
+            if dz[v.to_u64()] < 0.0 { negative = true }
+        }
+        if positive && negative && (keep == .Maximum || keep == .Minimum) {
+            for side in [true, false] {
+                if !emit_side(mut out, mut cuts, base, dz.view_of(), tri, side) { return .None }
+            }
+        } else { out.triangles.push(tri); out.hidden.push(false) }
+    }
+    .Some(move out)
+}
+
+pub layer SurfaceOverlay.Aligned: SurfaceOverlay {
+    fn apply(sources: [Mesh], keep: MergeKeep, metres_per_unit: f64) -> Option<Mesh> {
+        if sources.len() < 2u64 || (keep == .Difference && sources.len() != 2u64) || !std.f64.is_finite(metres_per_unit) || metres_per_unit <= 0.0 { return .None }
+        for m in sources {
+            if m.triangles.len() == 0u64 || m.triangles.len() != m.hidden.len() { return .None }
+            for hidden in m.hidden { if hidden { return .None } }
+        }
+        let result = combine(sources[0u64], sources[1u64], keep) ?? return .None
+        let i = 2u64
+        while i < sources.len() {
+            result = combine(result, sources[i], keep) ?? return .None
+            i = i + 1u64
+        }
+        .Some(move result)
+    }
+}

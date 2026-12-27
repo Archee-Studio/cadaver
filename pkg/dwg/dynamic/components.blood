@@ -1,0 +1,253 @@
+namespace dwg.dynamic
+
+pub enum Component {
+    Array(model.assoc.ArrayAction)
+    ArrayParameters(model.assoc.Items, [i32; 3])
+    Dimension(model.assoc.Dimension)
+    Subentities(model.assoc.Subentities)
+    Center(i32, Option<model.assoc.LegacyBody>, i32)
+    Implied(i32, i32)
+    View(i32, i16, u64, i32, f64)
+    Dependency(model.assoc.Link)
+    Variable(model.assoc.Variable)
+    Surface(model.assoc.SurfaceAction)
+    Annotation(model.assoc.AnnotationAction)
+    Parameter(solid.assoc.ActionParameter)
+    DimensionBody(i16, i16, str, i16)
+    Expression(i32, i32, i32, model.assoc.Cell, i32, Option<(i32, str)>)
+}
+
+priv fn read_persistent_id(mut r: bits.stream.MergedCursor, data: [u8]) -> model.assoc.PersistentId {
+    let compact = r.version >= .AC1027 && r.text_remaining() == 0u64 && r.main.remaining() >= 12u64
+    let leading = compact && r.read_bit(data)
+    let code = 0i32
+    let name = ""
+    if compact {
+        code = r.read_bl(data)
+        name = model.assoc.persistent_name(code)
+    } else if !r.has_text || r.text_remaining() > 0u64 {
+        name = r.read_text(data)
+        code = model.assoc.persistent_code(name)
+    }
+    let values = Vec.new<i32>()
+    let n = if code == 3i32 || model.objects.eq_ignore_ascii_case(name, "AcDbAssocSimplePersSubentId") { 3u64 } else { 0u64 }
+    if code == 5i32 {
+        values.push(r.read_bl(data))
+        let size = count(mut r, data, 2u64)
+        values.push(size.to_i32())
+        n = size + 2u64
+    }
+    while values.len() < n && !damaged(r) { values.push(r.read_bl(data)) }
+    let has_compound = r.main.remaining() != 0u64
+    let compound = has_compound && r.read_bit(data)
+    model.assoc.PersistentId { compact, has_compound, name, code, leading, compound, values: move values }
+}
+
+priv fn assoc_cell(mut r: bits.stream.MergedCursor, data: [u8]) -> model.assoc.Cell {
+    let code = r.read_bs(data)
+    model.assoc.Cell { code, value: eval_value(mut r, data, code) }
+}
+
+priv fn read_link(mut r: bits.stream.MergedCursor, data: [u8], kind: str) -> model.assoc.Link {
+    let version = r.read_bs(data)
+    let status = r.read_bl(data)
+    let read = r.read_bit(data)
+    let write = r.read_bit(data)
+    let attached = r.read_bit(data)
+    let delegated = r.read_bit(data)
+    let order = r.read_bl(data)
+    let object = r.read_resolved(data)
+    let name: Option<str> = if r.read_bit(data) { .Some(r.read_text(data)) } else { .None }
+    let read_dependency = r.read_resolved(data)
+    let node = r.read_resolved(data)
+    let body = r.read_resolved(data)
+    let body_id = r.read_bl(data)
+    let target = model.assoc.Target.Object
+    if kind == "ASSOCVALUEDEPENDENCY" {
+        let v = r.read_bl(data)
+        let label = r.read_text(data)
+        target = .Value(v, move label, assoc_cell(mut r, data))
+    } else if kind == "ASSOCGEOMDEPENDENCY" {
+        let v = r.read_bs(data)
+        let enabled = r.read_bit(data)
+        target = .Geometry(v, enabled, read_persistent_id(mut r, data))
+    }
+    model.assoc.Link { version, status, read, write, attached, delegated, order, object, name, read_dependency, node, body, body_id, target }
+}
+
+priv fn read_action_parameter(mut r: bits.stream.MergedCursor, data: [u8], kind: str) -> Option<solid.assoc.ActionParameter> {
+    let marker = r.read_bs(data)
+    let version = if r.version >= .AC1027 { r.read_bl(data) } else { 0i32 }
+    let name = r.read_text(data)
+    let modeler: Option<solid.brep.AcisModel> = .None
+    let sab: Option<Vec<u8>> = .None
+    let target = model.assoc.ParameterTarget.Basic
+    let value = model.assoc.ParameterValue.Empty
+    let child_ref = kind == "ASSOCPOINTREFACTIONPARAM" || kind == "ASSOCOSNAPPOINTREFACTIONPARAM"
+    let view = kind == "ASSOCVIEWBORDERACTIONPARAM" || kind == "ASSOCVIEWREPACTIONPARAM" || kind == "ASSOCVIEWSYMBOLACTIONPARAM"
+        || kind == "ASSOCVIEWSTYLEACTIONPARAM" || kind == "ASSOCVIEWREPHATCHACTIONPARAM" || kind == "ASSOCVIEWLABELACTIONPARAM"
+    if child_ref || kind == "ASSOCVIEWREPHATCHMANAGER" || kind == "ASSOCCOMPOUNDACTIONPARAM" || kind == "ASSOCPATHACTIONPARAM" || kind == "ASSOCTRIMMINGPATHACTIONPARAM" {
+        let class_version = r.read_bs(data)
+        let status = r.read_bs(data)
+        let parameters = handles(mut r, data)
+        let child: Option<model.assoc.Child> = .None
+        if child_ref {
+            let c = model.assoc.Child { status: r.read_bs(data), id: r.read_bl(data), parameter: r.read_resolved(data) }
+            if c.id != 0i32 {
+                c.secondary = r.read_resolved(data)
+                c.marker = r.read_bl(data)
+                c.tertiary = r.read_resolved(data)
+            }
+            child = .Some(move c)
+        }
+        target = .Compound(class_version, status, move parameters, move child)
+        if kind == "ASSOCVIEWREPHATCHMANAGER" {
+            let v = r.read_bs(data)
+            let n = count(mut r, data, 16u64)
+            let entries = Vec.new<(i64, i64, i32, u64)>()
+            while entries.len() < n && !damaged(r) {
+                let first = r.read_bll(data)
+                let second = r.read_bll(data)
+                let state = r.read_bl(data)
+                entries.push((first, second, state, r.read_resolved(data)))
+            }
+            value = .HatchManager(v, move entries)
+        } else if kind == "ASSOCOSNAPPOINTREFACTIONPARAM" {
+            let state = r.read_bs(data)
+            let mode = r.read_byte(data)
+            value = .Osnap(state, mode, r.read_bd(data))
+        } else if kind == "ASSOCPATHACTIONPARAM" { value = .Path(r.read_bl(data)) }
+        else if kind == "ASSOCTRIMMINGPATHACTIONPARAM" {
+            let path_version = r.read_bl(data)
+            let v = r.read_bl(data)
+            let direction = r.read_3bd(data)
+            value = .TrimPath(path_version, v, direction, r.read_byte(data))
+        }
+    } else if view || kind == "ASSOCEDGEACTIONPARAM" || kind == "ASSOCOBJECTACTIONPARAM" || kind == "ASSOCVERTEXACTIONPARAM" || kind == "ASSOCFACEACTIONPARAM"
+        || kind == "ASSOCASMBODYACTIONPARAM" || kind == "ASSOCTRIMMINGBODYACTIONPARAM" {
+        let v = r.read_bl(data)
+        let dep = r.read_resolved(data)
+        target = .Dependency(v, dep, r.read_bl(data))
+        if view {
+            let class_version = r.read_bs(data)
+            if kind == "ASSOCVIEWLABELACTIONPARAM" {
+                let label_version = r.read_bs(data)
+                let offset = r.main.read_2rd(data)
+                value = .Label(class_version, label_version, offset, r.read_byte(data))
+            } else if kind == "ASSOCVIEWREPHATCHACTIONPARAM" {
+                let normal = r.read_3bd(data)
+                let index = r.read_bl(data)
+                value = .Hatch(class_version, normal, index, r.read_bl(data))
+            } else { value = .View(class_version) }
+        } else if kind == "ASSOCEDGEACTIONPARAM" {
+            let parameter = r.read_resolved(data)
+            let curve = Vec.new<model.assoc.CurveValue>()
+            let code: Option<i32> = .None
+            if r.read_bit(data) {
+                let c = r.read_bl(data)
+                if !read_curve(mut r, data, c, mut curve, 0u8) { return .None }
+                code = .Some(c)
+            }
+            value = .Edge(parameter, code, move curve)
+        } else if kind == "ASSOCVERTEXACTIONPARAM" { value = .Vertex(r.read_3bd(data)) }
+        else if kind != "ASSOCOBJECTACTIONPARAM" {
+            let probe = r.main
+            let bytes = Vec.new<u8>()
+            if r.read_bit(data) {
+                if kind == "ASSOCFACEACTIONPARAM" { return .None }
+                modeler = inline_modeler(mut r, data)
+                if modeler is .None { return .None }
+                let _ = probe.read_bit(data)
+                let _ = probe.read_bit(data)
+                let _ = probe.read_bit(data)
+                let _ = probe.read_bs(data)
+                while probe.bit_position() + 8u64 <= r.main.bit_position() { bytes.push(probe.read_byte(data)) }
+            }
+            if kind != "ASSOCFACEACTIONPARAM" { sab = .Some(move bytes) }
+            if kind != "ASSOCASMBODYACTIONPARAM" {
+                let face_version = r.read_bl(data)
+                let index = r.read_bl(data)
+                if kind == "ASSOCFACEACTIONPARAM" { value = .Face(face_version, index) }
+                else {
+                    let class_version = r.read_bl(data)
+                    value = .TrimBody(face_version, index, class_version, r.read_byte(data))
+                }
+            }
+        }
+    } else if kind != "ASSOCACTIONPARAM" { return .None }
+    if damaged(r) { return .None }
+    .Some(solid.assoc.ActionParameter { marker, version, name, target, value, modeler: move modeler, sab: move sab })
+}
+
+pub fn read_component(mut r: bits.stream.MergedCursor, data: [u8], kind: str) -> Option<Component> {
+    let body: Component = if kind == "ASSOCDEPENDENCY" || kind == "ASSOCVALUEDEPENDENCY" || kind == "ASSOCGEOMDEPENDENCY" {
+        .Dependency(read_link(mut r, data, kind))
+    } else if kind == "ASSOCVARIABLE" {
+        let action = match read_action(mut r, data, r.ref_handle, false) { .Some(v) => v, .None => return .None }
+        let version = r.read_bl(data)
+        let name = r.read_text(data)
+        let expression = r.read_text(data)
+        let evaluator = r.read_text(data)
+        let description = r.read_text(data)
+        let value = assoc_cell(mut r, data)
+        let cached: Option<str> = if r.read_bit(data) { .Some(r.read_text(data)) } else { .None }
+        let flag = r.read_bit(data)
+        let has_count = r.main.remaining() >= 2u64
+        let n = if has_count { count(mut r, data, 10u64) } else { 0u64 }
+        let dependencies = Vec.new<(u64, i32)>()
+        while dependencies.len() < n && !damaged(r) {
+            let h = r.read_resolved(data)
+            dependencies.push((h, r.read_bl(data)))
+        }
+        .Variable(move model.assoc.Variable { has_count, action, version, name, expression, evaluator, description, value, cached, flag, dependencies: move dependencies })
+    } else if kind == "ASSOCDIMDEPENDENCYBODY" || kind == "ACDBBLOCKPARAMDEPENDENCYBODY" || kind == "BLOCKPARAMDEPENDENCYBODY" {
+        let version = r.read_bs(data)
+        let base = r.read_bs(data)
+        let name = r.read_text(data)
+        .DimensionBody(version, base, move name, r.read_bs(data))
+    } else if kind == "DYNAMICBLOCKPROXYNODE" || kind == "ACDB_DYNAMICBLOCKPROXYNODE" || kind == "BLOCKGRIPLOCATIONCOMPONENT" {
+        let parent = r.read_bl(data)
+        let major = r.read_bl(data)
+        let minor = r.read_bl(data)
+        let code = r.read_bs(data)
+        let value = match expression_value(mut r, data, code) { .Some(v) => v, .None => return .None }
+        let node = r.read_bl(data)
+        let grip: Option<(i32, str)> = .None
+        if kind == "BLOCKGRIPLOCATIONCOMPONENT" {
+            let t = r.read_bl(data)
+            grip = .Some((t, r.read_text(data)))
+        }
+        .Expression(parent, major, minor, move model.assoc.Cell { code, value }, node, move grip)
+    } else if kind == "ASSOCARRAYACTIONBODY" || kind == "ASSOCARRAYMODIFYACTIONBODY" {
+        .Array(array_body(mut r, data, kind == "ASSOCARRAYMODIFYACTIONBODY"))
+    } else if kind == "ASSOCARRAYMODIFYPARAMETERS" || kind == "ASSOCARRAYPATHPARAMETERS"
+        || kind == "ASSOCARRAYPOLARPARAMETERS" || kind == "ASSOCARRAYRECTANGULARPARAMETERS" {
+        let items = array_items(mut r, data, false)
+        .ArrayParameters(move items, triple(mut r, data))
+    } else if kind == "DIMASSOC" {
+        let d = match association(mut r, data) { .Some(v) => v, .None => return .None }
+        .Dimension(move d)
+    } else if kind == "ASSOCPERSSUBENTMANAGER" || kind == "PERSUBENTMGR" {
+        .Subentities(subentities(mut r, data, kind == "ASSOCPERSSUBENTMANAGER"))
+    } else if kind == "ACDBCENTERMARKACTIONBODY" || kind == "ACDBCENTERLINEACTIONBODY" {
+        let v = r.read_bl(data)
+        let legacy = legacy_body(mut r, data)
+        .Center(v, move legacy, r.read_bl(data))
+    } else if kind == "ASSOCIMPLIEDSURFACEORSOLIACTIONBODY" || kind == "ASSOCIMPLIEDSURFACEORSOLIDACTIONBODY" {
+        let v = r.read_bl(data)
+        .Implied(v, r.read_bl(data))
+    } else if kind == "ASSOCVIEWREPACTIONBODY" {
+        let v = r.read_bl(data)
+        let version = r.read_bs(data)
+        let view_handle = r.read_resolved(data)
+        let view_type = r.read_bl(data)
+        .View(v, version, view_handle, view_type, r.read_bd(data))
+    } else if (kind.starts_with("ASSOC") && kind.ends_with("ACTIONPARAM")) || kind == "ASSOCVIEWREPHATCHMANAGER" {
+        let p = match read_action_parameter(mut r, data, kind) { .Some(v) => v, .None => return .None }
+        .Parameter(move p)
+    } else if model.assoc.is_surface(kind) { .Surface(read_surface(mut r, data, kind)) }
+    else if model.assoc.is_annotation(kind) { .Annotation(read_annotation(mut r, data, kind)) }
+    else { return .None }
+    if damaged(r) { return .None }
+    .Some(move body)
+}

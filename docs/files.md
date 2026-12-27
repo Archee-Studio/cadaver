@@ -34,7 +34,7 @@ The layout follows acadrust: RC4 on each page marked as encrypted, with a key fr
 
 ## Saving and converting
 
-The `convert` targets `dwg-ac15`, `dwg-ac18`, `dwg-ac21` and `dwg-ac32` write R2000, R2004, R2007 and R2018. From Blood, `dwg.writer_ac32.encode(drawing, extended, .AC1032)` saves R2018 with named block geometry.
+The `convert` targets `dwg-ac15`, `dwg-ac18`, `dwg-ac21` and `dwg-ac32` write R2000, R2004, R2007 and R2018. From Blood, `dwg.write.encode(drawing, extended, .AC1032)` saves R2018 with named block geometry.
 
 The R10 DWG reader accepts AC1006 drawings with 158 or 160 header variables. It follows relocation records and assigns handles when the file omits them. An unknown numeric DWG signature returns an error.
 
@@ -69,11 +69,11 @@ A text DXF written from a text DXF keeps each entity's extended data and extensi
 
 An R2018 DWG written from an R2018 DWG with no solids keeps the data store section `AcDb:AcDsPrototype_1b` byte for byte. With solids, the section is built from them.
 
-R2018 output rebuilds dimension associations (`ExtendedEntities.dimension_links`) and remaps them to the new handles. A missing dimension or target fails the write. See [records](entities.md#dimensions).
+R2018 output rebuilds dimension associations (`Entities.dimension_links`) and remaps them to the new handles. A missing dimension or target fails the write. See [records](entities.md#dimensions).
 
 ## Properties an entity sets for itself
 
-An entity can override its linetype, linetype scale, colour book name and transparency. `CadDocument.appearance.styles` and `ExtendedEntities.appearance.styles` hold only these exceptions, by handle, and an entity without a handle keeps none. Line weight, thickness, colour and visibility stay in the entity rows.
+An entity can override its linetype, linetype scale, colour book name and transparency. `CadDocument.appearance.styles` and `Entities.appearance.styles` hold only these exceptions, by handle, and an entity without a handle keeps none. Line weight, thickness, colour and visibility stay in the entity rows.
 
 The DWG readers from R2000 on, the R10 to R12 reader for linetypes, and both DXF readers fill them.
 
@@ -98,17 +98,17 @@ Reading a book colour from DWG keeps the nearest index colour, not the true colo
 
 ## DWG mesh limits
 
-`dwg.ext_entities.read_with_mesh_budget` takes a `MeshFaceBudget` per mesh, which limits whole faces and their vertex indices. Skipping a face leaves room for smaller ones later. A mesh with omitted faces has `faces_truncated` set; its edges, creases and override option are still read.
+`dwg.extended.read_bounded` takes a `MeshBudget` per mesh, which limits whole faces and their vertex indices. Skipping a face leaves room for smaller ones later. A mesh with omitted faces has `faces_truncated` set; its edges, creases and override option are still read.
 
-`MeshFaceBudget.from_system()` reads Linux memory counters once per opening. It takes the smaller of one eighth of installed and one quarter of available memory, allowing 240 bytes per face and 48 per index, or the available figure alone when only that is known. Without `/proc/meminfo` the figures are 250,000 faces and 1,000,000 indices, which are also the floor. Set either field to override, or use `from_host_memory(total, available)` in a sandbox.
+`MeshBudget.from_system()` reads Linux memory counters once per opening. It takes the smaller of one eighth of installed and one quarter of available memory, allowing 240 bytes per face and 48 per index, or the available figure alone when only that is known. Without `/proc/meminfo` the figures are 250,000 faces and 1,000,000 indices, which are also the floor. Set either field to override, or use `from_memory(total, available)` in a sandbox.
 
-The CLI applies the system budget to DWG plotting and extended conversion and stops if it would drop faces. `Drawing.open_plot` and `read_dwg_extended_entities` use the record length without a separate budget. `Drawing.open_plot_with_budget` sets limits without reading host files.
+The CLI applies the system budget to DWG plotting and extended conversion and stops if it would drop faces. `Drawing.open_plot` and `read` use the record length without a separate budget. `Drawing.open_plot_with_budget` sets limits without reading host files.
 
 ## Mesh interchange
 
-`solid.gltf.read_gltf_bytes` takes JSON and a list of resources keyed by exact URI. Supply external buffers explicitly. Embedded base64 buffers need no resources. The result contains geometry in mesh coordinates, primitive ranges and metallic, roughness and base color factors. It applies no textures or node transforms.
+`solid.gltf.read_scene` takes JSON and a list of resources keyed by exact URI. Supply external buffers explicitly. Embedded base64 buffers need no resources. The result contains geometry in mesh coordinates, primitive ranges and metallic, roughness and base color factors. It applies no textures or node transforms.
 
-Use `read_gltf_assembly(data, resources)` or `read_glb_assembly(data)` for static scenes. The result stores each mesh once in `source`, lists instances in parent-first order in `nodes` and supplies column-major world matrices in `world`. Call `flatten(max_triangles)` to expand instances into world coordinates. It transforms normals and reverses winding for reflected instances. The triangle budget applies to the expanded scene.
+Use `read_assembly(data, resources)` or `read_glb(data)` for static scenes. The result stores each mesh once in `source`, lists instances in parent-first order in `nodes` and supplies column-major world matrices in `world`. Call `flatten(max_triangles)` to expand instances into world coordinates. It transforms normals and reverses winding for reflected instances. The triangle budget applies to the expanded scene.
 
 `solid.gltf.write_assembly` takes meshes and instances in parent-first order. Multiple instances can share a mesh. It removes zero-area triangles, welds corners that have identical positions and normals, and flips triangles that face away from their supplied normals. Each primitive uses at most 65,535 vertices.
 
@@ -122,7 +122,7 @@ Call `Drawing.open_plot` and `Drawing.export_model` for the same result in Blood
 
 ### Mesh files into drawings
 
-`vellum convert part.stl part.dxf dxf` reads STL (ASCII or binary), OBJ with its material libraries, glTF, GLB, COLLADA and FBX (ASCII or binary) and writes MESH entities. The output is one of `dxf`, `dxf-binary`, `dwg-ac32`, `svg`, `pdf` or `png`. In Blood, call `solid.drawing.scene_stl`, `scene_obj`, `scene_gltf`, `scene_collada` or `scene_fbx`, then `scene_to_document` and `Drawing.from_import`. `obj_libraries` and `gltf_files` name the side files to supply. A side file must sit in or below the folder of the input.
+`vellum convert part.stl part.dxf dxf` reads STL (ASCII or binary), OBJ with its material libraries, glTF, GLB, COLLADA and FBX (ASCII or binary) and writes MESH entities. The output is one of `dxf`, `dxf-binary`, `dwg-ac32`, `svg`, `pdf` or `png`. In Blood, call `solid.scene.from_stl`, `from_obj`, `from_gltf`, `from_collada` or `from_fbx`, then `to_document` and `Drawing.from_import`. `obj_libraries` and `gltf_files` name the side files to supply. A side file must sit in or below the folder of the input.
 
 The drawing keeps the unit of the file, sets `$INSUNITS` to match and has Z up. This follows acadrust's interchange scene model.
 
@@ -155,7 +155,7 @@ A mesh file keeps its node names, hierarchy, materials, normals and texture coor
 
 A drawing gives the faces of the GLB model export as one object per block name used by a model-space insert, and one per layer for the rest, with layer colors and normals. acadrust makes one object per insert. A drawing with more than 128 such block names gets objects per layer only, with a warning. Each block name costs one more pass over the drawing. A drawing with no faces is refused.
 
-In Blood, build a `solid.drawing.Scene` with a mesh reader or with `scene_drawing`, then call `write_scene_glb`, `write_scene_gltf`, `write_scene_fbx_binary`, `write_scene_fbx` (ASCII), `write_scene_obj`, `write_scene_collada` or `write_scene_stl`.
+In Blood, build a `solid.scene.Scene` with a mesh reader or with `from_blocks`, then call `write_glb`, `write_gltf`, `write_binary_fbx`, `write_fbx` (ASCII), `write_obj`, `write_collada` or `write_stl`.
 
 ## Editing from the command line
 

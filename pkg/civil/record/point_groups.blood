@@ -1,0 +1,278 @@
+namespace civil.record
+
+pub struct FieldReading {
+    bytes: Vec<u8>
+    at: bits.stream.BitCursor
+}
+
+pub fn main_fields(b: dwg.write.Body) -> Option<FieldReading> {
+    let bytes = materialize(b.main)
+    let at = bits.stream.BitCursor.slice(0u64, bytes.len(), .AC1032)
+    at.set_end(b.main.bit_position())
+    if at.read_bs(bytes.view_of()) != 0x04BEi16 { return .None }
+    .Some(move FieldReading { bytes: move bytes, at })
+}
+
+pub fn FieldReading.long(mut r: FieldReading) -> Option<i32> {
+    let data = r.bytes.view_of()
+    let out = r.at.read_bl(data)
+    if r.at.has_error { return .None }
+    .Some(out)
+}
+
+priv fn FieldReading.double(mut r: FieldReading) -> Option<f64> {
+    let data = r.bytes.view_of()
+    let out = r.at.read_bd(data)
+    if r.at.has_error { return .None }
+    .Some(out)
+}
+
+priv fn FieldReading.flag(mut r: FieldReading) -> bool {
+    let data = r.bytes.view_of()
+    r.at.read_bit(data)
+}
+
+pub fn handles_of(b: dwg.write.Body) -> Vec<u64> {
+    let bytes = materialize(b.references)
+    let r = bits.stream.BitCursor.slice(0u64, bytes.len(), .AC1032)
+    r.set_end(b.references.bit_position())
+    let out = Vec.new<u64>()
+    while r.remaining() >= 8u64 {
+        let data = bytes.view_of()
+        let (code, offset) = r.read_handle(data)
+        if r.has_error { break }
+        out.push(bits.stream.resolve_handle(code, offset, b.handle))
+    }
+    move out
+}
+
+pub struct GroupSettings {
+    flags: u8 = 0u8
+    run: u8 = 0u8
+    elevation: f64 = 0.0
+    raw: Option<(i32, str)> = .None
+    classification: i32 = 87i32
+    class_name: Option<str> = .None
+    rest: bits.stream.BitWriter
+}
+
+pub struct GroupRecord {
+    handle: u64
+    id: i32
+    serial: i32
+    numbers: Vec<u32>
+    bounds: [f64; 6]
+    refs: [u64; 6]
+    all: bool
+    name: str
+    description: str
+    settings: GroupSettings
+}
+
+pub fn plain_group(b: dwg.write.Body) -> Option<FieldReading> {
+    let r = main_fields(b) ?? return .None
+    let _ = r.long() ?? return .None
+    if (r.long() ?? return .None) != 0i32 || (r.long() ?? return .None) != 0i32 { return .None }
+    let probe = r.at
+    let data = r.bytes.view_of()
+    if probe.read_3bits(data) == 5u8 { return .None }
+    .Some(move r)
+}
+
+pub fn parse_group(b: dwg.write.Body) -> Option<GroupRecord> {
+    let strings = style_strings(b) ?? return .None
+    let head = main_fields(b) ?? return .None
+    let id = head.long() ?? return .None
+    let r = plain_group(b) ?? return .None
+    let flags = r.long() ?? return .None
+    if flags < 0i32 || flags > 3i32 { return .None }
+    let run = 0u8
+    for _ in 0u32..5u32 { run = (run << 1u8) | (if r.flag() { 1u8 } else { 0u8 }) }
+    for _ in 0u32..6u32 { let _ = r.flag() }
+    let serial = r.long() ?? return .None
+    let count = r.long() ?? return .None
+    if count < 0i32 || count.to_u64() * 32u64 > r.at.remaining() { return .None }
+    let numbers = Vec.with_capacity<u32>(count.to_u64())
+    for _ in 0i32..count {
+        let data = r.bytes.view_of()
+        let n = r.at.read_rl(data)
+        if n < 0i32 { return .None }
+        numbers.push(n.to_u32())
+    }
+    let _ = r.flag()
+    let _ = r.flag()
+    let _ = r.double() ?? return .None
+    let bounds: [f64; 6] = [0.0; 6]
+    for i in 0u64..6u64 { bounds[i] = r.double() ?? return .None }
+    let elevation = r.double() ?? return .None
+    let tag = r.long() ?? return .None
+    let classification = r.long() ?? return .None
+    let rest = bits.stream.BitWriter.new(.AC1032)
+    dwg.delta.copy_bit_range(mut rest, r.bytes.view_of(), r.at.bit_position(), b.main.bit_position())
+    let own = 0u64
+    while own < strings.len() && strings[own] != "AeccImpPG" && strings[own] != "AeccImpAllPointsPG" { own = own + 1u64 }
+    if own == strings.len() { return .None }
+    let all = strings[own] == "AeccImpAllPointsPG"
+    let next = own + 1u64
+    let raw: Option<(i32, str)> = .None
+    if tag != 0i32 {
+        if next >= strings.len() { return .None }
+        raw = .Some((tag, strings[next].clone()))
+        next = next + 1u64
+    }
+    let class_name: Option<str> = .None
+    if (classification.to_u32() & 0x80000000u32) != 0u32 {
+        if next >= strings.len() { return .None }
+        class_name = .Some(strings[next].clone())
+    }
+    let held = handles_of(b)
+    let refs: [u64; 6] = [0u64; 6]
+    for i in 0u64..6u64 { if i < held.len() { refs[i] = held[i] } }
+    .Some(move GroupRecord {
+        handle: b.handle, id, serial, numbers: move numbers, bounds, refs, all,
+        name: if all || strings.len() == 0u64 { "" } else { strings[0u64].clone() },
+        description: if all || strings.len() < 2u64 { "" } else { strings[1u64].clone() },
+        settings: GroupSettings { flags: flags.to_u8(), run, elevation, raw: move raw, classification, class_name: move class_name, rest: move rest },
+    })
+}
+
+pub fn group_record_body(g: GroupRecord, owner: u64) -> dwg.write.Body {
+    let b = dwg.write.Body.new("AECC_POINT_PG", g.handle)
+    b.owner = owner
+    b.main.write_bs(0x04BEi16)
+    b.main.write_bl(g.id)
+    b.main.write_bl(0i32)
+    b.main.write_bl(0i32)
+    b.main.write_2bits(1u8)
+    b.main.write_byte(g.settings.flags)
+    let i = 5u8
+    while i > 0u8 {
+        i = i - 1u8
+        b.main.write_bit(((g.settings.run >> i) & 1u8) == 1u8)
+    }
+    b.main.write_bit(true)
+    for _ in 0u32..5u32 { b.main.write_bit(false) }
+    b.main.write_bl(g.serial)
+    b.main.write_bl(g.numbers.len().to_i32())
+    for n in g.numbers { b.main.write_rl(n.to_i32()) }
+    b.main.write_bit(false)
+    b.main.write_bit(false)
+    b.main.write_bd(0.0)
+    for v in g.bounds { b.main.write_bd(v) }
+    b.main.write_bd(g.settings.elevation)
+    b.main.write_bl(if g.settings.raw is .Some(raw) { raw.0 } else { 0i32 })
+    b.main.write_bl(g.settings.classification)
+    dwg.write.append_stream(mut b.main, g.settings.rest)
+    b.text.write_text(g.name)
+    if g.all { b.text.write_text("AeccImpAllPointsPG") }
+    else {
+        b.text.write_text(g.description)
+        b.text.write_text("AeccImpPG")
+    }
+    if g.settings.raw is .Some(raw) { b.text.write_text(raw.1) }
+    if g.settings.class_name is .Some(name) { b.text.write_text(name) }
+    for h in g.refs { b.references.write_handle(5u8, h) }
+    b.references.write_handle(5u8, 0u64)
+    b.references.write_handle(5u8, 0u64)
+    b
+}
+
+pub struct Entry {
+    id: i32
+    handle: u64
+    name: str
+}
+
+pub struct PointNode {
+    handle: u64
+    entries: Vec<Entry>
+    label_style: u64
+    point_style: u64
+}
+
+pub fn point_node(s: Stored) -> Option<PointNode> {
+    let at = 0u64
+    let found = false
+    let handle = 0u64
+    while at < s.scan.records.len() {
+        if s.scan.records[at].dxf_name == "AECC_POINT_GROUP_NODE" { handle = s.scan.records[at].handle; found = true; break }
+        at = at + 1u64
+    }
+    if !found { return .None }
+    let b = s.body(handle) ?? return .None
+    let r = main_fields(b) ?? return .None
+    if (r.long() ?? return .None) != 32i32 { return .None }
+    let count = r.long() ?? return .None
+    if count < 0i32 || count.to_u64() > r.at.remaining() { return .None }
+    let held = handles_of(b)
+    if held.len() < count.to_u64() + 2u64 { return .None }
+    let strings = style_strings(b) ?? return .None
+    let entries = Vec.new<Entry>()
+    let next = 1u64
+    for i in 0i32..count {
+        let id = r.long() ?? return .None
+        let name = ""
+        if id != 33i32 {
+            if next < strings.len() { name = strings[next].clone() }
+            next = next + 1u64
+        }
+        entries.push(move Entry { id, handle: held[i.to_u64()], name })
+    }
+    .Some(move PointNode { handle, entries: move entries, label_style: held[count.to_u64()], point_style: held[count.to_u64() + 1u64] })
+}
+
+pub fn write_point_node(mut s: Stored, node: PointNode) -> bool {
+    let old = s.body(node.handle) ?? return false
+    let b = dwg.write.Body.new("AECC_POINT_GROUP_NODE", node.handle)
+    b.owner = old.owner
+    b.main.write_bs(0x04BEi16)
+    b.main.write_bl(32i32)
+    b.main.write_bl(node.entries.len().to_i32())
+    for e in node.entries { b.main.write_bl(e.id) }
+    b.main.write_bl(0i32)
+    b.main.write_bit(false)
+    b.main.write_bit(true)
+    b.main.write_bit(false)
+    b.text.write_text("")
+    for e in node.entries {
+        b.references.write_handle(2u8, e.handle)
+        if e.id != 33i32 { b.text.write_text(e.name) }
+    }
+    b.references.write_handle(5u8, node.label_style)
+    b.references.write_handle(5u8, node.point_style)
+    s.put(move b)
+}
+
+pub fn group_serial(s: Stored, handle: u64) -> Option<i32> {
+    let b = s.body(handle) ?? return .None
+    let r = plain_group(b) ?? return .None
+    let _ = r.long() ?? return .None
+    for _ in 0u32..11u32 { let _ = r.flag() }
+    r.long()
+}
+
+priv fn query_groups(q: model.cogo.Query) -> [str] { q.groups.view_of() }
+
+pub fn node_all(s: Stored, node: PointNode) -> Option<GroupRecord> {
+    for e in node.entries {
+        let b = s.body(e.handle) ?? continue
+        if parse_group(b) is .Some(g) { if g.all { return .Some(g.copied()) } }
+    }
+    .None
+}
+
+priv fn GroupRecord.copied(g: GroupRecord) -> GroupRecord {
+    let rest = bits.stream.BitWriter.new(.AC1032)
+    dwg.write.append_stream(mut rest, g.settings.rest)
+    GroupRecord {
+        handle: g.handle, id: g.id, serial: g.serial, numbers: g.numbers.clone(), bounds: g.bounds, refs: g.refs, all: g.all,
+        name: g.name.clone(), description: g.description.clone(),
+        settings: GroupSettings {
+            flags: g.settings.flags, run: g.settings.run, elevation: g.settings.elevation,
+            raw: if g.settings.raw is .Some(raw) { .Some((raw.0, raw.1.clone())) } else { .None },
+            classification: g.settings.classification,
+            class_name: if g.settings.class_name is .Some(n) { .Some(n.clone()) } else { .None },
+            rest: move rest,
+        },
+    }
+}

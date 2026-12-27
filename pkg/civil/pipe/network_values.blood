@@ -1,0 +1,123 @@
+namespace civil.pipe
+
+struct PipeChange {
+    start: Option<model.types.Vec3> = .None
+    end: Option<model.types.Vec3> = .None
+    rise: Option<f64> = .None
+    shift: Option<model.types.Vec2> = .None
+    second: bool = false
+    single: Option<model.types.Vec2> = .None
+}
+
+priv fn shifted(a: model.types.Vec3, shift: model.types.Vec2) -> model.types.Vec3 {
+    model.types.Vec3 { x: a.x + shift.x, y: a.y + shift.y, z: a.z }
+}
+
+fn change_pipe(mut r: bits.stream.BitCursor, data: [u8], change: PipeChange, mut w: bits.stream.BitWriter) -> bool {
+    if !part_head(mut r, data) { return false }
+    let span = pipe_span(mut r, data) ?? return false
+    let raw = data[r.base..data.len()]
+    let a = change.start ?? span.start
+    let b = change.end ?? span.end
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let dz = b.z - a.z
+    let plan = dx * dx + dy * dy
+    if change.rise is .Some(slope) {
+        if plan == 0.0 { return false }
+        let z = a.z + slope * std.f64.sqrt(plan)
+        if !std.f64.is_finite(z) { return false }
+        dwg.delta.copy_bit_range(mut w, raw, 0u64, span.height)
+        w.write_bd(z)
+        return true
+    }
+    let second = change.second
+    if change.single is .Some(position) {
+        let ax = position.x - a.x
+        let ay = position.y - a.y
+        let bx = position.x - b.x
+        let by = position.y - b.y
+        let start_gap = ax * ax + ay * ay
+        let end_gap = bx * bx + by * by
+        if !std.f64.is_finite(start_gap) || !std.f64.is_finite(end_gap) || start_gap == end_gap { return false }
+        second = end_gap < start_gap
+    }
+    if change.shift is .Some(shift) {
+        if !span.connected { return false }
+        if second { b = shifted(b, shift) } else { a = shifted(a, shift) }
+    } else if span.connected && (a != span.start || b != span.end) { return false }
+    if !finite(a) || !finite(b) || (b.x - a.x) * (b.x - a.x) + (b.y - a.y) * (b.y - a.y) + dz * dz < 1e-18 { return false }
+    if change.shift is .Some(_) {
+        let p = if second { b } else { a }
+        dwg.delta.copy_bit_range(mut w, raw, 0u64, if second { span.second } else { span.first })
+        w.write_bd(p.x)
+        w.write_bd(p.y)
+        dwg.delta.copy_bit_range(mut w, raw, if second { span.height } else { span.first_height }, r.bit_position())
+        return true
+    }
+    dwg.delta.copy_bit_range(mut w, raw, 0u64, span.first)
+    if change.start is .Some(_) { put_point(mut w, a) }
+    else { dwg.delta.copy_bit_range(mut w, raw, span.first, span.second) }
+    if change.end is .Some(_) { put_point(mut w, b) }
+    else { dwg.delta.copy_bit_range(mut w, raw, span.second, r.bit_position()) }
+    true
+}
+
+priv fn translate_outline(mut r: bits.stream.BitCursor, data: [u8], offset: model.types.Vec2, mut w: bits.stream.BitWriter) -> bool {
+    let i = 0u64
+    while i < 4u64 {
+        for d in [offset.x, offset.y] {
+            w.write_2bits(r.read_2bits(data))
+            let v = r.read_rd(data) + d
+            if !std.f64.is_finite(v) { return false }
+            w.write_rd(v)
+        }
+        let at = r.bit_position()
+        skip(mut r, data, 67u64)
+        if r.has_error { return false }
+        dwg.delta.copy_bit_range(mut w, data[r.base..data.len()], at, r.bit_position())
+        i = i + 1u64
+    }
+    true
+}
+
+fn change_structure(mut r: bits.stream.BitCursor, data: [u8], end: u64, insertion: Option<model.types.Vec3>,
+    rotation: Option<f64>, mut w: bits.stream.BitWriter) -> Option<model.types.Vec2> {
+    let cursor = r
+    if !part_head(mut r, data) { return .None }
+    let raw = data[r.base..data.len()]
+    let pos = r.bit_position()
+    let old = point(mut r, data)
+    let p = insertion ?? old
+    let axes = r.bit_position()
+    let _ = point(mut r, data)
+    let _ = point(mut r, data)
+    let after = r.bit_position()
+    let _ = point(mut r, data)
+    let tail = r.bit_position()
+    if !finite(p) || r.has_error { return .None }
+    dwg.delta.copy_bit_range(mut w, raw, 0u64, pos)
+    if insertion is .Some(_) { put_point(mut w, p) }
+    else { dwg.delta.copy_bit_range(mut w, raw, pos, axes) }
+    if rotation is .Some(angle) {
+        if !std.f64.is_finite(angle) { return .None }
+        let (s, c) = std.f64.sin_cos(angle)
+        for v in [c, s, 0.0, -s, c, 0.0] { w.write_bd(v) }
+    } else { dwg.delta.copy_bit_range(mut w, raw, axes, after) }
+    let offset = model.types.Vec2 { x: p.x - old.x, y: p.y - old.y }
+    let next = after
+    if p != old {
+        let slot = connector_slot(cursor, data, true) ?? return .None
+        let prefix = GRAVITY_STRUCTURE_RECORD.0 - 4u64 + (slot.1 - slot.0) + 130u64
+        if tail + prefix + GRAVITY_STRUCTURE_TAIL.0 == end {
+            skip(mut r, data, prefix + 473u64)
+            dwg.delta.copy_bit_range(mut w, raw, next, r.bit_position())
+            if !translate_outline(mut r, data, offset, mut w) { return .None }
+            next = r.bit_position()
+        }
+    }
+    if next > end { return .None }
+    dwg.delta.copy_bit_range(mut w, raw, next, end)
+    r.seek(data, end)
+    if r.has_error { .None } else { .Some(offset) }
+}

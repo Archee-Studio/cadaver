@@ -1,0 +1,157 @@
+namespace civil.section
+
+@derive(Copy)
+pub struct LineEdit {
+    pub handle: u64
+    pub station: Option<f64> = .None
+    pub widths: Option<(f64, f64)> = .None
+}
+
+priv fn replace_line(scan: civil.record.DwgScan, row: civil.record.DwgRecord, edit: LineEdit, owner: u64) -> Option<Vec<u8>> {
+    let data = scan.object_bytes.view_of()
+    let rec = civil.record.read_object_record_at(data, row.span_start.to_u64(), scan.version)
+    if !rec.ok || rec.type_code != row.class_number || rec.span_end != row.span_end || row.dxf_name != "AECC_SAMPLE_LINE" { return .None }
+    let preview = bits.stream.BitCursor.empty(.AC1032)
+    let refs = rec.mr.handle.bit_position()
+    if civil.record.skip_common_entity_data(mut rec.mr, data, .AC1032, mut preview) != edit.handle { return .None }
+    let r = rec.mr.main
+    if !civil.corridor.head(mut r, data) || !civil.corridor.sample_prefix(mut r, data) { return .None }
+    let begin = r.bit_position()
+    if civil.corridor.swath(mut r, data, edit.handle) is .None { return .None }
+    let end = r.bit_position()
+    let line = civil.corridor.line_data(mut rec.mr, data, edit.handle) ?? return .None
+    if line.group != owner { return .None }
+    if edit.station is .Some(station) {
+        if line.left_count == 0u64 || line.left_count == line.vertices.len() { return .None }
+        line.station = station
+    }
+    if edit.widths is .Some(widths) {
+        if line.left_count != 1u64 || line.vertices.len() != 2u64 { return .None }
+        if !std.f64.is_finite(widths.0) || !std.f64.is_finite(widths.1) || widths.0 < 0.0 || widths.1 < 0.0 || widths.0 + widths.1 <= 0.0 { return .None }
+        line.vertices[0u64].x = -widths.0
+        line.vertices[1u64].x = widths.1
+    }
+    let raw = data[r.base..row.span_end.to_u64()]
+    let w = bits.stream.BitWriter.new(.AC1032)
+    dwg.delta.copy_bit_range(mut w, raw, 0u64, begin)
+    if !civil.corridor.write_swath(mut w, line) { return .None }
+    dwg.delta.copy_bit_range(mut w, raw, end, refs)
+    let handle_start = w.bit_position()
+    dwg.delta.copy_bit_range(mut w, raw, refs, rec.mr.handle.bit_position())
+    let record = dwg.delta.wrap_body(move w.into_bytes(), handle_start)
+    let at = record.view_of()
+    let check = civil.record.read_object_record_at(at, 0u64, .AC1032)
+    if !check.ok || civil.record.skip_common_entity_data(mut check.mr, at, .AC1032, mut preview) != edit.handle { return .None }
+    let updated = civil.corridor.line_data(mut check.mr, at, edit.handle) ?? return .None
+    if updated.station != line.station || updated.vertices != line.vertices || updated.group != owner { return .None }
+    if updated.name != line.name || updated.style != line.style || updated.sections != line.sections || updated.views != line.views { return .None }
+    .Some(move record)
+}
+
+priv fn reorder(scan: civil.record.DwgScan, row: civil.record.DwgRecord, g: model.profile.SampleGroup, order: [u64]) -> Option<Vec<u8>> {
+    let data = scan.object_bytes.view_of()
+    let rec = civil.record.read_object_record_at(data, row.span_start.to_u64(), .AC1032)
+    if !rec.ok || rec.type_code != row.class_number || rec.span_end != row.span_end || row.dxf_name != "AECC_SAMPLE_LINE_GROUP" { return .None }
+    let preview = bits.stream.BitCursor.empty(.AC1032)
+    let refs = rec.mr.handle.bit_position()
+    if civil.record.skip_common_entity_data(mut rec.mr, data, .AC1032, mut preview) != g.handle { return .None }
+    let raw = data[rec.mr.main.base..row.span_end.to_u64()]
+    let h = rec.mr.handle
+    let i = 0u64
+    while i < 4u64 {
+        let _ = h.read_handle(data)
+        i = i + 1u64
+    }
+    let begin = h.bit_position()
+    for line in g.lines {
+        let (code, value) = h.read_handle(data)
+        if code != 4u8 || value != line || h.has_error { return .None }
+    }
+    let end = h.bit_position()
+    let w = bits.stream.BitWriter.new(.AC1032)
+    dwg.delta.copy_bit_range(mut w, raw, 0u64, begin)
+    for index in order { w.write_handle(4u8, g.lines[index]) }
+    if w.bit_position() != end { return .None }
+    dwg.delta.copy_bit_range(mut w, raw, end, raw.len() * 8u64)
+    let record = dwg.delta.wrap_body(move w.into_bytes(), refs)
+    let at = record.view_of()
+    let check = civil.record.read_object_record_at(at, 0u64, .AC1032)
+    if !check.ok || civil.record.skip_common_entity_data(mut check.mr, at, .AC1032, mut preview) != g.handle { return .None }
+    let group = civil.corridor.group_data(mut check.mr, at, g.handle) ?? return .None
+    if group.lines.len() != order.len() || group.sources != g.sources || group.alignment != g.alignment { return .None }
+    i = 0u64
+    while i < order.len() {
+        if group.lines[i] != g.lines[order[i]] { return .None }
+        i = i + 1u64
+    }
+    .Some(move record)
+}
+
+priv fn update_group(scan: civil.record.DwgScan, g: model.profile.SampleGroup, edits: [LineEdit], mut ops: Vec<dwg.delta.PatchOp>, mut records: Vec<Vec<u8>>) -> bool {
+    if g.stations.len() != g.lines.len() || g.lines.len() == 0u64 { return false }
+    let align = scan.civil.alignments.view_of()
+    let index = 0u64
+    while index < scan.civil.alignments.len() && align.handle[index] != g.alignment { index = index + 1u64 }
+    if index == scan.civil.alignments.len() { return false }
+    let start = align.start_station[index]
+    let end = start + scan.civil.total_length(index)
+    let rows = Map.new<u64, u64>()
+    let i = 0u64
+    for row in scan.records {
+        if row.dxf_name == "AECC_SAMPLE_LINE" || row.handle == g.handle { rows.insert(row.handle, i) }
+        i = i + 1u64
+    }
+    let pending = Map.new<u64, u64>()
+    i = 0u64
+    for edit in edits {
+        if pending.contains(edit.handle) { return false }
+        pending.insert(edit.handle, i)
+        i = i + 1u64
+    }
+    let stations = Vec.with_capacity<f64>(g.lines.len())
+    i = 0u64
+    for h in g.lines {
+        let station = g.stations[i]
+        if pending.lookup(h) is .Some(at) {
+            let edit = edits[at]
+            station = edit.station ?? station
+            if !std.f64.is_finite(station) || station < start - 1.0e-9 || station > end + 1.0e-9 { return false }
+            let row = rows.lookup(h) ?? return false
+            let record = replace_line(scan, scan.records[row], edit, g.handle) ?? return false
+            records.push(move record)
+            ops.push(dwg.delta.PatchOp { handle: h })
+        }
+        stations.push(station)
+        i = i + 1u64
+    }
+    if records.len() != edits.len() { return false }
+    let order = model.profile.station_order(stations.view_of())
+    i = 0u64
+    while i < order.len() {
+        if order[i] != i {
+            let row = rows.lookup(g.handle) ?? return false
+            let record = reorder(scan, scan.records[row], g, order.view_of()) ?? return false
+            records.push(move record)
+            ops.push(dwg.delta.PatchOp { handle: g.handle })
+            break
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn set_stations(data: [u8], group: u64, edits: [LineEdit]) -> Vec<u8> fails { civil.record.Error } {
+    if edits.len() == 0u64 { return data.to_vec() }
+    if dwg.headers.detect_version(data) != .AC1032 { fail civil.record.Error { msg: "Sample line edits require R2018" } }
+    let scan = civil.record.scan(data)?
+    let records = Vec.new<Vec<u8>>()
+    let ops = Vec.new<dwg.delta.PatchOp>()
+    for g in scan.profiles.groups {
+        if g.handle == group {
+            if !update_group(scan, g, edits, mut ops, mut records) { fail civil.record.Error { msg: "Invalid sample line update" } }
+            try { return dwg.delta.patch_records(data, ops.view_of(), records.view_of())? }
+            catch { dwg.delta.Error { msg: m } => fail civil.record.Error { msg: m } }
+        }
+    }
+    fail civil.record.Error { msg: "Missing sample line group" }
+}

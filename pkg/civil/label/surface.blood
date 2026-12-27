@@ -1,0 +1,107 @@
+namespace civil.label
+
+@derive(Copy, Eq)
+pub enum SurfaceKind { Slope, Spot(u64) }
+
+pub struct Surface {
+    pub handle: u64
+    pub surface: u64
+    pub kind: SurfaceKind
+    pub style: u64
+    pub point: model.types.Vec2
+    pub layer: u32 = 0u32
+    pub guid: [u8; 16] = [0u8; 16]
+    pub trailing_bit: bool = false
+}
+
+priv fn snapshot_height(cursor: bits.stream.BitCursor, data: [u8], surface: u64, p: model.types.Vec2) -> Option<f64> {
+    let store = model.civil.Store.new()
+    if !civil.surface.read_snapshot(cursor, data, surface, mut store) { return .None }
+    let z = store.visible_elevation(0u64, p.x, p.y) ?? return .None
+    if !std.f64.is_finite(z) { return .None }
+    .Some(z)
+}
+
+priv fn height_at(objects: dwg.write.NamedObjects, d: Surface) -> Option<f64> {
+    for b in objects.aec {
+        if b.handle != d.surface || b.dxf_name != "AECC_TIN_SURFACE" { continue }
+        let data = b.main.buffer.view_of()
+        let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+        return snapshot_height(r, data, b.handle, d.point)
+    }
+    .None
+}
+
+priv fn label_location(mut w: bits.stream.BitWriter, p: model.types.Vec2, z: f64) {
+    for x in [p.x, p.y, z] { w.write_2bits(0u8); w.write_rd(x) }
+}
+
+pub fn add_surface(mut objects: dwg.write.NamedObjects, d: Surface) -> bool {
+    let slope = d.kind == .Slope
+    let marker = match d.kind { .Spot(h) => h, .Slope => 0u64 }
+    if (!slope && marker == 0u64) || !civil.record.label_targets(objects, d.handle, d.surface, "AECC_TIN_SURFACE", d.style, marker) { return false }
+    let z = height_at(objects, d) ?? return false
+    let class = if slope { "AECC_SURFACE_SLOPE_LABEL" } else { "AECC_SURFACE_ELEVATION_LABEL" }
+    let text = if slope { "AeccImpSurfaceSlopeLabel" } else { "AeccImpSurfaceElevLabel" }
+    let key = if slope { 0x0F00B42Fu32 } else { 0x0F00B431u32 }
+    let e = civil.record.label_entity(class, text, d.surface, d.style, key, if slope { 124i32 } else { 77i32 }, [], 0u64)
+    e.group.guid = d.guid
+    let label = civil.record.new_label(1i32)
+    label.nodes[0u64].ids.push(0x0600102Bi32)
+    label.nodes[0u64].keys.push(civil.style.Field { key: 0x0600102Bu32, value: .Point([d.point.x, d.point.y]) })
+    e.group.labels.push(move label)
+    e.references.push((5u8, d.surface))
+    if !slope {
+        e.references.push((4u8, 0u64))
+        e.references.push((5u8, 0u64))
+        e.references.push((5u8, marker))
+    }
+    let w = bits.stream.BitWriter.new(.AC1032)
+    label_location(mut w, d.point, z)
+    w.write_bit(d.trailing_bit)
+    e.group.residual_bits = w.bit_position()
+    e.group.residual = w.into_bytes()
+    let body = e.body(d.handle, d.layer) ?? return false
+    objects.aec.push(move body)
+    true
+}
+
+pub fn Entity.surface_point(e: Entity) -> Option<model.types.Vec3> {
+    let slope = e.class == "AECC_SURFACE_SLOPE_LABEL"
+    if !slope && e.class != "AECC_SURFACE_ELEVATION_LABEL" { return .None }
+    let g = e.group
+    if g.extra != .None || g.word != 0x00FFFFFFi32 || g.bits != 2u8 || g.close || g.labels.len() != 1u64 || g.labels[0u64].nodes.len() != 1u64 ||
+        g.settings.keys.len() != 1u64 || g.settings.keys[0u64].key != (if slope { 0x0F00B42Fu32 } else { 0x0F00B431u32 }) { return .None }
+    let n = g.labels[0u64].nodes[0u64]
+    if n.bits != 0u8 || n.code != 1u8 || n.flags != 1i32 || n.ids.len() != 1u64 || n.ids[0u64] != 0x0600102Bi32 ||
+        n.keys.len() != 1u64 || n.keys[0u64].key != 0x0600102Bu32 || g.residual_bits < 199u64 || g.residual.len() < 25u64 { return .None }
+    let data = g.residual.view_of()
+    let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+    let xyz = [0.0f64; 3]
+    for i in [0u64, 1u64, 2u64] {
+        if r.read_2bits(data) != 0u8 { return .None }
+        xyz[i] = r.read_rd(data)
+    }
+    if r.has_error || n.keys[0u64].value != .Point([xyz[0u64], xyz[1u64]]) || !civil.record.pt3_finite(xyz[0u64], xyz[1u64], xyz[2u64]) { return .None }
+    .Some(model.types.Vec3 { x: xyz[0u64], y: xyz[1u64], z: xyz[2u64] })
+}
+
+pub fn move_surface(data: [u8], handle: u64, point: model.types.Vec2) -> Vec<u8> fails { civil.record.Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail civil.record.Error { msg: "Label edits require R2018" } }
+    let scan = civil.record.scan(data)?
+    let index = civil.record.record_index(scan, handle) ?? fail civil.record.Error { msg: "Missing surface label" }
+    let e = scan.label_entity(index) ?? fail civil.record.Error { msg: "Invalid label" }
+    if e.surface_point() is .None || e.references.len() < 5u64 || e.references[2u64].0 != 4u8 { fail civil.record.Error { msg: "Invalid surface anchor" } }
+    let h = e.references[2u64].1
+    let id = civil.record.record_index(scan, h) ?? fail civil.record.Error { msg: "Missing surface" }
+    if scan.records[id].dxf_name != "AECC_TIN_SURFACE" { fail civil.record.Error { msg: "Expected TIN" } }
+    let cursor = scan.surface_body(id) ?? fail civil.record.Error { msg: "Unreadable surface" }
+    let z = snapshot_height(cursor, scan.object_bytes.view_of(), h, point) ?? fail civil.record.Error { msg: "No visible snapshot triangle at anchor" }
+    let w = bits.stream.BitWriter.new(.AC1032)
+    label_location(mut w, point, z)
+    dwg.delta.copy_bit_range(mut w, e.group.residual.view_of(), 198u64, e.group.residual_bits)
+    e.group.residual = w.into_bytes()
+    e.group.labels[0u64].nodes[0u64].keys[0u64].value = .Point([point.x, point.y])
+    let record = revised_labels(scan, index, e.group, .Position) ?? fail civil.record.Error { msg: "Unsupported label layout" }
+    civil.record.write_grade(data, handle, move record)?
+}

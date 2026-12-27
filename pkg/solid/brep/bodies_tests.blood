@@ -1,0 +1,91 @@
+namespace solid.brep
+
+test "splitting sparse bodies follows attributes and cycles without crossing roots or following ASM headers" {
+    let text = "700 0 2 0\n-70 asmheader $90 -1 #\n-40 point $-1 -1 $-1 1 2 3 #\n-10 body $40 -1 $20 $50 $-1 #\n-20 body $-1 -1 $10 $50 $99 #\n-50 lump $-1 -1 $50 $10 $20 #\n-90 point $-1 -1 $-1 7 8 9 #\nEnd-of-ACIS-data"
+    let m = parse_sat(text)?
+    m.header.has_history = true
+    let parts = m.split_bodies()
+    assert parts.len() == 2u64
+    let a = parts[0u64]
+    let b = parts[1u64]
+    assert a.header.num_bodies == 1i32 && a.header.num_records == 4i32 && !a.header.has_history
+    assert b.header.num_bodies == 1i32 && b.header.num_records == 3i32 && !b.header.has_history
+    assert a.records[0u64].entity_type == "asmheader" && a.records[0u64].attribute == -1i64
+    assert a.records[1u64].entity_type == "point" && a.records[2u64].attribute == 1i64
+    assert a.records[2u64].refs[0u64] == -1i64 && a.records[2u64].refs[1u64] == 3i64
+    assert a.records[3u64].refs[0u64] == 3i64 && a.records[3u64].refs[1u64] == 2i64 && a.records[3u64].refs[2u64] == -1i64
+    assert b.records[1u64].refs[0u64] == -1i64 && b.records[1u64].refs[1u64] == 2i64 && b.records[1u64].refs[2u64] == -1i64
+    assert b.records[2u64].refs[0u64] == 2i64 && b.records[2u64].refs[1u64] == -1i64 && b.records[2u64].refs[2u64] == 1i64
+    assert b.records[2u64].tokens[2u64] is .Pointer(p) && p == 1i64
+    assert m.records[2u64].id == 10i64 && m.records[2u64].attribute == 40i64 && m.header.has_history
+}
+
+test "single and rootless models keep sparse ids, dangling references and history" {
+    let m = parse_sat("700 0 0 0\n-7 point $88 -1 $-1 1 2 3 #\nEnd-of-ACIS-data")?
+    m.header.has_history = true
+    for i in [0u64, 1u64] {
+        if i == 1u64 { m.records[0u64].entity_type = "body" }
+        let parts = m.split_bodies()
+        assert parts.len() == 1u64 && parts[0u64].header.has_history
+        assert parts[0u64].records[0u64].id == 7i64 && parts[0u64].records[0u64].attribute == 88i64
+    }
+}
+
+@derive(Copy)
+pub struct BodyReachability {
+    bits: u8
+}
+
+priv fn graph_match(mask: u8) -> bool {
+    let a = if (mask & 1u8) != 0u8 { 2i32 } else { -1i32 }
+    let b = if (mask & 2u8) != 0u8 { 3i32 } else { -1i32 }
+    let c = if (mask & 4u8) != 0u8 { 2i32 } else { -1i32 }
+    let d = if (mask & 8u8) != 0u8 { 3i32 } else { -1i32 }
+    let e = if (mask & 16u8) != 0u8 { 3i32 } else { -1i32 }
+    let f = if (mask & 32u8) != 0u8 { 2i32 } else { -1i32 }
+    let text = "700 0 2 0\nbody $-1 -1 $$$a $$$b #\nbody $-1 -1 $$$c $$$d #\nedge $-1 -1 $$$e #\nvertex $-1 -1 $$$f #\nEnd-of-ACIS-data"
+    let m = try { parse_sat(text)? } catch { Error { .. } => return false }
+    let parts = m.split_bodies()
+    if parts.len() != 2u64 { return false }
+    for i in [0u64, 1u64] {
+        let x = if i == 0u64 { a } else { c }
+        let y = if i == 0u64 { b } else { d }
+        let edge = x == 2i32 || (y == 3i32 && f == 2i32)
+        let vertex = y == 3i32 || (x == 2i32 && e == 3i32)
+        let rows = parts[i].records
+        let count = 1u64
+        if edge { count = count + 1u64 }
+        if vertex { count = count + 1u64 }
+        if rows.len() != count || rows[0u64].entity_type != "body" { return false }
+        if edge && (rows[1u64].entity_type != "edge" || rows[1u64].refs[0u64] != (if e < 0i32 { -1i64 } else { 2i64 })) { return false }
+        if vertex && (rows[count - 1u64].entity_type != "vertex" || rows[count - 1u64].refs[0u64] != (if f < 0i32 { -1i64 } else { 1i64 })) { return false }
+    }
+    true
+}
+
+impl verify.Model<u8, u8> for BodyReachability {
+    fn init(_m: BodyReachability, mut out: Vec<u8>) { out.push(0u8) }
+
+    fn actions(m: BodyReachability, s: u8, mut out: Vec<u8>) {
+        let i = 0u8
+        while i < m.bits {
+            let bit = 1u8 << i
+            if (s & bit) == 0u8 { out.push(bit) }
+            i = i + 1u8
+        }
+    }
+
+    fn step(_m: BodyReachability, s: u8, a: u8) -> Option<u8> { .Some(s | a) }
+
+    fn check(_m: BodyReachability, s: u8, mut broken: Vec<verify.FailureId>) {
+        if !graph_match(s) { broken.push(verify.FailureId.invariant("split", .Custom("reachability or order changed"))) }
+    }
+}
+
+test "body reachability across all six optional graph arcs" {
+    let spec = verify.spec<BodyReachability, u8, u8>(BodyReachability { bits: 6u8 })
+    let explored = spec.try_explore(verify.ExploreOptions { name: "split" })
+    explored.verdict.assert_proved()
+    if explored.verdict is .Proved { stats } && stats is .Graph { states, .. } { assert states == 64u64 }
+    else { assert false }
+}

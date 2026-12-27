@@ -40,7 +40,6 @@ A LEADER whose dimension style names an arrowhead block in DIMLDRBLK plots that 
 
 Ported code stays under the Mozilla Public License 2.0, like the code it came from. acadrust itself carries code from ACadSharp. `THIRD_PARTY_NOTICES.md` keeps both credits.
 
-See [library migration](migration.md) for type and constructor changes.
 
 ## Where Vellum differs on purpose
 

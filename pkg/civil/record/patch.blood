@@ -1,0 +1,122 @@
+namespace civil.record
+
+@derive(Copy)
+pub enum ArchEdit {
+    Wall(model.types.Vec2, model.types.Vec2, f64, f64),
+    Translate(model.types.Vec2),
+    Bounds(model.types.Vec2, model.types.Vec2),
+    Rectangle(model.types.Vec2, model.types.Vec2, f64),
+    Opening(f64, f64),
+    Member(f64),
+}
+
+@derive(Copy)
+pub struct Change {
+    start: u64
+    end: u64
+    value: f64
+}
+
+@derive(Copy)
+pub struct StraightWall {
+    justification: f64
+    height: f64
+    width: f64
+    length: f64
+    dimensions: bits.stream.BitCursor
+    measure: bits.stream.BitCursor
+}
+
+pub fn straight_wall(mut mr: bits.stream.MergedCursor, data: [u8], p: Placement, version: bits.version.Version) -> Option<StraightWall> {
+    if p.schema != 569i16 && p.schema != 568i16 { return .None }
+    let dimensions = mr.main
+    let height = mr.main.read_bd(data)
+    if !positive(height) { return .None }
+    let justification = mr.main.read_bd(data)
+    if !std.f64.is_finite(justification) { return .None }
+    let width = mr.main.read_bd(data)
+    if !positive(width) { return .None }
+    let layout = mr.main.read_bd(data)
+    if !std.f64.is_finite(layout) || layout < 0.0 || mr.main.read_bit(data) || mr.main.read_bit(data) { return .None }
+    for marker in [p.marker; 5] {
+        if !empty_group(mut mr, data, marker) { return .None }
+    }
+    if mr.read_bs(data) != 2i16 || (version != .AC1021 && !empty_group(mut mr, data, p.marker)) { return .None }
+    if mr.read_bs(data) != p.marker { return .None }
+    let measure = mr.main
+    let length = mr.main.read_bd(data)
+    if !positive(length) || mr.main.has_error { return .None }
+    .Some(StraightWall { justification, height, width, length, dimensions, measure })
+}
+
+pub fn relative(p: bits.version.Pt3, origin: bits.version.Pt3, axis: bits.version.Pt3) -> f64 {
+    (p.x - origin.x) * axis.x + (p.y - origin.y) * axis.y + (p.z - origin.z) * axis.z
+}
+
+pub fn member_length(data: [u8], cursor: bits.stream.BitCursor, base: u64, id: u64, length: f64, mut g: Graphics, mut changes: Vec<Change>) -> bool {
+    if !positive(length) { return false }
+    let m = structural_member(cursor, data, base, id) ?? return false
+    let along = bits.version.Pt3 { x: m.along.x, y: m.along.y, z: m.along.z }
+    let x_axis = bits.version.Pt3 { x: m.section_x.x, y: m.section_x.y, z: m.section_x.z }
+    let y_axis = bits.version.Pt3 { x: m.section_y.x, y: m.section_y.y, z: m.section_y.z }
+    let origin = bits.version.Pt3 { x: m.origin.x, y: m.origin.y, z: m.origin.z }
+    let mask = 0u32
+    let i = 0u64
+    while i < g.points.len() {
+        let p = g.points[i]
+        let t = relative(p, origin, along)
+        let x = relative(p, origin, x_axis)
+        let y = relative(p, origin, y_axis)
+        let corner = 0u32
+        if near_dimension(t, m.length) { corner = corner | 1u32 }
+        else if !near_dimension(t, 0.0) { return false }
+        if near_dimension(x, m.breadth * 0.5) { corner = corner | 2u32 }
+        else if !near_dimension(x, -m.breadth * 0.5) { return false }
+        if near_dimension(y, m.section_offset_y + m.depth) { corner = corner | 4u32 }
+        else if !near_dimension(y, m.section_offset_y) { return false }
+        mask = mask | (1u32 << corner)
+        let shift = t * (length / m.length - 1.0)
+        g.points[i] = bits.version.Pt3 { x: p.x + along.x * shift, y: p.y + along.y * shift, z: p.z + along.z * shift }
+        i = i + 1u64
+    }
+    if mask != 255u32 { return false }
+    for bit in [232u64, 934u64] { changes.push(Change { start: base + bit, end: base + bit + 66u64, value: length }) }
+    true
+}
+
+pub fn write_changes(g: Graphics, changes: [Change], raw: [u8], refs: u64) -> Option<Vec<u8>> {
+    let w = bits.stream.BitWriter.new(.AC1032)
+    let pos = 0u64
+    let i = 0u64
+    while i < g.profiles.len() {
+        let at = g.offsets[i]
+        let (first, n) = g.profiles[i]
+        if at < pos || at + n * 192u64 > refs { return .None }
+        dwg.delta.copy_bit_range(mut w, raw, pos, at)
+        let k = first
+        while k < first + n {
+            let p = g.points[k]
+            if !pt3_finite(p.x, p.y, p.z) { return .None }
+            w.write_rd(p.x)
+            w.write_rd(p.y)
+            w.write_rd(p.z)
+            k = k + 1u64
+        }
+        pos = at + n * 192u64
+        i = i + 1u64
+    }
+    for c in changes {
+        if c.start < pos || c.end > refs { return .None }
+        dwg.delta.copy_bit_range(mut w, raw, pos, c.start)
+        if c.end == c.start + 66u64 {
+            w.write_2bits(0u8)
+            w.write_rd(c.value)
+        } else if c.end == c.start + 2u64 { w.write_bd(c.value) }
+        else { return .None }
+        pos = c.end
+    }
+    dwg.delta.copy_bit_range(mut w, raw, pos, refs)
+    let handle_start = w.bit_position()
+    dwg.delta.copy_bit_range(mut w, raw, refs, raw.len() * 8u64)
+    .Some(dwg.delta.wrap_body(move w.into_bytes(), handle_start))
+}

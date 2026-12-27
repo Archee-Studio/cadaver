@@ -1,0 +1,262 @@
+namespace dxf.extended
+
+priv fn read_field_value(src: [u8], mut cur: ExtCursor) -> model.objects.CellValue {
+    read_value_body(src,mut cur,false)
+}
+
+priv fn read_value_body(src: [u8], mut cur: ExtCursor, legacy_map: bool) -> model.objects.CellValue {
+    let v = model.objects.CellValue { flags: 0i32, type_code: 0i32 }
+    let x = 0.0
+    let y = 0.0
+    let z = 0.0
+    let binary = Vec.new<u8>()
+    let typed = false
+    while true {
+        let p = next_pair(src, mut cur)
+        if !p.valid { break }
+        let c = p.code
+        if legacy_map && c == 300i64 { unread_pair(mut cur,p); break }
+        if c == 304i64 { break }
+        if c == 93i64 && !typed { v.flags = pair_i64(src, p).to_i32() }
+        else if c == 90i64 && !typed { v.type_code = pair_i64(src, p).to_i32(); typed = true }
+        else if c == 91i64 { v.body = .Integer(pair_i64(src, p).to_i32()) }
+        else if c == 140i64 { v.body = .Real(pair_f64(src, p)) }
+        else if c == 1i64 { v.body = .Text(object_text(src, p)) }
+        else if c == 92i64 { v.size = pair_i64(src, p).to_i32() }
+        else if c == 310i64 { append_hex_bytes(mut binary, pair_bytes(src, p)) }
+        else if c == 11i64 { x = pair_f64(src, p) }
+        else if c == 21i64 { y = pair_f64(src, p) }
+        else if c == 31i64 { z = pair_f64(src, p) }
+        else if c == 330i64 { v.body = .Handle(pair_handle(src, p)) }
+        else if c == 94i64 { v.unit = pair_i64(src, p).to_i32() }
+        else if c == 300i64 { v.format = object_text(src, p) }
+        else if c == 302i64 { v.formatted = object_text(src, p) }
+        else { unread_pair(mut cur, p); break }
+    }
+    if (v.flags & 1i32) == 0i32 {
+        if v.type_code == 8i32 { v.body = .Date(move binary) }
+        if v.type_code == 16i32 { v.body = .Point2(bits.version.Pt2 { x, y }) }
+        if v.type_code == 32i32 { v.body = .Point3(bits.version.Pt3 { x, y, z }) }
+    }
+    v
+}
+
+priv struct FieldData {
+    f: model.objects.Field = model.objects.Field.new(0u64, 0u64, "", "")
+    ids: model.objects.FieldList = model.objects.FieldList {}
+    xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    has_xd: bool = false
+    groups: std.bytes.Bytes = std.bytes.Bytes.new()
+    extra: std.bytes.Bytes = std.bytes.Bytes.new()
+    start: u64 = 0u64
+    end: u64 = 0u64
+    invalid: bool = false
+}
+
+priv fn read_field_data(src: [u8], mut cur: ExtCursor, list: bool, modern: bool) -> FieldData {
+    let d = FieldData {}
+    let f = model.objects.Field.new(0u64,0u64,"","")
+    let depth = 0u64
+    let code = std.bytes.Bytes.new()
+    let ids = false
+    let has_value = false
+    let marker = if list { "AcDbIdSet" } else { "AcDbField" }
+    while true {
+        let p = next_pair(src,mut cur)
+        if !p.valid { break }
+        let c = p.code
+        if c == 0i64 { unread_pair(mut cur,p); break }
+        let raw = src[p.val_start..p.val_end]
+        if c == 102i64 || depth > 0u64 {
+            d.groups.push_bytes(src[p.pair_start..cur.at])
+            if d.start != 0u64 && d.end == 0u64 { d.extra.push_bytes(src[p.pair_start..cur.at]) }
+            if c == 102i64 {
+                let t = model.types.trim_ascii(raw)
+                if is_brace_open(t) { depth = depth + 1u64 }
+                else if is_brace_close(t) && depth > 0u64 { depth = depth - 1u64 }
+            }
+            continue
+        }
+        if d.start != 0u64 && d.end == 0u64 && (c == 100i64 || c >= 1000i64) { d.end = p.pair_start }
+        if record_xdata_pair(mut d.xd,mut d.has_xd,p, raw) || d.end != 0u64 { continue }
+        if c == 100i64 {
+            if eq_kw(pair_bytes(src,p),marker) { d.start = cur.at }
+        }
+        else if c == 5i64 { f.handle = pair_handle(src,p) }
+        else if c == 330i64 && d.start == 0u64 && !ids { f.owner = pair_handle(src,p) }
+        else if list {
+            if c == 90i64 { ids = true }
+            else if c == 330i64 { d.ids.fields.push(pair_handle(src,p)) }
+            else if c == 290i64 { d.ids.flag = pair_i64(src,p) != 0i64 }
+            else if d.start != 0u64 { d.extra.push_bytes(src[p.pair_start..cur.at]) }
+        }
+        else if c == 1i64 { f.evaluator_id = object_text(src,p) }
+        else if c == 2i64 || c == 3i64 { code.push_bytes(std.bytes.of_str(object_text(src,p)).view_of()) }
+        else if c == 4i64 { f.format = object_text(src,p) }
+        else if c == 90i64 && !ids { ids = true }
+        else if c == 97i64 { continue }
+        else if c == 93i64 || (c == 90i64 && !modern) {
+            let look = cur
+            if !has_value && (c == 90i64 || (modern && next_pair(src,mut look).code == 90i64)) {
+                unread_pair(mut cur,p)
+                f.value = read_field_value(src,mut cur)
+                has_value = true
+            }
+        }
+        else if c == 360i64 { f.child_fields.push(pair_handle(src, p)) }
+        else if c == 331i64 { f.referenced_objects.push(pair_handle(src, p)) }
+        else if c == 91i64 { f.evaluation_option = pair_i64(src, p).to_i32() }
+        else if c == 92i64 { f.filing_option = pair_i64(src, p).to_i32() }
+        else if c == 94i64 { f.state = pair_i64(src, p).to_i32() }
+        else if c == 95i64 { f.evaluation_status = pair_i64(src, p).to_i32() }
+        else if c == 96i64 { f.evaluation_error_code = pair_i64(src, p).to_i32() }
+        else if c == 300i64 { f.evaluation_error_message = object_text(src,p) }
+        else if c == 6i64 { f.child_values.push((object_text(src,p), read_field_value(src, mut cur))) }
+        else if c == 7i64 { f.value = read_field_value(src, mut cur); has_value = true }
+        else if c == 301i64 { f.value_string = object_text(src,p) }
+        else if c == 98i64 { f.value_string_length = pair_i64(src, p).to_i32() }
+        else if d.start != 0u64 { d.extra.push_bytes(src[p.pair_start..cur.at]) }
+    }
+    if d.end == 0u64 { d.end = if cur.peek.valid { cur.peek.pair_start } else { cur.len } }
+    d.invalid = depth != 0u64 || d.start == 0u64 || d.end < d.start
+    f.code = code.to_str() ?? ""
+    d.ids.handle = f.handle
+    d.ids.owner = f.owner
+    d.f = move f
+    d
+}
+
+priv fn parse_field(src: [u8], mut cur: ExtCursor, mut doc: Doc, list: bool, start: u64) {
+    let d = read_field_data(src,mut cur,list,doc.header.version >= .AC1021)
+    let h = d.f.handle
+    capture_object(src,cur,mut doc,h,start)
+    if d.groups.len() > 0u64 { doc.field_groups.insert(h, move d.groups.into_vec()) }
+    if list { let _ = doc.objects.insert_field_list(move d.ids) }
+    else { let _ = doc.objects.insert_field(move d.f) }
+    flush_xdata(mut doc,h,d.has_xd,move d.xd)
+}
+
+priv fn write_field_value(v: model.objects.CellValue, modern: bool, mut out: std.bytes.Bytes) {
+    if modern { w_i64(mut out, 93i64, v.flags.to_i64()) }
+    let code = if modern || v.type_code != 512i32 { v.type_code } else { 4i32 }
+    w_i64(mut out, 90i64, code.to_i64())
+    if !modern || (v.flags & 1i32) == 0i32 {
+        match v.body {
+            .Integer(n) => w_i64(mut out, 91i64, n.to_i64())
+            .Real(n) => w_f64(mut out, 140i64, n)
+            .Text(s) => w_str(mut out, 1i64, s)
+            .Date(data) => {
+                w_i64(mut out, 92i64, data.len().to_i64())
+                let i = 0u64
+                while i < data.len() {
+                    let end = if data.len() - i > 127u64 { i + 127u64 } else { data.len() }
+                    w_binary(mut out, 310i64, data[i..end])
+                    i = end
+                }
+            }
+            .Point2(p) => {
+                w_f64(mut out, 11i64, p.x)
+                w_f64(mut out, 21i64, p.y)
+            }
+            .Point3(p) => {
+                w_f64(mut out, 11i64, p.x)
+                w_f64(mut out, 21i64, p.y)
+                w_f64(mut out, 31i64, p.z)
+            }
+            .Handle(h) => w_hex(mut out, 330i64, h)
+            .Empty => { if !modern && (code == 0i32 || code == 1i32) { w_i64(mut out, 91i64, 0i64) } }
+        }
+    }
+    if modern {
+        w_i64(mut out, 94i64, v.unit.to_i64())
+        w_str(mut out, 300i64, v.format)
+        if v.unit != 12i32 { w_str(mut out, 302i64, v.formatted) }
+        w_str(mut out, 304i64, "ACVALUE_END")
+    }
+}
+
+priv fn object_start(ext: Doc, kind: str, h: u64, owner: u64, mut out: std.bytes.Bytes) {
+    w_str(mut out, 0i64, kind)
+    w_hex(mut out, 5i64, h)
+    if ext.field_groups.lookup(h) is .Some(groups) { out.push_bytes(groups.view_of()) }
+    w_hex(mut out, 330i64, owner)
+}
+
+priv fn write_one_field(ext: Doc, f: model.objects.Field, mut out: std.bytes.Bytes) {
+    if write_stored_object(ext,f.handle,mut out) { return }
+    let modern = ext.header.version >= .AC1021
+    object_start(ext, "FIELD", f.handle, f.owner, mut out)
+    write_field_body(f,modern,f.child_fields.view_of(),mut out)
+    w_xdata(ext, f.handle, mut out)
+}
+
+priv fn write_field_body(f: model.objects.Field, modern: bool, children: [u64], mut out: std.bytes.Bytes) {
+    w_str(mut out, 100i64, "AcDbField")
+    write_field_data(f,modern,children,mut out)
+}
+
+priv fn write_field_data(f: model.objects.Field, modern: bool, children: [u64], mut out: std.bytes.Bytes) {
+    w_str(mut out, 1i64, f.evaluator_id)
+    w_str(mut out, 2i64, f.code)
+    w_i64(mut out, 90i64, children.len().to_i64())
+    for h in children { w_hex(mut out, 360i64, h) }
+    w_i64(mut out, 97i64, f.referenced_objects.len().to_i64())
+    for h in f.referenced_objects { w_hex(mut out, 331i64, h) }
+    if !modern { w_str(mut out, 4i64, if f.format == "" { f.value.format } else { f.format }) }
+    w_i64(mut out, 91i64, f.evaluation_option.to_i64())
+    w_i64(mut out, 92i64, f.filing_option.to_i64())
+    w_i64(mut out, 94i64, f.state.to_i64())
+    w_i64(mut out, 95i64, f.evaluation_status.to_i64())
+    w_i64(mut out, 96i64, f.evaluation_error_code.to_i64())
+    w_str(mut out, 300i64, f.evaluation_error_message)
+    w_i64(mut out, 93i64, f.child_values.len().to_i64())
+    for item in f.child_values {
+        w_str(mut out, 6i64, item.0)
+        write_field_value(item.1, modern, mut out)
+    }
+    w_str(mut out, 7i64, "ACFD_FIELD_VALUE")
+    write_field_value(f.value, modern, mut out)
+    w_str(mut out, 301i64, f.value_string)
+    w_i64(mut out, 98i64, f.value_string_length.to_i64())
+}
+
+priv fn field_members(l: model.objects.FieldList, mut out: std.bytes.Bytes) {
+    w_i64(mut out, 90i64, l.fields.len().to_i64())
+    if l.flag { w_i64(mut out, 290i64, 1i64) }
+    for h in l.fields { w_hex(mut out, 330i64, h) }
+}
+
+priv fn write_field_list(ext: Doc, l: model.objects.FieldList, mut out: std.bytes.Bytes) {
+    if write_stored_object(ext,l.handle,mut out) { return }
+    object_start(ext, "FIELDLIST", l.handle, l.owner, mut out)
+    w_str(mut out, 100i64, "AcDbIdSet")
+    field_members(l,mut out)
+    w_str(mut out, 100i64, "AcDbFieldList")
+    w_xdata(ext, l.handle, mut out)
+}
+
+priv fn write_fields(ext: Doc, mut out: std.bytes.Bytes) {
+    let i = 0u64
+    while i < ext.objects.fields.len() {
+        if ext.objects.fields.get_view(model.objects.FieldId { id: i.to_u32() }) is .Some(f) {
+            write_one_field(ext, f, mut out)
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < ext.objects.field_lists.len() {
+        if ext.objects.field_lists.get_view(model.objects.FieldListId { id: i.to_u32() }) is .Some(l) {
+            write_field_list(ext, l, mut out)
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn patch_fields(src: [u8], ext: Doc, handles: [u64]) -> Vec<u8> fails { dxf.write.DeltaError } {
+    for h in handles {
+        if ext.objects.field(h) is .None && ext.objects.field_list(h) is .None {
+            fail dxf.write.DeltaError { msg:"Missing field selection" }
+        }
+    }
+    patch_objects(src,ext,handles)?
+}

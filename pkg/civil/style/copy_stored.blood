@@ -1,0 +1,119 @@
+namespace civil.style
+
+priv fn stamp_times(data: [u8], handles: [u64], seconds: f64) -> Vec<u8> fails { civil.record.Error } {
+    let out = data.to_vec()
+    for h in handles {
+        let style = civil.record.display_of(out.view_of(), h)?
+        let stamp = filetime(seconds)
+        let _ = style.set(0x1600101Fu32, .Stamp(stamp))
+        let _ = style.set(0x1600101Eu32, .Stamp(stamp))
+        out = patch_display(out.view_of(), style)?
+    }
+    move out
+}
+
+priv fn held_reactors(origin: civil.record.Stored, plan: civil.record.StyleCopy, items: [dwg.write.Body]) -> Vec<Vec<u64>> {
+    let out = Vec.new<Vec<u64>>()
+    for record in plan.records {
+        let kept = Vec.new<u64>()
+        for item in items {
+            if plan.remap.lookup(item.handle) != .Some(record.handle) { continue }
+            for r in origin.reactors_of(item.handle) {
+                if r == item.owner { if record.owner != 0u64 { kept.push(record.owner) } }
+                else if plan.remap.lookup(r) is .Some(to) { kept.push(to) }
+                else if !plan.importing { kept.push(r) }
+            }
+            break
+        }
+        out.push(move kept)
+    }
+    move out
+}
+
+pub fn clone(data: [u8], style: u64, name: str, user: str, unix_seconds: f64) -> civil.record.Added fails { civil.record.Error } {
+    if std.text.trim(name) == "" { fail civil.record.style_refused("A style needs a name") }
+    if !std.f64.is_finite(unix_seconds) { fail civil.record.style_refused("Invalid time") }
+    let s = civil.record.open_stored(data)?
+    let class = s.class_of(style)
+    if class == "AECC_LABEL_COLLECTOR_STYLE" { fail civil.record.style_refused("This style cannot be copied") }
+    if class.ends_with("_BAND_STYLE") {
+        let stamped = Vec.new<u64>()
+        let handle = s.copied_band_style(style, name, user, mut stamped)?
+        return civil.record.Added { drawing: stamp_times(s.finish()?.view_of(), stamped.view_of(), unix_seconds)?, handle }
+    }
+    let source = s.body(style) ?? fail civil.record.style_refused("The style cannot be read")
+    let node = s.node(source.owner) ?? fail civil.record.style_refused("The style collection cannot be read")
+    if s.named(node, name, 0u64) { fail civil.record.style_refused("A style of that name exists") }
+    let items = s.civil_bodies()
+    let tree = civil.record.style_tree(items.view_of()) ?? fail civil.record.style_refused("The style tree cannot be read")
+    tree.base = s.next
+    let plan = stage_style(items.view_of(), tree, items.view_of(), tree, style, name, []) ?? fail civil.record.style_refused("This style cannot be copied")
+    let held = held_reactors(s, plan, items.view_of())
+    let stamped = Vec.new<u64>()
+    for i in 0u64..plan.records.len() {
+        if plan.records[i].dxf_name != "AECC_VALIGNMENT_STYLE_EXTENSION" { continue }
+        if !civil.record.restamp(mut plan.records[i], 1u64, user) { fail civil.record.style_refused("The owned record cannot be stamped") }
+        stamped.push(plan.records[i].handle)
+    }
+    let handle = s.place_copy(move plan, items.view_of(), held.view_of())?
+    civil.record.Added { drawing: stamp_times(s.finish()?.view_of(), stamped.view_of(), unix_seconds)?, handle }
+}
+
+priv fn shared_rows(from: civil.record.Stored, into: civil.record.Stored) -> Vec<(u64, u64)> fails { civil.record.Error } {
+    let a = try { dwg.read.bytes(from.data.view_of())? }
+    catch { dwg.read.Error { msg } => fail civil.record.Error { msg } }
+    let b = try { dwg.read.bytes(into.data.view_of())? }
+    catch { dwg.read.Error { msg } => fail civil.record.Error { msg } }
+    let out = Vec.new<(u64, u64)>()
+    for i in 0u64..a.tables.layers.len() {
+        if a.tables.layers.get_view(model.tables.LayerId { id: i.to_u32() }) is .Some(row) {
+            for j in 0u64..b.tables.layers.len() {
+                if b.tables.layers.get_view(model.tables.LayerId { id: j.to_u32() }) is .Some(to) {
+                    if model.objects.eq_ignore_ascii_case(row.name, to.name) { out.push((row.handle, to.handle)) }
+                }
+            }
+        }
+    }
+    for i in 0u64..a.tables.line_types.len() {
+        if a.tables.line_types.get_view(model.tables.LineTypeId { id: i.to_u32() }) is .Some(row) {
+            for j in 0u64..b.tables.line_types.len() {
+                if b.tables.line_types.get_view(model.tables.LineTypeId { id: j.to_u32() }) is .Some(to) {
+                    if model.objects.eq_ignore_ascii_case(row.name, to.name) { out.push((row.handle, to.handle)) }
+                }
+            }
+        }
+    }
+    for i in 0u64..a.tables.text_styles.len() {
+        if a.tables.text_styles.get_view(model.tables.TextStyleId { id: i.to_u32() }) is .Some(row) {
+            for j in 0u64..b.tables.text_styles.len() {
+                if b.tables.text_styles.get_view(model.tables.TextStyleId { id: j.to_u32() }) is .Some(to) {
+                    if model.objects.eq_ignore_ascii_case(row.name, to.name) { out.push((row.handle, to.handle)) }
+                }
+            }
+        }
+    }
+    move out
+}
+
+pub fn import_style(data: [u8], source: [u8], style: u64) -> civil.record.Added fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    let from = civil.record.open_stored(source)?
+    let items = from.civil_bodies()
+    let target = s.civil_bodies()
+    if from.parsed_style(style) is .Some(layout) {
+        if layout.first > 0u64 {
+            for i in 0u64..items.len() {
+                if items[i].handle == style { let _ = civil.record.pointed(mut items[i], layout.first - 1u64, 0u64) }
+            }
+        }
+    }
+    let tree = civil.record.style_tree(items.view_of()) ?? fail civil.record.style_refused("The source's style tree cannot be read")
+    let dest = civil.record.style_tree(target.view_of()) ?? fail civil.record.style_refused("The drawing has no style tree")
+    dest.base = s.next
+    let known = shared_rows(from, s)?
+    let plan = stage_style(items.view_of(), tree, target.view_of(), dest, style, "", known.view_of())
+        ?? fail civil.record.style_refused("The style cannot be copied into this drawing")
+    let held = held_reactors(from, plan, items.view_of())
+    let handle = s.place_copy(move plan, target.view_of(), held.view_of())?
+    civil.record.Added { drawing: s.finish()?, handle }
+}
