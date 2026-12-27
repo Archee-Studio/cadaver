@@ -324,6 +324,10 @@ Use `read_gltf_assembly(data, resources)` or `read_glb_assembly(data)` for stati
 
 For drawing geometry use `solid.gltf.Builder` with `Settings`. Each call to `fill` takes triangle corners in drawing coordinates, one normal per corner or an empty slice for planar faces, and a `Paint`. The writer subtracts the insertion base before rounding to single precision. It converts drawing units to metres with Y up. Unknown units default to millimetres. The reported bounds use drawing axes in millimetres relative to the base.
 
+`vellum export-glb input.dwg model.glb` and `vellum convert input.dxf model.glb glb` export model-space 3DFACE, MESH, polyface and polygon grids, and supported modeler faces. Block placement uses the insertion base, array spacing and parent transforms. Material colors follow the effective layer and ByBlock inheritance. Paper geometry and 2D SOLID and TRACE fills are omitted. Empty models produce a JSON-only GLB. The command reports dropped geometry separately from degenerate triangles.
+
+Call `Drawing.open_plot` and `Drawing.export_model` for the same result in Blood. For the earlier raw solid-table export including 2D fills, use `vellum convert input.dxf model.glb glb-raw` or `Drawing.export_glb`. Spatial clipping, material names from drawing XDATA and external references are outside this export path.
+
 `finish` produces a GLB and counts for triangles, vertices, materials, degenerate triangles and rejected fills. An optional gap limit applies to fills with normals in drawing units. Materials group by layer, RGB and opacity or by application and material tag. Each primitive shares vertices only where position, normal and projected texture coordinates agree. Index width grows to 32 bits after 65,535 vertices.
 
 ### Mesh seams
@@ -544,3 +548,9 @@ A 3DSOLID, BODY or PLANESURFACE produces detached first-loop wires in `parts.ext
 A REGION produces LINE, CIRCLE and ELLIPSE entities in `parts.curves`. Cached wire segments take precedence. A wire with three or more points closes automatically. For regions without cached wires the reader walks every loop, including holes, and applies the body placement. A collapsed apex contributes no edge.
 
 A B-spline edge in a REGION becomes a SPLINE in `parts.extended`. A complete span retains its knots, control points and weights. A trimmed span uses 33 fit points. Shared ACIS curve definitions resolve through the subtype index. Surface trimming and outline plots sample the same definitions, including reversed edges. The evaluator lives in `model.spline.evaluate`. The existing `edit.geom.eval_nurbs_point` entry point delegates to it.
+
+## Leader parts
+
+Call `edit.leaders.explode(geometry, .Leader(row), .Native, limit)` or select `.MultiLeader(row)`. A bad row, a broken vertex reference or an output above the entity limit returns `.None`. The returned `Parts.doc` holds ordinary entities. `Parts.geometry` holds splines, with their zero-based positions in the combined sequence in `spline_positions`. Assign handles before inserting parts into a drawing.
+
+Native mode makes a LEADER into a hook-aware polyline or spline with a separate solid arrow. It outlines MULTILEADER arrows as closed polylines and omits the landings. Use `.Flatten` for individual LEADER segments or a MULTILEADER with solid arrows and one landing per root. Both modes respect branch breaks and preserve the text as MTEXT. A referenced custom arrowhead or annotation block needs the drawing's block table and is omitted.
