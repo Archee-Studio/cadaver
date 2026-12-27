@@ -165,3 +165,9 @@ Use `dwg.writer_ac32.NamedObjects.geo` for DWG. The geographic payload, mesh and
 ## Mirrored annotations
 
 Line and plane mirrors keep TEXT and MTEXT readable by default. Pass `model.entities.MirrorOptions` to `edit.cad_ops.mirror_with_options` or `edit.spatial.mirror3d_with_options` to mirror glyphs as well. Set `mirror_text` from the drawing’s MIRRTEXT variable. For a measured single-line label, supply its width in drawing units as `text_width`. Otherwise the estimate uses character widths, height and width factor.
+
+## Custom line types
+
+DXF line type elements keep signed lengths, text or shape flags, style handles, offsets, scale and rotation in degrees. R12 output keeps the lengths only. A stored pattern takes precedence over a built-in pattern of the same name. Layer patterns on LINE entities fit a whole number of repeats to the length in three dimensions before projection. Embedded labels and shapes retain their settings but are not drawn by this path.
+
+`plot.dash.pattern_runs` clips a repeating pattern to an interval at a chosen phase. `plot.dash.fit_path` splits fitted runs at 3D vertices, keeping source segment indices and interpolation fractions. Zero-length elements produce dots. Fitting falls back to a continuous stroke above 50,000 repeats or 1,048,576 pattern steps.
