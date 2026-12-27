@@ -1,0 +1,141 @@
+namespace vellum.engine
+
+priv struct FileIndex {
+    paths: Map<str, u64> = Map.new<str, u64>()
+    names: Map<str, u64> = Map.new<str, u64>()
+}
+
+priv fn file_keys(path: str) -> (str, str) {
+    let bytes = std.bytes.of_str(path)
+    let key = model.types.trim_ascii(bytes.view_of())
+    let full = std.bytes.Bytes.with_capacity(key.len())
+    let start = 0u64
+    let i = 0u64
+    while i < key.len() {
+        let ch = if key[i] == 92u8 { 47u8 } else { std.text.ascii_upper(key[i]) }
+        full.push_byte(ch)
+        if ch == 47u8 { start = i + 1u64 }
+        i = i + 1u64
+    }
+    let v = full.view_of()
+    (full.to_str() ?? "", std.text.from_utf8_slice(v[start..v.len()]) ?? "")
+}
+
+priv fn FileIndex.build(files: [(str, Vec<u8>)]) -> FileIndex {
+    let index = FileIndex {}
+    let i = 0u64
+    while i < files.len() {
+        let (path, name) = file_keys(files[i].0)
+        if !index.paths.contains(path) { index.paths.insert(move path, i) }
+        if !index.names.contains(name) { index.names.insert(move name, i) }
+        i = i + 1u64
+    }
+    index
+}
+
+@derive(Copy)
+priv struct LinkNode {
+    parent: u64 = 0u64
+    file: u64 = 0u64
+    drawing: u64 = 0u64
+    handle: u64 = 0u64
+    depth: u64 = 0u64
+    first: u64 = 0u64
+    end: u64 = 0u64
+}
+
+priv struct Tree {
+    docs: Vec<Drawing> = Vec.new<Drawing>()
+    nodes: Vec<LinkNode> = Vec.new<LinkNode>()
+    refused: u64 = 0u64
+}
+
+priv fn pending(doc: model.doc.CadDocument, index: FileIndex, nested: bool) -> Vec<(u64, u64)> {
+    let links = Vec.new<(u64, u64)>()
+    let i = 0u64
+    while i < doc.tables.block_records.len() {
+        let id = model.tables.BlockId { id: i.to_u32() }
+        i = i + 1u64
+        if doc.tables.block_records.get_view(id) is .Some(b) {
+            if b.xref_path == "" || b.handle == 0u64 || (nested && (b.flags & 8u16) != 0u16) { continue }
+            let (path, name) = file_keys(b.xref_path)
+            let file = index.paths.lookup(path) ?? index.names.lookup(name) ?? continue
+            links.push((b.handle, file))
+        }
+    }
+    links
+}
+
+priv fn cyclic(nodes: Vec<LinkNode>, parent: u64, file: u64) -> bool {
+    let i = parent
+    while i != 0u64 {
+        if nodes[i].file == file { return true }
+        i = nodes[i].parent
+    }
+    false
+}
+
+priv fn load_tree(host: Drawing, files: [(str, Vec<u8>)]) -> Tree {
+    let tree = Tree {}
+    tree.nodes.push(LinkNode {})
+    let index = FileIndex.build(files)
+    let cache = Map.new<u64, u64>()
+    let i = 0u64
+    while i < tree.nodes.len() {
+        let depth = tree.nodes[i].depth
+        let links = if i == 0u64 { pending(host.doc, index, false) }
+            else { pending(tree.docs[tree.nodes[i].drawing].doc, index, true) }
+        tree.nodes[i].first = tree.nodes.len()
+        for link in links {
+            let file = link.1
+            if depth >= 16u64 || tree.nodes.len() > 256u64 || cyclic(tree.nodes, i, file) {
+                tree.refused = tree.refused + 1u64
+                continue
+            }
+            if !cache.contains(file) {
+                let raw = Vec.with_capacity<u8>(files[file].1.len())
+                raw.push_bytes(files[file].1.view_of())
+                try {
+                    let drawing = Drawing.open_plot(move raw)?
+                    tree.docs.push(move drawing)
+                    cache.insert(file, tree.docs.len())
+                } catch { Error { .. } => cache.insert(file, 0u64) }
+            }
+            let saved = cache.lookup(file) ?? 0u64
+            if saved == 0u64 {
+                tree.refused = tree.refused + 1u64
+                continue
+            }
+            tree.nodes.push(LinkNode { parent: i, file, drawing: saved - 1u64, depth: depth + 1u64, handle: link.0 })
+        }
+        tree.nodes[i].end = tree.nodes.len()
+        i = i + 1u64
+    }
+    tree
+}
+
+priv fn draw_tree(tree: Tree, i: u64, drawing: Drawing, tol: f64, mut out: plot.render.Scene) {
+    let node = tree.nodes[i]
+    if node.first == node.end {
+        compile_local(drawing, tol, mut out)
+        return
+    }
+    let links = plot.render.Linked.new(drawing.doc, drawing.extended, tol, out)
+    let k = node.first
+    while k < node.end {
+        let child = tree.nodes[k]
+        let part = plot.render.Scene.new()
+        part.collect_sources = true
+        part.visual_style = out.visual_style
+        draw_tree(tree, k, tree.docs[child.drawing], tol, mut part)
+        links.attach(drawing.doc, child.handle, tree.docs[child.drawing].doc, move part)
+        k = k + 1u64
+    }
+    plot.render.Linked.finish(move links, drawing.doc, mut out)
+}
+
+priv fn compile_with_xrefs(drawing: Drawing, files: [(str, Vec<u8>)], tol: f64, mut out: plot.render.Scene) {
+    let tree = load_tree(drawing, files)
+    draw_tree(tree, 0u64, drawing, tol, mut out)
+    out.skipped_inserts = out.skipped_inserts + tree.refused
+}
