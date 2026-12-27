@@ -83,6 +83,7 @@ priv struct R12Tables {
     handle_base: u64
     style_names: Vec<str>
     ltype_names: Vec<str>
+    dimstyle_names: Vec<str>
 }
 
 struct DecodeState {
@@ -98,7 +99,8 @@ struct DecodeState {
     poly_max_y: f64 = 0.0
     poly_max_z: f64 = 0.0
     in_insert_attribs: bool = false
-    insert_idx: u64 = 0u64
+    insert_handle: u64 = 0u64
+    poly: Polyline = Polyline {}
 }
 
 @inline
@@ -290,6 +292,7 @@ fn decode_tables(
     let block_names: Vec<str> = Vec.new<str>()
     let style_names: Vec<str> = Vec.new<str>()
     let ltype_names: Vec<str> = Vec.new<str>()
+    let dimstyle_names: Vec<str> = Vec.new<str>()
 
     let data_len: u64 = data.len()
     let ti: u64 = 0u64
@@ -491,6 +494,7 @@ fn decode_tables(
                 let p: u64 = start + ri * rec_sz
                 let flags: u8 = data[p]
                 let name: str = decode_cstr_fixed(legacy_page(data), data[(p + 1u64)..(p + 33u64)])
+                dimstyle_names.push(name.clone())
                 if (flags & 0x80u8) == 0u8 {
                     let _ = doc.tables.dim_styles.alloc(model.tables.DimStyle {
                         handle: 0u64,
@@ -510,6 +514,7 @@ fn decode_tables(
         handle_base,
         style_names: style_names,
         ltype_names: ltype_names,
+        dimstyle_names: dimstyle_names,
     }
 }
 
@@ -576,6 +581,7 @@ struct RecordHeader {
     color_aci: i16
     thickness: f64
     elevation: f64
+    eed: Cursor
 }
 
 fn read_record_header(
@@ -597,9 +603,11 @@ fn read_record_header(
     let paper_space: bool = (extra & 1u8) != 0u8
     let ent_flags: u16 = if paper_space { 1u16 } else { 0u16 }
 
+    let eed = Cursor {}
     if (extra & 2u8) != 0u8 {
         let eed_size: u64 = cur_u16(data, mut c)?.to_u64()
-        let _ = cur_take(mut c, eed_size)?
+        let eed_start: u64 = cur_take(mut c, eed_size)?
+        eed = Cursor { pos: eed_start, end: eed_start + eed_size }
     }
 
     let color_aci: i16 = if (flag & 1u8) != 0u8 {
@@ -635,7 +643,7 @@ fn read_record_header(
     if (extra & 4u8) != 0u8 {
         let _ = cur_u16(data, mut c)?
     }
-    RecordHeader { cursor: c, handle, kind, flag, layer_id, options: opts, ent_flags, color_aci, elevation, thickness }
+    RecordHeader { cursor: c, handle, kind, flag, layer_id, options: opts, ent_flags, color_aci, elevation, thickness, eed }
 }
 
 priv fn extrusion(data:[u8], mut c:Cursor, opts:u16) -> (f64,f64,f64) fails { Error } {
@@ -648,7 +656,7 @@ priv fn extrusion(data:[u8], mut c:Cursor, opts:u16) -> (f64,f64,f64) fails { Er
 
 fn decode_entity_record(
     data: [u8], rec_start: u64, rec_size: u64, header: RecordHeader, tables: R12Tables,
-    mut doc: model.doc.CadDocument, mut st: DecodeState,
+    mut doc: model.doc.CadDocument, mut st: DecodeState, mut ext: model.entities_ext.ExtendedEntities,
 ) fails { Error } {
     let c = header.cursor
     let kind = header.kind
@@ -790,8 +798,7 @@ fn decode_entity_record(
     if kind == 4u8 {
         let x: f64 = cur_f64(data, mut c)?
         let y: f64 = cur_f64(data, mut c)?
-        let _sz: f64 = cur_f64(data, mut c)?
-        let _shape_num: u8 = cur_u8(data, mut c)?
+        push_shape(data, mut c, header, owner, x, y, tables, span_start, span_end, mut ext)?
         let _ = model.doc.CadDocument.push_raw(
             mut doc,
             model.entities.RawEntity {
@@ -927,11 +934,13 @@ fn decode_entity_record(
             pattern.ny = cur_f64(data, mut c)?
             pattern.nz = cur_f64(data, mut c)?
         }
-        let ins_idx: u64 = doc.inserts.len()
+        let insert_handle = if handle == 0u64 && has_follow {
+            tables.handle_base + 115u64 + tables.block_names.len() + rec_start
+        } else { handle }
         let _ = model.doc.CadDocument.push_insert(
             mut doc,
             model.entities.InsertRow {
-                handle: handle,
+                handle: insert_handle,
                 owner,
                 layer: layer_id,
                 color_aci: color_aci,
@@ -948,19 +957,13 @@ fn decode_entity_record(
         )
         if has_follow {
             st.in_insert_attribs = true
-            st.insert_idx = ins_idx
+            st.insert_handle = insert_handle
         }
         return
     }
 
     if kind == 15u8 {
-        let x: f64 = cur_f64(data, mut c)?
-        let y: f64 = cur_f64(data, mut c)?
-        let _height: f64 = cur_f64(data, mut c)?
-        cur_skip_str(data, mut c)?
-        cur_skip_str(data, mut c)?
-        cur_skip_str(data, mut c)?
-        let _att_flags: u8 = cur_u8(data, mut c)?
+        let (x, y) = push_attribute(data, mut c, header, owner, true, tables, span_start, span_end, mut ext)?
         let _ = model.doc.CadDocument.push_raw(
             mut doc,
             model.entities.RawEntity {
@@ -980,11 +983,13 @@ fn decode_entity_record(
     }
 
     if kind == 16u8 {
+        let _ = push_attribute(data, mut c, header, st.insert_handle, false, tables, span_start, span_end, mut ext)?
         return
     }
 
     if kind == 17u8 {
         if st.in_polyline {
+            push_polyline(st.poly, handle, span_end, mut ext)
             let _ = flush_polyline_raw(mut doc, mut st, span_end)
         } else if st.in_insert_attribs {
             st.in_insert_attribs = false
@@ -1009,6 +1014,7 @@ fn decode_entity_record(
                 span_end: span_end,
             },
         )
+        st.poly = read_polyline(data, mut c, header, owner, span_start, mut ext)?
         st.in_polyline = true
         st.poly_raw_idx = raw_idx
         st.poly_has_bbox = false
@@ -1016,10 +1022,10 @@ fn decode_entity_record(
     }
 
     if kind == 20u8 {
-        if st.in_polyline && (opts & 0x4000u16) == 0u16 {
-            let x: f64 = cur_f64(data, mut c)?
-            let y: f64 = cur_f64(data, mut c)?
-            expand_state_bbox(mut st, x, y, elevation)
+        if st.in_polyline {
+            if push_vertex(data, mut c, header, st.poly.poly_kind, mut ext)? is .Some(point) {
+                expand_state_bbox(mut st, point.x, point.y, elevation)
+            }
         }
         return
     }
@@ -1062,10 +1068,10 @@ fn decode_entity_record(
     }
 
     if kind == 23u8 {
-        let _blk_idx: i16 = cur_i16(data, mut c)?
-        let dx: f64 = cur_f64(data, mut c)?
-        let dy: f64 = cur_f64(data, mut c)?
-        let dz: f64 = cur_f64(data, mut c)?
+        let point = push_dimension(data, mut c, header, owner, tables, span_start, span_end, mut ext)?
+        let dx: f64 = point.x
+        let dy: f64 = point.y
+        let dz: f64 = point.z
         let _ = model.doc.CadDocument.push_raw(
             mut doc,
             model.entities.RawEntity {
@@ -1090,6 +1096,7 @@ fn decode_entity_record(
         let vz: f64 = cur_f64(data, mut c)?
         let vw: f64 = cur_f64(data, mut c)? * 0.5
         let vh: f64 = cur_f64(data, mut c)? * 0.5
+        push_viewport(data, mut c, header, tables, span_start, span_end, mut ext)?
         let _ = model.doc.CadDocument.push_raw(
             mut doc,
             model.entities.RawEntity {
@@ -1237,7 +1244,7 @@ fn jump_target(raw: u32, spans: [Cursor; 3], blocks: bool) -> (u64, u64) fails {
 
 fn decode_streams(
     data: [u8], spans: [Cursor; 3], tables: R12Tables, styles: TableLocator, is_r10: bool,
-    mut doc: model.doc.CadDocument,
+    mut doc: model.doc.CadDocument, mut ext: model.entities_ext.ExtendedEntities,
 ) fails { Error } {
     let i_span = 0u64
     while i_span < 3u64 {
@@ -1338,7 +1345,7 @@ fn decode_streams(
                 if kind == 12u8 {
                     st.owner = tables.block_owners.lookup(pos - spans[0u64].pos) ?? 0u64
                 }
-                decode_entity_record(data, pos, size, header, tables, mut doc, mut st)?
+                decode_entity_record(data, pos, size, header, tables, mut doc, mut st, mut ext)?
             }
             pos = pos + size
         }
@@ -1353,6 +1360,17 @@ const SIG_AD1009: [u8; 6] = [65u8, 68u8, 49u8, 48u8, 48u8, 57u8]
 const SIG_AC1006: [u8; 6] = [65u8, 67u8, 49u8, 48u8, 48u8, 54u8]
 
 pub fn read_r12_bytes(data: [u8]) -> model.doc.CadDocument fails { Error } {
+    let ext = model.entities_ext.ExtendedEntities.new()
+    read_r12_into(data, mut ext)?
+}
+
+pub fn read_r12_extended(data: [u8]) -> model.entities_ext.ExtendedEntities fails { Error } {
+    let ext = model.entities_ext.ExtendedEntities.new()
+    let _ = read_r12_into(data, mut ext)?
+    ext
+}
+
+priv fn read_r12_into(data: [u8], mut ext: model.entities_ext.ExtendedEntities) -> model.doc.CadDocument fails { Error } {
     let data_len: u64 = data.len()
     let is_r10: bool = match_sig6(data, SIG_AC1006)
     let is_r12: bool = match_sig6(data, SIG_AC1009) || match_sig6(data, SIG_AD1009)
@@ -1471,6 +1489,6 @@ pub fn read_r12_bytes(data: [u8]) -> model.doc.CadDocument fails { Error } {
         Cursor { pos: ent_start, end: ent_end },
         Cursor { pos: ext_start, end: ext_end },
     ]
-    decode_streams(data, spans, tables, locators[TBL_STYLE], is_r10, mut doc)?
+    decode_streams(data, spans, tables, locators[TBL_STYLE], is_r10, mut doc, mut ext)?
     doc
 }
