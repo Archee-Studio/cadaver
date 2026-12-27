@@ -1,0 +1,225 @@
+namespace edit.document
+
+const LAYOUT_DICTIONARY: str = "ACAD_LAYOUT"
+
+priv fn record_at(d: model.doc.CadDocument, name: str) -> Option<model.tables.BlockId> {
+    let wanted = model.blocks.block_key(name)
+    for i in 0u64..d.tables.block_records.len() {
+        let id = model.tables.BlockId { id: i.to_u32() }
+        if d.tables.block_records.get_view(id) is .Some(record) {
+            if model.blocks.block_key(record.name) == wanted { return .Some(id) }
+        }
+    }
+    .None
+}
+
+priv fn record_handle(d: model.doc.CadDocument, id: model.tables.BlockId) -> u64 {
+    if d.tables.block_records.get_view(id) is .Some(record) { record.handle } else { 0u64 }
+}
+
+pub fn entities_in_block(d: model.doc.CadDocument, block_name: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let id = record_at(d, block_name) ?? return out
+    let handle = record_handle(d, id)
+    let model_space = model.blocks.block_key(block_name) == "*MODEL_SPACE"
+    for ord in 0u64..d.order_kind.len() {
+        let owner = model.blocks.entity_owner(d, d.order_kind[ord], d.order_index[ord].to_u64())
+        if (owner == handle && handle != 0u64) || (model_space && owner == 0u64) { out.push(ord) }
+    }
+    move out
+}
+
+pub fn model_space_entities(d: model.doc.CadDocument) -> Vec<u64> {
+    entities_in_block(d, "*Model_Space")
+}
+
+pub fn set_extension_dictionary(mut d: model.doc.CadDocument, owner: u64, dictionary: u64) {
+    let at = item_of(mut d, owner)
+    d.attached.items[at].extension = dictionary
+}
+
+pub fn owner_chain_reaches(d: model.doc.CadDocument, start: u64, target: u64) -> bool {
+    let current = start
+    for _ in 0u64..16u64 {
+        if current == target { return true }
+        let next = object_owner(d, current) ?? break
+        if next == current || next == 0u64 { break }
+        current = next
+    }
+    current == target
+}
+
+priv fn named_at(d: model.doc.CadDocument, key: str) -> Option<u64> {
+    for entry in d.named_dictionaries {
+        if same_key(entry.0, key) { return .Some(entry.1) }
+    }
+    .None
+}
+
+priv fn root_dictionary(mut d: model.doc.CadDocument) -> u64 {
+    if d.attached.root != 0u64 && is_dictionary(d, d.attached.root) { return d.attached.root }
+    let handle = allocate_handle(mut d)
+    add_dictionary(mut d, handle, 0u64, false)
+    d.attached.root = handle
+    handle
+}
+
+priv fn register_layout_dictionary(mut d: model.doc.CadDocument) {
+    let root = d.attached.root
+    if !is_dictionary(d, root) { return }
+    if dictionary_entry(d, root, LAYOUT_DICTIONARY) is .Some(entry) {
+        if named_at(d, LAYOUT_DICTIONARY) is .None && entry != root && is_dictionary(d, entry) {
+            d.named_dictionaries.push((LAYOUT_DICTIONARY.clone(), entry))
+        }
+        return
+    }
+    let found = 0u64
+    let rooted = false
+    if named_at(d, LAYOUT_DICTIONARY) is .Some(named) {
+        if is_dictionary(d, named) {
+            found = named
+            rooted = true
+        }
+    }
+    if found == 0u64 {
+        for layout in d.layouts {
+            if layout.owner == 0u64 || !is_dictionary(d, layout.owner) { continue }
+            let under = (object_owner(d, layout.owner) ?? 0u64) == root
+            if found == 0u64 || (under && !rooted) || (under == rooted && layout.owner < found) {
+                found = layout.owner
+                rooted = under
+            }
+        }
+    }
+    if found == 0u64 { return }
+    set_entry(mut d, root, LAYOUT_DICTIONARY, found)
+    if named_at(d, LAYOUT_DICTIONARY) is .None { d.named_dictionaries.push((LAYOUT_DICTIONARY.clone(), found)) }
+}
+
+priv fn layout_dictionary(mut d: model.doc.CadDocument) -> u64 {
+    if named_at(d, LAYOUT_DICTIONARY) is .Some(handle) { return handle }
+    let root = root_dictionary(mut d)
+    if dictionary_entry(d, root, LAYOUT_DICTIONARY) is .Some(handle) {
+        d.named_dictionaries.push((LAYOUT_DICTIONARY.clone(), handle))
+        return handle
+    }
+    let handle = allocate_handle(mut d)
+    add_dictionary(mut d, handle, root, false)
+    set_entry(mut d, root, LAYOUT_DICTIONARY, handle)
+    d.named_dictionaries.push((LAYOUT_DICTIONARY.clone(), handle))
+    handle
+}
+
+priv fn list_layout(mut d: model.doc.CadDocument, dictionary: u64, name: str, handle: u64) {
+    set_entry(mut d, dictionary, name, handle)
+    let upper = std.text.upper(name)
+    d.named_dictionaries.push(("$LAYOUT_DICTIONARY:$upper", handle))
+}
+
+priv fn link_record(mut d: model.doc.CadDocument, id: model.tables.BlockId, layout: u64) {
+    let held = d.tables.block_records.get_view(id) ?? return
+    let preview = Vec.with_capacity<u8>(held.preview.len())
+    for b in held.preview { preview.push(b) }
+    let row = model.tables.BlockRecord {
+        handle: held.handle, extension: held.extension, block_entity_handle: held.block_entity_handle, block_end_handle: held.block_end_handle,
+        name: held.name.clone(), flags: held.flags, layout, units: held.units, explodable: held.explodable, scale_uniformly: held.scale_uniformly,
+        xref_path: held.xref_path.clone(), xref_unloaded: held.xref_unloaded, description: held.description.clone(), base_point: held.base_point,
+        preview: move preview,
+    }
+    d.tables.block_records.set_at(id, move row)
+}
+
+priv fn is_layout(d: model.doc.CadDocument, handle: u64) -> bool {
+    for layout in d.layouts {
+        if layout.handle == handle { return true }
+    }
+    false
+}
+
+pub fn ensure_model_layout(mut d: model.doc.CadDocument) {
+    register_layout_dictionary(mut d)
+    for i in 0u64..d.tables.block_records.len() {
+        let id = model.tables.BlockId { id: i.to_u32() }
+        let record = 0u64
+        let linked = 0u64
+        if d.tables.block_records.get_view(id) is .Some(held) {
+            record = held.handle
+            linked = held.layout
+        }
+        if linked == record || is_layout(d, linked) { continue }
+        let owner = 0u64
+        for layout in d.layouts {
+            if layout.block_record_handle == record { owner = layout.handle }
+        }
+        link_record(mut d, id, owner)
+    }
+    let id = record_at(d, "*Model_Space") ?? return
+    let space = record_handle(d, id)
+    for layout in d.layouts {
+        if layout.block_record_handle == space { return }
+    }
+    let dictionary = layout_dictionary(mut d)
+    let handle = allocate_handle(mut d)
+    d.layouts.push(model.objects.Layout {
+        name: "Model", handle, owner: dictionary, tab_order: 0i16, block_record_handle: space,
+        settings: model.objects.PlotSettings { plot_flags: 1712i16, plot_type: 0i16, scale_type: 0i16 },
+    })
+    list_layout(mut d, dictionary, "Model", handle)
+    link_record(mut d, id, handle)
+}
+
+pub fn add_layout(mut d: model.doc.CadDocument, mut e: model.entities_ext.ExtendedEntities, name: str) -> u64 fails { Error } {
+    let tab_order = 0i16
+    for layout in d.layouts {
+        if layout.name == name { fail Error { msg: "Layout '$name' already exists" } }
+        if layout.tab_order > tab_order { tab_order = layout.tab_order }
+    }
+    if tab_order < 32767i16 { tab_order = tab_order + 1i16 }
+    let block_name = "*Paper_Space"
+    let n = 0u64
+    while record_at(d, block_name) is .Some(_) {
+        block_name = "*Paper_Space$n"
+        n = n + 1u64
+    }
+    let dictionary = layout_dictionary(mut d)
+    let record = allocate_handle(mut d)
+    let block_entity = allocate_handle(mut d)
+    let block_end = allocate_handle(mut d)
+    let handle = allocate_handle(mut d)
+    let viewport = allocate_handle(mut d)
+    let _ = d.tables.block_records.alloc(model.tables.BlockRecord {
+        handle: record, block_entity_handle: block_entity, block_end_handle: block_end, name: block_name.clone(), layout: handle,
+    })
+    e.viewports.push(move model.entities_ext.ViewportRow { handle: viewport, owner: record, vp_id: 1i16, status_flags: 0x8000u32 })
+    let viewports = Vec.new<u64>()
+    viewports.push(viewport)
+    d.layouts.push(model.objects.Layout {
+        name: name.clone(), handle, owner: dictionary, tab_order, block_record_handle: record, viewport_handle: viewport, viewports: move viewports,
+    })
+    list_layout(mut d, dictionary, name, handle)
+    handle
+}
+
+pub fn has_version_locked_data(d: model.doc.CadDocument, target: model.types.DxfVersion) -> bool {
+    if d.version == target { return false }
+    if !d.raw_entities.is_empty() { return true }
+    for item in d.attached.items {
+        if item.body is .Stored(_) { return true }
+        if !item.apps.is_empty() { return true }
+    }
+    false
+}
+
+pub fn model_space_geodata_handle(d: model.doc.CadDocument) -> Option<u64> {
+    let id = record_at(d, "*Model_Space") ?? return .None
+    let dictionary = extension_dictionary_handle(d, record_handle(d, id)) ?? return .None
+    let at = d.attached.find(dictionary) ?? return .None
+    if d.attached.items[at].body is .Dictionary(held) {
+        for entry in held.entries {
+            if !same_key(entry.0, "ACAD_GEOGRAPHICDATA") { continue }
+            let target = d.attached.find(entry.1) ?? continue
+            if std.text.ascii_upper_str(d.attached.items[target].class).contains("GEODATA") { return .Some(entry.1) }
+        }
+    }
+    .None
+}

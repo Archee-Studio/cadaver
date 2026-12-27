@@ -1,0 +1,144 @@
+namespace edit.document
+
+pub struct ExtensionGraph {
+    pub source: u64 = 0u64
+    pub root: u64 = 0u64
+    pub items: Vec<model.attached.Item> = Vec.new<model.attached.Item>()
+    pub apps: Vec<(u64, model.xdata.AppXData)> = Vec.new<(u64, model.xdata.AppXData)>()
+}
+
+priv fn copy_item(source: model.doc.CadDocument, handle: u64) -> Option<model.attached.Item> {
+    let at = source.attached.find(handle) ?? return .None
+    let children = 0u64
+    let body = match source.attached.items[at].body {
+        .Dictionary(held) => model.attached.Body.Dictionary(held.clone()),
+        .Record(held) => model.attached.Body.Record(held.clone()),
+        .Variable(version, value) => model.attached.Body.Variable(version, value.clone()),
+        _ => return .None,
+    }
+    let reactors = Vec.new<u64>()
+    for r in source.attached.items[at].reactors { reactors.push(r) }
+    .Some(move model.attached.Item {
+        handle, class: source.attached.items[at].class.clone(), owner: source.attached.items[at].owner,
+        extension: source.attached.items[at].extension, reactors: move reactors, body: move body,
+    })
+}
+
+priv fn item_children(item: model.attached.Item, mut pending: Vec<u64>) {
+    if item.extension != 0u64 { pending.push(item.extension) }
+    match item.body {
+        .Dictionary(held) => {
+            for entry in held.entries { pending.push(entry.1) }
+        }
+        .Record(held) => {
+            for entry in held.entries {
+                if entry.1 is .Handle(child) { pending.push(child) }
+            }
+            for reference in held.references { pending.push(reference.handle) }
+        }
+        _ => {}
+    }
+}
+
+priv fn take_apps(source: model.doc.CadDocument, handle: u64, mut out: Vec<(u64, model.xdata.AppXData)>) {
+    let at = source.attached.find(handle) ?? return
+    for app in source.attached.items[at].apps {
+        out.push((handle, app.clone()))
+    }
+}
+
+pub fn export_extension_graph(source: model.doc.CadDocument, owner: u64) -> Option<ExtensionGraph> {
+    let graph = ExtensionGraph { source: owner, root: extension_dictionary_handle(source, owner) ?? 0u64 }
+    let seen = Map.new<u64, bool>()
+    let pending = Vec.new<u64>()
+    if graph.root != 0u64 { pending.push(graph.root) }
+    take_apps(source, owner, mut graph.apps)
+    while !pending.is_empty() {
+        let handle = try { Option.Some(pending.pop()?) } catch { std.NotFound { .. } => Option<u64>.None } ?? break
+        let owned = handle == graph.root || (graph.root != 0u64 && owner_chain_reaches(source, handle, graph.root))
+        if !owned || seen.contains(handle) { continue }
+        seen.insert(handle, true)
+        if source.attached.find(handle) is .None { continue }
+        let item = copy_item(source, handle) ?? return .None
+        item_children(item, mut pending)
+        take_apps(source, handle, mut graph.apps)
+        graph.items.push(move item)
+    }
+    if graph.items.is_empty() && graph.apps.is_empty() { return .None }
+    .Some(move graph)
+}
+
+priv fn mapped(map: Map<u64, u64>, handle: u64) -> u64 {
+    map.lookup(handle) ?? handle
+}
+
+priv fn register_app(mut d: model.doc.CadDocument, name: str) {
+    let wanted = std.text.upper(name)
+    for i in 0u64..d.tables.app_ids.len() {
+        if d.tables.app_ids.get_view(model.tables.AppIdId { id: i.to_u32() }) is .Some(app) {
+            if std.text.upper(app.name) == wanted { return }
+        }
+    }
+    let handle = allocate_handle(mut d)
+    let _ = d.tables.app_ids.alloc(model.tables.AppId { handle, name: name.clone() })
+}
+
+pub fn import_extension_graph(mut d: model.doc.CadDocument, graph: ExtensionGraph, target: u64, mut remap: Map<u64, u64>) {
+    remap.insert(graph.source, target)
+    for item in graph.items {
+        let fresh = allocate_handle(mut d)
+        remap.insert(item.handle, fresh)
+    }
+    for item in graph.items {
+        let handle = mapped(remap, item.handle)
+        let owner = mapped(remap, item.owner)
+        let body = match item.body {
+            .Dictionary(held) => {
+                let copy = held.clone()
+                copy.handle = handle
+                copy.owner = mapped(remap, copy.owner)
+                for i in 0u64..copy.entries.len() {
+                    copy.entries[i] = (copy.entries[i].0.clone(), mapped(remap, copy.entries[i].1))
+                }
+                model.attached.Body.Dictionary(move copy)
+            }
+            .Record(held) => {
+                let copy = held.clone()
+                copy.handle = handle
+                copy.owner = mapped(remap, copy.owner)
+                for i in 0u64..copy.entries.len() {
+                    if copy.entries[i].1 is .Handle(old) { copy.entries[i] = (copy.entries[i].0, .Handle(mapped(remap, old))) }
+                }
+                for i in 0u64..copy.references.len() {
+                    copy.references[i] = model.objects.RecordReference { code: copy.references[i].code, handle: mapped(remap, copy.references[i].handle) }
+                }
+                model.attached.Body.Record(move copy)
+            }
+            .Variable(version, value) => model.attached.Body.Variable(version, value.clone()),
+            _ => continue,
+        }
+        let reactors = Vec.new<u64>()
+        for r in item.reactors { reactors.push(mapped(remap, r)) }
+        d.attached.add(model.attached.Item { handle, class: item.class.clone(), owner, extension: mapped(remap, item.extension), reactors: move reactors, body: move body })
+    }
+    for held in graph.apps {
+        let at = item_of(mut d, mapped(remap, held.0))
+        let app = held.1.clone()
+        for i in 0u64..app.values.len() {
+            if app.values[i] is .DatabaseHandle(old) { app.values[i] = .DatabaseHandle(mapped(remap, old)) }
+        }
+        register_app(mut d, app.app_name)
+        d.attached.items[at].apps.push(move app)
+    }
+    if graph.root != 0u64 {
+        let at = item_of(mut d, target)
+        d.attached.items[at].extension = mapped(remap, graph.root)
+    }
+}
+
+pub fn copy_extension_graph(source: model.doc.CadDocument, from: u64, mut d: model.doc.CadDocument, to: u64) -> bool {
+    let graph = export_extension_graph(source, from) ?? return false
+    let remap = Map.new<u64, u64>()
+    import_extension_graph(mut d, graph, to, mut remap)
+    true
+}
