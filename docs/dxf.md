@@ -131,6 +131,8 @@ Constraint groups use inline nodes through R2010 and a root plus a registry in n
 
 Dimension associations use four snap slots. The writer groups references by slot and derives continuation bits from the current list. Snap kinds 6 and 11 can name a second object path. A nonzero dimension handle must still exist in the extended drawing for the link to be written. A zero handle preserves an unbound association.
 
+When a dependency identifies a single face, the writer converts its identifier between the simple and ASM formats at R2013. Lists of multiple faces retain their ASM format.
+
 For persistent subentity managers, a present `final_flag` selects the associative layout with modeling steps. Static managers store their counters and trailing integers without a step list.
 
 Action parameters pair a `ParameterClass` with a `solid.assoc.ActionParameter`. The target describes the base, compound or single-dependency record. The value holds class-specific data such as a cached edge curve, a trimming direction or a view label offset. Keep the class, target and value consistent when constructing new records. A detached edge omits its curve. An ASM body uses inline encrypted SAT. If a model cannot be encoded as SAT, the writer marks the body absent. Call `solid.acis_brep.write_sat` before export to catch encoding errors.

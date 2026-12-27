@@ -1,0 +1,97 @@
+namespace dwg.aec
+
+pub struct ContourPath {
+    pub range: StationRange = StationRange {}
+    pub points: Vec<model.types.Vec3> = Vec.new<model.types.Vec3>()
+    pub minor_visible: bool = true
+}
+
+pub struct ContourLabels {
+    pub handle: u64
+    pub surface: u64
+    pub styles: [u64; 3]
+    pub layer: u32 = 0u32
+    pub path: ContourPath
+    pub settings: LabelSettings
+    pub labels: Vec<GroupLabel> = Vec.new<GroupLabel>()
+    pub self_refs: Vec<bool> = Vec.new<bool>()
+    pub bits: u8 = 2u8
+    pub form: Option<u8> = .None
+}
+
+priv fn contour_run(mut w: bits.stream.BitWriter, path: ContourPath) -> bool {
+    let range = path.range
+    if range.flags > 7u8 || !std.f64.is_finite(range.start) || !std.f64.is_finite(range.end) ||
+        path.points.len() == 0u64 || path.points.len() > 255u64 { return false }
+    w.write_3bits(range.flags)
+    w.write_bit_double(range.start)
+    w.write_bit_double(range.end)
+    w.write_bit_long(path.points.len().to_i32())
+    for p in path.points {
+        if !pt3_finite(p.x, p.y, p.z) { return false }
+        for x in [p.x, p.y, p.z] { w.write_bit_double(x) }
+    }
+    w.write_2bits(3u8)
+    w.write_bit(path.minor_visible)
+    w.write_bit(true)
+    true
+}
+
+pub fn LabelEntity.contour_path(e: LabelEntity) -> Option<ContourPath> {
+    if e.class != "AECC_SURFACE_CONTOUR_LABEL_GROUP" { return .None }
+    let (flags, start, end) = e.group.range() ?? return .None
+    let r = range_end(e.group, false) ?? return .None
+    let data = e.group.residual.view_of()
+    let n = group_count(mut r, data, 6u64) ?? return .None
+    if n == 0u64 || n > 255u64 { return .None }
+    let result = ContourPath { range: StationRange { flags, start, end } }
+    while result.points.len() < n {
+        let x = civil_number(mut r, data)
+        let y = civil_number(mut r, data)
+        let z = civil_number(mut r, data)
+        if r.has_error || !pt3_finite(x, y, z) { return .None }
+        result.points.push(model.types.Vec3 { x, y, z })
+    }
+    if r.read_2bits(data) != 3u8 { return .None }
+    result.minor_visible = r.read_bit(data)
+    if !r.read_bit(data) || r.has_error || r.remaining_bits() != 0u64 { return .None }
+    .Some(move result)
+}
+
+pub fn add_contour_labels(mut objects: dwg.writer_ac32.NamedObjects, move d: ContourLabels) -> bool {
+    if d.labels.len() > 255u64 || d.labels.len() != d.self_refs.len() || (d.bits == 1u8) != (d.form is .Some(_)) { return false }
+    let found = false
+    for b in objects.aec {
+        if b.handle == d.handle { return false }
+        if b.handle == d.surface && b.dxf_name == "AECC_TIN_SURFACE" { found = true }
+    }
+    if !found { return false }
+    let w = bits.stream.BitWriter.new(.AC1032)
+    if !contour_run(mut w, d.path) { return false }
+    let e = label_entity("AECC_SURFACE_CONTOUR_LABEL_GROUP", "AeccImpSurfaceContourLabeling", d.surface, 0u64, 0u32, 0i32, [], 0u64)
+    e.group.bits = d.bits
+    e.group.form = d.form
+    e.group.residual_bits = w.bit_position()
+    e.group.residual = w.into_bytes()
+    e.group.settings = move d.settings
+    e.group.labels = move d.labels
+    for own in d.self_refs { e.references.push((5u8, if own { d.handle } else { 0u64 })) }
+    for h in d.styles { e.references.push((5u8, h)) }
+    let body = e.body(d.handle, d.layer) ?? return false
+    objects.aec.push(move body)
+    true
+}
+
+pub fn set_contour_label_style(data: [u8], handle: u64, style: u64) -> Vec<u8> fails { Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail Error { msg: "Label edits require R2018" } }
+    let scan = scan_dwg_aec(data)?
+    let target = record_index(scan, style) ?? fail Error { msg: "Missing style" }
+    if !scan.records[target].is_object || scan.records[target].dxf_name != "AECC_LABEL_COLLECTOR_STYLE" { fail Error { msg: "Expected collector style" } }
+    let index = record_index(scan, handle) ?? fail Error { msg: "Missing contour group" }
+    let e = scan.label_entity(index) ?? fail Error { msg: "Invalid label" }
+    if e.contour_path() is .None || e.references.len() < 7u64 || e.references[2u64].0 != 4u8 || e.references[3u64] != (5u8, 0u64) {
+        fail Error { msg: "Expected contour group with an empty style slot" }
+    }
+    let record = revised_labels(scan, index, e.group, false, style) ?? fail Error { msg: "Unsupported contour layout" }
+    write_grade(data, handle, move record)?
+}
