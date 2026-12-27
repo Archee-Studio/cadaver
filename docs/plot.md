@@ -8,7 +8,7 @@ A plot shows model space. When model space is empty it shows the first paper lay
 
 A DIMENSION that references a populated block uses its stored lines, arrowheads and labels at the group 12 offset; others get approximate geometry. [DXF](dxf.md#tables) and [DWG tables](objects.md#table-entities) use their saved row heights, column widths and merged borders. Unsupported hatch edges and large solid fills can appear as outlines. A SECTIONOBJECT draws its two plan traces independently.
 
-A visible ATTRIB is drawn once at its stored position, even for an array. A standalone ATTDEF shows its tag; in a block the attached values replace the definitions. Text and attribute labels respect alignment, fit, mirror flags, width, oblique angle and extrusion. ARCALIGNEDTEXT follows its plane and spacing in built-in strokes. RTEXT is left out. Vellum never opens a file named by a label or evaluates a DIESEL expression.
+A visible ATTRIB is drawn once at its stored position, even for an array. A standalone ATTDEF shows its tag; in a block the attached values replace the definitions. Text and attribute labels respect alignment, fit, mirror flags, width, oblique angle and extrusion; text justified to its middle or bottom stands on the baseline its insertion point saved. ARCALIGNEDTEXT follows its plane and spacing in built-in strokes. RTEXT is left out. Vellum never opens a file named by a label or evaluates a DIESEL expression.
 
 ## Blocks and clipping
 
