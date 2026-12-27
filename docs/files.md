@@ -334,6 +334,16 @@ Call `Drawing.open_plot` and `Drawing.export_model` for the same result in Blood
 
 `finish` produces a GLB and counts for triangles, vertices, materials, degenerate triangles and rejected fills. An optional gap limit applies to fills with normals in drawing units. Materials group by layer, RGB and opacity or by application and material tag. Each primitive shares vertices only where position, normal and projected texture coordinates agree. Index width grows to 32 bits after 65,535 vertices.
 
+### Mesh files into drawings
+
+`vellum convert part.stl part.dxf dxf` reads STL (ASCII or binary), OBJ with its material libraries, glTF, GLB, COLLADA and FBX (ASCII or binary) and writes MESH entities. The output is one of `dxf`, `dxf-binary`, `dwg-ac32`, `svg`, `pdf`, `png` or `glb`. In Blood, call `solid.drawing.read_stl`, `read_obj`, `read_gltf`, `read_collada` or `read_fbx`, then `Drawing.from_import`. `obj_libraries` and `gltf_files` name the side files to supply. A side file must sit in or below the folder of the input.
+
+The result follows acadrust's importers. Corners closer than 1e-9 are welded, each face becomes a triangle, and layers are named `imported_` plus the material, solid, node or geometry name. A material color becomes the true color of the layer and the mesh. Coordinates are taken as they are: units and up axes in the file are not applied.
+
+Vellum refuses a file that acadrust reads in part: a face that names a missing vertex, a cyclic glTF or FBX hierarchy, an out-of-range glTF node, a buffer that ends early, or XML that is cut off or nested past 256 elements. An import stops at four million triangles. A COLLADA `polygons` element keeps every `p` polygon, and unknown elements inside a `node` are skipped whole. COLLADA transforms multiply in document order, as the [specification](https://www.khronos.org/files/collada_spec_1_4.pdf) requires, so the last one listed reaches the points first. acadrust 0.6.9 multiplies them the other way and places a node with several transforms differently. A COLLADA `rotate` can differ from acadrust in the last bit, because sine differs between math libraries.
+
+`vellum convert input.dwg part.stl stl` and `... part.obj obj` write the faces of the GLB model export as binary STL, or as OBJ with a material library beside it, in millimetres with Z up. `dae` writes COLLADA. A mesh file converts the same way. Its coordinates are then read as millimetres, because the reader applies no units or up axis. A drawing with no faces is refused. STL triangles follow acadrust's interchange writer. OBJ and COLLADA objects are one per material, where acadrust makes one per layer or block. In Blood, call `solid.drawing.write_stl`, `write_obj` or `write_collada` with the GLB bytes.
+
 ### Mesh seams
 
 Use `solid.split.check_mesh(positions)` on consecutive triples of double-precision corners. It reports the bounding box, signed volume, triangle count and three edge counts. One incident face leaves an open edge. Two faces traversing an edge in the same direction have inconsistent winding. More than two faces make an edge nonmanifold. `solid.split.open_edges` returns directed endpoint pairs in coordinate order.
