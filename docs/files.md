@@ -108,6 +108,8 @@ ASCII DXF, binary DXF and native DWG type 498 expose `proxy_entities` on `model.
 
 R2018 DWG remaps references to known drawing handles. Missing targets become null. Original DXF groups following `70 1` survive DXF saves. Converting these vendor-specific groups to DWG requires the originating application's binary format, so the native writer keeps only the available binary streams. DXF has no slot for the separate DWG subclass string.
 
+The plotter reads cached polylines, filled polygons, center-defined circles and arcs, UTF-8 and Unicode labels, indexed colors and nested matrix transforms. Unrecognized graphics remain in the drawing. Use `model.preview.Cursor.new(bytes)` and `cursor.next(bytes)` to inspect one record at a time. The DXF chunk and list functions remain available in `dxf.cjk`.
+
 ## Embedded OLE objects
 
 `OLEFRAME` shares the payload store with `OLE2FRAME`. The `legacy` flag selects the older wire format. Group 70 carries its flag and 71 its mode. Its raw compound file omits the placement header and trailing quality byte. `solid.acis.extract_presentation` accepts both storage layouts.
