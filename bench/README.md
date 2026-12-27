@@ -58,4 +58,4 @@ For CPU profiling, build the benchmark with `--symbols` and run `perf record -e 
 | [Decode a DIB with zero alpha](bitmap/README.md) | 4,096 × 64 | 246.73 ms | 0.337 ms | 733.07× |
 | [Decode a DIB with alpha 255](bitmap/README.md) | 4,096 × 64 | 0.417 ms | 0.206 ms | 2.02× |
 
-Each benchmark includes the small cases and the full set of measured sizes. Rust was faster on the two smallest wall chains.
+Rust was faster on the two smallest wall chains. The [PNG filter comparison](png/README.md) includes all five filters. Blood led on Paeth at 1.08× and Rust led on the other four.
