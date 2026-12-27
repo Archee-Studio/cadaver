@@ -21,7 +21,7 @@ priv fn read_value_body(src: [u8], mut cur: ExtCursor, legacy_map: bool) -> mode
         else if c == 90i64 && !typed { v.type_code = pair_i64(src, p).to_i32(); typed = true }
         else if c == 91i64 { v.body = .Integer(pair_i64(src, p).to_i32()) }
         else if c == 140i64 { v.body = .Real(pair_f64(src, p)) }
-        else if c == 1i64 { v.body = .Text(pair_raw_str(src, p)) }
+        else if c == 1i64 { v.body = .Text(object_text(src, p)) }
         else if c == 92i64 { v.size = pair_i64(src, p).to_i32() }
         else if c == 310i64 { append_hex_bytes(mut binary, pair_bytes(src, p)) }
         else if c == 11i64 { x = pair_f64(src, p) }
@@ -29,8 +29,8 @@ priv fn read_value_body(src: [u8], mut cur: ExtCursor, legacy_map: bool) -> mode
         else if c == 31i64 { z = pair_f64(src, p) }
         else if c == 330i64 { v.body = .Handle(pair_handle(src, p)) }
         else if c == 94i64 { v.unit = pair_i64(src, p).to_i32() }
-        else if c == 300i64 { v.format = pair_raw_str(src, p) }
-        else if c == 302i64 { v.formatted = pair_raw_str(src, p) }
+        else if c == 300i64 { v.format = object_text(src, p) }
+        else if c == 302i64 { v.formatted = object_text(src, p) }
         else { unread_pair(mut cur, p); break }
     }
     if (v.flags & 1i32) == 0i32 {
@@ -41,22 +41,35 @@ priv fn read_value_body(src: [u8], mut cur: ExtCursor, legacy_map: bool) -> mode
     v
 }
 
-priv fn parse_field(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, list: bool) {
-    let f = model.objects.FieldObject.new(0u64, 0u64, "", "")
-    let xd = model.xdata.ExtendedData.new()
-    let has_xd = false
+priv struct FieldData {
+    f: model.objects.FieldObject = model.objects.FieldObject.new(0u64, 0u64, "", "")
+    ids: model.objects.FieldList = model.objects.FieldList {}
+    xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
+    has_xd: bool = false
+    groups: std.bytes.Bytes = std.bytes.Bytes.new()
+    extra: std.bytes.Bytes = std.bytes.Bytes.new()
+    start: u64 = 0u64
+    end: u64 = 0u64
+    invalid: bool = false
+}
+
+priv fn read_field_data(src: [u8], mut cur: ExtCursor, list: bool, modern: bool) -> FieldData {
+    let d = FieldData {}
+    let f = model.objects.FieldObject.new(0u64,0u64,"","")
     let depth = 0u64
-    let id_set = false
-    let ids = model.objects.FieldList {}
-    let groups = std.bytes.Bytes.new()
+    let code = std.bytes.Bytes.new()
+    let ids = false
+    let has_value = false
+    let marker = if list { "AcDbIdSet" } else { "AcDbField" }
     while true {
-        let p = next_pair(src, mut cur)
+        let p = next_pair(src,mut cur)
         if !p.valid { break }
         let c = p.code
-        if c == 0i64 { unread_pair(mut cur, p); break }
+        if c == 0i64 { unread_pair(mut cur,p); break }
         let raw = src[p.val_start..p.val_end]
         if c == 102i64 || depth > 0u64 {
-            groups.push_bytes(src[p.pair_start..cur.at])
+            d.groups.push_bytes(src[p.pair_start..cur.at])
+            if d.start != 0u64 && d.end == 0u64 { d.extra.push_bytes(src[p.pair_start..cur.at]) }
             if c == 102i64 {
                 let t = model.types.trim_ascii(raw)
                 if is_brace_open(t) { depth = depth + 1u64 }
@@ -64,17 +77,32 @@ priv fn parse_field(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, list
             }
             continue
         }
-        if record_xdata_pair(mut xd, mut has_xd, c, raw) { continue }
-        if c == 5i64 { f.handle = pair_handle(src, p) }
-        else if c == 330i64 && !id_set { f.owner = pair_handle(src, p) }
-        else if list {
-            if c == 90i64 { id_set = true }
-            if c == 330i64 { ids.fields.push(pair_handle(src, p)) }
-            if c == 290i64 { ids.flag = pair_i64(src, p) != 0i64 }
+        if d.start != 0u64 && d.end == 0u64 && (c == 100i64 || c >= 1000i64) { d.end = p.pair_start }
+        if record_xdata_pair(mut d.xd,mut d.has_xd,c,raw) || d.end != 0u64 { continue }
+        if c == 100i64 {
+            if eq_kw(pair_bytes(src,p),marker) { d.start = cur.at }
         }
-        else if c == 1i64 { f.evaluator_id = pair_raw_str(src, p) }
-        else if c == 2i64 { f.code = pair_raw_str(src, p) }
-        else if c == 4i64 { f.format = pair_raw_str(src, p) }
+        else if c == 5i64 { f.handle = pair_handle(src,p) }
+        else if c == 330i64 && d.start == 0u64 && !ids { f.owner = pair_handle(src,p) }
+        else if list {
+            if c == 90i64 { ids = true }
+            else if c == 330i64 { d.ids.fields.push(pair_handle(src,p)) }
+            else if c == 290i64 { d.ids.flag = pair_i64(src,p) != 0i64 }
+            else if d.start != 0u64 { d.extra.push_bytes(src[p.pair_start..cur.at]) }
+        }
+        else if c == 1i64 { f.evaluator_id = object_text(src,p) }
+        else if c == 2i64 || c == 3i64 { code.push_bytes(std.bytes.of_str(object_text(src,p)).view_of()) }
+        else if c == 4i64 { f.format = object_text(src,p) }
+        else if c == 90i64 && !ids { ids = true }
+        else if c == 97i64 { continue }
+        else if c == 93i64 || (c == 90i64 && !modern) {
+            let look = cur
+            if !has_value && (c == 90i64 || (modern && next_pair(src,mut look).code == 90i64)) {
+                unread_pair(mut cur,p)
+                f.value = read_field_value(src,mut cur)
+                has_value = true
+            }
+        }
         else if c == 360i64 { f.child_fields.push(pair_handle(src, p)) }
         else if c == 331i64 { f.referenced_objects.push(pair_handle(src, p)) }
         else if c == 91i64 { f.evaluation_option = pair_i64(src, p).to_i32() }
@@ -82,20 +110,30 @@ priv fn parse_field(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, list
         else if c == 94i64 { f.state = pair_i64(src, p).to_i32() }
         else if c == 95i64 { f.evaluation_status = pair_i64(src, p).to_i32() }
         else if c == 96i64 { f.evaluation_error_code = pair_i64(src, p).to_i32() }
-        else if c == 300i64 { f.evaluation_error_message = pair_raw_str(src, p) }
-        else if c == 6i64 { f.child_values.push((pair_raw_str(src, p), read_field_value(src, mut cur))) }
-        else if c == 7i64 { f.value = read_field_value(src, mut cur) }
-        else if c == 301i64 { f.value_string = pair_raw_str(src, p) }
+        else if c == 300i64 { f.evaluation_error_message = object_text(src,p) }
+        else if c == 6i64 { f.child_values.push((object_text(src,p), read_field_value(src, mut cur))) }
+        else if c == 7i64 { f.value = read_field_value(src, mut cur); has_value = true }
+        else if c == 301i64 { f.value_string = object_text(src,p) }
         else if c == 98i64 { f.value_string_length = pair_i64(src, p).to_i32() }
+        else if d.start != 0u64 { d.extra.push_bytes(src[p.pair_start..cur.at]) }
     }
-    let h = f.handle
-    if groups.len() > 0u64 { doc.field_groups.insert(h, move groups.into_vec()) }
-    if list {
-        ids.handle = h
-        ids.owner = f.owner
-        let _ = doc.objects.insert_field_list(move ids)
-    } else { let _ = doc.objects.insert_field(move f) }
-    flush_xdata(mut doc, h, has_xd, move xd)
+    if d.end == 0u64 { d.end = if cur.peek.valid { cur.peek.pair_start } else { cur.len } }
+    d.invalid = depth != 0u64 || d.start == 0u64 || d.end < d.start
+    f.code = code.to_str() ?? ""
+    d.ids.handle = f.handle
+    d.ids.owner = f.owner
+    d.f = move f
+    d
+}
+
+priv fn parse_field(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, list: bool, start: u64) {
+    let d = read_field_data(src,mut cur,list,doc.header.version >= .AC1021)
+    let h = d.f.handle
+    capture_object(src,cur,mut doc,h,start)
+    if d.groups.len() > 0u64 { doc.field_groups.insert(h, move d.groups.into_vec()) }
+    if list { let _ = doc.objects.insert_field_list(move d.ids) }
+    else { let _ = doc.objects.insert_field(move d.f) }
+    flush_xdata(mut doc,h,d.has_xd,move d.xd)
 }
 
 priv fn write_field_value(v: model.objects.CellValue, modern: bool, mut out: std.bytes.Bytes) {
@@ -145,6 +183,7 @@ priv fn object_start(ext: ExtendedDxfDoc, kind: str, h: u64, owner: u64, mut out
 }
 
 priv fn write_one_field(ext: ExtendedDxfDoc, f: model.objects.FieldObject, mut out: std.bytes.Bytes) {
+    if write_stored_object(ext,f.handle,mut out) { return }
     let modern = ext.header.version >= .AC1021
     object_start(ext, "FIELD", f.handle, f.owner, mut out)
     write_field_body(f,modern,f.child_fields.view_of(),mut out)
@@ -153,13 +192,17 @@ priv fn write_one_field(ext: ExtendedDxfDoc, f: model.objects.FieldObject, mut o
 
 priv fn write_field_body(f: model.objects.FieldObject, modern: bool, children: [u64], mut out: std.bytes.Bytes) {
     w_str(mut out, 100i64, "AcDbField")
+    write_field_data(f,modern,children,mut out)
+}
+
+priv fn write_field_data(f: model.objects.FieldObject, modern: bool, children: [u64], mut out: std.bytes.Bytes) {
     w_str(mut out, 1i64, f.evaluator_id)
     w_str(mut out, 2i64, f.code)
     w_i64(mut out, 90i64, children.len().to_i64())
     for h in children { w_hex(mut out, 360i64, h) }
     w_i64(mut out, 97i64, f.referenced_objects.len().to_i64())
     for h in f.referenced_objects { w_hex(mut out, 331i64, h) }
-    if !modern { w_str(mut out, 4i64, f.format) }
+    if !modern { w_str(mut out, 4i64, if f.format == "" { f.value.format } else { f.format }) }
     w_i64(mut out, 91i64, f.evaluation_option.to_i64())
     w_i64(mut out, 92i64, f.filing_option.to_i64())
     w_i64(mut out, 94i64, f.state.to_i64())
@@ -177,12 +220,17 @@ priv fn write_field_body(f: model.objects.FieldObject, modern: bool, children: [
     w_i64(mut out, 98i64, f.value_string_length.to_i64())
 }
 
-priv fn write_field_list(ext: ExtendedDxfDoc, l: model.objects.FieldList, mut out: std.bytes.Bytes) {
-    object_start(ext, "FIELDLIST", l.handle, l.owner, mut out)
-    w_str(mut out, 100i64, "AcDbIdSet")
+priv fn field_members(l: model.objects.FieldList, mut out: std.bytes.Bytes) {
     w_i64(mut out, 90i64, l.fields.len().to_i64())
     if l.flag { w_i64(mut out, 290i64, 1i64) }
     for h in l.fields { w_hex(mut out, 330i64, h) }
+}
+
+priv fn write_field_list(ext: ExtendedDxfDoc, l: model.objects.FieldList, mut out: std.bytes.Bytes) {
+    if write_stored_object(ext,l.handle,mut out) { return }
+    object_start(ext, "FIELDLIST", l.handle, l.owner, mut out)
+    w_str(mut out, 100i64, "AcDbIdSet")
+    field_members(l,mut out)
     w_str(mut out, 100i64, "AcDbFieldList")
     w_xdata(ext, l.handle, mut out)
 }
@@ -205,65 +253,10 @@ priv fn write_fields(ext: ExtendedDxfDoc, mut out: std.bytes.Bytes) {
 }
 
 pub fn patch_fields(src: [u8], ext: ExtendedDxfDoc, handles: [u64]) -> Vec<u8> fails { dxf.writer.DeltaError } {
-    if dxf.binary.is_binary_dxf(src) {
-        let ascii = try { dxf.binary.binary_to_ascii_dxf(src)? }
-            catch { dxf.binary.BinaryDxfError { msg } => fail dxf.writer.DeltaError { msg } }
-        let patched = patch_text_fields(ascii.view_of(), ext, handles)?
-        try { return dxf.binary.ascii_to_binary_dxf(patched.view_of())? }
-        catch { dxf.binary.BinaryDxfError { msg } => fail dxf.writer.DeltaError { msg } }
-    }
-    patch_text_fields(src, ext, handles)?
-}
-
-priv fn patch_text_fields(src: [u8], ext: ExtendedDxfDoc, handles: [u64]) -> Vec<u8> fails { dxf.writer.DeltaError } {
-    let out = std.bytes.Bytes.with_capacity(src.len())
-    let pending = Map.new<u64, bool>()
     for h in handles {
-        if h == 0u64 || pending.contains(h) { fail dxf.writer.DeltaError { msg: "Invalid field selection" } }
-        pending.insert(h, true)
-    }
-    let cur = ExtCursor { len: src.len() }
-    let inside = false
-    let start = 0u64
-    let count = 0u64
-    while true {
-        let p = next_pair(src, mut cur)
-        if !p.valid { break }
-        if p.code != 0i64 { continue }
-        let kind = pair_bytes(src, p)
-        if eq_kw(kind, "SECTION") {
-            let q = next_pair(src, mut cur)
-            inside = q.valid && q.code == 2i64 && eq_kw(pair_bytes(src, q), "OBJECTS")
-            continue
-        }
-        if !inside { continue }
-        if eq_kw(kind, "ENDSEC") { break }
-        let list = eq_kw(kind, "FIELDLIST")
-        if !list && !eq_kw(kind, "FIELD") { continue }
-        let h = 0u64
-        let end = cur.at
-        while true {
-            let q = next_pair(src, mut cur)
-            if !q.valid { fail dxf.writer.DeltaError { msg: "Truncated field" } }
-            if q.code == 0i64 { end = q.pair_start; unread_pair(mut cur, q); break }
-            if q.code == 5i64 { h = pair_handle(src, q) }
-        }
-        if pending.lookup(h) is .Some(unwritten) {
-            if !unwritten { fail dxf.writer.DeltaError { msg: "Duplicate source field" } }
-            out.push_bytes(src[start..p.pair_start])
-            if list {
-                if ext.objects.get_field_list(h) is .Some(l) { write_field_list(ext, l, mut out) }
-                else { fail dxf.writer.DeltaError { msg: "Missing field list" } }
-            } else {
-                if ext.objects.get_field(h) is .Some(f) { write_one_field(ext, f, mut out) }
-                else { fail dxf.writer.DeltaError { msg: "Missing field" } }
-            }
-            start = end
-            count = count + 1u64
-            pending.insert(h, false)
+        if ext.objects.get_field(h) is .None && ext.objects.get_field_list(h) is .None {
+            fail dxf.writer.DeltaError { msg:"Missing field selection" }
         }
     }
-    if count != handles.len() { fail dxf.writer.DeltaError { msg: "Missing source field" } }
-    out.push_bytes(src[start..src.len()])
-    out.into_vec()
+    patch_objects(src,ext,handles)?
 }
