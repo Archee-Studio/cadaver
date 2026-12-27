@@ -1950,17 +1950,22 @@ fn push_locator(mut out: Vec<u8>, num: u8, seeker: u64, size: u64) {
 }
 
 pub fn write_dwg_ac15(doc: model.doc.CadDocument) -> Vec<u8> {
-    write_ac15_checked(doc) ?? Vec.new<u8>()
+    write_dwg_ac15_ext(doc, model.entities_ext.ExtendedEntities.new())
 }
 
-priv fn write_ac15_checked(doc: model.doc.CadDocument) -> Vec<u8> fails { dwg.writer_ac32.Error } {
-    let built: BuiltDocument = build_objects(doc, false)?
-    let header_sec: Vec<u8> = write_header_section(doc, built.handseed, built.layer0_handle, built.bbox, false)
-    let classes_sec: Vec<u8> = write_classes_section(built.lwpoly_count, false)
-    let ofs_sec: Vec<u8> = dwg.metadata.free_space(.AC1015,built.handle_map.len())
+pub fn write_dwg_ac15_ext(doc: model.doc.CadDocument, ext: model.entities_ext.ExtendedEntities) -> Vec<u8> {
+    dwg.writer_ac32.write_older(doc, ext, .AC1015)
+}
+
+fn seal_ac15(
+    doc: model.doc.CadDocument, objects: Vec<u8>, handle_map: Vec<dwg.sections.HandleEntry>, handseed: u64,
+    layer0_handle: u64, bbox: model.types.BBox3, classes_sec: Vec<u8>,
+) -> Vec<u8> fails { dwg.writer_ac32.Error } {
+    let header_sec: Vec<u8> = write_header_section(doc, handseed, layer0_handle, bbox, false)
+    let ofs_sec: Vec<u8> = dwg.metadata.free_space(.AC1015,handle_map.len())
     dwg.metadata.check_identifiers(doc)?
     let tpl_sec: Vec<u8> = dwg.template.write(doc,false)?
-    let aux_sec: Vec<u8> = dwg.metadata.auxiliary(.AC1015,built.handseed,doc.times)
+    let aux_sec: Vec<u8> = dwg.metadata.auxiliary(.AC1015,handseed,doc.times)
 
     let file_header_size: u64 = 0x61u64
     let off_header: u64 = file_header_size
@@ -1970,8 +1975,8 @@ priv fn write_ac15_checked(doc: model.doc.CadDocument) -> Vec<u8> fails { dwg.wr
     let off_aux: u64 = off_tpl + tpl_sec.len()
     let off_objects: u64 = off_aux + aux_sec.len()
 
-    let handles_sec: Vec<u8> = dwg.sections.write_handles_section(built.handle_map, off_objects.to_i64())
-    let off_handles: u64 = off_objects + built.objects_data.len()
+    let handles_sec: Vec<u8> = dwg.sections.write_handles_section(handle_map, off_objects.to_i64())
+    let off_handles: u64 = off_objects + objects.len()
     let off_preview: u64 = off_handles + handles_sec.len()
     let preview_sec = dwg.preview.build(doc.preview, off_preview)?
 
@@ -2011,11 +2016,87 @@ priv fn write_ac15_checked(doc: model.doc.CadDocument) -> Vec<u8> fails { dwg.wr
     append_slice(mut out, ofs_sec)
     append_slice(mut out, tpl_sec)
     append_slice(mut out, aux_sec)
-    append_slice(mut out, built.objects_data)
+    append_slice(mut out, objects)
     append_slice(mut out, handles_sec)
     append_slice(mut out, preview_sec)
     out
 }
+
+fn link_chains(mut data: Vec<u8>, mut entries: Vec<dwg.sections.HandleEntry>, chains: Vec<Vec<u64>>) {
+    let present = Map.new<u64, bool>()
+    for entry in entries { present.insert(entry.handle, true) }
+    let links = Map.new<u64, (u64, u64)>()
+    for chain in chains {
+        let live = Vec.with_capacity<u64>(chain.len())
+        for h in chain { if present.contains(h) { live.push(h) } }
+        let i = 0u64
+        while i < live.len() {
+            let previous = if i == 0u64 { 0u64 } else { live[i - 1u64] }
+            let next = if i + 1u64 == live.len() { 0u64 } else { live[i + 1u64] }
+            links.insert(live[i], (previous, next))
+            i = i + 1u64
+        }
+    }
+    let out = Vec.with_capacity<u8>(data.len())
+    dwg.delta.append_range(mut out, data.view_of(), 0u64, 4u64)
+    let i = 0u64
+    while i < entries.len() {
+        let at = entries[i].offset
+        let low = data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64)
+        let size = low & 0x7FFFu64
+        let start = at + 2u64
+        if (low & 0x8000u64) != 0u64 {
+            size = size | ((data[at + 2u64].to_u64() | (data[at + 3u64].to_u64() << 8u64)) << 15u64)
+            start = at + 4u64
+        }
+        let offset = out.len()
+        let body = data[start..start + size]
+        let joined = false
+        if links.lookup(entries[i].handle) is .Some(pair) {
+            if dwg.chain.relinked(body, .AC1015, pair.0, pair.1) is .Some(payload) {
+                let framed = dwg.chain.frame(payload.view_of())
+                dwg.delta.append_range(mut out, framed.view_of(), 0u64, framed.len())
+                joined = true
+            }
+        }
+        if !joined { dwg.delta.append_range(mut out, data.view_of(), at, start + size + 2u64) }
+        entries[i].offset = offset
+        i = i + 1u64
+    }
+    data = move out
+}
+
+fn classes_ac15(modern: [u8]) -> Vec<u8> {
+    let r = bits.stream.BitCursor.slice(0u64, modern.len(), .AC1018)
+    let last = r.read_bit_short(modern)
+    let _ = r.read_byte(modern)
+    let _ = r.read_byte(modern)
+    let _ = r.read_bit(modern)
+    let b = ObjBuilder.new(false)
+    let number = 500i16
+    while number <= last && !r.has_error {
+        let id = r.read_bit_short(modern)
+        let flags = r.read_bit_short(modern)
+        let app = r.read_variable_text(modern)
+        let cpp = r.read_variable_text(modern)
+        let name = r.read_variable_text(modern)
+        let zombie = r.read_bit(modern)
+        let item = r.read_bit_short(modern)
+        for _ in 0u64..5u64 { let _ = r.read_bit_long(modern) }
+        b.main.write_bit_short(id)
+        b.main.write_bit_short(flags)
+        ob_write_text(mut b, app)
+        ob_write_text(mut b, cpp)
+        ob_write_text(mut b, name)
+        b.main.write_bit(zombie)
+        b.main.write_bit_short(item)
+        number = number + 1i16
+    }
+    write_class_entry(mut b, last + 1i16, "ObjectDBX Classes", "AcDbLayout", "LAYOUT", 0x01F3i16, 0i32)
+    let data: Vec<u8> = ObjBuilder.finish(move b)
+    wrap_sentinel_section(dwg.sections.CLASSES_START_SENTINEL, dwg.sections.CLASSES_END_SENTINEL, data, false)
+}
+
 
 fn encode_value(value: u64, control: u64) -> u64 {
     let shift: u64 = control & 0x1Fu64

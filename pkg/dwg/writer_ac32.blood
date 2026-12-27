@@ -354,6 +354,8 @@ struct ObjectStream32 {
     homes: Map<u64, u64> = Map.new<u64, u64>()
     defer_bindings: bool = false
     pending: Vec<(u64, ObjBuilder32)> = Vec.new<(u64, ObjBuilder32)>()
+    chains: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    layout_type: i16 = OBJ_LAYOUT
     bindings: Map<u64, model.appearance.Binding> = Map.new<u64, model.appearance.Binding>()
     memberships: Memberships = Memberships {}
     extended: Map<u64, u64> = Map.new<u64, u64>()
@@ -448,6 +450,14 @@ fn ob_style_data(
         bits.stream.BitWriter.write_handle(mut b.handle, REF_SOFT_PTR, reactors[i])
         i = i + 1u64
     }
+    ob_extension(mut b, extension)
+}
+
+priv fn ob_extension(mut b: ObjBuilder32, extension: u64) {
+    if b.version < .AC1018 {
+        b.handle.write_handle(REF_HARD_OWN, extension)
+        return
+    }
     bits.stream.BitWriter.write_bit(mut b.main, extension == 0u64)
     if extension != 0u64 { bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_OWN, extension) }
     if b.version >= .AC1027 { bits.stream.BitWriter.write_bit(mut b.main, false) }
@@ -522,9 +532,12 @@ fn ob_entity_tail(
     b.references_start = b.handle.bit_position()
     b.main.write_bit_long(reactors.len().to_i32())
     for reactor in reactors { b.handle.write_handle(REF_SOFT_PTR, reactor) }
-    bits.stream.BitWriter.write_bit(mut b.main, extension == 0u64)
-    if extension != 0u64 { bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_OWN, extension) }
-    if b.version >= .AC1027 { bits.stream.BitWriter.write_bit(mut b.main, false) }
+    ob_extension(mut b, extension)
+    if b.version < .AC1018 {
+        b.main.write_bit(false)
+        b.handle.write_handle(REF_SOFT_PTR, 0u64)
+        b.handle.write_handle(REF_SOFT_PTR, 0u64)
+    }
     let ec: bits.stream.EncColor = enc_color_from_aci_rgb(color_aci, color_rgb)
     bits.stream.BitWriter.write_enc_color(mut b.main, ec)
     bits.stream.BitWriter.write_bit_double(mut b.main, 1.0)
@@ -706,6 +719,7 @@ fn write_classes_ac32(lwpoly_count: i32, a: NamedObjects, ext: model.entities_ex
     if a.raster_variables is .Some(_) { object_class(mut b,color_last + 1i16,"AcDbRasterVariables","RASTERVARIABLES",1u64) }
     emit_proxy_classes(mut b, ext, base)
     let pair: (Vec<u8>, u64) = ObjBuilder32.finish_three_stream(move b)
+    if version == .AC1015 { return dwg.writer_ac15_21.classes_ac15(pair.0.view_of()) }
     if version == .AC1018 {
         return dwg.writer.wrap_sentinel_section(dwg.sections.CLASSES_START_SENTINEL, dwg.sections.CLASSES_END_SENTINEL, pair.0.view_of())
     }
@@ -1256,6 +1270,12 @@ priv fn emit_dimension_style(
     os.emit(h, move b)
 }
 
+fn ob_ends(mut b: ObjBuilder32, owned: [u64]) {
+    let empty = owned.len() == 0u64
+    b.handle.write_handle(REF_SOFT_PTR, if empty { 0u64 } else { owned[0u64] })
+    b.handle.write_handle(REF_SOFT_PTR, if empty { 0u64 } else { owned[owned.len() - 1u64] })
+}
+
 fn emit_block_header(
     mut os: ObjectStream32,
     br_handle: u64,
@@ -1276,7 +1296,8 @@ fn emit_block_header(
     b.main.write_bit((record.flags & 4u16) != 0u16)
     b.main.write_bit((record.flags & 8u16) != 0u16)
     b.main.write_bit(record.xref_unloaded)
-    if (record.flags & 12u16) == 0u16 { b.main.write_bit_long(owned_entities.len().to_i32()) }
+    let plain = (record.flags & 12u16) == 0u16
+    if plain && b.version >= .AC1018 { b.main.write_bit_long(owned_entities.len().to_i32()) }
     b.main.write_3bit_double(dwg.convert.to_pt3(record.base_point))
     b.say(record.xref_path)
     let j = 0u64
@@ -1294,10 +1315,10 @@ fn emit_block_header(
     }
     bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_PTR, 0u64)
     bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_OWN, blk_handle)
-    let i: u64 = 0u64
-    while i < owned_entities.len() {
-        bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_OWN, owned_entities[i])
-        i = i + 1u64
+    if b.version >= .AC1018 {
+        for owned in owned_entities { b.handle.write_handle(REF_HARD_OWN, owned) }
+    } else if plain {
+        ob_ends(mut b, owned_entities)
     }
     bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_OWN, end_handle)
     j = 0u64
@@ -1508,6 +1529,7 @@ fn mtext_payload(
     b.main.write_bit_short(layout.spacing_style)
     b.main.write_bit_double(layout.spacing_factor)
     b.main.write_bit(false)
+    if b.version < .AC1018 { return }
     b.main.write_bit_long(background.flags)
     let filled = if b.version >= .AC1032 { 17i32 } else { 1i32 }
     if (background.flags & filled) != 0i32 {
@@ -1584,10 +1606,15 @@ fn emit_insert(
     let group = children.by_parent.lookup(h)
     let count = 0u64
     if group is .Some(index) { count = children.members[index].len() }
-    dwg.insert.write_pattern_count(mut b.main, pattern, count)
+    dwg.insert.write_pattern_count(mut b.main, pattern, count, b.version >= .AC1018)
     b.handle.write_handle(REF_HARD_PTR, target)
     if group is .Some(index) {
-        for child in children.members[index] { b.handle.write_handle(REF_HARD_OWN, child) }
+        if b.version >= .AC1018 {
+            for child in children.members[index] { b.handle.write_handle(REF_HARD_OWN, child) }
+        } else {
+            ob_ends(mut b, children.members[index].view_of())
+            os.chains.push(children.members[index].clone())
+        }
         b.handle.write_handle(REF_HARD_OWN, children.ends[index])
     }
     ObjectStream32.emit(mut os, h, move b)
@@ -2746,6 +2773,7 @@ priv fn encode_geometry(
     emit_color_dictionary(mut os, a, color_first)
     if multiline_styles.standard == 0u64 { emit_mlinestyle_standard(mut os) }
     else { emit_mline_style(mut os, ext.mline_styles[multiline_styles.standard - 1u64], H_MLINESTYLE_STANDARD, line_types)? }
+    if version < .AC1018 { os.layout_type = proxy_base(classes.last, a) + ext.proxy_classes.len().to_i16() + 1i16 }
     emit_layout(mut os, H_LAYOUT_MODEL, a.model_layout, H_MODEL_SPACE_BR)
     if primary_layout < d.layouts.len() {
         emit_layout(mut os, H_LAYOUT_PAPER, bound_layout(d.layouts[primary_layout], references, sheet_viewports(ext)), H_PAPER_SPACE_BR)
@@ -2945,6 +2973,14 @@ priv fn encode_geometry(
     if !full {
         dwg.metadata.check_identifiers(d)?
         if reorder || !layout_rows.is_empty() || !vertex_records.is_empty() { order_property_handles(mut os,handseed)? }
+        if version == .AC1015 {
+            os.chains.push(model_owned.clone())
+            os.chains.push(paper.clone())
+            for members in blocks.members { os.chains.push(members.clone()) }
+            for chain in geometry.chains { os.chains.push(chain.clone()) }
+            dwg.writer_ac15_21.link_chains(mut os.data, mut os.handle_map, os.chains)
+            return dwg.writer_ac15_21.seal_ac15(d, os.data, os.handle_map, handseed, layer0_handle, bbox, classes_sec)?
+        }
         if version == .AC1018 { return dwg.writer.seal_ac18(d, os.data, os.handle_map, handseed, layer0_handle, bbox, classes_sec)? }
         return dwg.writer_ac15_21.seal_ac21(d, os.data, os.handle_map, handseed, layer0_handle, bbox, classes_sec)?
     }
