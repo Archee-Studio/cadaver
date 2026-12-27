@@ -70,6 +70,12 @@ When a light uses photometry, the R2018 writer sets `LIGHTINGUNITS` to 2 and wri
 
 DXF writes rotation in groups 43, 44 and 45, matching the [LIGHT layout](https://github.com/LibreDWG/libredwg/blob/master/src/dwg2.spec#L2600) and [coordinate group offsets](https://github.com/LibreDWG/libredwg/blob/master/src/out_dxf.c#L871-L876). This keeps the fourth angle in group 53 and allows a fractional Z rotation in binary DXF. The reader also accepts older files that used 43, 53 and 63 for rotation.
 
+## Saved views
+
+`tables.views` holds named VIEW records. The center is in display coordinates, the direction points from the target to the eye and the twist is in degrees. The model uses DXF group 71 bit 16 for `front_clip_at_eye`. DWG stores its inverse. Both formats retain clipping, lighting, the associated coordinate system and camera visibility.
+
+`ext_entities.cameras` refers to these records by handle. Named UCS records in `tables.ucs` retain their origin, axes, elevation and base system. R2018 output assigns new handles to views and coordinate systems and updates the links between them, their cameras and live sections. It keeps other references such as background and visual style handles, which need the original object catalog to resolve. Cameras have no plotted geometry.
+
 ## Section objects
 
 `SECTIONOBJECT` keeps the front and back vertex lists, vertical direction, heights, indicator and settings handle in `ext_entities.sections`. The plotter draws the two plan traces independently. The settings handle remains a reference. A fresh geometry write does not copy the separate section settings object or compute a solid cut.
