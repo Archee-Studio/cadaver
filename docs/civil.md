@@ -529,7 +529,7 @@ Use `model.aec.civil.station_of_point(segments, start, point)` for the nearest s
 
 Call `model.pkt.read_parts(bytes, limit)` with the total number of uncompressed bytes you are willing to read. Each part is also capped at 64 MiB. Stored and deflated entries keep their archive order. The reader checks CRCs and rejects duplicate names. It never loads executable content.
 
-Use `model.pkt.metadata(parts)` for catalog and tool IDs, help and preview settings, workflow references, enumerations, variables and slope settings. Workflow contents and compiled libraries remain opaque. `set_description(mut parts, text)` updates the matching tooltip while preserving a customized one. `write_parts(parts)` repacks the result with DEFLATE. Use `same_parts` for comparison when XML formatting or archive timestamps may differ.
+Use `model.pkt.metadata(parts)` for catalog and tool IDs, help and preview settings, workflow references, enumerations, variables and slope settings. The metadata reader leaves the workflow and compiled libraries untouched. `set_description(mut parts, text)` updates the matching tooltip while preserving a customized one. `write_parts(parts)` repacks the result with DEFLATE. Use `same_parts` for comparison when XML formatting or archive timestamps may differ.
 
 ## Gravity part catalogs
 
@@ -538,3 +538,11 @@ Pass APC bytes and the manifest path to `model.civil_catalog.parse_manifest` to 
 Use `parse_family(bytes)` on the referenced LandPart XML. Keyed tables join every cell by row ID. Find the row with `row_by_id` and inspect a choices column's `values` separately. Tables without keys enumerate the product of the choice lists in document order with the last choice changing fastest. `row_by_picks` converts a choice per list to a zero-based index without expanding the product.
 
 Use `value(row, name)`, `context_value(row, context)` and `size_name(row)` to resolve only the requested columns. Calculations support numeric arithmetic, quoted text with variable substitution, `Sqr` and `FormatNumber`. A missing cell invalidates the table. An ambiguous keyed choice, invalid expression or cyclic calculation returns no value. Evaluation bounds nesting at 64 levels and limits combined expression and text expansion to one MiB.
+
+## Subassembly workflows
+
+Use `model.pkt.workflow(parts)` to read the XAML flowchart of a package or `parse_workflow(bytes)` to read a standalone workflow. The workflow exposes parameters and defaults, variables, view settings and the node list in reference order. All graph indices are zero-based. Start at `start`. A step uses `next`, a decision uses `next` for true and `otherwise` for false, and a switch uses `cases` and `otherwise` for the default. A missing edge ends that path. Cycles and shared branches are valid.
+
+A step holds its activities in execution order. Nested sequences precede their children. A child's `parent` points to the sequence index in the same step. Geometry actions expose codes, positioning and link references. A variable or output assignment stores its target argument first and value second.
+
+`write_workflow` checks that every node is reachable and that the emitted XAML reads back to the same graph. `replace_workflow(mut parts, workflow)` updates an editor package while preserving its other parts. It rejects compiled packages and changes to parameter or variable declarations because those can require changes to the tool catalog and enumeration metadata.
