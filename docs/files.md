@@ -70,6 +70,10 @@ The filenames describe resources referenced by the drawing. Reading a drawing do
 
 MTEXT uses the built-in font advances for both wrapping and drawing. Width, tracking, oblique angle, inline color, stacked fractions and the entity line spacing factor affect the plot. An italic run without an explicit angle uses a 12 degree slant. Font family and bold weight remain stored in the style.
 
+Paragraph codes keep left, centered, right and decimal tab stops. A tab positions the following field using that field’s glyph advances, even when its style changes. With no later stop, the next tab falls on a multiple of four text heights. The `\px` form measures indents, margins and tab positions in text heights for the rest of the label.
+
+Use `Paragraph.line_pitch` for the baseline interval and `Paragraph.baseline_offset` for the distance from the top of a line to its baseline. Both take drawing units for height. The default pitch is five thirds of the height times the entity spacing factor. Exact spacing changes the first baseline too. Spacing before and after a paragraph always uses multiples of the entity height.
+
 ## Express Tools text
 
 `ARCALIGNEDTEXT` keeps the arc link separately from the owner. The DXF reader switches the meaning of group 330 at the `AcDbArcAlignedText` subclass. The DWG writer remaps that link to the new arc handle and stores size, scale, spacing and the three offsets as decimal strings. Use degrees for the arc angles in `ArcTextRow`.
