@@ -381,3 +381,7 @@ Use `doc.replace_visual_style(handle, style)` to update a style. Change either a
 Use `doc.scene_object(handle)` to inspect a sun or sun study, a light list, the six background types, render history and environment or global settings, motion and camera paths, and raster or wipeout display variables. The result is a `dxf.ext.SceneObject`. The record holds settings only. Opening the document never loads an environment image or runs a renderer.
 
 `doc.replace_scene_object(handle, value)` accepts the original class and linked object handles. A sun study can change its date list, time range, selected hours and viewport grid. Output type zero requires a sheet set. The DXF sun uses an indexed color. Failed replacements keep the original record.
+
+### DXF rendering presets
+
+`doc.scene_object(handle)` also reads standard render settings, Mental Ray and RapidRT presets, and graphics device properties. The standard preset stores its predefined flag from R2013 onward. RapidRT stores it after the filter size. Mental Ray has no such flag. `doc.replace_scene_object` rejects a flag the record cannot store. Graphics device highlights and shader settings retain all 64 bits.

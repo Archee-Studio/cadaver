@@ -1,0 +1,242 @@
+namespace plot.raster
+
+@derive(Copy)
+priv struct TiffField {
+    pos: u64 = 0u64
+    size: u64 = 0u64
+    count: u64 = 0u64
+}
+
+priv struct Tiff {
+    little: bool
+    width: u64 = 0u64
+    height: u64 = 0u64
+    samples: u64 = 1u64
+    depth: u64 = 1u64
+    kind: u64 = 255u64
+    compression: u64 = 1u64
+    rows: u64 = 4294967295u64
+    predictor: u64 = 1u64
+    offsets: TiffField = TiffField {}
+    lengths: TiffField = TiffField {}
+    palette: TiffField = TiffField {}
+}
+
+priv fn tiff_word(data: [u8], p: u64, little: bool) -> u64 {
+    if little { data[p].to_u64() | (data[p + 1u64].to_u64() << 8u64) }
+    else { (data[p].to_u64() << 8u64) | data[p + 1u64].to_u64() }
+}
+
+priv fn tiff_long(data: [u8], p: u64, little: bool) -> u64 {
+    if little { tiff_word(data, p, true) | (tiff_word(data, p + 2u64, true) << 16u64) }
+    else { png_long(data, p) }
+}
+
+priv fn TiffField.get(f: TiffField, data: [u8], i: u64, little: bool) -> u64 {
+    let p = f.pos + f.size * i
+    if f.size == 2u64 { tiff_word(data, p, little) } else { tiff_long(data, p, little) }
+}
+
+priv fn tiff_header(data: [u8]) -> Option<Tiff> {
+    let le = data[0u64] == 73u8
+    if data[0u64] != data[1u64] || tiff_word(data, 2u64, le) != 42u64 { return .None }
+    let p = tiff_long(data, 4u64, le)
+    if p < 8u64 || p + 2u64 > data.len() { return .None }
+    let total = tiff_word(data, p, le)
+    p = p + 2u64
+    let end = p + total * 12u64
+    if end + 4u64 > data.len() { return .None }
+    let h = Tiff { little: le }
+    let depths = 0u64
+    while p < end {
+        let tag = tiff_word(data, p, le)
+        let kind = tiff_word(data, p + 2u64, le)
+        let count = tiff_long(data, p + 4u64, le)
+        p = p + 12u64
+        let known = match tag {
+            256u64 => true, 257u64 => true, 258u64 => true, 259u64 => true, 262u64 => true,
+            266u64 => true, 273u64 => true, 277u64 => true, 278u64 => true, 279u64 => true,
+            284u64 => true, 317u64 => true, 320u64 => true, 339u64 => true,
+            _ => false,
+        }
+        if !known { continue }
+        if count == 0u64 || (kind != 3u64 && kind != 4u64) { return .None }
+        let size = if kind == 3u64 { 2u64 } else { 4u64 }
+        let pos = if count * size <= 4u64 { p - 4u64 } else { tiff_long(data, p - 4u64, le) }
+        if pos + count * size > data.len() { return .None }
+        let field = TiffField { pos, size, count }
+        let first = field.get(data, 0u64, le)
+        if tag == 273u64 { h.offsets = field }
+        else if tag == 279u64 { h.lengths = field }
+        else if tag == 320u64 { h.palette = field }
+        else if tag == 258u64 || tag == 339u64 {
+            if count > 4u64 || (tag == 339u64 && first != 1u64) { return .None }
+            let j = 1u64
+            while j < count {
+                if field.get(data, j, le) != first { return .None }
+                j = j + 1u64
+            }
+            if tag == 258u64 { h.depth = first; depths = count }
+        } else if count != 1u64 { return .None }
+        else if tag == 256u64 { h.width = first }
+        else if tag == 257u64 { h.height = first }
+        else if tag == 259u64 { h.compression = first }
+        else if tag == 262u64 { h.kind = first }
+        else if tag == 277u64 { h.samples = first }
+        else if tag == 278u64 { h.rows = first }
+        else if tag == 317u64 { h.predictor = first }
+        else if first != 1u64 { return .None }
+    }
+    if h.width == 0u64 || h.height == 0u64 || h.width * h.height > 8000000u64 || h.rows == 0u64 { return .None }
+    let strips = (h.height + h.rows - 1u64) / h.rows
+    if h.offsets.count != strips || h.lengths.count != strips { return .None }
+    if h.depth != 1u64 && h.depth != 2u64 && h.depth != 4u64 && h.depth != 8u64 && h.depth != 16u64 { return .None }
+    if depths != 0u64 && depths != h.samples { return .None }
+    if h.predictor != 1u64 && (h.predictor != 2u64 || h.depth < 8u64) { return .None }
+    if h.samples == 0u64 || h.samples > 4u64 || (h.depth < 8u64 && h.samples != 1u64) { return .None }
+    if h.kind <= 1u64 {
+        if h.samples > 2u64 { return .None }
+    } else if h.kind == 2u64 {
+        if h.samples < 3u64 { return .None }
+    } else if h.kind == 3u64 {
+        if h.samples != 1u64 || h.palette.count != (3u64 << h.depth) || h.palette.size != 2u64 { return .None }
+    } else if h.kind != 5u64 || h.samples != 4u64 { return .None }
+    .Some(move h)
+}
+
+priv fn unpack_runs(data: [u8], expected: u64) -> Option<Vec<u8>> {
+    let raw = Vec.zeroed_u8(expected)
+    let p = 0u64
+    let out = 0u64
+    while p < data.len() {
+        let n = data[p].to_u64()
+        p = p + 1u64
+        if n == 128u64 { continue }
+        if n < 128u64 {
+            let count = n + 1u64
+            if p + count > data.len() || out + count > expected { return .None }
+            raw.copy_from_slice(out, data, p, count)
+            p = p + count
+            out = out + count
+        } else {
+            let end = out + 257u64 - n
+            if p >= data.len() || end > expected { return .None }
+            while out < end {
+                raw[out] = data[p]
+                out = out + 1u64
+            }
+            p = p + 1u64
+        }
+    }
+    if out != expected { return .None }
+    .Some(move raw)
+}
+
+priv fn opaque_strip(raw: [u8], mut dst: [u8], rgb: bool) {
+    let color = std.simd.u8x16.from_array([0u8, 1u8, 2u8, 0u8, 3u8, 4u8, 5u8, 0u8, 6u8, 7u8, 8u8, 0u8, 9u8, 10u8, 11u8, 0u8])
+    let gray = std.simd.u8x16.from_array([0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 1u8, 0u8, 2u8, 2u8, 2u8, 0u8, 3u8, 3u8, 3u8, 0u8])
+    let alpha = std.simd.u8x16.from_array([0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8])
+    let order = if rgb { color } else { gray }
+    let step = if rgb { 3u64 } else { 1u64 }
+    let i = 0u64
+    let j = 0u64
+    while i + 16u64 <= raw.len() {
+        let rgba = std.simd.u8x16.swizzle(std.simd.u8x16.load_slice(raw, i), order)
+        std.simd.u8x16.store_slice(rgba | alpha, mut dst, j)
+        i = i + 4u64 * step
+        j = j + 16u64
+    }
+    while i < raw.len() {
+        dst[j] = raw[i]
+        dst[j + 1u64] = raw[if rgb { i + 1u64 } else { i }]
+        dst[j + 2u64] = raw[i + step - 1u64]
+        dst[j + 3u64] = 255u8
+        i = i + step
+        j = j + 4u64
+    }
+}
+
+priv fn tiff_strip(h: Tiff, data: [u8], raw: [u8], stride: u64, mut pixels: Vec<u8>, start: u64) {
+    if h.kind == 2u64 && h.samples == 4u64 && h.depth == 8u64 && h.predictor == 1u64 {
+        pixels.copy_from_slice(start, raw, 0u64, raw.len())
+        return
+    }
+    if h.depth == 8u64 && h.predictor == 1u64 && ((h.kind == 2u64 && h.samples == 3u64) || (h.kind == 1u64 && h.samples == 1u64)) {
+        let end = start + raw.len() / h.samples * 4u64
+        opaque_strip(raw, mut pixels.slice_mut(start, end), h.kind == 2u64)
+        return
+    }
+    let max = (1u64 << h.depth) - 1u64
+    let at = start
+    let p = 0u64
+    while p < raw.len() {
+        let row = raw[p..p + stride]
+        let prev = [0u64; 4]
+        let x = 0u64
+        while x < h.width {
+            let c = [0u64; 4]
+            let k = 0u64
+            while k < h.samples {
+                let i = x * h.samples + k
+                let v = if h.depth == 16u64 { tiff_word(row, i * 2u64, h.little) } else { png_sample(row, i, h.depth) }
+                c[k] = (v + prev[k]) & max
+                if h.predictor == 2u64 { prev[k] = c[k] }
+                k = k + 1u64
+            }
+            let scale = max
+            let a = max
+            if h.kind <= 1u64 {
+                if h.samples == 2u64 { a = c[1u64] }
+                if h.kind == 0u64 { c[0u64] = max - c[0u64] }
+                c[1u64] = c[0u64]
+                c[2u64] = c[0u64]
+            } else if h.kind == 3u64 {
+                let idx = c[0u64]
+                scale = 65535u64
+                a = scale
+                for j in 0u64..3u64 { c[j] = h.palette.get(data, idx + j * (max + 1u64), h.little) }
+            } else if h.kind == 5u64 {
+                let black = 1.0f32 - c[3u64].to_f32() / max.to_f32()
+                for j in 0u64..3u64 { c[j] = ((max - c[j]).to_f32() * black).to_u64() }
+            } else if h.samples == 4u64 { a = c[3u64] }
+            c[3u64] = a
+            for j in 0u64..4u64 {
+                pixels[at + j] = ((c[j] * 255u64 + scale / 2u64) / scale).to_u8()
+            }
+            x = x + 1u64
+            at = at + 4u64
+        }
+        p = p + stride
+    }
+}
+
+priv fn decode_tiff(data: [u8]) -> Option<Framebuffer> {
+    let h = tiff_header(data) ?? return .None
+    let stride = (h.width * h.depth * h.samples + 7u64) / 8u64
+    let pixels = Vec.zeroed_u8(h.width * h.height * 4u64)
+    let i = 0u64
+    while i < h.offsets.count {
+        let pos = h.offsets.get(data, i, h.little)
+        let end = pos + h.lengths.get(data, i, h.little)
+        if end > data.len() || end == pos { return .None }
+        let src = data[pos..end]
+        let y = i * h.rows
+        let expected = stride * std.num.min(h.height - y, h.rows)
+        let start = y * h.width * 4u64
+        if h.compression == 1u64 {
+            if src.len() != expected { return .None }
+            tiff_strip(h, data, src, stride, mut pixels, start)
+        } else {
+            let raw = match h.compression {
+                5u64 => decode_lzw(src, expected, true),
+                8u64 => inflate_image(src, expected),
+                32946u64 => inflate_image(src, expected),
+                32773u64 => unpack_runs(src, expected),
+                _ => return .None,
+            } ?? return .None
+            tiff_strip(h, data, raw.view_of(), stride, mut pixels, start)
+        }
+        i = i + 1u64
+    }
+    .Some(Framebuffer { width: h.width.to_u32(), height: h.height.to_u32(), pixels: move pixels })
+}

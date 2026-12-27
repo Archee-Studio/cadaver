@@ -80,3 +80,5 @@ Use `model.objects` for `Sun` and `RasterVariables` from `dwg.writer_ac32`. The 
 - `SunStudy`, `MotionPath`, `PointPath` and `CurvePath`
 - `GradientBackground`, `GroundPlaneBackground`, `IblBackground`, `ImageBackground`, `SkyLightBackground` and `SolidBackground`
 - `RenderEntry`, `RenderEnvironment` and `RenderGlobal`
+
+The preset types `RenderSettings`, `RapidRtRenderSettings`, `MentalRayRenderSettings` and `TvDeviceProperties` moved from `dwg.objects_reader` to `model.objects`.
