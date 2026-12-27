@@ -297,3 +297,13 @@ A spatial filter stores the polygon that remains visible in `boundary`. For an i
 The reader accepts an inversion only while its stored comparison list matches the filter boundary within one billionth of the largest absolute coordinate, with a minimum tolerance of one billionth. A stale record leaves the ordinary clip in effect.
 
 New R2018 drawings place both lists under the filter's own `ACAD_XREC_ROUNDTRIP` entry. A source edit through `ObjectEdit.SpatialFilter` updates that entry and the filter together. Clearing `inverted` removes both lists, keeps any other data and retains the record handle even when the record becomes empty. Adding an inversion to an existing drawing requires that entry to exist.
+
+## Measuring and plotting
+
+`Scale.metric()` and `Scale.imperial()` return the standard catalogs in drawing order. Their handles start at zero. Assign input handles to scales you reference from other objects. `factor()` converts drawing units to paper units and `inverse_factor()` reverses the conversion. A ratio label rounds to the nearest integer.
+
+`PlotSettings.set_standard_scale(code)` accepts codes 16 through 31 and writes both units and the factor. Use `set_custom_scale(paper,drawing)` for other ratios. `set_plot_window(a,b)` accepts opposite corners in either order. Printable dimensions subtract both margins on each axis.
+
+`ImageDef.with_dimensions(path,width,height)` starts with unit pixel size. Set dots per inch with `set_resolution_dpi` or pixels per centimeter with `set_resolution_ppcm`. The physical dimensions use the chosen unit. Path and extension queries work on the stored path without opening a file.
+
+`MLineStyle.standard()` places two lines half a unit to either side. Sort the elements before creating geometry when their offsets need to run from low to high. Ties retain their original order. Multiline style angles in the model use degrees.
