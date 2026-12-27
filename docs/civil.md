@@ -474,3 +474,9 @@ Before writing a pressure system, call `split_pressure_pipe(mut objects, mut sys
 Create a `model.cogo.Schema` with separate handles for the property root, classification root and unclassified group. Call `classify` for each named group, then `define` with a stable 16-byte identifier and a property. Its initial value selects integer, double, boolean, text or a zero-based choice. Numeric ranges admit inclusive and exclusive endpoints. Assign the classification root to `db.class_node` and call `db.set_property` with a point number, a schema property and an optional value. Passing `.None` clears that point's value.
 
 Call `dwg.cogo.add_points` before `dwg.aec.install_point_schema` on the same named objects. Reopen a definition with `scan.point_property(index)` and the points with `scan.civil.database`. On an existing R2018 drawing, `dwg.cogo.patch_database` updates both the value columns and the definitions' database links when the first value is added or the last is cleared.
+
+### Pipe section labels
+
+`dwg.aec.add_pipe_section_label` takes a staged section network, section view, gravity pipe and collector style. Supply the native `AECC_SECTION_PIPE_NETWORK` record separately. A plan network cannot replace that section record. Use `remove_pipe_section_label` to discard a staged label.
+
+On a saved R2018 drawing, `set_pipe_section_label` sets the collector and text style, text, position, vector and scalar together. It checks that the original label body can be re-encoded exactly and accepts the original eleven references. A second text override is unsupported.
