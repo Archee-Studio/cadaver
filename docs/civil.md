@@ -93,6 +93,10 @@ Call `dwg.aec.add_grading_groups` with the named objects, Civil root handle, gro
 
 `scan.grading_criteria(index)` exposes the derived criteria IDs and references. Call `get` with a `dwg.aec.Criterion` such as `CutSlope`, `Target` or `Distance`. A missing key returns `None`. A present key can be locked and hold a default instead of a stored value.
 
+Use `dwg.aec.add_grading_criteria_set` to stage a named set with its collection wrapper and a 56-bit Unix millisecond timestamp. Each drawing accepts one set. Read either record with `scan.grading_criteria_set(index)`. The wrapper names its child and both records expose the created and modified times.
+
+`dwg.aec.derive_grading_criteria` takes staged objects, an existing criteria handle, a new handle, the matching `GradeTarget`, a creator string and Unix seconds. It updates the source values, inserts the derived ID and name first, and copies the target settings into a child. The source must already contain the target mode and its required keys. Use `dwg.aec.remove_derived_criteria` to remove an unused child. Other references to that child block removal.
+
 For R2018 drawings, `dwg.aec.patch_grading_criteria` accepts one `CriteriaEdit` per key. Use `Number` for elevation, relative elevation, distance or slopes, `Mode` for slope format, corner overlap or search order, and `Surface` for the target handle. A zero surface handle clears the reference. The caller supplies the handle in the destination drawing. Slope copies follow the primary value. A lock can change independently, except that a valueless default cannot be unlocked. `dwg.aec.patch_grading_group` updates the description, positive spacing and positive angle when the group carries readable tessellation settings. These edits preserve the solved geometry already stored in the file.
 
 Build an unlinked grading entity with `GradePlan.pool(anchor)` or `GradePlan.face(anchor)`. Set `second` to supply a second anchor and section counter. Append the result of `plan.body(handle)` to the named object's AEC records. Call `scan.grading_anchors(index)` to read both positions.
