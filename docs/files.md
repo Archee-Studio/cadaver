@@ -38,6 +38,12 @@ A STYLE record carries the primary and big font filenames, text generation flags
 
 The filenames describe resources referenced by the drawing. Reading a drawing does not load fonts from the filesystem.
 
+## Express Tools text
+
+`ARCALIGNEDTEXT` keeps the arc link separately from the owner. The DXF reader switches the meaning of group 330 at the `AcDbArcAlignedText` subclass. The DWG writer remaps that link to the new arc handle and stores size, scale, spacing and the three offsets as decimal strings. Use degrees for the arc angles in `ArcTextRow`.
+
+The plotter uses built-in strokes for curved text, following the drawing plane and character spacing. Font selection and bold weight are preserved as data. `RTEXT` keeps the original text, style reference, mode and raw rotation through DXF and DWG. Vellum leaves these labels out of plots. It never opens a file named by a label or evaluates a DIESEL expression.
+
 ## Arc length and jogged dimensions
 
 `ARC_DIMENSION` and `LARGE_RADIAL_DIMENSION` keep their native subclasses through DXF and AC1032. The arc subclass uses groups 70, 71 and 41 again for partial arcs, leaders and the end parameter. The common dimension still carries its type, attachment and line spacing. Arc parameters and the jog angle use radians.
