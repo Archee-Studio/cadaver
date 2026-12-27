@@ -279,3 +279,13 @@ After opening a drawing, use `catalog.xrecord(handle,key)` for a direct entry or
 `Material.assets` holds the advanced properties and the two checker colors for each of the diffuse, specular, reflection, opacity, bump, refraction and normal maps. These values come from the material's extension dictionary. File and procedural sources remain independent in the native material body. Set the same assets on `dwg.writer_ac32.Material` when creating a drawing.
 
 Use `ObjectEdit.AdvancedMaterial` with the handle of the `ADVMATERIAL` XRecord for advanced property changes. The four scales are ratios in memory and percentages in the drawing. The patch keeps unrecognized entries, fills missing properties and refuses undecodable payloads. Edit checker entries by ordinal with `ObjectEdit.Values`. Keep the asset fields unchanged when editing the parent with `ObjectEdit.Material`.
+
+## Viewport and mesh properties
+
+Use `catalog.viewport_annotation_scale(viewport)` to get a scale handle and `catalog.mesh_texture_coordinates(mesh)` for the UVW points. Pass a layer handle and a record kind such as `.LayerViewportColorOverride` to `catalog.layer_viewport_overrides`. It returns the viewport handle and typed value for each matching entry.
+
+Pass `dwg.delta.ObjectEdit.Property(owner,change)` to `patch_objects` with the original owner handle. Use `.ViewportScale(scale)`, `.MeshCoordinates(points)` or `.LayerOverride(viewport,value)`. Override values include `.Alpha(n)`, `.Color(n)`, `.Lineweight(n)` and `.Linetype(handle)`. An existing XRecord can gain another viewport section. Scale, viewport and linetype targets must already exist in the drawing. Missing records, incomplete payloads and ambiguous reference lists reject the transaction. Unrelated entries keep their original bytes.
+
+Use `write_dwg_ac32_properties(d,ext,move tree,move scales)` for a new R2018 drawing with properties on layers, viewports and subdivision meshes. Give each host a distinct nonzero input handle. Add each record to `tree.records` and its owner, key and record handle to `tree.extensions`. The writer remaps references to entities, layers, viewports, meshes, scales and linetypes.
+
+For a layer override, use `model.objects.override_section(value)` with `record.set_viewport_override` and use `model.objects.property_name(model.objects.override_kind(value))` as the key. For mesh coordinates and viewport scales, the corresponding record kinds are `.MeshTextureCoordinates` and `.AnnotationScale`.
