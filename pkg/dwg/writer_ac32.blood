@@ -313,6 +313,8 @@ fn enc_color_from_aci_rgb(aci: i16, rgb: i32) -> bits.stream.EncColor {
 
 struct ObjBuilder32 {
     invisible: bool = false
+    material_start: u64 = 0u64
+    material_ref: u64 = 0u64
     count_start: u64 = 0u64
     references_start: u64 = 0u64
     main: bits.stream.BitWriter
@@ -403,6 +405,9 @@ struct HandleOffset {
 }
 
 struct ObjectStream32 {
+    defer_bindings: bool = false
+    pending: Vec<(u64, ObjBuilder32)> = Vec.new<(u64, ObjBuilder32)>()
+    bindings: Map<u64, model.appearance.Binding> = Map.new<u64, model.appearance.Binding>()
     memberships: Memberships = Memberships {}
     extended: Map<u64, u64> = Map.new<u64, u64>()
     payloads: Vec<bits.stream.BitWriter> = Vec.new<bits.stream.BitWriter>()
@@ -420,6 +425,13 @@ fn ObjectStream32.new() -> ObjectStream32 {
 }
 
 fn ObjectStream32.emit(mut os: ObjectStream32, obj_handle: u64, move b: ObjBuilder32) {
+    if os.defer_bindings {
+        os.pending.push((obj_handle, move b))
+        return
+    }
+    if b.material_start != 0u64 && os.bindings.len() != 0u64 {
+        if os.bindings.lookup(obj_handle) is .Some(binding) { insert_binding(mut b, binding) }
+    }
     if b.count_start != 0u64 && os.memberships.by_entity.len() > 0u64 {
         if os.memberships.by_entity.lookup(obj_handle) is .Some(index) {
             insert_reactors(mut b,os.memberships.rows[index].view_of())
@@ -557,6 +569,8 @@ fn ob_entity_tail(
     bits.stream.BitWriter.write_bit_double(mut b.main, 1.0)
     bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_PTR, layer_handle)
     bits.stream.BitWriter.write_2bits(mut b.main, 0u8)
+    b.material_start = b.main.bit_position()
+    b.material_ref = b.handle.bit_position()
     bits.stream.BitWriter.write_2bits(mut b.main, 0u8)
     bits.stream.BitWriter.write_byte(mut b.main, 0u8)
     bits.stream.BitWriter.write_2bits(mut b.main, 0u8)
@@ -1548,14 +1562,14 @@ fn emit_block_header(
     ob_common_non_entity_ext(mut b, OBJ_BLOCK_HEADER, br_handle, H_BLOCK_CONTROL, extension)
     bits.stream.BitWriter.write_variable_text(mut b.text, record.name)
     ob_xref_flags_ac32(mut b)
-    bits.stream.BitWriter.write_bit(mut b.main, (record.flags & 1u16) != 0u16)
-    bits.stream.BitWriter.write_bit(mut b.main, false)
-    bits.stream.BitWriter.write_bit(mut b.main, false)
-    bits.stream.BitWriter.write_bit(mut b.main, false)
-    bits.stream.BitWriter.write_bit(mut b.main, false)
-    bits.stream.BitWriter.write_bit_long(mut b.main, owned_entities.len().to_i32())
-    bits.stream.BitWriter.write_3bit_double(mut b.main, dwg.convert.to_pt3(record.base_point))
-    bits.stream.BitWriter.write_variable_text(mut b.text, "")
+    b.main.write_bit((record.flags & 1u16) != 0u16)
+    b.main.write_bit((record.flags & 2u16) != 0u16)
+    b.main.write_bit((record.flags & 4u16) != 0u16)
+    b.main.write_bit((record.flags & 8u16) != 0u16)
+    b.main.write_bit(record.xref_unloaded)
+    if (record.flags & 12u16) == 0u16 { b.main.write_bit_long(owned_entities.len().to_i32()) }
+    b.main.write_3bit_double(dwg.convert.to_pt3(record.base_point))
+    b.text.write_variable_text(record.xref_path)
     let j = 0u64
     while j < inserts.len() {
         bits.stream.BitWriter.write_byte(mut b.main, 1u8)
@@ -1608,6 +1622,7 @@ priv fn emit_layer(
     is_on: bool,
     is_plottable: bool,
     pattern: u64,
+    material: u64,
     extension: u64,
 ) {
     let b: ObjBuilder32 = ObjBuilder32.new()
@@ -1626,7 +1641,7 @@ priv fn emit_layer(
     bits.stream.BitWriter.write_cm_color(mut b.main, c)
     bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_PTR, 0u64)
     bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_PTR, 0u64)
-    bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_PTR, 0u64)
+    bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_PTR, material)
     bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_PTR, pattern)
     bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_PTR, 0u64)
     ObjectStream32.emit(mut os, handle, move b)
@@ -2651,6 +2666,7 @@ priv fn encode_geometry(
         oi = oi + 1u64
     }
     let geometry = ObjectStream32 { data: Vec.new<u8>(), handle_map: Vec.new<HandleOffset>() }
+    geometry.defer_bindings = ext.appearance.values.len() != 0u64
     let paper = Vec.new<u64>()
     let references = Map.new<u64, u64>()
     if !ext.proxy_entities.is_empty() || ext.hatch_boundary_handles.len() > 0u64 || ext.tables.len() > 0u64 || ext.arc_texts.len() > 0u64 {
@@ -2813,6 +2829,13 @@ priv fn encode_geometry(
     let dim_first = next_h
     let dim_blocks = dimension_blocks(classes, ext, mut blocks, mut owned_ent_handles, mut next_h)
     let children = plan_attributes(ext, inserts, mut blocks, mut next_h, mut owned_ent_handles, mut references)
+    let block = 0u64
+    while block < blocks.records.len() {
+        if (blocks.records[block].flags & 12u16) != 0u16 && !blocks.members[block].is_empty() {
+            fail Error { msg: "An external reference cannot own local entities" }
+        }
+        block = block + 1u64
+    }
     let table_first = next_h
     let table_blocks = Vec.with_capacity<u64>(ext.tables.len())
     let ti = 0u64
@@ -2830,6 +2853,7 @@ priv fn encode_geometry(
     let leader_first = next_h
     ti = 0u64
     while ti < ext.multileaders.len() {
+        if ext.multileaders.view_of().handle[ti] != 0u64 { references.insert(ext.multileaders.view_of().handle[ti], next_h) }
         owned_ent_handles.push(next_h)
         next_h = next_h + 1u64
         ti = ti + 1u64
@@ -2867,7 +2891,8 @@ priv fn encode_geometry(
     if a.draw_order.len() > 0u64 { vars = vars + 1u64 }
     if a.wipeout_frame is .Some(_) { vars = vars + 1u64 }
     let materials = vars + a.variables.entries.len() + a.mleader_styles.len()
-    let sab = emit_modeler(mut geometry, modeler, ext, classes, a, materials, layer_handle_by_id, layer0_handle)?
+    let material_ids = material_links(a, materials)?
+    let sab = emit_modeler(mut geometry, modeler, ext, classes, material_ids, layer_handle_by_id, layer0_handle)?
     let styles = materials + a.materials.len()
     let visuals = styles + table_count(a)
     let after_styles = visuals + a.visual_styles.len()
@@ -2886,6 +2911,7 @@ priv fn encode_geometry(
         if dim_blocks[di] != 0u64 {
             let layer = layer_handle_by_id.lookup(ext.dimensions.view_of().layer[di]) ?? layer0_handle
             let style = dimension_style_handle(dimension_styles, ext.dimensions.view_of().style_name[di])
+            if ext.dimensions.view_of().handle[di] != 0u64 { references.insert(ext.dimensions.view_of().handle[di], dh) }
             emit_dimension_ext(mut geometry, dh, layer, ext, di, classes, style, block_first + 3u64 * (dim_blocks[di] - 1u64))
             dh = dh + 1u64
         }
@@ -3008,9 +3034,27 @@ priv fn encode_geometry(
             layer_on[i],
             layer_plot[i],
             layer_pattern_handle(line_types, d.tables, i),
+            layer_material(d.tables, i, material_ids),
             layer_extension(map,d.tables,i,extensions),
         )
         i = i + 1u64
+    }
+
+    if geometry.defer_bindings { finish_bindings(mut geometry, ext.appearance, references, material_ids) }
+    if d.appearance.values.len() > 0u64 {
+        let ord = 0u64
+        while ord < ent_count {
+            if d.appearance.values.lookup(d.entity_handle_at(ord)) is .Some(b) {
+                os.bindings.insert(ord_handles[ord], resolve_binding(b, material_ids))
+            }
+            ord = ord + 1u64
+        }
+    }
+    for raster in a.rasters {
+        let h = raster.image.handle
+        if ext.appearance.values.lookup(h) is .Some(b) && references.lookup(h) is .Some(new_handle) {
+            os.bindings.insert(new_handle, resolve_binding(b, material_ids))
+        }
     }
 
     let lwpoly_count: i32 = 0i32

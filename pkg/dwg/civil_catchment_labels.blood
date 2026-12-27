@@ -1,0 +1,122 @@
+namespace dwg.aec
+
+@derive(Copy, Eq)
+pub enum CatchmentKind {
+    Area,
+    Flow,
+}
+
+pub fn add_catchment_label(mut objects: dwg.writer_ac32.NamedObjects, handle: u64, catchment: u64, style: u64, layer: u32, kind: CatchmentKind, point: model.types.Vec2) -> bool {
+    if !label_targets(objects, handle, catchment, "AECC_CATCHMENT", style, 0u64) { return false }
+    let flow = kind == .Flow
+    let class = if flow { "AECC_FLOWPATH_LABEL" } else { "AECC_CATCHMENTAREA_LABEL" }
+    let text = if flow { "AeccImpFlowSegmentLabel" } else { "AeccImpCatchmentAreaLabel" }
+    let key = if flow { 0x0F00B591u32 } else { 0x0F00B590u32 }
+    let e = label_entity(class, text, catchment, style, key, if flow { 71i32 } else { 69i32 }, [], 0u64)
+    e.group.settings.doubles = [0.0, 0.0, 1.0 / 12.0, 1.0 / 6.0]
+    let label = new_label(if flow { 0x14001i32 } else { 0x14000i32 })
+    if flow {
+        label.nodes[0u64].keys.push(StyleField { key: 0x01074038u32, value: .Integer(0i32) })
+        label.nodes[0u64].ids.push(0x01074038i32)
+    }
+    e.group.labels.push(move label)
+    e.references.push((5u8, catchment))
+    let w = bits.stream.BitWriter.new(.AC1032)
+    if !segment_value(mut w, point.x) || !segment_value(mut w, point.y) { return false }
+    w.write_3bits(if flow { 5u8 } else { 4u8 })
+    e.group.residual_bits = w.bit_position()
+    e.group.residual = w.into_bytes()
+    let body = e.body(handle, layer) ?? return false
+    objects.aec.push(move body)
+    true
+}
+
+pub enum CatchmentEdit {
+    Flip,
+    Drag(model.types.Vec3),
+    Text(str),
+}
+
+priv fn catchment_text(scan: DwgScan, handle: u64) -> Option<u64> {
+    let i = record_index(scan, handle) ?? return .None
+    let style = scan.label_style(i) ?? return .None
+    let target = 0u64
+    for h in style.components {
+        let index = record_index(scan, h) ?? return .None
+        if scan.records[index].dxf_name != "AECC_LABEL_TEXT_STYLE" { continue }
+        if target != 0u64 { return .None }
+        target = h
+    }
+    if target == 0u64 { return .None }
+    .Some(target)
+}
+
+priv fn catchment_override(scan: DwgScan, mut e: LabelEntity, edit: CatchmentEdit) -> Option<LabelRevision> {
+    let flow = e.class == "AECC_FLOWPATH_LABEL"
+    if (!flow && e.class != "AECC_CATCHMENTAREA_LABEL") || e.group.labels.len() != 1u64 || e.group.labels[0u64].nodes.len() != 1u64 { return .None }
+    let expected = if flow { 0x14001i32 } else { 0x14000i32 }
+    let h = e.references
+    if e.group.labels[0u64].nodes[0u64].flags != expected || h.len() < 5u64 || h[0u64] != (4u8, 0u64) || h[1u64] != (4u8, 0u64) ||
+        h[2u64].0 != 4u8 || h[3u64].0 != 5u8 || h[4u64] != (5u8, h[2u64].1) { return .None }
+    let current = e.group.labels[0u64].overrides
+    let blocks = Vec.new<LabelBlock>()
+    let properties = Vec.new<LabelProperty>()
+    if current.len() > 0u64 {
+        if !(edit is .Flip) || current.len() != 1u64 || current[0u64].len() != 1u64 ||
+            h.len() != 7u64 || h[5u64] != (4u8, 0u64) || h[6u64].0 != 5u8 { return .None }
+        let old = current[0u64][0u64]
+        if old.properties.len() == 0u64 { return .None }
+        let first = old.properties[0u64].id
+        if first == 2u8 {
+            if old.code != 8u8 || old.properties.len() != 1u64 || h[6u64].1 != 0u64 { return .None }
+        } else if first != 44u8 || flow || old.code != 16u8 || old.properties.len() != 2u64 ||
+            catchment_text(scan, h[3u64].1) != .Some(h[6u64].1) { return .None }
+    } else if h.len() != 5u64 { return .None }
+    let revision = LabelRevision.Insert(5u64, true, 0u64)
+    match edit {
+        .Flip => { properties.push(LabelProperty { id: 6u8, set: 0x0CC0u16, kind: 3u8, value: .Byte(1u8) }) }
+        .Drag(p) => {
+            if flow || e.group.residual_bits < 134u64 || !pt3_finite(p.x, p.y, p.z) { return .None }
+            let data = e.group.residual.view_of()
+            let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+            let x = segment_double(mut r, data) ?? return .None
+            let y = segment_double(mut r, data) ?? return .None
+            if r.read_2bits(data) != 2u8 || r.has_error { return .None }
+            properties.push(LabelProperty { id: 2u8, set: 0x0CC0u16, kind: 9u8, value: .Vector([p.x - x, p.y - y, p.z]) })
+        }
+        .Text(s) => {
+            if flow || s == "" { return .None }
+            let style = catchment_text(scan, h[3u64].1) ?? return .None
+            let block = text_override(s) ?? return .None
+            blocks.push(move block)
+            revision = .Insert(5u64, true, style)
+        }
+    }
+    if properties.len() != 0u64 {
+        if flow && current.len() > 0u64 {
+            properties.push(current[0u64][0u64].properties[0u64].clone())
+            revision = .Text
+        }
+        let code = properties.len().to_u8() * 8u8
+        blocks.push(move LabelBlock { words: (0i32, 0i32), bits: 0u8, code, properties: move properties })
+    }
+    if current.len() == 0u64 { e.group.labels[0u64].overrides.push(move blocks) }
+    else {
+        if !flow {
+            blocks.push(current[0u64][0u64].clone())
+            revision = .Insert(6u64, false, 0u64)
+        }
+        e.group.labels[0u64].overrides[0u64] = move blocks
+    }
+    .Some(revision)
+}
+
+pub fn edit_catchment_label(data: [u8], handle: u64, edit: CatchmentEdit) -> Vec<u8> fails { Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail Error { msg: "Catchment label edits require R2018" } }
+    let scan = scan_dwg_aec(data)?
+    let i = record_index(scan, handle) ?? fail Error { msg: "Missing catchment label" }
+    let e = scan.label_entity(i) ?? fail Error { msg: "Invalid catchment label" }
+    let revision = catchment_override(scan, mut e, edit) ?? fail Error { msg: "Unsupported catchment label layout or operation" }
+    let raw = revised_labels(scan, i, e.group, revision) ?? fail Error { msg: "Cannot reproduce catchment label" }
+    write_grade(data, handle, move raw)?
+}
