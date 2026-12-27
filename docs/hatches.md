@@ -60,3 +60,15 @@ Island membership uses a sampled boundary. Weighted splines use 32 segments
 per nonempty knot span with a maximum degree of 63. Missing or disordered
 knots use a clamped uniform vector. A spline with fewer than two controls
 uses its fit points.
+
+## Plotting
+
+Stored hatch lines use the same clipping and island rules as explosion.
+A dot is a zero-length stroke. A pattern that exceeds the one-million-part
+budget falls back to its outline. Named patterns without stored lines use
+the built-in pattern library. Scale-specific definitions use the selected
+annotation context.
+
+The plotter maps pattern strokes, solid triangles and fallback outlines from
+the hatch plane to world coordinates. A viewport can therefore show a hatch
+on a vertical face even when the top view projects it onto a line.

@@ -118,3 +118,7 @@ Use `model.context` for `Leaf`, `Placement`, `Label`, `Paragraph`, `Columns`, `E
 ## Point rows
 
 `model.entities.PointRow` now stores the normal, thickness and symbol angle. Move the row into `push_point` with `doc.push_point(move row)`. To reuse its values, read them through `doc.points.view_of()`. Angles in `x_axis_angle` use degrees.
+
+## Lightweight polyline bounds
+
+`LwPolylineRow.min_x`, `max_x`, `min_y` and `max_y` now hold world coordinates. Use the vertex columns for coordinates in the object plane. After direct column edits, refresh the bounds as described in [Lightweight polylines](files.md#lightweight-polylines).
