@@ -112,3 +112,9 @@ On a miss, the smallest and largest unresolved handles define a closed interval.
 Otherwise a single drawing pass fills only unresolved slots, so later duplicates cannot replace the first match. Stable compaction removes the remaining sentinels. Expected time with hash tables is O(H) for all hits and O(H+N) with misses, using O(H) auxiliary space. An incomplete index and unsorted input can require inspecting every entity to establish absence.
 
 The bounded test checks every four-request sequence over three present handles, zero and one absent handle against a direct scan. Each index entry independently takes three states, absent, correct or stale, for 16,875 comparisons.
+
+## Solid history
+
+Index expressions and edge IDs once. Follow each incoming list once, storing the operands in consecutive ranges. A stack holds the active path. An edge to a pending step closes a cycle. A completed step already precedes its consumer, so it needs no second visit. Shared operands keep their positions even when the evaluation order contains each step only once.
+
+For V operations and E links the indexed traversal uses expected O(V + E) time and O(V + E) space including the output, independent of the number of paths through a shared graph. This assumes constant expected hash access. Loading the records also scans the object catalog. Tests include a 4,096-step parent chain, reversed subtraction inputs, shared operands, invalid links and cycles.

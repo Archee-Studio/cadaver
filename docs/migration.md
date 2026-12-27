@@ -38,3 +38,7 @@ For `bits.stream.MergedBitCursor`, replace `from_cursors` and the two flags with
 | `solid.mesh.MeshVert` | `solid.mesh.Vert` |
 | `edit.doc_ops.LayerState` | `model.layer_states.Snapshot` |
 | `edit.doc_ops.LayerStateRecord` | `model.layer_states.Entry` |
+
+## Embedded attribute text
+
+Replace `doc.attribute_text` on an extended DXF document with `doc.ext_entities.attribute_text` and `dxf.ext.AttributeText` with `model.entities_ext.AttributeText`. The same rows now travel with DWG geometry. A nonzero `embedded_index` is still one plus the vector offset.
