@@ -1,0 +1,189 @@
+namespace plot.pdf_page
+
+@derive(Show)
+pub struct Error {
+    pub msg: str
+}
+
+pub struct Index {
+    objects: Map<u64,u64> = Map.new<u64,u64>()
+    ranges: Vec<(u64,u64)> = Vec.new<(u64,u64)>()
+    pages: Vec<u64> = Vec.new<u64>()
+    bytes_left: u64 = 67108864u64
+    points_left: u64 = 2000000u64
+}
+
+priv fn find(data: [u8], offset: u64, key: [u8]) -> u64 {
+    let i = offset
+    while i + key.len() <= data.len() {
+        if data[i] == key[0u64] && model.types.bytes_eq(data[i..i+key.len()], key) { return i }
+        i = i + 1u64
+    }
+    data.len()
+}
+
+priv fn space(data: [u8], mut i: u64) {
+    while i < data.len() && data[i] <= 32u8 { i = i + 1u64 }
+}
+
+priv fn delimiter(c: u8) -> bool {
+    c <= 32u8 || c == 40u8 || c == 41u8 || c == 60u8 || c == 62u8 || c == 91u8 || c == 93u8 || c == 47u8 || c == 37u8
+}
+
+priv fn token(data: [u8], mut i: u64) -> str {
+    space(data, mut i)
+    if i == data.len() { return "" }
+    let start = i
+    let c = data[i]
+    i = i + 1u64
+    if c == 37u8 {
+        while i < data.len() && data[i] != 10u8 && data[i] != 13u8 { i = i + 1u64 }
+        return ""
+    }
+    if c == 40u8 {
+        let depth = 1u64
+        while i < data.len() && depth > 0u64 {
+            if data[i] == 40u8 { depth = depth + 1u64 }
+            if data[i] == 41u8 { depth = depth - 1u64 }
+            if data[i] == 92u8 && i + 1u64 < data.len() { i = i + 1u64 }
+            i = i + 1u64
+        }
+        return "()"
+    }
+    if !delimiter(c) || c == 47u8 {
+        while i < data.len() && !delimiter(data[i]) { i = i + 1u64 }
+    }
+    if i - start > 128u64 { return "?" }
+    std.text.from_utf8_slice(data[start..i]) ?? "?"
+}
+
+priv fn previous(data: [u8], mut i: u64) -> Option<u64> {
+    while i > 0u64 && data[i-1u64] <= 32u8 { i = i - 1u64 }
+    let end = i
+    while i > 0u64 && data[i-1u64] >= 48u8 && data[i-1u64] <= 57u8 { i = i - 1u64 }
+    if end == i || end - i > 10u64 { return .None }
+    let word = std.text.from_utf8_slice(data[i..end]) ?? return .None
+    .Some(std.num.parse_u64(word) ?? return .None)
+}
+
+pub fn index(data: [u8]) -> Index fails { Error } {
+    let book = Index {}
+    let pos = 0u64
+    let keys = Vec.new<u64>()
+    while pos < data.len() {
+        let at = find(data, pos, " obj")
+        if at == data.len() { break }
+        pos = at + 4u64
+        let i = at
+        let gen = previous(data, mut i) ?? continue
+        let id = previous(data, mut i) ?? continue
+        if gen > 65535u64 || id > 4294967295u64 { continue }
+        let end = find(data, pos, "endobj")
+        if end == data.len() { break }
+        let key = (id << 16u64) | gen
+        if (book.objects.get(key) ?? book.ranges.len()) == book.ranges.len() { keys.push(key) }
+        book.objects.insert(key, book.ranges.len())
+        book.ranges.push((pos, end))
+        if book.ranges.len() > 1000000u64 { fail Error { msg: "Too many PDF objects" } }
+        pos = end + 6u64
+    }
+    for key in keys {
+        let n = book.objects.get(key) ?? continue
+        let r = book.ranges[n]
+        let body = data[r.0..r.1]
+        let t = find(body, 0u64, "/Type")
+        if t < body.len() {
+            let i = t + 5u64
+            if token(body, mut i) == "/Page" { book.pages.push(key) }
+        }
+    }
+    book.pages.sort()
+    book
+}
+
+priv fn read_stream(body: [u8], mut left: u64, mut out: Vec<u8>) -> bool {
+    if body.len() > left { return false }
+    let split = find(body, 0u64, "stream")
+    if split == body.len() { return false }
+    let head = body[0u64..split]
+    let start = split + 6u64
+    if start < body.len() && body[start] == 13u8 { start = start + 1u64 }
+    if start < body.len() && body[start] == 10u8 { start = start + 1u64 }
+    let end = find(body, start, "endstream")
+    if end == body.len() || end - start > left { return false }
+    if end > start && body[end-1u64] == 10u8 {
+        end = end - 1u64
+        if end > start && body[end-1u64] == 13u8 { end = end - 1u64 }
+    }
+    if find(head, 0u64, "/FlateDecode") < head.len() {
+        let opts = std.compress.deflate.Options { max_out: left }
+        let raw = try { std.compress.deflate.inflate_zlib(body[start..end], opts)? }
+            catch {
+                std.compress.deflate.Error.Malformed => return false,
+                std.compress.deflate.Error.Truncated => return false,
+                std.compress.deflate.Error.OutputTooLarge => return false,
+                std.compress.deflate.Error.ChecksumMismatch => return false,
+                std.compress.deflate.Error.BlockLimit => return false,
+                std.compress.deflate.Error.UnsupportedDictionary => return false,
+            }
+        if raw.len() >= left { return false }
+        left = left - (if raw.len() < body.len() { body.len() } else { raw.len() + 1u64 })
+        out.push_bytes(raw.view_of())
+    } else {
+        if find(head, 0u64, "/Filter") < head.len() || end - start >= left { return false }
+        left = left - body.len()
+        out.push_bytes(body[start..end])
+    }
+    out.push(10u8)
+    true
+}
+
+pub fn Index.read(mut book: Index, data: [u8], number: u64) -> model.entities_ext.UnderlayPage fails { Error } {
+    if number >= book.pages.len() { fail Error { msg: "PDF page was not found" } }
+    let n = book.objects.get(book.pages[number]) ?? fail Error { msg: "Missing PDF page" }
+    let r = book.ranges[n]
+    if r.1 > data.len() { fail Error { msg: "Invalid PDF page offset" } }
+    let body = data[r.0..r.1]
+    let bounds = [0.0f64, 0.0f64, 612.0f64, 792.0f64]
+    let media = find(body, 0u64, "/MediaBox")
+    if media < body.len() {
+        let pos = media + 9u64
+        if token(body, mut pos) == "[" {
+            let j = 0u64
+            while j < 4u64 {
+                let x = std.num.parse_f64(token(body, mut pos)) ?? fail Error { msg: "Invalid PDF media box" }
+                if !(std.f64.abs(x) < 1e37) { fail Error { msg: "Invalid PDF page size" } }
+                bounds[j] = x
+                j = j + 1u64
+            }
+        }
+    }
+    let data_out = Vec.new<u8>()
+    let content = find(body, 0u64, "/Contents")
+    if content < body.len() {
+        let pos = content + 9u64
+        space(body, mut pos)
+        let list = pos < body.len() && body[pos] == 91u8
+        if list { pos = pos + 1u64 }
+        while pos < body.len() {
+            let word = token(body, mut pos)
+            if word == "]" { break }
+            if word == "" { continue }
+            let id = std.num.parse_u64(word) ?? fail Error { msg: "Invalid PDF stream reference" }
+            let gen = std.num.parse_u64(token(body, mut pos)) ?? fail Error { msg: "Invalid PDF generation" }
+            if id > 4294967295u64 || gen > 65535u64 || token(body, mut pos) != "R" { fail Error { msg: "Invalid PDF reference" } }
+            let slot = book.objects.get((id << 16u64) | gen) ?? fail Error { msg: "Missing PDF stream" }
+            let part = book.ranges[slot]
+            if part.1 > data.len() || !read_stream(data[part.0..part.1], mut book.bytes_left, mut data_out) { fail Error { msg: "Unsupported or invalid PDF stream" } }
+            if !list { break }
+        }
+    }
+    let page = interpret(data_out.view_of(), model.types.Vec2 { x: bounds[0u64], y: bounds[1u64] }, mut book.points_left)?
+    let w = bounds[2u64] - bounds[0u64]
+    let h = bounds[3u64] - bounds[1u64]
+    page.lines.push(model.entities_ext.UnderlayLine { x0: 0.0, y0: 0.0, x1: w, y1: 0.0 })
+    page.lines.push(model.entities_ext.UnderlayLine { x0: w, y0: 0.0, x1: w, y1: h })
+    page.lines.push(model.entities_ext.UnderlayLine { x0: w, y0: h, x1: 0.0, y1: h })
+    page.lines.push(model.entities_ext.UnderlayLine { x0: 0.0, y0: h, x1: 0.0, y1: 0.0 })
+    page
+}
