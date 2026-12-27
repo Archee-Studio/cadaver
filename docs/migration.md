@@ -68,3 +68,7 @@ Use `model.objects.DataTable` and `model.objects.Column` in place of the types i
 ## Material records
 
 Use `model.objects.Material`, `MaterialColor`, `MaterialMap`, `Texture` and `TextureValue` in place of the corresponding types in `dwg.objects_reader`. The smaller `dwg.writer_ac32.Material` constructor stays available for new drawings.
+
+## Visual styles
+
+Use `model.objects.VisualSettings` in place of `dwg.writer_ac32.VisualStyle`. The full `VisualStyle`, `VisualProperty` and `VisualValue` types moved from `dwg.objects_reader` to `model.objects`.

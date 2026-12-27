@@ -270,6 +270,12 @@ The extended DWG reader loads the R2013 and R2018 AcDs datastore. It binds inlin
 
 When an R2018 solid has SAT text, the writer converts its records to SAB before storing them in AcDs. Binary input stays binary. Use `solid.acis_brep.sat_to_sab` to convert UTF-8 SAT bytes directly. It keeps one decoded record at a time. `solid.acis_brep.write_sab` accepts a parsed model and a flag for ASM BinaryFile4. The tests cover analytic surfaces, coordinates, topology and stream termination. Some spline and procedural subtype conventions remain unverified.
 
+### Wireframes, materials and revisions
+
+Look up a DWG modeler record by its zero-based `solid3ds` row with `ext.modeler.get_view(i)`. The record includes the display cache, reference point, viewport silhouettes, secondary modeler data, material references and revision fields. A wire keeps its local points and transform separately. Call `wire.position(point)` to apply its scale, basis and translation. The plan plot uses visible cached edges when it cannot draw the body.
+
+R2018 saves keep the cache header and isoline settings. They leave the display points and view-specific silhouettes for the receiving application to rebuild from the body. To create materials with the drawing, call `dwg.writer_ac32.write_solid_materials`. Set each input material's `handle` to the value used in the corresponding modeler bindings. The writer remaps those handles and clears unresolved pointers while keeping array indices and absolute references.
+
 ### Editing surfaces
 
 Use `solid3ds.acis_kind` to distinguish 3DSOLID, REGION, BODY and SURFACE. For a surface, `surface_kind` selects the generic, plane, extruded, lofted, revolved, swept or NURBS class. The base record carries U and V isoline counts. Use `surfaces[surface_index]` for the class data.
