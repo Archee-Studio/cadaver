@@ -369,3 +369,9 @@ Use `doc.data_link(handle)` for the connection settings, timestamp, linked handl
 Use `doc.material(handle)` to read surface colors, six mapping channels, transform matrices and nested procedural textures. A map with no source group defaults to a file texture. Missing matrix entries use the identity matrix. The reader recognizes textures placed after the source or after the matrix. The writer places a procedural texture beside its source so the reader can associate it with the correct map.
 
 Pass the edited material to `doc.replace_material(handle, material)`. It can also update `assets.advanced` in an existing `ADVMATERIAL` XRecord while preserving unrelated entries. The material name and checker links stay fixed. Built-in materials, unknown body groups and unsupported texture structures keep their original bytes and reject replacement.
+
+### DXF visual styles
+
+`doc.visual_style(handle)` reads the display settings and ordered properties. Older records use 24 fixed slots. R2010 uses 28 named groups with an operation flag per value. Later records declare the number of properties. Vellum reads the layout from the record, including files where it differs from the header version.
+
+Use `doc.replace_visual_style(handle, style)` to update a style. Change either a named display setting or its corresponding property. Conflicting values, property type changes and layout changes reject the edit. A successful edit updates `doc.ext_entities.visual_styles` immediately. Legacy styles restored from `ACAD_XREC_ROUNDTRIP` are read-only.
