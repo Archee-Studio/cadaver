@@ -1,0 +1,138 @@
+namespace edit.hatch
+
+@derive(Copy)
+struct Node {
+    lo: model.types.Vec2
+    hi: model.types.Vec2
+    next: u64
+    ring: u64
+    curved: bool = false
+}
+
+struct Index {
+    nodes: Vec<Node> = Vec.new<Node>()
+    matches: Vec<u64> = Vec.new<u64>()
+}
+
+priv fn quantize(x: f64, low: f64, high: f64) -> u32 {
+    if high <= low { return 0u32 }
+    std.num.clamp((x - low) / (high - low) * 65535.0, 0.0, 65535.0).to_u32()
+}
+
+priv fn Index.pack(mut tree: Index, rings: Vec<Ring>, keys: Vec<u64>, first: u64, count: u64) -> Node {
+    let slot = tree.nodes.len()
+    if count == 1u64 {
+        let id = keys[first] & 0xffffffffu64
+        let r = rings[id]
+        let x = TOL * std.num.max(1.0, r.hi.x - r.lo.x)
+        let y = TOL * std.num.max(1.0, r.hi.y - r.lo.y)
+        let leaf = Node { lo: model.types.Vec2 { x: r.lo.x - x, y: r.lo.y - y },
+            hi: model.types.Vec2 { x: r.hi.x + x, y: r.hi.y + y }, next: slot + 1u64, ring: id, curved: r.arcs.len() > 0u64 }
+        tree.nodes.push(leaf)
+        return leaf
+    }
+    let half = count / 2u64
+    tree.nodes.push(Node { lo: model.types.Vec2 {}, hi: model.types.Vec2 {}, next: 0u64, ring: 0u64 })
+    let a = tree.pack(rings, keys, first, half)
+    let b = tree.pack(rings, keys, first + half, count - half)
+    let node = Node {
+        lo: model.types.Vec2 { x: std.num.min(a.lo.x, b.lo.x), y: std.num.min(a.lo.y, b.lo.y) },
+        hi: model.types.Vec2 { x: std.num.max(a.hi.x, b.hi.x), y: std.num.max(a.hi.y, b.hi.y) },
+        next: b.next, ring: rings.len(), curved: a.curved || b.curved,
+    }
+    tree.nodes[slot] = node
+    node
+}
+
+fn Index.build(rings: Vec<Ring>, lo: model.types.Vec2, hi: model.types.Vec2) -> Index {
+    let n = rings.len()
+    if n <= 8u64 { return Index {} }
+    let keys = Vec.with_capacity<u64>(n)
+    let i = 0u64
+    while i < n {
+        let x = quantize((rings[i].lo.x + rings[i].hi.x) * 0.5, lo.x, hi.x)
+        let y = quantize((rings[i].lo.y + rings[i].hi.y) * 0.5, lo.y, hi.y)
+        keys.push((model.bvh.morton_2d(x, y).to_u64() << 32u64) | i)
+        i = i + 1u64
+    }
+    keys.sort_u64()
+    let tree = Index { nodes: Vec.with_capacity<Node>(n * 2u64 - 1u64) }
+    let _ = tree.pack(rings, keys, 0u64, n)
+    tree
+}
+
+fn Index.locate(mut tree: Index, rings: Vec<Ring>, p: model.types.Vec2) {
+    tree.matches.clear()
+    let i = 0u64
+    if tree.nodes.len() == 0u64 {
+        while i < rings.len() {
+            if rings[i].contains(p) { tree.matches.push(i) }
+            i = i + 1u64
+        }
+        return
+    }
+    while i < tree.nodes.len() {
+        let node = tree.nodes[i]
+        if p.x < node.lo.x || p.x > node.hi.x || p.y < node.lo.y || p.y > node.hi.y {
+            i = node.next
+            continue
+        }
+        if node.ring < rings.len() && rings[node.ring].contains(p) { tree.matches.push(node.ring) }
+        i = i + 1u64
+    }
+}
+
+fn Index.parents(mut tree: Index, mut rings: Vec<Ring>) {
+    let i = 0u64
+    while i < rings.len() {
+        let sample = rings[i].vertices[0u64]
+        tree.locate(rings, sample)
+        let parent = i
+        for j in tree.matches {
+            if j != i && (parent == i || rings[j].area < rings[parent].area ||
+                (rings[j].area == rings[parent].area && j < parent)) { parent = j }
+        }
+        rings[i].parent = parent
+        i = i + 1u64
+    }
+}
+
+fn Index.filled(mut tree: Index, rings: Vec<Ring>, p: model.types.Vec2, style: u8) -> bool {
+    tree.locate(rings, p)
+    if style == edit.layout.HATCH_STYLE_IGNORE { return tree.matches.len() != 0u64 }
+    if style != edit.layout.HATCH_STYLE_OUTER { return tree.matches.len() % 2u64 == 1u64 }
+    for i in tree.matches {
+        if rings[i].parent == i {
+            let blocked = false
+            for j in tree.matches {
+                if j != i && rings[j].parent == i { blocked = true; break }
+            }
+            if !blocked { return true }
+        }
+    }
+    false
+}
+
+fn Index.intersections(tree: Index, rings: Vec<Ring>, base: model.types.Vec2, dir: model.types.Vec2, mut hits: Vec<f64>) {
+    if tree.nodes.len() == 0u64 {
+        for ring in rings { ring.intersections(base, dir, mut hits) }
+        return
+    }
+    let i = 0u64
+    while i < tree.nodes.len() {
+        let node = tree.nodes[i]
+        if !node.curved {
+            let a = if dir.y > 0.0 { node.hi.x } else { node.lo.x }
+            let b = if dir.x > 0.0 { node.lo.y } else { node.hi.y }
+            let c = if dir.y > 0.0 { node.lo.x } else { node.hi.x }
+            let d = if dir.x > 0.0 { node.hi.y } else { node.lo.y }
+            if dir.x * (b - base.y) - dir.y * (a - base.x) > TOL ||
+                dir.x * (d - base.y) - dir.y * (c - base.x) < 0.0 - TOL {
+                i = node.next
+                continue
+            }
+        }
+        if node.ring < rings.len() { rings[node.ring].intersections(base, dir, mut hits) }
+        i = i + 1u64
+    }
+}
