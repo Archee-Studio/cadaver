@@ -12,6 +12,8 @@ For `bits.stream.MergedBitCursor`, replace `from_cursors` and the two flags with
 | `dwg.aec.AecDwgScan` | `dwg.aec.DwgScan` |
 | `dwg.lazy.LazyDwgIndex` | `dwg.lazy.DwgIndex` |
 | `dwg.lazy.LazyRecord` | `dwg.lazy.Record` |
+| `dwg.objects_reader.SectionViewStyle` | `model.objects.SectionViewStyle` |
+| `dwg.objects_reader.ViewStyle` | `model.objects.ViewStyle` |
 | `edit.audit.AuditIssue` | `edit.audit.Issue` |
 | `edit.audit.AuditReport` | `edit.audit.Report` |
 | `edit.audit.AuditSeverity` | `edit.audit.Severity` |
@@ -39,12 +41,14 @@ For `bits.stream.MergedBitCursor`, replace `from_cursors` and the two flags with
 | `edit.doc_ops.LayerState` | `model.layer_states.Snapshot` |
 | `edit.doc_ops.LayerStateRecord` | `model.layer_states.Entry` |
 
+## Linked table data
+
+Table content types moved from `dwg.objects_reader` to `model.cells` so that DWG and DXF can use the same data. Change the namespace on `TableContent`, `TableRow`, `TableColumn`, `TableCell`, `CellRange`, `CellGeometry`, `ContentGeometry`, `Attribute`, `CellCustomData`, `CellLink`, `ContentItem`, `CellItem`, `ContentFormat`, `CellStyle`, `Border` and `StyleRef`. The DWG object variants and field names are unchanged.
+
 ## Embedded attribute text
 
 Replace `doc.attribute_text` on an extended DXF document with `doc.ext_entities.attribute_text` and `dxf.ext.AttributeText` with `model.entities_ext.AttributeText`. The same rows now travel with DWG geometry. A nonzero `embedded_index` is still one plus the vector offset.
 
 DWG and DXF share associative data types. Change the namespace from `dwg.dynamic` to `model.assoc` for `Value`, `Argument`, `ValueParameter`, `Cell`, `Dependency`, `Action`, `PersistentId`, `Target`, `Link`, `Variable`.
 
-## Linked table data
-
-Table content types moved from `dwg.objects_reader` to `model.cells` so that DWG and DXF can use the same data. Change the namespace on `TableContent`, `TableRow`, `TableColumn`, `TableCell`, `CellRange`, `CellGeometry`, `ContentGeometry`, `Attribute`, `CellCustomData`, `CellLink`, `ContentItem`, `CellItem`, `ContentFormat`, `CellStyle`, `Border` and `StyleRef`. The DWG object variants and field names are unchanged.
+Constraint groups also use `model.assoc`. The moved types are `Relation`, `Spline`, `Geometry`, `Circular`, `Constraint`, `ConstraintNode`, `ConstraintGroup`.
