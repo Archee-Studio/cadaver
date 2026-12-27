@@ -107,3 +107,5 @@ Removing a sample line also lowers the line count its group keeps, as the CAD ap
 Setting the size of a pipe writes the chosen size's definition and moves the ends to keep the invert. acadrust writes the family's standard definition under the chosen size's name and leaves the ends.
 
 The identifier of a new pipe or structure comes from its handle, so the same edit writes the same bytes. acadrust draws it from the clock.
+
+The default Civil style trees an edit writes into a drawing without them carry zero time stamps, where acadrust writes the clock.
