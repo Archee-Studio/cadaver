@@ -1,0 +1,160 @@
+namespace dwg.aec
+
+@derive(Copy)
+pub struct AlignmentLabels {
+    pub handle: u64
+    pub alignment: u64
+    pub style: u64
+    pub layer: u32 = 0u32
+    pub guid: [u8; 16] = [0u8; 16]
+}
+
+@derive(Copy, Eq)
+pub struct StationRange {
+    pub flags: u8 = 7u8
+    pub start: f64 = 0.0
+    pub end: f64 = 0.0
+}
+
+@derive(Copy, Eq)
+pub struct GeometryPoint {
+    pub index: i32
+    pub property: u32
+    pub flag: f64
+}
+
+priv fn new_alignment_group(mut e: LabelEntity, target: AlignmentLabels, range: StationRange, mut w: bits.stream.BitWriter) -> bool {
+    if range.flags > 7u8 || !std.f64.is_finite(range.start) || !std.f64.is_finite(range.end) || range.end < range.start { return false }
+    e.group.guid = target.guid
+    e.group.settings.doubles[2u64] = 1.0 / 12.0
+    e.group.settings.doubles[3u64] = 1.0 / 6.0
+    w.write_3bits(range.flags)
+    w.write_bit_double(range.start)
+    w.write_bit_double(range.end)
+    true
+}
+
+priv fn append_labels(mut objects: dwg.writer_ac32.NamedObjects, t: AlignmentLabels, mut e: LabelEntity, move w: bits.stream.BitWriter) -> bool {
+    e.group.residual_bits = w.bit_position()
+    e.group.residual = w.into_bytes()
+    let body = e.body(t.handle, t.layer) ?? return false
+    objects.aec.push(move body)
+    true
+}
+
+priv fn major_label(objects: dwg.writer_ac32.NamedObjects, alignment: u64) -> Option<u64> {
+    for body in objects.aec {
+        if body.dxf_name != "AECC_ALIGNMENT_STATION_LABEL_GROUP" { continue }
+        let data = body.references.buffer.view_of()
+        let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+        let _ = r.read_handle(data)
+        let _ = r.read_handle(data)
+        let (code, host) = r.read_handle(data)
+        if !r.has_error && code == 4u8 && host == alignment { return .Some(body.handle) }
+    }
+    .None
+}
+
+priv fn station_label(mut e: LabelEntity, major: f64, minor: Option<f64>, station: Option<f64>, first: bool) {
+    let label = new_label(0x1000i32)
+    label.nodes[0u64].ids.push(0x0200D020i32)
+    if minor is .None {
+        label.nodes[0u64].ids.push(0x0300D622i32)
+        label.nodes[0u64].ids.push(0x0300D623i32)
+    }
+    if first { label.nodes[0u64].keys.push(StyleField { key: 0x0300D622u32, value: .Byte(1u8) }) }
+    label.nodes[0u64].keys.push(StyleField { key: 0x0200D61Fu32, value: .Number(major) })
+    if minor is .Some(step) { label.nodes[0u64].keys.push(StyleField { key: 0x0200D620u32, value: .Number(step) }) }
+    if station is .Some(x) { label.nodes[0u64].keys.push(StyleField { key: 0x0200D020u32, value: .Number(x) }) }
+    else if !first { label.nodes[0u64].keys.push(StyleField { key: 0x0300D623u32, value: .Byte(1u8) }) }
+    e.group.labels.push(move label)
+    e.references.push((5u8, e.references[2u64].1))
+}
+
+pub fn add_station_labels(mut objects: dwg.writer_ac32.NamedObjects, target: AlignmentLabels, range: StationRange,
+    major: f64, minor: Option<f64>, stations: [f64]) -> bool {
+    if !positive(major) || !label_targets(objects, target.handle, target.alignment, "AECC_ALIGNMENT", target.style, 0u64) { return false }
+    let small = minor is .Some(_)
+    let step = minor ?? major
+    if !positive(step) || (small && step >= major) { return false }
+    let class = if small { "AECC_ALIGNMENT_MINOR_STATION_LABEL_GROUP" } else { "AECC_ALIGNMENT_STATION_LABEL_GROUP" }
+    let name = if small { "AeccImpAlignmentMinorStationLabeling" } else { "AeccImpAlignmentStationLabeling" }
+    let key = if small { 0x0F00B402u32 } else { 0x0F00B401u32 }
+    let e = label_entity(class, name, target.alignment, target.style, key, 69i32, [], 0u64)
+    let w = bits.stream.BitWriter.new(.AC1032)
+    if !new_alignment_group(mut e, target, range, mut w) { return false }
+    w.write_bit_double(step)
+    if !small { station_label(mut e, major, minor, .None, true) }
+    let i = 0u64
+    for x in stations {
+        if !std.f64.is_finite(x) || (i > 0u64 && x <= stations[i - 1u64]) { return false }
+        station_label(mut e, major, minor, .Some(x), false)
+        i = i + 1u64
+    }
+    if small {
+        if major_label(objects, target.alignment) is .Some(h) { e.references.push((5u8, h)) }
+    } else { station_label(mut e, major, minor, .None, false) }
+    append_labels(mut objects, target, mut e, move w)
+}
+
+pub fn add_geometry_labels(mut objects: dwg.writer_ac32.NamedObjects, target: AlignmentLabels, range: StationRange,
+    points: [GeometryPoint], kinds: [u32]) -> bool {
+    if points.len() == 0u64 || kinds.len() > 2147483647u64 ||
+        !label_targets(objects, target.handle, target.alignment, "AECC_ALIGNMENT", target.style, 0u64) { return false }
+    let e = label_entity("AECC_ALIGNMENT_GEOMPOINT_LABEL_GROUP", "AeccImpAlignmentGeomPointLabeling", target.alignment, target.style,
+        0x0F00B403u32, 69i32, [], 0u64)
+    let w = bits.stream.BitWriter.new(.AC1032)
+    if !new_alignment_group(mut e, target, range, mut w) { return false }
+    w.write_bit_long(kinds.len().to_i32())
+    for k in kinds { w.write_2bits(0u8); w.write_raw_long(k.to_i32()) }
+    for p in points {
+        let label = new_label(0x1003i32)
+        for id in [0x0100D068i32, 0x0100D61Ei32, 0x0100D621i32, 0x0200D61Di32] { label.nodes[0u64].ids.push(id) }
+        label.nodes[0u64].keys.push(StyleField { key: 0x0200D61Du32, value: .Number(p.flag) })
+        label.nodes[0u64].keys.push(StyleField { key: 0x0100D068u32, value: .Integer(p.property.to_i32()) })
+        label.nodes[0u64].keys.push(StyleField { key: 0x0100D61Eu32, value: .Integer(p.index) })
+        e.group.labels.push(move label)
+        e.references.push((5u8, target.alignment))
+    }
+    append_labels(mut objects, target, mut e, move w)
+}
+
+priv fn alignment_curve(objects: dwg.writer_ac32.NamedObjects, host: u64, index: i32) -> Option<bool> {
+    for body in objects.aec {
+        if body.handle != host || body.dxf_name != "AECC_ALIGNMENT" { continue }
+        let store = dwg.civil_surface.stored_road(body) ?? return .None
+        if store.designs.len() != 1u64 { return .None }
+        for element in store.designs[0u64].elements {
+            if element.id != index { continue }
+            if element.kind == .Line { return .Some(false) }
+            if element.kind == .Arc || element.kind == .FreeArc { return .Some(true) }
+        }
+    }
+    .None
+}
+
+pub fn add_element_label(mut objects: dwg.writer_ac32.NamedObjects, target: AlignmentLabels, index: i32,
+    ratio: f64, anchor: model.types.Vec2) -> bool {
+    if !std.f64.is_finite(ratio) || ratio < 0.0 || ratio > 1.0 || !std.f64.is_finite(anchor.x) || !std.f64.is_finite(anchor.y) ||
+        !label_targets(objects, target.handle, target.alignment, "AECC_ALIGNMENT", target.style, 0u64) { return false }
+    let curve = alignment_curve(objects, target.alignment, index) ?? return false
+    let class = if curve { "AECC_ALIGNMENT_CURVE_LABEL" } else { "AECC_ALIGNMENT_TANGENT_LABEL" }
+    let name = if curve { "AeccImpAlignmentCurveLabel" } else { "AeccImpAlignmentTangentLabel" }
+    let key = if curve { 0x0F00B40Au32 } else { 0x0F00B408u32 }
+    let second = if curve { 0x0F00B438u32 } else { 0x0F00B437u32 }
+    let e = label_entity(class, name, target.alignment, target.style, key, 71i32, [], 0u64)
+    e.group.settings.keys.push(StyleField { key: second, value: .Reference(0u64) })
+    e.group.guid = target.guid
+    let label = new_label(0x1001i32)
+    for id in [0x0100D61Ei32, 0x0100D621i32, 0x0200D61Di32] { label.nodes[0u64].ids.push(id) }
+    label.nodes[0u64].keys.push(StyleField { key: 0x0200D61Du32, value: .Number(ratio) })
+    label.nodes[0u64].keys.push(StyleField { key: 0x0100D621u32, value: .Integer(-1i32) })
+    label.nodes[0u64].keys.push(StyleField { key: 0x0100D61Eu32, value: .Integer(index) })
+    e.group.labels.push(move label)
+    e.references.push((5u8, target.alignment))
+    let w = bits.stream.BitWriter.new(.AC1032)
+    w.write_bit_double(anchor.x)
+    w.write_bit_double(anchor.y)
+    w.write_3bits(5u8)
+    append_labels(mut objects, target, mut e, move w)
+}
