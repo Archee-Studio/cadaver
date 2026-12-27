@@ -1,0 +1,700 @@
+namespace solid.acis_brep
+
+pub struct SplinePatch {
+    pub degree_u: u64
+    pub degree_v: u64
+    pub count_u: u64
+    pub count_v: u64
+    pub u_knots: Vec<f64>
+    pub v_knots: Vec<f64>
+    pub control: Vec<(f64, f64, f64, f64)>
+}
+
+pub struct Revolution {
+    pub degree: u64
+    pub knots: Vec<f64>
+    pub control: Vec<(f64, f64, f64, f64)>
+    pub root: model.types.Vec3
+    pub axis: model.types.Vec3
+}
+
+pub struct SplineFace {
+    pub patch: Option<SplinePatch>
+    pub revolution: Option<Revolution>
+}
+
+pub struct PCurve {
+    pub degree: u64
+    pub knots: Vec<f64>
+    pub control: Vec<(f64, f64, f64)>
+    pub reversed: bool
+    pub offset_u: f64
+    pub offset_v: f64
+}
+
+pub struct OffsetSurface {
+    pub base: SplinePatch
+    pub distance: f64
+}
+
+pub struct CurveSupport {
+    pub surface: SplinePatch
+    pub uv: PCurve
+    pub offset: f64
+}
+
+priv struct Source {
+    blocks: Vec<Option<Subtype>> = Vec.new<Option<Subtype>>()
+    ids: Map<i64, u64> = Map.new<i64, u64>()
+    indexed: bool = false
+}
+
+priv fn flat(tokens: [AcisToken]) -> Vec<AcisToken> {
+    let out = Vec.new<AcisToken>()
+    for t in tokens {
+        match t {
+            .Position(x, y, z) => { out.push(.Float(x)); out.push(.Float(y)); out.push(.Float(z)) }
+            .Direction(x, y, z) => { out.push(.Float(x)); out.push(.Float(y)); out.push(.Float(z)) }
+            .Uv(u, v) => { out.push(.Float(u)); out.push(.Float(v)) }
+            .Str(s) => { out.push(.Ident(s.clone())) }
+            .Bool(b) => { out.push(.Ident(if b { "T" } else { "F" })) }
+            .SubtypeStart => { out.push(.Ident("{")) }
+            .SubtypeEnd => { out.push(.Ident("}")) }
+            .EnumVal(n) => { out.push(.Int(n.to_i64())) }
+            _ => { out.push(t.clone()) }
+        }
+    }
+    out
+}
+
+priv fn name_at(t: [AcisToken], i: u64) -> str {
+    if i >= t.len() { return "" }
+    match t[i] {
+        .Ident(s) => s.clone(),
+        _ => "",
+    }
+}
+
+priv fn float_at(t: [AcisToken], i: u64) -> Option<f64> {
+    if i >= t.len() { return .None }
+    let v = token_as_float(t[i]) ?? return .None
+    if !std.f64.is_finite(v) { return .None }
+    .Some(v)
+}
+
+priv fn int_at(t: [AcisToken], i: u64) -> Option<i64> {
+    if i >= t.len() { return .None }
+    match t[i] {
+        .Int(n) => .Some(n),
+        .Float(v) => if std.f64.is_finite(v) && std.f64.floor(v) == v && std.f64.abs(v) < 9.0e15 { .Some(v.to_i64()) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn natural_at(t: [AcisToken], i: u64) -> Option<u64> {
+    let n = int_at(t, i) ?? return .None
+    if n < 0i64 { return .None }
+    .Some(n.to_u64())
+}
+
+priv fn find_name(t: [AcisToken], from: u64, first: str, second: str) -> Option<u64> {
+    let i = from
+    while i < t.len() {
+        let n = name_at(t, i)
+        if !n.is_empty() && (n == first || n == second) { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn closing(t: [AcisToken], open: u64) -> Option<u64> {
+    let depth = 0u64
+    let i = open
+    while i < t.len() {
+        let n = name_at(t, i)
+        if n == "{" { depth = depth + 1u64 }
+        else if n == "}" {
+            if depth == 0u64 { return .None }
+            depth = depth - 1u64
+            if depth == 0u64 { return .Some(i) }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn copied(t: [AcisToken]) -> Vec<AcisToken> {
+    let out = Vec.with_capacity<AcisToken>(t.len())
+    for token in t { out.push(token.clone()) }
+    out
+}
+
+priv fn definition(mut source: Source, m: AcisModel, id: i64) -> Option<Vec<AcisToken>> {
+    if !source.indexed {
+        source.blocks = subtype_index(m)
+        source.indexed = true
+    }
+    if id < 0i64 || id.to_u64() >= source.blocks.len() { return .None }
+    let block = source.blocks[id.to_u64()] ?? return .None
+    let tokens = m.records[block.record].tokens.view_of()
+    .Some(flat(tokens[block.start..block.end]))
+}
+
+priv fn shared_id(t: [AcisToken]) -> Option<i64> {
+    let start = find_name(t, 0u64, "{", "{") ?? return .None
+    if name_at(t, start + 1u64) != "ref" || name_at(t, start + 3u64) != "}" { return .None }
+    int_at(t, start + 2u64)
+}
+
+priv fn nested(mut source: Source, m: AcisModel, t: [AcisToken], open: u64) -> Option<Vec<AcisToken>> {
+    if name_at(t, open + 1u64) == "ref" {
+        let id = int_at(t, open + 2u64) ?? return .None
+        return definition(mut source, m, id)
+    }
+    let close = closing(t, open) ?? return .None
+    .Some(copied(t[open + 1u64..close]))
+}
+
+priv fn knot_list(t: [AcisToken], mut at: u64, count: u64, degree: u64) -> Option<Vec<f64>> {
+    if at > t.len() || count > (t.len() - at) / 2u64 { return .None }
+    let knots = Vec.new<f64>()
+    for _ in 0u64..count {
+        let value = float_at(t, at) ?? return .None
+        let times = natural_at(t, at + 1u64) ?? return .None
+        if times > degree + 1u64 { return .None }
+        for _ in 0u64..times { knots.push(value) }
+        at = at + 2u64
+    }
+    .Some(move knots)
+}
+
+priv fn padded(knots: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(knots.len() + 2u64)
+    out.push(knots[0u64])
+    for k in knots { out.push(k) }
+    out.push(knots[knots.len() - 1u64])
+    out
+}
+
+priv fn homogeneous(c: IntCurve) -> Vec<(f64, f64, f64, f64)> {
+    let out = Vec.new<(f64, f64, f64, f64)>()
+    let v = c.controls.view_of()
+    for i in 0u64..c.controls.len() {
+        out.push((v.x[i] * v.w[i], v.y[i] * v.w[i], v.z[i] * v.w[i], v.w[i]))
+    }
+    out
+}
+
+priv fn net(t: [AcisToken]) -> Option<SplinePatch> {
+    let found: Option<u64> = .None
+    for i in 0u64..t.len() {
+        let n = name_at(t, i)
+        if n == "nubs" || n == "nurbs" { found = .Some(i) }
+    }
+    let start = found ?? return .None
+    let rational = name_at(t, start) == "nurbs"
+    let degree_u = natural_at(t, start + 1u64) ?? return .None
+    let degree_v = natural_at(t, start + 2u64) ?? return .None
+    if degree_u > 64u64 || degree_v > 64u64 { return .None }
+    let form = start + 3u64
+    if rational {
+        let n = name_at(t, form)
+        if n == "u" || n == "v" || n == "both" || n == "none" { form = form + 1u64 }
+    }
+    let knots_u = natural_at(t, form + 4u64) ?? return .None
+    let knots_v = natural_at(t, form + 5u64) ?? return .None
+    let position = form + 6u64
+    let u_knots = knot_list(t, mut position, knots_u, degree_u) ?? return .None
+    let v_knots = knot_list(t, mut position, knots_v, degree_v) ?? return .None
+    if u_knots.len() < 2u64 || v_knots.len() < 2u64 { return .None }
+    let values = Vec.new<f64>()
+    let i = position
+    while i < t.len() {
+        if name_at(t, i) == "}" { break }
+        if float_at(t, i) is .Some(v) { values.push(v) }
+        i = i + 1u64
+    }
+    let stride = if rational { 4u64 } else { 3u64 }
+    if u_knots.len() < degree_u + 1u64 || v_knots.len() < degree_v + 1u64 { return .None }
+    let base_u = u_knots.len() - degree_u - 1u64
+    let base_v = v_knots.len() - degree_v - 1u64
+    let best: Option<(u64, u64, bool, bool, u64)> = .None
+    for case in 0u64..4u64 {
+        let clamp_u = case >= 2u64
+        let clamp_v = case % 2u64 == 1u64
+        let count_u = base_u + if clamp_u { 2u64 } else { 0u64 }
+        let count_v = base_v + if clamp_v { 2u64 } else { 0u64 }
+        if count_u <= degree_u || count_v <= degree_v || count_u > values.len() || count_v > values.len() { continue }
+        let needed = count_u * count_v * stride
+        if needed > values.len() { continue }
+        let remaining = values.len() - needed
+        let better = if best is .Some(b) { remaining < b.4 } else { true }
+        if better { best = .Some((count_u, count_v, clamp_u, clamp_v, remaining)) }
+    }
+    let (count_u, count_v, clamp_u, clamp_v, _) = best ?? return .None
+    let control = Vec.with_capacity<(f64, f64, f64, f64)>(count_u * count_v)
+    for k in 0u64..count_u * count_v {
+        let at = k * stride
+        if rational {
+            let w = values[at + 3u64]
+            control.push((values[at] * w, values[at + 1u64] * w, values[at + 2u64] * w, w))
+        } else {
+            control.push((values[at], values[at + 1u64], values[at + 2u64], 1.0))
+        }
+    }
+    let full_u = if clamp_u { padded(u_knots.view_of()) } else { u_knots }
+    let full_v = if clamp_v { padded(v_knots.view_of()) } else { v_knots }
+    .Some(SplinePatch { degree_u, degree_v, count_u, count_v, u_knots: move full_u, v_knots: move full_v, control: move control })
+}
+
+priv fn point3(t: [AcisToken], i: u64) -> Option<model.types.Vec3> {
+    let x = float_at(t, i) ?? return .None
+    let y = float_at(t, i + 1u64) ?? return .None
+    let z = float_at(t, i + 2u64) ?? return .None
+    .Some(model.types.Vec3 { x, y, z })
+}
+
+priv fn past_interval(t: [AcisToken], from: u64) -> Option<u64> {
+    let i = from
+    for _ in 0u64..2u64 {
+        let n = name_at(t, i)
+        if n.is_empty() { return .None }
+        i = i + if n == "I" { 1u64 } else { 2u64 }
+    }
+    .Some(i)
+}
+
+priv fn marked_bounds(t: [AcisToken], range: u64) -> Option<[f64; 4]> {
+    let level = int_at(t, range) ?? return .None
+    if level != 2i64 { return .None }
+    let bounds = [0.0f64; 4]
+    for slot in 0u64..4u64 {
+        let mark = range + 1u64 + slot * 2u64
+        if mark >= t.len() || float_at(t, mark) is .Some(_) { return .None }
+        bounds[slot] = float_at(t, mark + 1u64) ?? return .None
+    }
+    .Some(bounds)
+}
+
+priv fn profile_reversed(degree: u64, knots: [f64], low: f64, high: f64) -> Option<bool> {
+    if knots.len() < degree + 1u64 || degree >= knots.len() { return .None }
+    let first = knots[degree]
+    let last = knots[knots.len() - degree - 1u64]
+    let slack = 1.0e-6 * std.f64.max(std.f64.abs(last - first), 1.0)
+    if low >= first - slack && high <= last + slack { return .Some(false) }
+    if low >= 0.0 - last - slack && high <= 0.0 - first + slack { return .Some(true) }
+    .None
+}
+
+priv fn turned_back(mut knots: Vec<f64>, mut control: Vec<(f64, f64, f64, f64)>) {
+    let n = knots.len()
+    let back = Vec.with_capacity<f64>(n)
+    for i in 0u64..n { back.push(0.0 - knots[n - 1u64 - i]) }
+    for i in 0u64..n { knots[i] = back[i] }
+    let m = control.len()
+    for i in 0u64..m / 2u64 {
+        let held = control[i]
+        control[i] = control[m - 1u64 - i]
+        control[m - 1u64 - i] = held
+    }
+}
+
+priv fn ruled(
+    degree: u64, knots: [f64], control: [(f64, f64, f64, f64)], shift: model.types.Vec3, along: model.types.Vec3,
+    low: f64, high: f64,
+) -> SplinePatch {
+    let count = control.len()
+    let out = Vec.with_capacity<(f64, f64, f64, f64)>(count * 2u64)
+    for side in 0u64..2u64 {
+        let v = if side == 0u64 { low } else { high }
+        for p in control {
+            out.push((
+                p.0 + p.3 * (shift.x + along.x * v), p.1 + p.3 * (shift.y + along.y * v),
+                p.2 + p.3 * (shift.z + along.z * v), p.3,
+            ))
+        }
+    }
+    let v_knots = Vec.new<f64>()
+    v_knots.push(low); v_knots.push(low); v_knots.push(high); v_knots.push(high)
+    let u_knots = Vec.with_capacity<f64>(knots.len())
+    for k in knots { u_knots.push(k) }
+    SplinePatch { degree_u: degree, degree_v: 1u64, count_u: count, count_v: 2u64, u_knots: move u_knots, v_knots: move v_knots, control: move out }
+}
+
+priv fn extruded(mut source: Source, m: AcisModel, t: [AcisToken]) -> Option<SplinePatch> {
+    let name = find_name(t, 0u64, "cyl_spl_sur", "cyl_spl_sur") ?? return .None
+    let open = find_name(t, name, "{", "{") ?? return .None
+    let close = closing(t, open) ?? return .None
+    let inner = nested(mut source, m, t, open) ?? return .None
+    let curve = read_curve(inner.view_of()) ?? return .None
+    let index = past_interval(t, close + 1u64) ?? return .None
+    let direction = point3(t, index) ?? return .None
+    let _ = point3(t, index + 3u64) ?? return .None
+    let bounds = marked_bounds(t, index + 6u64) ?? return .None
+    if bounds[2u64] >= bounds[3u64] { return .None }
+    let knots = Vec.new<f64>()
+    for k in curve.knots { knots.push(k) }
+    let control = homogeneous(curve)
+    .Some(ruled(curve.degree.to_u64(), knots.view_of(), control.view_of(), model.types.Vec3.zero(), direction, bounds[2u64], bounds[3u64]))
+}
+
+priv fn fitted_extrusion(t: [AcisToken]) -> Option<SplinePatch> {
+    let name = find_name(t, 0u64, "cyl_spl_sur", "cyl_spl_sur") ?? return .None
+    let open = find_name(t, name, "{", "{") ?? return .None
+    let close = closing(t, open) ?? return .None
+    let last = 0u64
+    for i in 0u64..t.len() {
+        let n = name_at(t, i)
+        if n == "nubs" || n == "nurbs" { last = i }
+    }
+    if last <= close { return .None }
+    net(t)
+}
+
+priv fn revolved(mut source: Source, m: AcisModel, t: [AcisToken]) -> Option<SplinePatch> {
+    let name = find_name(t, 0u64, "rot_spl_sur", "rot_spl_sur") ?? return .None
+    let curve_at = name + 1u64
+    while curve_at < t.len() && name_at(t, curve_at).is_empty() { curve_at = curve_at + 1u64 }
+    let sense = name_at(t, curve_at + 1u64)
+    if name_at(t, curve_at) != "intcurve" || sense == "T" || sense == "reversed" { return .None }
+    let open = if name_at(t, curve_at + 1u64) == "{" { curve_at + 1u64 }
+        else if name_at(t, curve_at + 2u64) == "{" { curve_at + 2u64 }
+        else { return .None }
+    let close = closing(t, open) ?? return .None
+    let inner = nested(mut source, m, t, open) ?? return .None
+    let curve = read_curve(inner.view_of()) ?? return .None
+    let index = past_interval(t, close + 1u64) ?? return .None
+    let root = point3(t, index) ?? return .None
+    let raw = point3(t, index + 3u64) ?? return .None
+    let bounds = marked_bounds(t, index + 6u64) ?? return .None
+    let length = std.f64.sqrt(raw.x * raw.x + raw.y * raw.y + raw.z * raw.z)
+    let sweep = bounds[3u64] - bounds[2u64]
+    if length < 1.0e-12 || !(sweep > 0.0 && sweep <= TAU + 1.0e-9) { return .None }
+    let axis = v3_scale(raw, 1.0 / length)
+    let knots = Vec.new<f64>()
+    for k in curve.knots { knots.push(k) }
+    let control = homogeneous(curve)
+    let degree = curve.degree.to_u64()
+    let back = profile_reversed(degree, knots.view_of(), bounds[0u64], bounds[1u64]) ?? return .None
+    if back { turned_back(mut knots, mut control) }
+    let spans = std.num.max(std.f64.ceil(sweep / (TAU / 4.0) - 1.0e-9).to_i64(), 1i64).to_u64()
+    let step = sweep / spans.to_f64()
+    let middle = std.f64.cos(step / 2.0)
+    let v_knots = Vec.new<f64>()
+    for _ in 0u64..3u64 { v_knots.push(bounds[2u64]) }
+    for span in 1u64..spans {
+        let knot = bounds[2u64] + sweep * span.to_f64() / spans.to_f64()
+        v_knots.push(knot); v_knots.push(knot)
+    }
+    for _ in 0u64..3u64 { v_knots.push(bounds[3u64]) }
+    let rows = Vec.new<(f64, f64, f64)>()
+    rows.push((bounds[2u64], 1.0, 1.0))
+    for span in 0u64..spans {
+        let start = bounds[2u64] + step * span.to_f64()
+        rows.push((start + step / 2.0, 1.0 / middle, middle))
+        rows.push((start + step, 1.0, 1.0))
+    }
+    let count_u = control.len()
+    let out = Vec.with_capacity<(f64, f64, f64, f64)>(count_u * rows.len())
+    for row in rows {
+        let (sin, cos) = std.f64.sin_cos(row.0)
+        for p in control {
+            let w = p.3
+            let q = model.types.Vec3 { x: p.0 / w - root.x, y: p.1 / w - root.y, z: p.2 / w - root.z }
+            let along = v3_dot(q, axis)
+            let x = v3_sub(q, v3_scale(axis, along))
+            let y = v3_cross(axis, x)
+            let weight = w * row.2
+            let at = v3_add(v3_add(root, v3_scale(axis, along)), v3_scale(v3_add(v3_scale(x, cos), v3_scale(y, sin)), row.1))
+            out.push((at.x * weight, at.y * weight, at.z * weight, weight))
+        }
+    }
+    let count_v = rows.len()
+    .Some(SplinePatch { degree_u: degree, degree_v: 2u64, count_u, count_v, u_knots: move knots, v_knots: move v_knots, control: move out })
+}
+
+priv fn summed(t: [AcisToken]) -> Option<SplinePatch> {
+    let sum = find_name(t, 0u64, "sum_spl_sur", "sum_spl_sur") ?? return .None
+    let start = find_name(t, sum + 1u64, "intcurve", "intcurve") ?? return .None
+    let open = find_name(t, start + 1u64, "{", "{") ?? return .None
+    let close = closing(t, open) ?? return .None
+    let curve = read_curve(t[open + 1u64..close]) ?? return .None
+    let straight = find_name(t, close + 1u64, "straight", "straight") ?? return .None
+    let root = point3(t, straight + 1u64) ?? return .None
+    let direction = point3(t, straight + 4u64) ?? return .None
+    if float_at(t, straight + 7u64) is .Some(_) || float_at(t, straight + 8u64) is .Some(_) { return .None }
+    let origin = point3(t, straight + 9u64) ?? return .None
+    let bounds = marked_bounds(t, straight + 12u64) ?? return .None
+    if bounds[0u64] >= bounds[1u64] || bounds[2u64] >= bounds[3u64] { return .None }
+    let knots = Vec.new<f64>()
+    for k in curve.knots { knots.push(k) }
+    let control = homogeneous(curve)
+    let degree = curve.degree.to_u64()
+    if (profile_reversed(degree, knots.view_of(), bounds[0u64], bounds[1u64]) ?? false) { turned_back(mut knots, mut control) }
+    .Some(ruled(degree, knots.view_of(), control.view_of(), v3_sub(root, origin), direction, bounds[2u64], bounds[3u64]))
+}
+
+priv fn defined_patch(mut source: Source, m: AcisModel, t: [AcisToken]) -> Option<SplinePatch> {
+    let name = ""
+    for i in 0u64..t.len() {
+        let n = name_at(t, i)
+        if n.is_empty() || n == "{" || n == "T" || n == "F" || n == "forward" || n == "reversed" || n == "forward_v" || n == "reversed_v" { continue }
+        name = n
+        break
+    }
+    if name == "sum_spl_sur" {
+        if summed(t) is .Some(p) { return .Some(p) }
+        return net(t)
+    }
+    if name == "cyl_spl_sur" {
+        if extruded(mut source, m, t) is .Some(p) { return .Some(p) }
+        return fitted_extrusion(t)
+    }
+    if name == "rot_spl_sur" {
+        if revolved(mut source, m, t) is .Some(p) { return .Some(p) }
+    }
+    net(t)
+}
+
+priv fn offset_base(mut source: Source, m: AcisModel, t: [AcisToken]) -> Option<OffsetSurface> {
+    let name = find_name(t, 0u64, "off_spl_sur", "offsur") ?? return .None
+    let open = find_name(t, name, "{", "{") ?? return .None
+    let inner = nested(mut source, m, t, open) ?? return .None
+    let base = defined_patch(mut source, m, inner.view_of()) ?? return .None
+    let close = closing(t, open) ?? return .None
+    let index = close + 1u64
+    for _ in 0u64..4u64 {
+        let n = name_at(t, index)
+        if n.is_empty() { return .None }
+        index = index + if n == "I" { 1u64 } else { 2u64 }
+    }
+    let distance = float_at(t, index) ?? return .None
+    .Some(OffsetSurface { base: move base, distance })
+}
+
+priv fn revolution_of(mut source: Source, m: AcisModel, t: [AcisToken]) -> Option<Revolution> {
+    let name = find_name(t, 0u64, "rot_spl_sur", "rotsur") ?? return .None
+    let open = find_name(t, name, "{", "{") ?? return .None
+    let close = closing(t, open) ?? return .None
+    let inner = nested(mut source, m, t, open) ?? return .None
+    let curve = read_curve(inner.view_of()) ?? return .None
+    let index = close + 1u64
+    for _ in 0u64..2u64 {
+        let n = name_at(t, index)
+        if n == "I" { index = index + 1u64 }
+        else if n == "F" { index = index + 2u64 }
+        else { break }
+    }
+    let root = point3(t, index) ?? return .None
+    let axis = point3(t, index + 3u64) ?? return .None
+    let knots = Vec.new<f64>()
+    for k in curve.knots { knots.push(k) }
+    .Some(Revolution { degree: curve.degree.to_u64(), knots: move knots, control: homogeneous(curve), root, axis })
+}
+
+priv fn spline_face(mut source: Source, m: AcisModel, rec: u64) -> SplineFace {
+    let t = flat(m.records[rec].tokens.view_of())
+    if shared_id(t.view_of()) is .Some(id) {
+        if definition(mut source, m, id) is .Some(shared) { t = move shared }
+        else { return SplineFace { patch: .None, revolution: .None } }
+    }
+    let patch = defined_patch(mut source, m, t.view_of())
+    if patch is .None {
+        if offset_base(mut source, m, t.view_of()) is .Some(o) { patch = .Some(o.base.clone()) }
+    }
+    let revolution = revolution_of(mut source, m, t.view_of())
+    SplineFace { patch: move patch, revolution: move revolution }
+}
+
+priv fn uv_spline(t: [AcisToken], start: u64) -> Option<PCurve> {
+    let rational = name_at(t, start) == "nurbs"
+    let degree = natural_at(t, start + 1u64) ?? return .None
+    if degree > 64u64 { return .None }
+    let count = natural_at(t, start + 3u64) ?? return .None
+    let position = start + 4u64
+    let knots = knot_list(t, mut position, count, degree) ?? return .None
+    if knots.len() < 2u64 || knots.len() < degree + 1u64 { return .None }
+    let stride = if rational { 3u64 } else { 2u64 }
+    let run = 0u64
+    while position + run < t.len() && float_at(t, position + run) is .Some(_) { run = run + 1u64 }
+    let available = run / stride
+    let base = knots.len() - degree - 1u64
+    let full = if available >= base + 2u64 { padded(knots.view_of()) } else { knots }
+    let controls = if available >= base + 2u64 { base + 2u64 } else { base }
+    if controls <= degree || controls > t.len() { return .None }
+    let control = Vec.with_capacity<(f64, f64, f64)>(controls)
+    for k in 0u64..controls {
+        let at = position + k * stride
+        let u = float_at(t, at) ?? return .None
+        let v = float_at(t, at + 1u64) ?? return .None
+        if rational {
+            let w = float_at(t, at + 2u64) ?? return .None
+            control.push((u * w, v * w, w))
+        } else {
+            control.push((u, v, 1.0))
+        }
+    }
+    .Some(PCurve { degree, knots: move full, control: move control, reversed: false, offset_u: 0.0, offset_v: 0.0 })
+}
+
+priv fn offsets_of(t: [AcisToken]) -> (f64, f64) {
+    let last: Option<f64> = .None
+    let i = t.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if float_at(t, i) is .Some(v) {
+            if last is .Some(second) { return (v, second) }
+            last = .Some(v)
+        }
+    }
+    (0.0, 0.0)
+}
+
+priv fn referenced_uv(mut source: Source, m: AcisModel, rec: u64, t: [AcisToken], records: Map<i64, u64>) -> Option<PCurve> {
+    let selector = 1i64
+    for i in 0u64..t.len() {
+        if int_at(t, i) is .Some(n) { selector = n; break }
+    }
+    let target = records.lookup(rec_nth_ptr(m.records[rec], 1u64)) ?? return .None
+    let own = flat(m.records[target].tokens.view_of())
+    if find_name(own.view_of(), 0u64, "par_int_cur", "par_int_cur") is .None {
+        if shared_id(own.view_of()) is .Some(id) { own = definition(mut source, m, id) ?? return .None }
+    }
+    let depth = 0u64
+    let level: Option<u64> = .None
+    let slots = Vec.new<u64>()
+    for i in 0u64..own.len() {
+        let n = name_at(own.view_of(), i)
+        if n == "{" { depth = depth + 1u64 }
+        else if n == "}" { if depth > 0u64 { depth = depth - 1u64 } }
+        else if n == "nubs" || n == "nurbs" || n == "nullbs" {
+            if level is .None { level = .Some(depth) }
+            if (level ?? 0u64) == depth { slots.push(i) }
+        }
+    }
+    let support = std.num.max(if selector < 0i64 { 0i64 - selector } else { selector }, 1i64).to_u64()
+    if support >= slots.len() { return .None }
+    let start = slots[support]
+    if name_at(own.view_of(), start) == "nullbs" { return .None }
+    let curve = uv_spline(own.view_of(), start) ?? return .None
+    curve.reversed = (selector < 0i64) != !rec_token_sense(m.records[target], 1u64)
+    .Some(move curve)
+}
+
+priv fn pcurve_of(mut source: Source, m: AcisModel, rec: u64, records: Map<i64, u64>) -> Option<PCurve> {
+    if m.records[rec].entity_type != "pcurve" { return .None }
+    let t = flat(m.records[rec].tokens.view_of())
+    let direct: Option<PCurve> = .None
+    if find_name(t.view_of(), 0u64, "nubs", "nurbs") is .Some(at) { direct = uv_spline(t.view_of(), at) }
+    if direct is .None { direct = referenced_uv(mut source, m, rec, t.view_of(), records) }
+    let curve = direct ?? return .None
+    let (u, v) = offsets_of(t.view_of())
+    curve.offset_u = u
+    curve.offset_v = v
+    .Some(move curve)
+}
+
+priv fn spline_surface_name(et: str) -> bool {
+    et == "spline-surface" || et.ends_with("-spline-surface") || et == "meshsurf-surface" || et.ends_with("-meshsurf-surface")
+        || et == "bs3-surface" || et.ends_with("-bs3-surface")
+}
+
+priv fn attach_splines(
+    m: AcisModel, mut surfaces: Vec<BrepSurface>, mut coedges: Vec<BrepCoedge>, faces: [BrepFace], loops: [BrepLoop],
+    coedge_recs: [u64], mut splines: Vec<SplineFace>, mut pcurves: Vec<PCurve>,
+) {
+    let any = false
+    for s in surfaces { if s.kind is .Spline { any = true } }
+    if !any { return }
+    let records = Map.new<i64, u64>()
+    for i in 0u64..m.records.len() { records.insert(m.records[i].id, i) }
+    let source = Source {}
+    for i in 0u64..surfaces.len() {
+        if !(surfaces[i].kind is .Spline) { continue }
+        let rec = records.lookup(surfaces[i].record_id) ?? continue
+        splines.push(spline_face(mut source, m, rec))
+        surfaces[i].spline = splines.len()
+    }
+    for face in faces {
+        if face.surface_idx < 0i64 || face.surface_idx.to_u64() >= surfaces.len() { continue }
+        if !(surfaces[face.surface_idx.to_u64()].kind is .Spline) { continue }
+        for li in face.loops {
+            if li < 0i64 || li.to_u64() >= loops.len() { continue }
+            for ci in loops[li.to_u64()].coedges {
+                if ci < 0i64 || ci.to_u64() >= coedges.len() || ci.to_u64() >= coedge_recs.len() { continue }
+                let at = coedge_recs[ci.to_u64()]
+                let rec = records.lookup(rec_nth_ptr(m.records[at], 6u64)) ?? continue
+                if pcurve_of(mut source, m, rec, records) is .Some(curve) {
+                    pcurves.push(move curve)
+                    coedges[ci.to_u64()].pcurve = pcurves.len()
+                }
+            }
+        }
+    }
+}
+
+priv fn record_definition(mut source: Source, m: AcisModel, rec: u64) -> Option<Vec<AcisToken>> {
+    let t = flat(m.records[rec].tokens.view_of())
+    if shared_id(t.view_of()) is .Some(id) { return definition(mut source, m, id) }
+    .Some(move t)
+}
+
+pub fn AcisModel.offset_surface(m: AcisModel, rec: u64) -> Option<OffsetSurface> {
+    if rec >= m.records.len() { return .None }
+    let source = Source {}
+    let t = record_definition(mut source, m, rec) ?? return .None
+    offset_base(mut source, m, t.view_of())
+}
+
+priv fn surface_word_at(name: str) -> bool {
+    name == "null_surface" || name == "spline" || name == "plane" || name == "cone" || name == "sphere" || name == "torus"
+}
+
+pub fn AcisModel.curve_support(m: AcisModel, rec: u64) -> Option<CurveSupport> {
+    if rec >= m.records.len() { return .None }
+    let source = Source {}
+    let t = flat(m.records[rec].tokens.view_of())
+    let open = find_name(t.view_of(), 0u64, "{", "{") ?? return .None
+    let inner = nested(mut source, m, t.view_of(), open) ?? return .None
+    let depth = 0u64
+    let surface: Option<u64> = .None
+    for i in 1u64..inner.len() {
+        let name = name_at(inner.view_of(), i)
+        if name == "{" { depth = depth + 1u64 }
+        else if name == "}" {
+            if depth == 0u64 { return .None }
+            depth = depth - 1u64
+        } else if depth == 0u64 && surface_word_at(name) {
+            surface = .Some(i)
+            break
+        }
+    }
+    let at = surface ?? return .None
+    if name_at(inner.view_of(), at) != "spline" { return .None }
+    let begin = find_name(inner.view_of(), at + 1u64, "{", "{") ?? return .None
+    let close = closing(inner.view_of(), begin) ?? return .None
+    let defined = nested(mut source, m, inner.view_of(), begin) ?? return .None
+    let patch = defined_patch(mut source, m, defined.view_of()) ?? return .None
+    let offset = 0.0f64
+    if name_at(inner.view_of(), 0u64) == "off_surf_int_cur" {
+        if inner.len() < 3u64 { return .None }
+        let _ = float_at(inner.view_of(), inner.len() - 1u64) ?? return .None
+        let _ = float_at(inner.view_of(), inner.len() - 2u64) ?? return .None
+        offset = float_at(inner.view_of(), inner.len() - 3u64) ?? return .None
+    }
+    depth = 0u64
+    for i in close + 1u64..inner.len() {
+        let name = name_at(inner.view_of(), i)
+        if name == "{" { depth = depth + 1u64 }
+        else if name == "}" {
+            if depth == 0u64 { return .None }
+            depth = depth - 1u64
+        } else if depth == 0u64 && (name == "nubs" || name == "nurbs") {
+            let uv = uv_spline(inner.view_of(), i) ?? return .None
+            return .Some(CurveSupport { surface: move patch, uv: move uv, offset })
+        } else if depth == 0u64 && name == "nullbs" {
+            return .None
+        }
+    }
+    .None
+}

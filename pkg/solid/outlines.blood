@@ -68,3 +68,121 @@ pub fn plan_outlines(b: BrepSolid, segments: u32) -> Vec<Vec<model.types.Vec3>> 
     }
     paths
 }
+
+priv fn arc_line(
+    tf: BrepTransform, center: model.types.Vec3, u: model.types.Vec3, v: model.types.Vec3, sweep: f64, n: u32,
+) -> Vec<model.types.Vec3> {
+    let points = Vec.with_capacity<model.types.Vec3>(n.to_u64() + 1u64)
+    for i in 0u32..n + 1u32 {
+        let (s, c) = std.f64.sin_cos(sweep * i.to_f64() / n.to_f64())
+        points.push(apply_tf_point(tf, v3_add(center, v3_add(v3_scale(u, c), v3_scale(v, s)))))
+    }
+    points
+}
+
+priv fn cone_isolines(b: BrepSolid, face: BrepFace, surf: BrepSurface, tf: BrepTransform, n: u32, mut paths: Vec<Vec<model.types.Vec3>>) {
+    let frame = cone_frame(surf, true)
+    let identity = identity_transform()
+    let low: Option<f64> = .None
+    let high = 0.0
+    for li in face.loops {
+        let ring = sample_loop_points(b, li, identity, n)
+        if ring.is_empty() { continue }
+        let height = v3_dot(v3_sub(ring[0u64], frame.center), frame.axis)
+        if low is .Some(at) {
+            low = .Some(std.f64.min(at, height))
+            high = std.f64.max(high, height)
+        } else {
+            low = .Some(height)
+            high = height
+        }
+    }
+    let base = low ?? return
+    if !(high - base > 1.0e-8) { return }
+    for step in 1u64..4u64 {
+        let height = base + (high - base) * (step.to_f64() / 4.0)
+        let radius = std.f64.max(0.0, frame.radius + frame.slope * height)
+        let center = v3_add(frame.center, v3_scale(frame.axis, height))
+        paths.push(arc_line(tf, center, v3_scale(frame.east, radius), v3_scale(frame.minor, radius), TAU, n))
+    }
+    for step in 0u64..4u64 {
+        let (start, end, _) = frame.sample(TAU * (step.to_f64() / 4.0), base, high)
+        let line = Vec.new<model.types.Vec3>()
+        line.push(apply_tf_point(tf, start))
+        line.push(apply_tf_point(tf, end))
+        paths.push(move line)
+    }
+}
+
+priv fn patch_isolines(p: SplinePatch, tf: BrepTransform, n: u32, mut paths: Vec<Vec<model.types.Vec3>>) {
+    let u0 = knot_low(p.u_knots.view_of(), p.degree_u)
+    let u1 = knot_high(p.u_knots.view_of(), p.degree_u)
+    let v0 = knot_low(p.v_knots.view_of(), p.degree_v)
+    let v1 = knot_high(p.v_knots.view_of(), p.degree_v)
+    if u1 <= u0 || v1 <= v0 { return }
+    for side in 0u64..2u64 {
+        for step in 0u64..5u64 {
+            let line = Vec.with_capacity<model.types.Vec3>(n.to_u64() + 1u64)
+            for i in 0u32..n + 1u32 {
+                let t = i.to_f64() / n.to_f64()
+                let s = step.to_f64() / 4.0
+                let u = u0 + (u1 - u0) * if side == 0u64 { s } else { t }
+                let v = v0 + (v1 - v0) * if side == 0u64 { t } else { s }
+                line.push(apply_tf_point(tf, patch_point(p, u, v)))
+            }
+            paths.push(move line)
+        }
+    }
+}
+
+pub fn plan_isolines(b: BrepSolid, segments: u32) -> Vec<Vec<model.types.Vec3>> {
+    let n = std.num.clamp(segments, 8u32, 4096u32)
+    let paths = Vec.new<Vec<model.types.Vec3>>()
+    for face in b.faces {
+        if face.surface_idx < 0i64 || face.surface_idx.to_u64() >= b.surfaces.len() { continue }
+        let surf = b.surfaces[face.surface_idx.to_u64()]
+        let tf = resolve_face_transform(b, face)
+        match surf.kind {
+            .Cylinder => { cone_isolines(b, face, surf, tf, n, mut paths) }
+            .Cone => { cone_isolines(b, face, surf, tf, n, mut paths) }
+            .Sphere => {
+                if !face.loops.is_empty() { continue }
+                let pole = v3_norm(surf.axis, model.types.Vec3.z_axis())
+                let east = ortho_u(pole, surf.u_dir)
+                let north = v3_cross(pole, east)
+                let r = surf.radius
+                for step in 0u64..4u64 {
+                    let (s, c) = std.f64.sin_cos(TAU * (step.to_f64() / 4.0))
+                    let out = v3_add(v3_scale(east, c), v3_scale(north, s))
+                    paths.push(arc_line(tf, surf.origin, v3_scale(pole, r), v3_scale(out, r), TAU / 2.0, std.num.max(n / 2u32, 4u32)))
+                }
+                for step in 1u64..4u64 {
+                    let (s, c) = std.f64.sin_cos(TAU / 2.0 * (step.to_f64() / 4.0))
+                    let center = v3_add(surf.origin, v3_scale(pole, c * r))
+                    paths.push(arc_line(tf, center, v3_scale(east, s * r), v3_scale(north, s * r), TAU, n))
+                }
+            }
+            .Torus => {
+                if !face.loops.is_empty() { continue }
+                let normal = v3_norm(surf.axis, model.types.Vec3.z_axis())
+                let east = ortho_u(normal, surf.u_dir)
+                let north = v3_cross(normal, east)
+                for step in 0u64..4u64 {
+                    let (s, c) = std.f64.sin_cos(TAU * (step.to_f64() / 4.0))
+                    let radius = surf.radius + surf.minor_radius * c
+                    let center = v3_add(surf.origin, v3_scale(normal, surf.minor_radius * s))
+                    paths.push(arc_line(tf, center, v3_scale(east, radius), v3_scale(north, radius), TAU, n))
+                    let tube = v3_add(v3_scale(east, c), v3_scale(north, s))
+                    let hub = v3_add(surf.origin, v3_scale(tube, surf.radius))
+                    paths.push(arc_line(tf, hub, v3_scale(tube, surf.minor_radius), v3_scale(normal, surf.minor_radius), TAU, n))
+                }
+            }
+            .Spline => {
+                if !face.loops.is_empty() || surf.spline == 0u64 || surf.spline > b.splines.len() { continue }
+                if b.splines[surf.spline - 1u64].patch is .Some(p) { patch_isolines(p, tf, n, mut paths) }
+            }
+            _ => {}
+        }
+    }
+    paths
+}
