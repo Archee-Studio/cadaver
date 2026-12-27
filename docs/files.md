@@ -180,6 +180,8 @@ vellum convert drawing.dxf drawing.dwg dwg-ac32 --shx panel.shx
 vellum convert drawing.dxf view.svg svg --shx panel.shx
 ```
 
+The same option accepts UTF-8 shape source. For a style naming `panel.shx`, pass `--shx panel.shp` to compile the source in memory. The library provides `plot.shx.load_font(bytes)` for either input and `plot.shx.compile_shp(bytes)` for a shapes 1.0 byte stream. The compiler recomputes record lengths, reads a leading zero as hexadecimal and preserves signed arc direction. File size is limited to 8 MiB. Shape numbers and compiled record lengths must fit in 16 bits.
+
 Repeat `--shx` for each shape file. The command matches the filename to the shape STYLE and only opens files you specify. When a DXF omits the STYLE, the first supplied font containing the name wins. Conversion to R2018 DWG or modern DXF fails if the destination needs a missing shape number or name. A plot skips unresolved shapes.
 
 Library callers can pass a parsed `plot.shx.Font` and its STYLE to `plot.render.bind_shapes(mut ext, style, font)` before plotting or saving. The low-level R2018 writer expects numbers to be resolved already. Repeated shapes share strokes. Bounds and plots apply size, width, oblique angle and rotation in the extrusion plane.
