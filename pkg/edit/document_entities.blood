@@ -1,0 +1,194 @@
+namespace edit.document
+
+priv fn under(d: model.doc.CadDocument, handle: u64, gone: Map<u64, bool>) -> bool {
+    let current = handle
+    for _ in 0u64..24u64 {
+        let next = object_owner(d, current) ?? return false
+        if gone.contains(next) { return true }
+        if next == 0u64 || next == current { return false }
+        current = next
+    }
+    false
+}
+
+priv fn forget(mut d: model.doc.CadDocument, gone: Map<u64, bool>) {
+    let dead = Map.new<u64, bool>()
+    for item in d.attached.items {
+        if gone.contains(item.handle) || under(d, item.handle, gone) { dead.insert(item.handle, true) }
+    }
+    d.attached.prune(dead)
+}
+
+priv fn sweep(mut d: model.doc.CadDocument, mut e: model.entities_ext.ExtendedEntities, mut gone: Map<u64, bool>, dead: [bool]) -> Vec<u64> {
+    let removed = Vec.new<u64>()
+    for entity in d.erase(dead) {
+        removed.push(entity.handle())
+        gone.insert(entity.handle(), true)
+    }
+    for handle in e.erase(gone) {
+        if !gone.contains(handle) {
+            removed.push(handle)
+            gone.insert(handle, true)
+        }
+    }
+    if !removed.is_empty() {
+        d.rewrite()
+        forget(mut d, gone)
+    }
+    move removed
+}
+
+pub fn erase(mut d: model.doc.CadDocument, mut e: model.entities_ext.ExtendedEntities, handles: [u64]) -> u64 {
+    let wanted = Map.new<u64, u8>()
+    for handle in handles {
+        if handle != 0u64 { wanted.insert(handle, 0u8) }
+    }
+    if wanted.len() == 0u64 { return 0u64 }
+    let found = e.targets(wanted)
+    let gone = Map.new<u64, bool>()
+    let dead = Vec.filled<bool>(d.order_kind.len(), false)
+    for ord in 0u64..d.order_kind.len() {
+        let handle = d.entity_handle_at(ord)
+        if !wanted.contains(handle) { continue }
+        dead[ord] = true
+        gone.insert(handle, true)
+    }
+    for handle in handles {
+        if found.get_view(handle) is .Some(_) { gone.insert(handle, true) }
+    }
+    if gone.len() == 0u64 { return 0u64 }
+    for ord in 0u64..d.order_kind.len() {
+        if gone.contains(model.blocks.entity_owner(d, d.order_kind[ord], d.order_index[ord].to_u64())) { dead[ord] = true }
+    }
+    let named = Map.new<u64, bool>()
+    for handle in gone.keys() { named.insert(handle, true) }
+    let count = 0u64
+    for handle in sweep(mut d, mut e, mut gone, dead.view_of()) {
+        if named.contains(handle) { count = count + 1u64 }
+    }
+    count
+}
+
+pub fn drop_layout(mut d: model.doc.CadDocument, mut e: model.entities_ext.ExtendedEntities, name: str) -> u64 fails { Error } {
+    let model_record = d.model_space()
+    let layout = 0u64
+    let record = 0u64
+    let papers = 0u64
+    for item in d.layouts {
+        if same_key(item.name, name) && layout == 0u64 {
+            layout = item.handle
+            record = item.block_record_handle
+        }
+        if item.block_record_handle != model_record && !same_key(item.name, "Model") { papers = papers + 1u64 }
+    }
+    if layout == 0u64 { fail Error { msg: "No layout named '$name'" } }
+    if record == model_record || same_key(name, "Model") { fail Error { msg: "The Model layout cannot be removed" } }
+    if papers <= 1u64 { fail Error { msg: "'$name' is the last paper space layout, and a drawing keeps one" } }
+
+    let gone = Map.new<u64, bool>()
+    let dead = Vec.filled<bool>(d.order_kind.len(), false)
+    for ord in 0u64..d.order_kind.len() {
+        if model.blocks.entity_owner(d, d.order_kind[ord], d.order_index[ord].to_u64()) != record { continue }
+        dead[ord] = true
+    }
+    gone.insert(record, true)
+    gone.insert(layout, true)
+    let removed = sweep(mut d, mut e, mut gone, dead.view_of()).len()
+
+    let active = false
+    if d.tables.block_records.len() > 0u64 {
+        for i in 0u64..d.tables.block_records.len() {
+            if d.tables.block_records.get_view(model.tables.BlockId { id: i.to_u32() }) is .Some(held) {
+                if held.handle == record { active = model.blocks.block_key(held.name) == "*PAPER_SPACE" }
+            }
+        }
+    }
+    let _ = d.erase_block(record)
+    d.layouts.retain(|item| item.handle != layout)
+    d.attached.remove(layout)
+    unlist(mut d, name, layout)
+
+    let order = Vec.new<(i16, u64, u64)>()
+    for item in d.layouts {
+        if item.block_record_handle != model_record && !same_key(item.name, "Model") {
+            order.push((item.tab_order, item.handle, item.block_record_handle))
+        }
+    }
+    order.sort_by_key(|row| (row.0, row.1))
+    if active && !order.is_empty() && record_at(d, "*Paper_Space") is .None {
+        let next = order[0u64].2
+        for i in 0u64..d.tables.block_records.len() {
+            let id = model.tables.BlockId { id: i.to_u32() }
+            let renamed = Vec.new<model.tables.BlockRecord>()
+            if d.tables.block_records.get_view(id) is .Some(held) {
+                if held.handle == next { renamed.push(held.renamed("*Paper_Space", held.base_point)) }
+            }
+            for row in move renamed { d.tables.block_records.set_at(id, move row) }
+        }
+    }
+    for n in 0u64..order.len() {
+        for i in 0u64..d.layouts.len() {
+            if d.layouts[i].handle == order[n].1 { d.layouts[i].tab_order = (n + 1u64).to_u16().to_i16() }
+        }
+    }
+    removed
+}
+
+priv fn unlist(mut d: model.doc.CadDocument, name: str, layout: u64) {
+    d.named_dictionaries.retain(|entry| entry.1 != layout)
+    for i in 0u64..d.attached.items.len() {
+        let body = std.mem.replace(mut d.attached.items[i].body, model.attached.Body.Other)
+        match move body {
+            .Dictionary(held) => {
+                let keys = Vec.new<str>()
+                for entry in held.entries {
+                    if entry.1 == layout { keys.push(entry.0.clone()) }
+                }
+                for key in move keys { let _ = held.remove_entry(key) }
+                d.attached.items[i].body = .Dictionary(move held)
+            }
+            other => d.attached.items[i].body = move other,
+        }
+    }
+}
+
+pub fn on_layout(mut d: model.doc.CadDocument, move entity: model.doc.Entity, name: str) -> u64 fails { Error } {
+    let record = layout_block_record(d, name) ?? fail Error { msg: "Layout '$name' not found" }
+    let handle = entity.handle()
+    d.add(entity.place(handle, record))
+}
+
+pub fn on_paper(mut d: model.doc.CadDocument, move entity: model.doc.Entity) -> u64 {
+    let record = 0u64
+    if record_at(d, "*Paper_Space") is .Some(id) { record = record_handle(d, id) }
+    let handle = entity.handle()
+    d.add(entity.place(handle, record))
+}
+
+pub fn view_on(mut d: model.doc.CadDocument, mut e: model.entities_ext.ExtendedEntities, move row: model.entities_ext.ViewportRow, name: str) -> u64 fails { Error } {
+    let record = layout_block_record(d, name) ?? fail Error { msg: "Layout '$name' not found" }
+    if row.handle == 0u64 { row.handle = allocate_handle(mut d) }
+    else if row.handle >= d.handseed { d.handseed = row.handle + 1u64 }
+    let handle = row.handle
+    row.owner = record
+    let inherit = row.vp_id > 1i16 && row.frozen_len == 0u32
+    let at = e.viewports.len()
+    e.viewports.push(move row)
+    if inherit {
+        let frozen = Vec.new<u64>()
+        for i in 0u64..d.tables.layers.len() {
+            if d.tables.layers.get_view(model.tables.LayerId { id: i.to_u32() }) is .Some(layer) {
+                if (layer.flags & 2u16) != 0u16 { frozen.push(layer.handle) }
+            }
+        }
+        if !frozen.is_empty() { e.freeze_viewport(at, frozen.view_of()) }
+    }
+    for i in 0u64..d.layouts.len() {
+        if d.layouts[i].name != name { continue }
+        if !d.layouts[i].viewports.contains(handle) { d.layouts[i].viewports.push(handle) }
+        if d.layouts[i].viewport_handle == 0u64 { d.layouts[i].viewport_handle = handle }
+        break
+    }
+    d.rewrite()
+    handle
+}
