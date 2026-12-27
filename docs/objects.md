@@ -229,3 +229,9 @@ The object store resolves group and XRecord names after reading the dictionaries
 `MLeaderStyle` keeps line, text and block colors, including color book names. Set source handles on a fresh style for the line type, text style, arrowhead block and content block. The writer resolves them through the drawing's tables and rejects missing targets. A zero line type selects ByBlock and a zero text style selects Standard.
 
 Use `ObjectEdit.MLeaderStyle` with the style from `DwgObjectsResult.decode` to change its appearance and default text. The edit keeps the dictionary name, class version and references. The reader recognizes the shorter styles before R2010 and reads the trailing flag from R2013 onward.
+
+## Multiline styles
+
+Both the object catalog and extended geometry reader resolve line types on each multiline style element. Before R2018, `linetype_index` counts table entries other than ByLayer and ByBlock. From R2018, `linetype_handle` points to a line type record.
+
+For a new drawing, declare each custom line type in the drawing table and use its name in the style. For an existing drawing, `ObjectEdit.MLineStyle` changes cap angles, flags, offsets, colors or description while keeping the style name, element count and line type references.
