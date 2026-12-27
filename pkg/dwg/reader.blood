@@ -558,6 +558,46 @@ fn skip_extended_data(mut mr: bits.stream.MergedBitCursor, data: [u8]) -> bool {
     found
 }
 
+priv fn layer_alpha(start: bits.stream.BitCursor, data: [u8], ver: model.types.DxfVersion, app: u64) -> Option<i32> {
+    let r = start
+    if is_r2000_plus(ver) && !is_r2007_plus(ver) { let _ = r.read_raw_long(data) }
+    let _ = r.read_handle(data)
+    while !r.has_error {
+        let size = r.read_bit_short(data)
+        if size <= 0i16 || size.to_u64() > r.remaining_bits() / 8u64 { break }
+        let found = r.read_handle(data).1
+        if found == app && size == 5i16 && r.read_byte(data) == 71u8 { return .Some(r.read_raw_long(data)) }
+        if found == app { break }
+        let i = 0i16
+        while i < size { let _ = r.read_byte(data); i = i + 1i16 }
+    }
+    .None
+}
+
+fn bind_layer_alpha(mut t: model.tables.Tables, offsets: [u64], objects: [u8], ver: model.types.DxfVersion, page: u16) {
+    let app = 0u64
+    let i = 0u64
+    while i < t.app_ids.len() {
+        if t.app_ids.get_view(model.tables.AppIdId { id: i.to_u32() }) is .Some(held) && std.text.eq_ignore_ascii_case(held.name, "AcCmTransparency") { app = held.handle }
+        i = i + 1u64
+    }
+    if app == 0u64 { return }
+    for off in offsets {
+        let rec: ObjectRecord = read_record_page(objects, off, ver, page)
+        if !rec.ok { continue }
+        let alpha = layer_alpha(rec.mr.main, objects, ver, app) ?? continue
+        let common: NonEntityCommon = read_common_non_entity_data(mut rec.mr, objects, ver)
+        i = 0u64
+        while i < t.layers.len() {
+            let id = model.tables.LayerId { id: i.to_u32() }
+            if t.layers.get_view(id) is .Some(layer) && layer.handle == common.handle {
+                t.layers.update_at(id, |mut entry| { entry.transparency = .Some(alpha) })
+            }
+            i = i + 1u64
+        }
+    }
+}
+
 fn read_common_data(mut mr: bits.stream.MergedBitCursor, data: [u8], ver: model.types.DxfVersion) -> u64 {
     read_common_head(mut mr, data, ver).0
 }
@@ -707,6 +747,11 @@ struct EntityCommon {
     flags: u16
     lt_kind: u8 = 0u8
     lt_record: u64 = 0u64
+    book_record: u64 = 0u64
+    plot_kind: u8 = 0u8
+    plot_record: u64 = 0u64
+    preview_start: u64 = 0u64
+    preview_len: u64 = 0u64
     lt_scale: f64 = 1.0
     transparency: u32 = 0u32
     attached: bool = false
@@ -727,8 +772,10 @@ priv fn entity_head(
     mut mr: bits.stream.MergedBitCursor,
     data: [u8],
     ver: model.types.DxfVersion,
-) -> (u64,u8,u64,bool) {
+) -> (u64,u8,u64,bool,u64,u64) {
     let (handle, extended) = read_common_head(mut mr, data, ver)
+    let preview_start = 0u64
+    let preview_len = 0u64
 
     let has_graphic: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
     if has_graphic {
@@ -741,6 +788,8 @@ priv fn entity_head(
             let rem_bytes: u64 = bits.stream.BitCursor.remaining_bits(mr.main) / 8u64
             let gsize: u64 = gsize_i64.to_u64()
             if gsize <= rem_bytes {
+                preview_start = mr.main.bit_position()
+                preview_len = gsize
                 skip_bytes(mut mr.main, data, gsize)
             } else {
                 mr.main.has_error = true
@@ -762,7 +811,7 @@ priv fn entity_head(
         0u64
     }
 
-    (handle,entity_mode,owner_handle,extended)
+    (handle,entity_mode,owner_handle,extended,preview_start,preview_len)
 }
 
 fn read_common_entity_data(
@@ -770,7 +819,7 @@ fn read_common_entity_data(
     data: [u8],
     ver: model.types.DxfVersion,
 ) -> EntityCommon {
-    let (handle,entity_mode,owner_handle,extended) = entity_head(mut mr,data,ver)
+    let (handle,entity_mode,owner_handle,extended,preview_start,preview_len) = entity_head(mut mr,data,ver)
     let reactor_count: u64 = safe_count(bits.stream.MergedBitCursor.read_bit_long(mut mr, data), mr)
     let ri: u64 = 0u64
     while ri < reactor_count && !mr.handle.has_error {
@@ -810,8 +859,9 @@ fn read_common_entity_data(
         let cm: bits.stream.CmColor = bits.stream.MergedBitCursor.read_cm_color(mut mr, data)
         bits.stream.EncColor { word: 0u16, color: cm }
     }
+    let book_record = 0u64
     if is_r2004_plus(ver) && enc.has_book {
-        let _cb_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        book_record = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
     }
 
     let lt_scale: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
@@ -847,7 +897,7 @@ fn read_common_entity_data(
             color_rgb: color_rgb,
             line_weight: -1i16,
             flags: flags,
-            lt_kind, lt_record, lt_scale, transparency, attached,
+            lt_kind, lt_record, lt_scale, transparency, attached, book_record, preview_start, preview_len,
         }
     }
 
@@ -863,10 +913,12 @@ fn read_common_entity_data(
 
     let binding = dwg.reader.read_binding(mut mr, data, ver)
 
+    let plot_kind = 0u8
+    let plot_record = 0u64
     if is_r2000_plus(ver) {
-        let ps_flags: u8 = bits.stream.BitCursor.read_2bits(mut mr.main, data)
-        if ps_flags == 3u8 {
-            let _ps_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+        plot_kind = bits.stream.BitCursor.read_2bits(mut mr.main, data)
+        if plot_kind == 3u8 {
+            plot_record = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
         }
     }
 
@@ -902,7 +954,7 @@ fn read_common_entity_data(
         color_rgb: color_rgb,
         line_weight: line_weight,
         flags: flags,
-        lt_kind, lt_record, lt_scale, transparency, attached,
+        lt_kind, lt_record, lt_scale, transparency, attached, book_record, plot_kind, plot_record, preview_start, preview_len,
     }
 }
 
@@ -1245,7 +1297,12 @@ fn decode_entity_record(
     let ec: EntityCommon = read_common_entity_data(mut mr, objects, ver)
     if ec.attached { doc.attached.hosts.push(ec.handle) }
     if ec.binding.mode != 0u8 || ec.binding.shadow != 0u8 { doc.appearance.values.insert(ec.handle, ec.binding) }
-    doc.appearance.set_stored(ec.handle, ec.lt_kind, ec.lt_record, ec.lt_scale, ec.transparency)
+    doc.appearance.set_stored(ec.handle, ec.lt_kind, ec.lt_record, ec.lt_scale, ec.transparency, ec.book_record, ec.plot_kind, ec.plot_record)
+    if ec.preview_len >= 8u64 && ec.handle != 0u64 {
+        let preview = mr.main
+        preview.set_bit_position(objects, ec.preview_start)
+        doc.appearance.previews.insert(ec.handle, dwg.objects_reader.read_bytes_vec(mut preview, objects, ec.preview_len))
+    }
     ec.owner_handle = spaces.owner(ec.entity_mode, ec.owner_handle)
     let layer_id: u32 = resolve_layer_id(layer_handle_map, ec.layer_handle, default_layer_id)
     let span_start: u32 = rec.span_start
@@ -1907,6 +1964,7 @@ fn decode_records(data: [u8], sec: dwg.headers.DwgSections, projection: Projecti
     let default_layer_id: u32 = model.tables.Tables.intern_layer_name(mut doc.tables, "0").id
 
     let layer_handle_map: Map<u64, u32> = Map.new<u64, u32>()
+    let layer_offsets = Vec.new<u64>()
     let style_data = Vec.new<dwg.reader.StyleData>()
     let style_handle_map: Map<u64, str> = Map.new<u64, str>()
 
@@ -1969,6 +2027,7 @@ fn decode_records(data: [u8], sec: dwg.headers.DwgSections, projection: Projecti
                 let rec: ObjectRecord = read_record_page(objects, off, sec.version, sec.code_page)
                 if rec.ok {
                     decode_layer_entry(mut rec.mr, objects, sec.version, mut doc, mut layer_handle_map)
+                    layer_offsets.push(off)
                 }
             } else if tc == OBJ_BLOCK_CONTROL {
                 let rec = read_record_page(objects, off, sec.version, sec.code_page)
@@ -2024,6 +2083,7 @@ fn decode_records(data: [u8], sec: dwg.headers.DwgSections, projection: Projecti
 
     dwg.reader.bind_style_data(mut doc.tables, style_data.view_of(), objects, sec.version)
     dwg.reader.bind_patterns(mut doc.tables)
+    dwg.reader.bind_layer_alpha(mut doc.tables, layer_offsets.view_of(), objects, sec.version, sec.code_page)
     let spaces = dwg.reader.bind_control(mut doc.tables, entries, control)
     let lw_scratch: LwScratch = LwScratch.new()
     i = 0u64
@@ -2061,6 +2121,8 @@ fn decode_records(data: [u8], sec: dwg.headers.DwgSections, projection: Projecti
     doc.arrows.resolve(doc.tables)
     doc.drafting.name_symbols(doc.tables)
     doc.appearance.name_from(doc.tables)
+    dwg.objects_reader.books(objects, sec.version, handles, mut doc.appearance)
+    dwg.objects_reader.plots(objects, sec.version, handles, mut doc.appearance)
     if dwg.objects_reader.needs_vertex_ids(doc, geometry_dependency) {
         let ids = dwg.objects_reader.VertexSources {}
         ids.collect(objects, sec.version, geometry_dependency, cat_raw_tc.view_of(), cat_offset.view_of())
