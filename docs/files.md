@@ -248,3 +248,9 @@ For a closed polyhedron, pass a slice of `Vec3` points and a slice of `Vec<u32>`
 `solid.acis_brep.write_sat` takes an `AcisModel` and returns SAT text. It writes counted strings, restores missing analytic limits and places uncounted body roots first with remapped references. The input stays unchanged.
 
 For older files, call `solid.acis_brep.for_version(mut body, target)` before writing SAT or SAB. The conversion changes the model in place. R2004, R2007 and R2010 target modeler releases 208, 212 and 215 respectively. An already compatible model stays unchanged. Computed surfaces, parameter curves and tolerant topology can require R2010. If the target cannot hold them the operation fails before changing the model.
+
+### Plotting modeler data
+
+`Drawing.open_plot` loads inline SAT and binary solid bodies. The default top view follows face boundaries. It removes repeated projected segments within each body and skips unreadable bodies. Spheres and tori without trim loops get analytic rings. Curved outlines use the drawing chord tolerance with a maximum of 128 segments per ring.
+
+Set `scene.visual_style` before `Drawing.compile_into` to request fills. The shaded view uses front-facing mesh triangles and falls back to outlines when no triangle projects. Block instances use the same placement and color rules as linework. These are planar projections. They do not resolve occlusion between bodies, and views of tilted tori use approximate rings.
