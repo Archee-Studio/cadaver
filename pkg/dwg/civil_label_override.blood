@@ -1,0 +1,155 @@
+namespace dwg.aec
+
+priv fn vertical_group(name: str) -> bool {
+    name.starts_with("AECC_VALIGNMENT_") && label_class(name) is .Some(_)
+}
+
+priv fn section_slots(class: str) -> u64 {
+    if class == "AECC_SECTION_CORRIDOR_POINT_LABEL_GROUP" { return 3u64 }
+    if class == "AECC_SECTION_GRADEBREAK_LABEL_GROUP" || class == "AECC_SECTION_OFFSET_LABEL_GROUP" ||
+        class == "AECC_SECTION_MINOR_OFFSET_LABEL_GROUP" || class == "AECC_SECTION_SEGMENT_LABEL_GROUP" { return 2u64 }
+    0u64
+}
+
+priv fn drag_position(e: LabelEntity, i: u64) -> Option<u64> {
+    let slots = section_slots(e.class)
+    let n = e.group.labels.len()
+    let count = e.references.len()
+    if slots != 0u64 {
+        let extra = if e.class == "AECC_SECTION_MINOR_OFFSET_LABEL_GROUP" { 1u64 } else { 0u64 }
+        if count != 5u64 + slots * n + extra { return .None }
+        return .Some(4u64 + slots * (i + 1u64))
+    }
+    if vertical_group(e.class) {
+        let extra = if e.class == "AECC_VALIGNMENT_MINOR_STATION_LABEL_GROUP" { 2u64 } else { 1u64 }
+        if count == 4u64 + 2u64 * n + extra { return .Some(6u64 + 2u64 * i) }
+    }
+    if e.class == "AECC_PIPENETWORKBAND_LABELGROUP" && count == 4u64 + 2u64 * n { return .Some(6u64 + 2u64 * i) }
+    .None
+}
+
+priv fn collector_text(scan: DwgScan, handle: u64) -> Option<u64> {
+    let index = record_index(scan, handle) ?? return .None
+    if scan.records[index].dxf_name != "AECC_LABEL_COLLECTOR_STYLE" { return .None }
+    let collector = scan.label_style(index) ?? return .None
+    for h in collector.references {
+        if record_index(scan, h) is .Some(i) {
+            if scan.records[i].dxf_name == "AECC_LABEL_TEXT_STYLE" { return .Some(h) }
+        }
+    }
+    .None
+}
+
+priv fn text_position(scan: DwgScan, e: LabelEntity, i: u64) -> Option<LabelRevision> {
+    if e.references.len() < 4u64 || e.references[3u64].0 != 5u8 { return .None }
+    if e.class == "AECC_SECTIONDATABAND_LABELGROUP" || e.class == "AECC_SECTION_GRADEBREAK_LABEL_GROUP" { return .Some(.Text) }
+    if vertical_group(e.class) {
+        let pos = drag_position(e, i) ?? return .None
+        let target = collector_text(scan, e.references[3u64].1) ?? return .None
+        return .Some(.Insert(pos, true, target))
+    }
+    let anchor = e.network_anchor() ?? return .None
+    for (code, h) in e.references {
+        if code != 5u8 || h == 0u64 { continue }
+        if record_index(scan, h) is .Some(index) {
+            if scan.records[index].dxf_name == "AECC_LABEL_TEXT_STYLE" { return .Some(.Text) }
+        }
+    }
+    let target = collector_text(scan, e.references[3u64].1) ?? return .None
+    if anchor.view_flag is .Some(_) { return .Some(.Insert(8u64, false, target)) }
+    if anchor.kind == .SpanningPipe { return .Some(.Insert(5u64, true, target)) }
+    .Some(.Insert(e.references.len(), true, target))
+}
+
+priv fn text_override(text: str) -> Option<LabelBlock> {
+    let s = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    s.push_str(text)
+    s.push_byte(0u8)
+    let value = s.to_str() ?? return .None
+    let properties = Vec.new<LabelProperty>()
+    properties.push(LabelProperty { id: 44u8, set: 0x0CC0u16, kind: 24u8, value: .Text(move value) })
+    properties.push(LabelProperty { id: 42u8, set: 0x0CC0u16, kind: 3u8, value: .Byte(1u8) })
+    .Some(move LabelBlock { words: (0i32, 0i32), bits: 0u8, code: 16u8, properties: move properties })
+}
+
+priv fn edit_label(data: [u8], handle: u64, i: u64, position: Option<model.types.Vec3>, text: str) -> Vec<u8> fails { Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail Error { msg: "Label edits require R2018" } }
+    let scan = scan_dwg_aec(data)?
+    let index = record_index(scan, handle) ?? fail Error { msg: "Missing label group" }
+    let e = scan.label_entity(index) ?? fail Error { msg: "Invalid label group" }
+    if i >= e.group.labels.len() { fail Error { msg: "Missing label" } }
+    let edit = LabelRevision.Text
+    if position is .Some(p) {
+        if e.group.labels[i].overrides.len() != 0u64 || !pt3_finite(p.x, p.y, p.z) { fail Error { msg: "Expected an unmodified label and finite position" } }
+        let slot = drag_position(e, i) ?? fail Error { msg: "Unsupported drag references" }
+        edit = .Insert(slot, true, 0u64)
+        let properties = Vec.new<LabelProperty>()
+        properties.push(LabelProperty { id: 2u8, set: 0x0CC0u16, kind: 9u8, value: .Vector([p.x, p.y, p.z]) })
+        let blocks = Vec.new<LabelBlock>()
+        blocks.push(LabelBlock { words: (0i32, 0i32), bits: 0u8, code: 8u8, properties: move properties })
+        e.group.labels[i].overrides.push(move blocks)
+    } else {
+        edit = text_position(scan, e, i) ?? fail Error { msg: "Unsupported text references" }
+        let block = text_override(text) ?? fail Error { msg: "Invalid text" }
+        let list = e.group.labels[i].overrides
+        if list.len() > 1u64 { fail Error { msg: "Multiple overrides" } }
+        let slot = 0u64
+        if list.len() == 1u64 {
+            slot = list[0u64].len()
+            let j = 0u64
+            for existing in list[0u64] {
+                for p in existing.properties {
+                    if p.id != 44u8 { continue }
+                    if slot != list[0u64].len() || existing.properties.len() != 2u64 || existing.properties[1u64].id != 42u8 { fail Error { msg: "Unsupported text block" } }
+                    slot = j
+                }
+                j = j + 1u64
+            }
+        }
+        if list.len() == 0u64 { e.group.labels[i].overrides.push(move Vec.new<LabelBlock>()) }
+        if slot == e.group.labels[i].overrides[0u64].len() { e.group.labels[i].overrides[0u64].push(move block) }
+        else { e.group.labels[i].overrides[0u64][slot] = move block }
+    }
+    let record = revised_labels(scan, index, e.group, edit) ?? fail Error { msg: "Unsupported override layout" }
+    write_grade(data, handle, move record)?
+}
+
+pub fn drag_label(data: [u8], handle: u64, index: u64, point: model.types.Vec3) -> Vec<u8> fails { Error } {
+    edit_label(data, handle, index, .Some(point), "")?
+}
+
+pub fn set_label_text(data: [u8], handle: u64, index: u64, text: str) -> Vec<u8> fails { Error } {
+    edit_label(data, handle, index, .None, text)?
+}
+
+pub fn set_label_collector(data: [u8], handle: u64, style: u64) -> Vec<u8> fails { Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail Error { msg: "Label edits require R2018" } }
+    let scan = scan_dwg_aec(data)?
+    let index = record_index(scan, handle) ?? fail Error { msg: "Missing label group" }
+    let target = record_index(scan, style) ?? fail Error { msg: "Missing collector" }
+    if scan.records[target].dxf_name != "AECC_LABEL_COLLECTOR_STYLE" { fail Error { msg: "Expected collector style" } }
+    let name = scan.records[index].dxf_name
+    if name != "AECC_OFFSET_ELEVATION_LABEL" && name != "AECC_SECTION_GRADEBREAK_LABEL_GROUP" &&
+        name != "AECC_SECTION_CORRIDOR_POINT_LABEL_GROUP" && !vertical_group(name) && !(name.ends_with("BAND_LABELGROUP") && label_class(name) is .Some(_)) {
+        fail Error { msg: "Unsupported collector reference" }
+    }
+    let group = scan.label_group(index) ?? fail Error { msg: "Invalid label group" }
+    let record = revised_labels(scan, index, group, .Collector(style)) ?? fail Error { msg: "Invalid style slot" }
+    write_grade(data, handle, move record)?
+}
+
+pub fn GroupLabel.override_text(label: GroupLabel) -> Option<str> {
+    for list in label.overrides {
+        for block in list {
+            for p in block.properties {
+                if p.id != 44u8 || p.set != 0x0CC0u16 { continue }
+                if p.value is .Text(s) {
+                    if s.len() == 0u64 || s.byte(s.len() - 1u64) != 0u8 { return .Some(s.clone()) }
+                    let bytes = std.bytes.of_str(s)
+                    return .Some(std.text.from_utf8_slice(bytes.view_of()[0u64..s.len() - 1u64]) ?? return .None)
+                }
+            }
+        }
+    }
+    .None
+}
