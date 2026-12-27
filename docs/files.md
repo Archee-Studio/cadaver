@@ -12,6 +12,12 @@
 - A broken drawing opens as far as it can, with a list of what was lost.
 - When a file and its written specification disagree, the file made by the original program wins, and the reason goes in this folder.
 
+## File dependencies
+
+The DWG reader exposes `AcDb:FileDepList` as `CadDocument.file_dependencies`. R2004, R2007 and R2018 saves keep the feature name, filename, stored path, identifiers, timestamp in seconds since 1980, byte count, graphics flag and reference count. An empty identifier means the file did not supply one. Paths are metadata. Opening the drawing does not open the files they name.
+
+A malformed dependency section leaves the list empty. Expanded feature names have a 64 MiB budget per drawing. Use `dwg.dependencies.read` on the section bytes to distinguish an invalid list from an empty one.
+
 ## Editing and inspection
 
 The R10 DWG reader accepts AC1006 drawings with 158 or 160 header variables. It follows relocation records and assigns handles when the file omits them. Converting these drawings to DXF uses R12. An unknown numeric DWG signature returns an error.
