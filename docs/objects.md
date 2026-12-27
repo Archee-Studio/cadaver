@@ -84,6 +84,10 @@ External references are data only. The reader never opens a linked file, connect
 
 `objects.xrecord_bytes(handle)` returns the original inline payload. When `entries_complete` is false, the entry list is only the decoded prefix. A source patch copies untouched bytes, including a private suffix, and preserves the complete handle stream. Creating a fresh drawing from an incomplete record is refused. `references` keeps the original reference codes and resolved targets. A decoded record's `preserve_references` flag retains even an empty reference list when creating a new drawing. New records normally derive reference kinds from group codes 330 through 369.
 
+Use `ObjectEdit.Splice(handle,start,end,entries)` to replace a half-open range of decoded XRecord entries. Both positions are zero-based. An empty range inserts entries and an empty entry list removes the range. The patch copies all other bytes, including an opaque suffix. It rejects changes that remove or add references.
+
+`get_string`, `get_double` and `get_i32` inspect the first entry with the requested code. The integer lookup accepts byte, short and 32-bit values. `get_strings` collects every string with that code in order. `remove_by_code` leaves incomplete records unchanged.
+
 ## XRecord schemas
 
 Use `objects.store.record_kind(handle)` to classify an XRecord from its owning dictionary or `model.objects.record_kind(key)` if the key is already known. Unknown keys keep their entries.
@@ -302,6 +306,10 @@ The reader accepts an inversion only while its stored comparison list matches th
 
 New R2018 drawings place both lists under the filter's own `ACAD_XREC_ROUNDTRIP` entry. A source edit through `ObjectEdit.SpatialFilter` updates that entry and the filter together. Clearing `inverted` removes both lists, keeps any other data and retains the record handle even when the record becomes empty. Adding an inversion to an existing drawing requires that entry to exist.
 
+## Multileader styles
+
+`MLeaderStyle.set_block_scale` changes all three axes. `uniform_block_scale` returns a value when adjacent axes differ by less than 1e-10. Use `set_block_rotation_degrees` and `block_rotation_degrees` for angle conversion. The stored angle uses radians. Scale and rotation enable flags are independent.
+
 ## Measuring and plotting
 
 `Scale.metric()` and `Scale.imperial()` return the standard catalogs in drawing order. Their handles start at zero. Assign input handles to scales you reference from other objects. `factor()` converts drawing units to paper units and `inverse_factor()` reverses the conversion. A ratio label rounds to the nearest integer.
@@ -325,3 +333,7 @@ Use `ObjectEdit.TableStyle` with a decoded modern style to append cells, rename 
 For a table row with nonzero `grid_index`, read `table_grids[grid_index - 1]` from the extended entities. The grid keeps the display cells and, when available, the full `content` including additional values, tooltips, styles, attributes, data links and merged ranges. DWG holds geometry in each content cell. DXF stores it in the grid’s separate `geometry` vector in row order.
 
 The extended DXF reader follows the table extension dictionary and the table section of `ACAD_XREC_ROUNDTRIP`. It checks content and geometry dimensions separately. If one target is invalid the other can still be read. Check `table_issues` for the table handle and reason. The original DXF objects stay in the document for saving.
+
+The extended DXF writer and the DWG geometry converter create linked table data for R2007 and later. A fresh table gets its own extension dictionary and roundtrip XRecord. A field used by the linked content gets a separate copy, including nested fields, so the original remains owned by the table. The root dictionary lists tables and mapped styles under `ACDB_RECOMPOSE_DATA`.
+
+Changing a display string replaces that cell’s old contents and cached field in both representations. The writer retains adjacent contents, custom data, formatting and geometry. For an existing table it updates the recognized object bodies in place in the DXF record sequence, keeping the surrounding owner, reactor and private data. An existing extension with malformed or missing linked content stays intact.

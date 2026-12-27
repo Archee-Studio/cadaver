@@ -53,4 +53,6 @@ Replace `doc.attribute_text` on an extended DXF document with `doc.ext_entities.
 
 DWG and DXF share associative data types. Change the namespace from `dwg.dynamic` to `model.assoc` for `Value`, `Argument`, `ValueParameter`, `Cell`, `Dependency`, `Action`, `PersistentId`, `Target`, `Link`, `Variable`.
 
+Dimension links use `model.assoc.Dimension` in place of `dwg.dynamic.Association`. The `Snap`, `ObjectPath`, `Subentities` and `SubentityStep` types also moved to `model.assoc`.
+
 Constraint groups also use `model.assoc`. The moved types are `Relation`, `Spline`, `Geometry`, `Circular`, `Constraint`, `ConstraintNode`, `ConstraintGroup`.

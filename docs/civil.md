@@ -204,6 +204,14 @@ Call `dwg.aec.add_intersection_location_label` with the named objects, intersect
 
 Use `scan.intersection_label(index)` to resolve the intersection and style handles. The two intersection references must agree. Default label definitions live in `records/aec/labels.blood`. Each style row specifies its class, owner index, four field runs and half-open ranges for children, reference targets and text. A target of -1 denotes a null handle. The values -2, -3 and -4 select layer 0, ByBlock and the Standard text style.
 
+### Label groups
+
+Use `scan.label_group(index)` on a Civil label entity. The group holds its header, labels, settings, remaining class data and closing flag. Within each label, `nodes` lists the root and then each subtree in order. The `children` count belongs to that node. Each override preserves its blocks, property sets, IDs and wire types. Reference fields use `.Reference(0u64)` because the actual handles are stored separately. Unsupported layouts return `.None`.
+
+Use `label.station()` and `label.dragged_offset()` for the stored station and first nonzero offset. For classes that begin their remaining data with a station range, `group.range()` returns the flags, start and end. `group.encode()` yields the class body and its exact bit length through `bit_position()`. Decode that body with `dwg.aec.read_label_group` using a cursor bounded to the same bit length. Pass `true` for surface contour groups.
+
+`dwg.aec.patch_label_group(data, handle, group)` updates values on R2018 drawings. It verifies the original encoding bit for bit, retains the text and handle streams and reads back the replacement. Keep the original header, node IDs, key IDs, property types, nesting, label count and remaining class data. The patch leaves the graphic preview unchanged.
+
 ### Label styles
 
 Use `model.civil_labels.parse_format(text)` for Civil templates or call `style.contents()` on a text label style. The result separates literal text, line breaks and fields with their numeric property IDs and options. Keep unknown properties until a matching data source is available. Invalid field syntax remains literal text.
