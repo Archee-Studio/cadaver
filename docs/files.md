@@ -42,7 +42,11 @@ Use `drawing.selection.set(handles)` before rendering. `drawing.selection.contai
 
 ## Editing and inspection
 
-The R10 DWG reader accepts AC1006 drawings with 158 or 160 header variables. It follows relocation records and assigns handles when the file omits them. Converting these drawings to DXF uses R12. An unknown numeric DWG signature returns an error.
+The R10 DWG reader accepts AC1006 drawings with 158 or 160 header variables. It follows relocation records and assigns handles when the file omits them. An unknown numeric DWG signature returns an error.
+
+R10 and R12 DWG conversion decodes polylines with their vertices and faces, block attributes and their definitions, dimensions, shapes and paper viewports with their `ACAD/MVIEW` view. `vellum convert` writes these drawings as R2018 DWG or R2000 DXF. R2000 DXF keeps block contents and attributes, which the R12 writer behind `Drawing.save_dxf_full` cannot hold for every one of these records. A shape without a bound SHX file takes its number as its DXF name. Converting an R12 text DXF to text DXF writes the source unchanged.
+
+A conversion that writes a drawing names what it left out. When a record of the source has no place in the output, `vellum convert` prints a warning with each type and count and adds the same counts to its JSON under `not_written`. The output is still written. R13 and R14 DWG paper viewports take their view from the same `ACAD/MVIEW` data. Frozen layers, snap and grid spacing and the circle sides of such a view are not carried.
 
 The current pre-R13 view and drafting settings live in `CadDocument.legacy_header`, independently of named viewports. Snap angles use radians. The R12 writer retains the 204-variable R11 layout or 205-variable R12 layout, the AC1009 or AD1009 marker, the maintenance byte and the declared code page. R10 imports use default user units. Read a unit label with `unit_name(index)` or replace it with `set_unit_name(index, name)`. Slots run from zero through three. The setter rejects embedded NULs and labels longer than 32 encoded bytes without changing the old label.
 
@@ -329,6 +333,16 @@ For drawing geometry use `solid.gltf.Builder` with `Settings`. Each call to `fil
 Call `Drawing.open_plot` and `Drawing.export_model` for the same result in Blood. For the earlier raw solid-table export including 2D fills, use `vellum convert input.dxf model.glb glb-raw` or `Drawing.export_glb`. Spatial clipping, material names from drawing XDATA and external references are outside this export path.
 
 `finish` produces a GLB and counts for triangles, vertices, materials, degenerate triangles and rejected fills. An optional gap limit applies to fills with normals in drawing units. Materials group by layer, RGB and opacity or by application and material tag. Each primitive shares vertices only where position, normal and projected texture coordinates agree. Index width grows to 32 bits after 65,535 vertices.
+
+### Mesh files into drawings
+
+`vellum convert part.stl part.dxf dxf` reads STL (ASCII or binary), OBJ with its material libraries, glTF, GLB, COLLADA and FBX (ASCII or binary) and writes MESH entities. The output is one of `dxf`, `dxf-binary`, `dwg-ac32`, `svg`, `pdf`, `png` or `glb`. In Blood, call `solid.drawing.read_stl`, `read_obj`, `read_gltf`, `read_collada` or `read_fbx`, then `Drawing.from_import`. `obj_libraries` and `gltf_files` name the side files to supply. A side file must sit in or below the folder of the input.
+
+The result follows acadrust's importers. Corners closer than 1e-9 are welded, each face becomes a triangle, and layers are named `imported_` plus the material, solid, node or geometry name. A material color becomes the true color of the layer and the mesh. Coordinates are taken as they are: units and up axes in the file are not applied.
+
+Vellum refuses a file that acadrust reads in part: a face that names a missing vertex, a cyclic glTF or FBX hierarchy, an out-of-range glTF node, a buffer that ends early, or XML that is cut off or nested past 256 elements. An import stops at four million triangles. A COLLADA `polygons` element keeps every `p` polygon, and unknown elements inside a `node` are skipped whole. COLLADA transforms multiply in document order, as the [specification](https://www.khronos.org/files/collada_spec_1_4.pdf) requires, so the last one listed reaches the points first. acadrust 0.6.9 multiplies them the other way and places a node with several transforms differently. A COLLADA `rotate` can differ from acadrust in the last bit, because sine differs between math libraries.
+
+`vellum convert input.dwg part.stl stl` and `... part.obj obj` write the faces of the GLB model export as binary STL, or as OBJ with a material library beside it, in millimetres with Z up. `dae` writes COLLADA. A mesh file converts the same way. Its coordinates are then read as millimetres, because the reader applies no units or up axis. A drawing with no faces is refused. STL triangles follow acadrust's interchange writer. OBJ and COLLADA objects are one per material, where acadrust makes one per layer or block. In Blood, call `solid.drawing.write_stl`, `write_obj` or `write_collada` with the GLB bytes.
 
 ### Mesh seams
 
