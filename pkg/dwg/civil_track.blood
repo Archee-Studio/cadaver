@@ -1,0 +1,493 @@
+namespace dwg.civil_surface
+
+priv fn number(mut r: bits.stream.BitCursor, data: [u8]) -> bool { r.read_2bits(data) == 0u8 }
+
+priv fn kind_at(mut r: bits.stream.BitCursor, data: [u8]) -> i32 {
+    if !number(mut r, data) { return 0i32 }
+    let kind = r.read_raw_long(data)
+    if r.has_error { 0i32 } else { kind }
+}
+
+priv fn flag_byte(cursor: bits.stream.BitCursor, data: [u8], pos: u64) -> (u8, bool) {
+    let r = cursor
+    r.set_bit_position(data, pos + 29u64)
+    let first = r.read_byte(data)
+    if (first & 2u8) != 0u8 { return (r.read_byte(data), true) }
+    (first, false)
+}
+
+priv fn is_header(cursor: bits.stream.BitCursor, data: [u8]) -> bool {
+    let r = cursor
+    let kind = kind_at(mut r, data)
+    if kind < 257i32 || kind > 280i32 { return false }
+    let version = r.read_bit_short(data)
+    if version == 0i16 || version == 2i16 { return !r.has_error }
+    let (form, _) = flag_byte(cursor, data, cursor.bit_position())
+    form == 4u8 || form == 9u8 || form == 13u8
+}
+
+priv fn raw_point(mut r: bits.stream.BitCursor, data: [u8]) -> model.types.Vec2 {
+    let x = r.read_raw_double(data)
+    let y = r.read_raw_double(data)
+    model.types.Vec2 { x: x, y: y }
+}
+
+priv fn packed_point(mut r: bits.stream.BitCursor, data: [u8]) -> model.types.Vec2 {
+    let x = bd(mut r, data)
+    let y = bd(mut r, data)
+    model.types.Vec2 { x: x, y: y }
+}
+
+priv fn read_values(mut r: bits.stream.BitCursor, data: [u8], mut span: model.aec.civil.Span, from: u64, count: u64) {
+    for i in 0u64..count { span.v[from + i] = bd(mut r, data) }
+}
+
+priv fn long_group(mut r: bits.stream.BitCursor, data: [u8], mut span: model.aec.civil.Span, reverse: bool) -> bool {
+    let p = r
+    let _ = bl(mut p, data)
+    let _ = bl(mut p, data)
+    let first_left = p.read_bit(data)
+    let _ = p.read_bit(data)
+    let v: [f64; 6] = [0.0; 6]
+    let n = if reverse { 6u64 } else { 5u64 }
+    for i in 0u64..n {
+        let x = bd(mut p, data)
+        if !(std.f64.is_finite(x) && x > 0.0 && x < 1.0e9) { return false }
+        v[i] = x
+    }
+    let start = raw_point(mut p, data)
+    for x in [start.x, start.y] {
+        if !(std.f64.is_finite(x) && std.f64.abs(x) < 1.0e9 && (x == 0.0 || std.f64.abs(x) >= 2.2250738585072014e-308)) { return false }
+    }
+    if p.has_error { return false }
+    span.form = .Group
+    span.a = start
+    span.turned = first_left
+    span.flag = reverse
+    if reverse {
+        span.v = [v[0u64], v[2u64], v[3u64], v[5u64], v[1u64], v[4u64], 0.0]
+    } else {
+        span.v = [v[0u64], v[2u64], v[4u64], 0.0, v[1u64], v[3u64], 0.0]
+    }
+    r = p
+    true
+}
+
+priv fn read_best_fit(mut r: bits.stream.BitCursor, data: [u8], mut span: model.aec.civil.Span) -> bool {
+    let head = r.read_bit_short(data)
+    let count = r.read_bit_short(data)
+    let again = r.read_bit_short(data)
+    if !(head == 0i16 && count == again && count >= 1i16 && count <= 4096i16) { return false }
+    for _ in 0i16..count {
+        let _ = bd(mut r, data)
+        let _ = bd(mut r, data)
+        if bd(mut r, data) != 1.0 { return false }
+        let _ = bd(mut r, data)
+        let _ = bd(mut r, data)
+        let _ = bd(mut r, data)
+        let selector = r.read_2bits(data)
+        if selector == 1u8 {
+            if !skip(mut r, data, 79u64) { return false }
+            let radius = bd(mut r, data)
+            if !(std.f64.is_finite(radius) && radius > 0.0) || !skip(mut r, data, 162u64) { return false }
+            span.form = .Fitted
+            span.v[0u64] = radius
+            return true
+        }
+        if selector != 0u8 { return false }
+        let low = r.read_byte(data)
+        let high = r.read_byte(data)
+        if low != 63u8 || high != 255u8 { return false }
+        for _ in 0u64..9u64 { if r.read_bit_short(data) != 256i16 { return false } }
+        let _ = r.read_bit_short(data)
+        if r.read_bit_short(data) != 0i16 || r.has_error { return false }
+    }
+    false
+}
+
+priv fn read_shaped(mut r: bits.stream.BitCursor, data: [u8], mut span: model.aec.civil.Span) {
+    span.shape = bl(mut r, data)
+}
+
+priv fn read_form(mut r: bits.stream.BitCursor, data: [u8], mut span: model.aec.civil.Span, kind: i32, code: i32, closed: bool) -> bool {
+    if kind == 257i32 {
+        if code == 0i32 {
+            span.form = .Segment
+            span.a = raw_point(mut r, data)
+            span.b = raw_point(mut r, data)
+        } else if code == 9i32 {
+            span.form = .FreeLine
+        } else if code == 4i32 {
+            span.form = .LineTo
+            span.b = raw_point(mut r, data)
+        } else if code == 3i32 {
+            span.form = .LineFrom
+            span.a = raw_point(mut r, data)
+        } else if code == 5i32 {
+            span.form = .FloatLine
+            span.v[0u64] = bd(mut r, data)
+        } else if code == 6i32 {
+            span.form = .NextLine
+            span.v[0u64] = bd(mut r, data)
+        } else if code == 10i32 {
+            let _ = bd(mut r, data)
+            let _ = r.read_bit_short(data)
+            let _ = r.read_bit_short(data)
+            let _ = packed_point(mut r, data)
+            let _ = bd(mut r, data)
+            let _ = bd(mut r, data)
+            span.form = .Segment
+            span.a = packed_point(mut r, data)
+            let _ = bl(mut r, data)
+            for _ in 0u64..3u64 { let _ = r.read_bit_short(data) }
+            span.b = packed_point(mut r, data)
+        }
+    } else if kind == 258i32 {
+        if code == 9i32 {
+            span.form = .NextArc
+            span.a = raw_point(mut r, data)
+        } else if code == 2i32 {
+            span.form = .FixedArc
+            span.a = raw_point(mut r, data)
+            span.b = raw_point(mut r, data)
+            span.c = raw_point(mut r, data)
+        } else if code == 21i32 {
+            span.form = .FloatArc
+            read_values(mut r, data, mut span, 0u64, 2u64)
+            span.turned = r.read_bit(data)
+        } else if code == 0i32 {
+            span.form = .Circle
+            span.a = raw_point(mut r, data)
+            span.v[0u64] = bd(mut r, data)
+            span.turned = r.read_bit(data)
+            span.flag = closed
+            span.b = model.types.Vec2 { x: span.a.x - span.v[0u64], y: span.a.y }
+        } else if code == 1i32 {
+            span.form = .Circle
+            span.a = raw_point(mut r, data)
+            span.b = raw_point(mut r, data)
+            span.v[0u64] = span.a.distance(span.b)
+            span.turned = r.read_bit(data)
+            span.flag = closed
+        } else if code == 15i32 {
+            span.form = .ArcFrom
+            span.v[0u64] = bd(mut r, data)
+            span.a = raw_point(mut r, data)
+        } else if code == 13i32 {
+            span.form = .ArcTo
+            span.v[0u64] = bd(mut r, data)
+            span.b = raw_point(mut r, data)
+        } else if code == 28i32 {
+            span.form = .FreeThrough
+            span.a = raw_point(mut r, data)
+        } else if code == 8i32 {
+            span.form = .FloatThrough
+            span.b = raw_point(mut r, data)
+        } else if code == 11i32 {
+            span.form = .Toward
+            span.b = raw_point(mut r, data)
+            span.c = raw_point(mut r, data)
+        } else if code == 29i32 || code == 30i32 {
+            span.form = .Fillet
+            span.v[0u64] = bd(mut r, data)
+        } else if code == 46i32 {
+            return read_best_fit(mut r, data, mut span)
+        }
+    } else if kind == 259i32 {
+        if code == 5i32 {
+            read_shaped(mut r, data, mut span)
+            span.turned = r.read_bit(data)
+            span.form = .Offset
+            span.a = raw_point(mut r, data)
+            span.b = raw_point(mut r, data)
+            read_values(mut r, data, mut span, 0u64, 6u64)
+        } else if code == 0i32 || code == 1i32 || code == 2i32 || code == 6i32 || code == 8i32 {
+            read_shaped(mut r, data, mut span)
+            span.turned = r.read_bit(data)
+            if code == 2i32 {
+                span.form = .Compound
+                span.a = raw_point(mut r, data)
+                span.b = raw_point(mut r, data)
+                read_values(mut r, data, mut span, 0u64, 3u64)
+            } else if code >= 6i32 {
+                span.form = .Placed
+                span.v[2u64] = bd(mut r, data)
+                span.v[1u64] = bd(mut r, data)
+            } else if code == 0i32 {
+                span.form = .SpiralIn
+                span.a = raw_point(mut r, data)
+                span.b = raw_point(mut r, data)
+                span.v[1u64] = bd(mut r, data)
+                span.v[0u64] = bd(mut r, data)
+            } else {
+                span.form = .SpiralOut
+                read_values(mut r, data, mut span, 0u64, 2u64)
+            }
+        }
+    } else if kind == 260i32 {
+        let known = code == 0i32 || code == 2i32 || code == 6i32 || code == 7i32 || code == 8i32 || code == 10i32 || code == 12i32 || code == 14i32
+        if !known { return true }
+        read_shaped(mut r, data, mut span)
+        if code == 0i32 {
+            span.form = .Transition
+            read_values(mut r, data, mut span, 0u64, 3u64)
+        } else if code == 6i32 || code == 7i32 {
+            span.form = if code == 6i32 { .SpiralCurve } else { .CurveSpiral }
+            if code == 6i32 {
+                read_values(mut r, data, mut span, 0u64, 3u64)
+            } else {
+                span.v[1u64] = bd(mut r, data)
+                span.v[2u64] = bd(mut r, data)
+                span.v[0u64] = bd(mut r, data)
+            }
+            span.turned = r.read_bit(data)
+        } else if code == 14i32 {
+            span.form = .Spiral
+        } else if code == 10i32 || code == 12i32 {
+            span.form = .Between
+            span.v[0u64] = bd(mut r, data)
+            span.flag = code == 10i32
+        } else if code == 8i32 {
+            span.form = .Paired
+            read_values(mut r, data, mut span, 0u64, 2u64)
+        } else {
+            span.form = .CurveTo
+            read_values(mut r, data, mut span, 0u64, 2u64)
+            span.b = raw_point(mut r, data)
+        }
+    } else if kind == 261i32 {
+        let known = code == 0i32 || code == 1i32 || code == 4i32 || code == 5i32 || code == 161i32 || code == 162i32
+        if !known { return true }
+        read_shaped(mut r, data, mut span)
+        if code == 4i32 || code == 5i32 {
+            span.form = .Joined
+            span.v[0u64] = bd(mut r, data)
+        } else if code == 0i32 {
+            span.form = .Bridged
+            span.flag = true
+            read_values(mut r, data, mut span, 0u64, 2u64)
+        } else if code == 1i32 {
+            span.form = .Bridged
+            span.v[2u64] = bd(mut r, data)
+        } else if code == 161i32 {
+            span.form = .SpiralLine
+            read_values(mut r, data, mut span, 0u64, 2u64)
+        } else {
+            span.form = .Into
+            span.a = raw_point(mut r, data)
+            span.v[0u64] = bd(mut r, data)
+        }
+    } else if kind == 266i32 && (code == 1i32 || code == 2i32) {
+        read_shaped(mut r, data, mut span)
+        read_values(mut r, data, mut span, 0u64, 2u64)
+        if code == 2i32 {
+            span.form = .ReverseThrough
+            span.c = raw_point(mut r, data)
+        } else {
+            span.form = .Returning
+            span.v[2u64] = bd(mut r, data)
+        }
+        span.b = raw_point(mut r, data)
+    } else if kind == 267i32 && code == 1i32 {
+        if bl(mut r, data) != 0i32 || bl(mut r, data) != 1i32 || bl(mut r, data) != 3i32 { return false }
+        span.form = .Triple
+        read_values(mut r, data, mut span, 0u64, 6u64)
+    } else if kind == 267i32 && code == 3i32 {
+        span.form = .Points
+        let sets = bl(mut r, data)
+        if sets < 1i32 || sets > 64i32 { return false }
+        for _ in 0i32..sets {
+            let _ = bl(mut r, data)
+            let n = bl(mut r, data)
+            if n < 1i32 || n > 4096i32 { return false }
+            for _ in 0i32..n {
+                let p = raw_point(mut r, data)
+                if r.has_error { return false }
+                if span.points.len() == 0u64 || p.distance(span.points[span.points.len() - 1u64]) > 1.0e-9 { span.points.push(p) }
+            }
+        }
+    } else if (kind == 273i32 || kind == 274i32) && code == 0i32 {
+        span.form = .Widening
+        span.v[0u64] = bd(mut r, data)
+        if kind == 273i32 {
+            span.v[1u64] = bd(mut r, data)
+            span.flag = true
+        }
+    } else if kind == 275i32 && code == 1i32 {
+        span.form = .Reversal
+        read_values(mut r, data, mut span, 0u64, 3u64)
+        let _ = bd(mut r, data)
+        let _ = r.read_bit(data)
+    }
+    true
+}
+
+priv fn positive(v: f64) -> bool { std.f64.is_finite(v) && v > 0.0 }
+
+priv fn point_ok(p: model.types.Vec2) -> bool { std.f64.is_finite(p.x) && std.f64.is_finite(p.y) }
+
+priv fn sound(span: model.aec.civil.Span) -> bool {
+    let form = span.form
+    if form == .FloatLine || form == .NextLine || form == .Fillet { return positive(span.v[0u64]) }
+    if form == .FloatArc || form == .SpiralIn || form == .SpiralOut { return positive(span.v[0u64]) && positive(span.v[1u64]) }
+    if form == .ArcTo { return positive(span.v[0u64]) && point_ok(span.b) }
+    if form == .ArcFrom || form == .Circle { return positive(span.v[0u64]) && point_ok(span.a) }
+    if form == .Points {
+        for p in span.points { if !point_ok(p) { return false } }
+        return span.points.len() > 1u64
+    }
+    if form == .Segment { return point_ok(span.a) && point_ok(span.b) }
+    if form == .Transition { return positive(span.v[1u64]) && span.v[0u64] >= 0.0 && span.v[2u64] >= 0.0 }
+    if form == .SpiralCurve || form == .CurveSpiral { return positive(span.v[1u64]) && span.v[0u64] >= 0.0 && span.v[2u64] >= 0.0 }
+    if form == .Returning { return positive(span.v[2u64]) && span.v[0u64] >= 0.0 && span.v[1u64] >= 0.0 && point_ok(span.b) }
+    if form == .Reverses { return positive(span.v[1u64]) && positive(span.v[4u64]) && span.v[6u64] >= 0.0 }
+    true
+}
+
+priv fn read_span(mut r: bits.stream.BitCursor, data: [u8], member: Option<u64>, after_type: u64) -> Option<model.aec.civil.Span> {
+    let kind = kind_at(mut r, data)
+    if kind == 0i32 { return .None }
+    let version = r.read_bit_short(data)
+    if version != 0i16 && version != 2i16 { r.set_bit_position(data, after_type - 1u64) }
+    let code = -1i32
+    let closed = false
+    if kind == 257i32 || (kind >= 273i32 && kind <= 275i32) {
+        let _ = r.read_bit(data)
+        code = r.read_bit_short(data).to_i32()
+    } else {
+        if member is .Some(body) { r.set_bit_position(data, body) }
+        else { let _ = r.read_bit(data) }
+        let _ = r.read_bit(data)
+        let _ = bd(mut r, data)
+        let _ = bd(mut r, data)
+        let n = r.read_bit_short(data)
+        if n < 0i16 || n > 64i16 { return .None }
+        for _ in 0i16..n { let _ = bd(mut r, data) }
+        if kind != 268i32 && kind != 269i32 { code = bl(mut r, data) & 65535i32 }
+        if kind == 258i32 { closed = r.read_bit(data) }
+    }
+    let span = model.aec.civil.Span { id: bl(mut r, data) }
+    span.previous = bl(mut r, data)
+    span.next = bl(mut r, data)
+    for link in [span.id, span.previous, span.next] { if link < -32768i32 || link > 32767i32 { return .None } }
+    if kind == 268i32 || kind == 269i32 {
+        if !long_group(mut r, data, mut span, kind == 269i32) && kind == 269i32 {
+            let _ = bl(mut r, data)
+            let _ = r.read_bit_short(data)
+            let _ = bd(mut r, data)
+            span.form = .Reverses
+            read_values(mut r, data, mut span, 0u64, 7u64)
+        }
+    } else if !read_form(mut r, data, mut span, kind, code, closed) { return .None }
+    if r.has_error || !sound(span) { return .None }
+    .Some(move span)
+}
+
+priv fn record(cursor: bits.stream.BitCursor, data: [u8]) -> Option<(model.aec.civil.Span, bits.stream.BitCursor)> {
+    if !is_header(cursor, data) { return .None }
+    let pos = cursor.bit_position()
+    let (form, flagged) = flag_byte(cursor, data, pos)
+    let after_type = pos + 37u64 + (if flagged { 8u64 } else { 0u64 })
+    let member: Option<u64> = if (form & 8u8) != 0u8 { .Some(after_type + 128u64) } else { .None }
+    let r = cursor
+    let span = read_span(mut r, data, member, after_type) ?? return .None
+    .Some((move span, r))
+}
+
+priv fn zeros(mut r: bits.stream.BitCursor, data: [u8], count: u64) -> bool {
+    for _ in 0u64..count { if bd(mut r, data) != 0.0 { return false } }
+    !r.has_error
+}
+
+priv fn tails(cursor: bits.stream.BitCursor, data: [u8], form: model.aec.civil.Form) -> Vec<bits.stream.BitCursor> {
+    let out = Vec.new<bits.stream.BitCursor>()
+    let r = cursor
+    if form == .SpiralIn || form == .Compound {
+        if zeros(mut r, data, 2u64) && bd(mut r, data) == 1.0 { out.push(r) }
+        return out
+    }
+    if form == .SpiralOut {
+        for _ in 0u64..4u64 { if !std.f64.is_finite(r.read_raw_double(data)) { return out } }
+        if zeros(mut r, data, 2u64) && bd(mut r, data) == 1.0 { out.push(r) }
+        return out
+    }
+    if form == .Placed {
+        if zeros(mut r, data, 1u64) && bd(mut r, data) == 1.0 { out.push(r) }
+        return out
+    }
+    out.push(cursor)
+    if form == .Fillet && zeros(mut r, data, 5u64) && bl(mut r, data) == 1i32 && bd(mut r, data) == 1.0 { out.push(r) }
+    out
+}
+
+priv fn read_spans(cursor: bits.stream.BitCursor, data: [u8], mut track: model.aec.civil.Track) -> bool {
+    let r = cursor
+    let n = bl(mut r, data)
+    if n < 1i32 || n >= 10000i32 { return false }
+    let spans = Vec.new<model.aec.civil.Span>()
+    let last = r
+    while spans.len() < n.to_u64() {
+        let (span, after) = record(r, data) ?? return false
+        if spans.len() + 1u64 == n.to_u64() {
+            last = after
+        } else {
+            let found = for next in tails(after, data, span.form) {
+                if is_header(next, data) {
+                    r = next
+                    break true
+                }
+            } else { false }
+            if !found { return false }
+        }
+        spans.push(move span)
+    }
+    let ids = Map.new<i32, bool>()
+    for span in spans {
+        if span.id <= 0i32 || ids.contains(span.id) { return false }
+        ids.insert(span.id, true)
+    }
+    for span in spans {
+        if span.previous != 0i32 && !ids.contains(span.previous) { return false }
+        if span.next != 0i32 && !ids.contains(span.next) { return false }
+    }
+    for at in tails(last, data, spans[spans.len() - 1u64].form) {
+        let design = model.aec.civil.AlignmentDesign.new(0u64)
+        design.kind = 0i32
+        let masks = Vec.new<(f64, f64)>()
+        timing(at, data, mut design, mut masks)
+        if design.kind != 0i32 {
+            track.masks = move masks
+            break
+        }
+    }
+    track.spans = move spans
+    true
+}
+
+priv fn track_at(cursor: bits.stream.BitCursor, data: [u8], run: u64) -> Option<model.aec.civil.Track> {
+    let r = cursor
+    if !skip(mut r, data, run + 73u64) { return .None }
+    let _ = bl(mut r, data)
+    let _ = bd(mut r, data)
+    let station = bd(mut r, data)
+    if !skip(mut r, data, 7u64) { return .None }
+    let _ = bd(mut r, data)
+    let _ = r.read_bit(data)
+    let _ = bl(mut r, data)
+    if r.has_error { return .None }
+    let track = model.aec.civil.Track { spans: Vec.new<model.aec.civil.Span>(), station: station }
+    if !read_spans(r, data, mut track) { return .None }
+    .Some(move track)
+}
+
+pub fn read_track(cursor: bits.stream.BitCursor, data: [u8]) -> Option<model.aec.civil.Track> {
+    let r = cursor
+    if !seek(mut r, data, 0x150950542u64, 34u64) { return .None }
+    let _ = bl(mut r, data)
+    if r.read_3bits(data) != 2u8 || r.read_3bits(data) != 5u8 { return .None }
+    let n = r.read_byte(data)
+    for _ in 0u8..n { if !key(mut r, data) { return .None } }
+    let _ = bl(mut r, data)
+    if track_at(r, data, 65u64) is .Some(track) { return .Some(track.clone()) }
+    track_at(r, data, 73u64)
+}

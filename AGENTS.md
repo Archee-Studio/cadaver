@@ -17,11 +17,13 @@ Change the documentation in the same pull request when a decision changes.
 | `pkg/solid` | the solids stored inside a drawing |
 | `pkg/edit` | every change a person can make to a drawing |
 | `pkg/plot` | the drawing as it prints |
+| `pkg/gpu` | the drawing on the graphics card, optional |
 | `records` | one table for each kind of record, which the readers and writers follow |
 | `drawings` | the place for real drawings to test against, each with its origin and licence; none yet |
 | `bench` | Linux reader measurements, raw samples and reproduction steps |
 | `examples/headless-pipeline` | 100k-entity headless open, query, binary delta patch, diff, and plot showcase |
 | `examples/entity-atlas` | full CAD entity gallery matching acadrust's entity atlas |
+| `examples/gpu-plot` | a drawing drawn on the graphics card and saved as PNG, macOS only |
 | `docs` | how each part works |
 
 ## Read before you change
@@ -47,7 +49,7 @@ Change the documentation in the same pull request when a decision changes.
 
 ## Rules
 
-- Everything is Blood. No C, no Rust, no foreign calls.
+- Everything is Blood. No C, no Rust. Only `pkg/gpu` makes foreign calls, to the system graphics library, and `app` does not depend on it.
 - Only `app` can touch files in production. The benchmark reads its input before timing. Every package in `pkg` works on bytes it is given, so a bad drawing can do nothing else.
 - A drawing is untrusted. It can be wrong, huge or hostile, and it must never crash Vellum.
 - What Vellum does not understand, it keeps and writes back unchanged.
