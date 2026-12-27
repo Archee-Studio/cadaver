@@ -52,6 +52,8 @@ A referenced image's clip vertices count rows from the top of the image, as wipe
 
 Plots leave out what a CAD plot leaves out: invisible entities, layers that are off, frozen or marked not to plot, and the constraint dimensions of dynamic blocks on `*ADSK_CONSTRAINTS`. acadrust keeps non-plotting layers and draws the constraint dimensions.
 
+An R2000 drawing written by Vellum gives every viewport its record in the viewport entity table. acadrust does so only for R14 and older and writes a null reference for a viewport of a newer drawing.
+
 Moving, turning or mirroring a dimension keeps its stored measurement while the geometry still measures the same, where acadrust computes it again.
 
 A proxy entity has no geometry Vellum can move, so a move, turn or scale of one is refused, where acadrust leaves it where it is and reports success.
