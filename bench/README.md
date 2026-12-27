@@ -58,4 +58,6 @@ For CPU profiling, build the benchmark with `--symbols` and run `perf record -e 
 | [Decode a DIB with zero alpha](bitmap/README.md) | 4,096 × 64 | 246.73 ms | 0.337 ms | 733.07× |
 | [Decode a DIB with alpha 255](bitmap/README.md) | 4,096 × 64 | 0.417 ms | 0.206 ms | 2.02× |
 
+The [DWG dependency list](dependencies/README.md) benchmark covers six name distributions. At 16,384 files, Blood was 2.56× faster for four shared feature names and 76.75× faster in the synthetic all-distinct case.
+
 Rust was faster on the two smallest wall chains. The [PNG filter comparison](png/README.md) includes all five filters. Blood led on Paeth at 1.08× and Rust led on the other four.
