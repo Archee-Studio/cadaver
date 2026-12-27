@@ -28,6 +28,6 @@ See [library migration](migration.md) for type and constructor changes.
 
 The built-in stroke font started as acadrust's. Its lowercase `a` had a bowl shorter than its stem, so it read as `d`, and its lowercase `s` was mirrored. Vellum draws both correctly, so plots that use these letters differ from acadrust's.
 
-With a font folder, TrueType text is sized by cap height, as a CAD program sizes it, where acadrust uses the em square. MTEXT wraps at the measured width of each word, where acadrust estimates a width per character.
+With a font folder, TrueType text is sized by cap height, as a CAD program sizes it, where acadrust uses the em square. MTEXT wraps at the measured width of each word, where acadrust estimates a width per character. Exploding MTEXT into TEXT uses the same layout as the plot, where acadrust estimates a width of 0.6 of the text height per character and splits columns evenly by line count.
 
 Plots leave out what a CAD plot leaves out: invisible entities, layers that are off, frozen or marked not to plot, and the constraint dimensions of dynamic blocks on `*ADSK_CONSTRAINTS`. acadrust keeps non-plotting layers and draws the constraint dimensions.
