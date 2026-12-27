@@ -40,6 +40,12 @@ Use `dxf.ext.read_dxf_extended` for typed ATTRIB and ATTDEF values from ASCII or
 
 The extended writer saves the extended entities and their attribute sequences. Use the document writer to preserve the other geometry in a drawing.
 
+## Embedded text and position markers
+
+The R2018 DWG writer stores a multiline attribute's display text, single-line fallback and embedded MTEXT layout separately. Read the payload through `ext_entities.attribute_text` using the attribute's one-based `embedded_index`.
+
+Both `POSITIONMARKER` and `GEOPOSITIONMARKER` read into `ext_entities.position_markers`. The writer uses `POSITIONMARKER`. The first group 40 sets the radius and the second sets the landing gap. The two group 290 flags separately control visibility and the framed label. Plots show a crosshair with the visible label, using the marker notes when the label is absent.
+
 ## Leaders
 
 A straight LEADER can store a short hook as a vertex just before its endpoint. The reader recognises the hook by its direction and length, using the dimension style and ACAD overrides. Its logical vertices exclude this extra point. The writer and plotter reconstruct it from the same geometry. Block and annotation offsets are independent.
