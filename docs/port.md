@@ -54,6 +54,8 @@ A plot wraps a periodic spline stored by its control points into its closed curv
 
 Plots leave out what a CAD plot leaves out: invisible entities, layers that are off, frozen or marked not to plot, and the constraint dimensions of dynamic blocks on `*ADSK_CONSTRAINTS`. acadrust keeps non-plotting layers and draws the constraint dimensions.
 
+A plot places a TEXT whose normal points along -Z in object coordinates, as the file stores it, where acadrust reads its point as a world point, and turns and stretches aligned and fit TEXT between their two points. MTEXT holding format codes keeps its attachment point, draws its underlines, follows `\T` tracking and lies in the plane its normal and world X direction give, where acadrust drops the attachment and the underlines, ignores the tracking and reads the direction as an angle in that plane. RTEXT reads `%%` codes, hatch loops that cross fill even-odd, and proxy graphics draw more record types than acadrust does. Hidden lines and shading are computed for the plot itself, where acadrust leaves them to its GPU.
+
 An R2000 drawing written by Vellum gives every viewport its record in the viewport entity table. acadrust does so only for R14 and older and writes a null reference for a viewport of a newer drawing.
 
 Moving, turning or mirroring a dimension keeps its stored measurement while the geometry still measures the same, where acadrust computes it again.
