@@ -82,3 +82,7 @@ Use `model.objects` for `Sun` and `RasterVariables` from `dwg.writer_ac32`. The 
 - `RenderEntry`, `RenderEnvironment` and `RenderGlobal`
 
 The preset types `RenderSettings`, `RapidRtRenderSettings`, `MentalRayRenderSettings` and `TvDeviceProperties` moved from `dwg.objects_reader` to `model.objects`.
+
+## DGN line styles
+
+Use `model.dgn` for `Style`, `Body`, `Definition`, `Symbol`, `Pattern`, `Stroke` and `Placement` from `dwg.dgn`. Change `Pattern.auto_phase` from `i32` to `f64` to keep fractional DXF phases.
