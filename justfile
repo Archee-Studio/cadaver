@@ -1,6 +1,9 @@
 check:
     bun run .github/check.ts
 
+progress word='':
+    @bun run .github/progress.ts {{quote(word)}}
+
 test:
     blood test --release
 
