@@ -601,6 +601,7 @@ struct EntityCommon {
     lt_record: u64 = 0u64
     lt_scale: f64 = 1.0
     transparency: u32 = 0u32
+    next: u64 = 0u64
 }
 
 fn read_common_entity_data(
@@ -683,11 +684,12 @@ fn read_entity_tail(
         }
     }
 
+    let next = 0u64
     if !is_r2004_plus(ver) {
         let nolinks: bool = bits.stream.MergedBitCursor.read_bit(mut mr, data)
         if !nolinks {
             let _prev_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
-            let _next_h: u64 = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
+            next = bits.stream.MergedBitCursor.read_handle_resolved(mut mr, data)
         }
     }
 
@@ -724,6 +726,7 @@ fn read_entity_tail(
         let flags: u16 = if entity_mode == 1u8 { 1u16 } else { 0u16 }
         if inv { flags = flags | 2u16 }
         return EntityCommon {
+            next,
             extension, handle: handle,
             owner_handle: owner_handle,
             entity_mode: entity_mode,
@@ -778,6 +781,7 @@ fn read_entity_tail(
     let flags: u16 = if entity_mode == 1u8 { 1u16 } else { 0u16 }
     if inv { flags = flags | 2u16 }
     EntityCommon {
+        next,
         binding,
         extension, handle: handle,
         owner_handle: owner_handle,
@@ -2142,6 +2146,7 @@ struct PendingVert {
     vert_flags: u16
     id: i32
     face: Option<model.entities_ext.PolyFaceRow> = .None
+    next: u64 = 0u64
 }
 
 priv fn decode_polyline(
@@ -2225,6 +2230,7 @@ fn decode_vertex_2d(
     let tangent: f64 = bits.stream.MergedBitCursor.read_bit_double(mut mr, data)
     let idx: u64 = pending_verts.len()
     pending_verts.push(move PendingVert {
+        next: ec.next,
         handle: ec.handle,
         owner: ec.owner_handle,
         x: x, y: y, z: z,
@@ -2262,6 +2268,7 @@ fn decode_vertex_3d(
     }
     let idx: u64 = pending_verts.len()
     pending_verts.push(move PendingVert {
+        next: ec.next,
         handle: ec.handle,
         owner: ec.owner_handle,
         x: pos.x, y: pos.y, z: pos.z,
@@ -2281,6 +2288,46 @@ priv fn set_vertex_layer(mut pending: Vec<PendingVert>, layer: u32) {
     if pending.len() == 0u64 { return }
     let last = pending.len() - 1u64
     pending[last].layer = layer
+}
+
+priv fn chain_order(found: [u64], verts: [PendingVert]) -> Vec<u64> {
+    let plain = Vec.with_capacity<u64>(found.len())
+    let linked = false
+    for i in found {
+        plain.push(i)
+        if verts[i].next != 0u64 { linked = true }
+    }
+    if !linked { return move plain }
+    let members = Map.new<u64, u64>()
+    for i in found {
+        let h = verts[i].handle
+        if h == 0u64 || members.contains(h) { return move plain }
+        members.insert(h, i)
+    }
+    let incoming = Map.new<u64, bool>()
+    for i in found {
+        if members.contains(verts[i].next) { incoming.insert(verts[i].next, true) }
+    }
+    let head = 0u64
+    let heads = 0u64
+    for i in found {
+        if !incoming.contains(verts[i].handle) {
+            head = verts[i].handle
+            heads = heads + 1u64
+        }
+    }
+    if heads != 1u64 { return move plain }
+    let out = Vec.with_capacity<u64>(found.len())
+    let seen = Map.new<u64, bool>()
+    let current = head
+    while members.lookup(current) is .Some(i) {
+        if seen.contains(current) { break }
+        seen.insert(current, true)
+        out.push(i)
+        current = verts[i].next
+    }
+    if out.len() != found.len() { return move plain }
+    move out
 }
 
 priv fn append_vertex(mut ext: model.entities_ext.ExtendedEntities, v: PendingVert) {
@@ -2307,16 +2354,41 @@ fn finalize_polylines(
     let nv: u64 = pending_verts.len()
     let heads = Map.new<u64, u64>()
     let links = Vec.new<u64>()
+    let owners = Map.new<u64, u64>()
+    let groups = Vec.new<Vec<u64>>()
     let pi = 0u64
     while pi < np {
         let p = pending_polys[pi]
         let vstart = ext.poly_verts.len().to_u32()
         let fstart = ext.poly_faces.len().to_u32()
         if p.owned_len > 0u64 {
+            let listed = Map.new<u64, bool>()
             let oi = p.owned_start
             while oi < p.owned_start + p.owned_len {
-                if vert_by_handle.lookup(owned_handles[oi]) is .Some(vi) { append_vertex(mut ext, pending_verts[vi]) }
+                if vert_by_handle.lookup(owned_handles[oi]) is .Some(vi) {
+                    append_vertex(mut ext, pending_verts[vi])
+                    listed.insert(vi, true)
+                }
                 oi = oi + 1u64
+            }
+            if listed.len() < p.owned_len && p.handle != 0u64 {
+                if owners.len() == 0u64 {
+                    for j in 0u64..nv {
+                        let owner = pending_verts[j].owner
+                        let at = owners.lookup(owner) ?? groups.len()
+                        if at == groups.len() {
+                            owners.insert(owner, at)
+                            groups.push(Vec.new<u64>())
+                        }
+                        groups[at].push(j)
+                    }
+                }
+                if owners.lookup(p.handle) is .Some(at) {
+                    for j in 0u64..groups[at].len() {
+                        let vi = groups[at][j]
+                        if !listed.contains(vi) { append_vertex(mut ext, pending_verts[vi]) }
+                    }
+                }
             }
         } else if p.handle != 0u64 {
             if links.len() == 0u64 {
@@ -2328,11 +2400,14 @@ fn finalize_polylines(
                     heads.insert(owner, j)
                 }
             }
+            let found = Vec.new<u64>()
             let vi = heads.lookup(p.handle) ?? nv
             while vi < nv {
-                append_vertex(mut ext, pending_verts[vi])
+                found.push(vi)
                 vi = links[nv - vi - 1u64]
             }
+            let order = chain_order(found.view_of(), pending_verts.view_of())
+            for at in order { append_vertex(mut ext, pending_verts[at]) }
             heads.insert(p.handle, nv)
         }
         let vlen: u32 = (ext.poly_verts.len() - vstart.to_u64()).to_u32()
