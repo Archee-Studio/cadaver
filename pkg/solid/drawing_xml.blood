@@ -1,0 +1,209 @@
+namespace solid.drawing
+
+priv struct Markup {
+    at: u64 = 0u64
+    open: Vec<(u64, u64)>
+    seen: bool = false
+}
+
+@derive(Copy)
+priv struct Tag {
+    kind: u8 = 0u8
+    from: u64 = 0u64
+    to: u64 = 0u64
+    name_from: u64 = 0u64
+    name_to: u64 = 0u64
+}
+
+priv fn past(data: [u8], from: u64, marker: str) -> u64 fails { Error } {
+    let i = from
+    while i + marker.len() <= data.len() {
+        let k = 0u64
+        while k < marker.len() && data[i + k] == marker.byte(k) { k = k + 1u64 }
+        if k == marker.len() { return i + k }
+        i = i + 1u64
+    }
+    fail Error { msg: "XML is truncated" }
+}
+
+priv fn begins(data: [u8], from: u64, marker: str) -> bool {
+    if from + marker.len() > data.len() { return false }
+    let k = 0u64
+    while k < marker.len() {
+        if data[from + k] != marker.byte(k) { return false }
+        k = k + 1u64
+    }
+    true
+}
+
+priv fn next(data: [u8], mut xml: Markup) -> Tag fails { Error } {
+    while xml.at < data.len() {
+        let at = xml.at
+        if data[at] != 60u8 {
+            let end = at
+            while end < data.len() && data[end] != 60u8 { end = end + 1u64 }
+            xml.at = end
+            let (from, to) = trim(data, at, end)
+            if from < to { return Tag { kind: 4u8, from, to } }
+            continue
+        }
+        if begins(data, at, "<!--") {
+            xml.at = past(data, at + 4u64, "-->")?
+            continue
+        }
+        if begins(data, at, "<![CDATA[") {
+            xml.at = past(data, at + 9u64, "]]>")?
+            continue
+        }
+        if begins(data, at, "<?") {
+            xml.at = past(data, at + 2u64, "?>")?
+            continue
+        }
+        let end = at + 1u64
+        let quote = 0u8
+        while end < data.len() {
+            let c = data[end]
+            if quote != 0u8 {
+                if c == quote { quote = 0u8 }
+            } else if c == 34u8 || c == 39u8 {
+                quote = c
+            } else if c == 62u8 {
+                break
+            }
+            end = end + 1u64
+        }
+        if end >= data.len() { fail Error { msg: "XML is truncated" } }
+        xml.at = end + 1u64
+        if begins(data, at, "<!") { continue }
+        let closing = begins(data, at, "</")
+        let empty = !closing && data[end - 1u64] == 47u8
+        let from = if closing { at + 2u64 } else { at + 1u64 }
+        let to = if empty { end - 1u64 } else { end }
+        let stop = from
+        while stop < to && !is_blank(data[stop]) && data[stop] != 47u8 { stop = stop + 1u64 }
+        if stop == from { fail Error { msg: "XML tag has no name" } }
+        let tag = Tag { kind: if closing { 3u8 } else if empty { 2u8 } else { 1u8 }, from: stop, to, name_from: from, name_to: stop }
+        if closing {
+            if xml.open.len() == 0u64 { fail Error { msg: "XML closes an element that is not open" } }
+            let (a, b) = xml.open[xml.open.len() - 1u64]
+            if b - a != stop - from { fail Error { msg: "XML end tag does not match" } }
+            let k = 0u64
+            while k < b - a {
+                if data[a + k] != data[from + k] { fail Error { msg: "XML end tag does not match" } }
+                k = k + 1u64
+            }
+            xml.open.truncate(xml.open.len() - 1u64)
+        } else {
+            xml.seen = true
+            if !empty {
+                if xml.open.len() >= 256u64 { fail Error { msg: "XML is nested too deeply" } }
+                xml.open.push((from, stop))
+            }
+        }
+        return tag
+    }
+    if xml.open.len() > 0u64 { fail Error { msg: "XML is truncated" } }
+    Tag {}
+}
+
+priv fn named(data: [u8], tag: Tag, want: str) -> bool {
+    let from = tag.name_from
+    let i = from
+    while i < tag.name_to {
+        if data[i] == 58u8 {
+            from = i + 1u64
+            break
+        }
+        i = i + 1u64
+    }
+    if tag.name_to - from != want.len() { return false }
+    let k = 0u64
+    while k < want.len() {
+        if data[from + k] != want.byte(k) { return false }
+        k = k + 1u64
+    }
+    true
+}
+
+priv fn unescape(raw: [u8]) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i = 0u64
+    while i < raw.len() {
+        if raw[i] != 38u8 {
+            out.push_byte(raw[i])
+            i = i + 1u64
+            continue
+        }
+        let end = i + 1u64
+        while end < raw.len() && raw[end] != 59u8 && end - i < 12u64 { end = end + 1u64 }
+        if end >= raw.len() || raw[end] != 59u8 { return .None }
+        let entity = raw[(i + 1u64)..end]
+        if same_word(entity, "amp") {
+            out.push_byte(38u8)
+        } else if same_word(entity, "lt") {
+            out.push_byte(60u8)
+        } else if same_word(entity, "gt") {
+            out.push_byte(62u8)
+        } else if same_word(entity, "quot") {
+            out.push_byte(34u8)
+        } else if same_word(entity, "apos") {
+            out.push_byte(39u8)
+        } else {
+            if entity.len() < 2u64 || entity[0u64] != 35u8 { return .None }
+            let hexed = entity[1u64] == 120u8
+            let k = if hexed { 2u64 } else { 1u64 }
+            if k >= entity.len() { return .None }
+            let code = 0u32
+            while k < entity.len() {
+                let c = entity[k]
+                let digit: u8 = if hexed { hex(c) ?? return .None } else if c >= 48u8 && c <= 57u8 { c - 48u8 } else { return .None }
+                code = code * (if hexed { 16u32 } else { 10u32 }) + digit.to_u32()
+                if code > 0x10FFFFu32 { return .None }
+                k = k + 1u64
+            }
+            if code == 0u32 || (code >= 0xD800u32 && code <= 0xDFFFu32) { return .None }
+            let _ = out.push_scalar(code)
+        }
+        i = end + 1u64
+    }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn attribute(data: [u8], tag: Tag, want: str) -> Option<str> {
+    let at = tag.from
+    while at < tag.to {
+        while at < tag.to && is_blank(data[at]) { at = at + 1u64 }
+        let from = at
+        while at < tag.to && data[at] != 61u8 && !is_blank(data[at]) { at = at + 1u64 }
+        let key = data[from..at]
+        while at < tag.to && is_blank(data[at]) { at = at + 1u64 }
+        if at >= tag.to || data[at] != 61u8 { return .None }
+        at = at + 1u64
+        while at < tag.to && is_blank(data[at]) { at = at + 1u64 }
+        if at >= tag.to || (data[at] != 34u8 && data[at] != 39u8) { return .None }
+        let quote = data[at]
+        at = at + 1u64
+        let start = at
+        while at < tag.to && data[at] != quote { at = at + 1u64 }
+        if at >= tag.to { return .None }
+        if same_word(key, want) {
+            if unescape(data[start..at]) is .Some(value) { return .Some(value) }
+            return .Some(text(data[start..at]))
+        }
+        at = at + 1u64
+    }
+    .None
+}
+
+priv fn content(data: [u8], mut xml: Markup) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    while true {
+        let tag = next(data, mut xml)?
+        if tag.kind == 0u8 || tag.kind == 3u8 { break }
+        if tag.kind == 4u8 {
+            let piece: str = unescape(data[tag.from..tag.to]) ?? fail Error { msg: "XML text has a bad entity" }
+            out.push_str(piece)
+        }
+    }
+    out.to_str() ?? fail Error { msg: "XML text is not UTF-8" }
+}
