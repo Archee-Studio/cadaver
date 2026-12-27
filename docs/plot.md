@@ -109,7 +109,7 @@ vellum convert drawing.dxf view.svg svg --shx panel.shx
 
 ## External drawings
 
-`vellum convert host.dwg plan.svg svg --xref site.dwg --xref details.dxf` draws the supplied references. The library takes the same name and byte pairs in `Drawing.xref_files`. No path found inside a drawing is opened. Names compare without ASCII case or slash direction; an exact path wins over the first matching file name, and each file is read once. Inserts use the reference's insertion base, host layer overrides apply when `VISRETAIN` is set, nested overlays, cycles and unreadable attachments are skipped, and the limits are 16 levels and 256 attachments.
+`vellum convert host.dwg plan.svg svg --xref site.dwg --xref details.dxf` draws the supplied references. The library takes the same name and byte pairs in `Drawing.xref_files`. No path found inside a drawing is opened. Names compare without ASCII case or slash direction; an exact path wins over the first matching file name, and each file is read once. Inserts use the reference's insertion base, host layer overrides apply when `VISRETAIN` is set, the host's line type scale, fill, point and quick text settings govern the reference, nested overlays, cycles and unreadable attachments are skipped, and the limits are 16 levels and 256 attachments.
 
 ## Underlays
 

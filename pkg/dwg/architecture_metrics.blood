@@ -26,26 +26,115 @@ pub struct OpeningGeometry {
     pub depth: f64
 }
 
-pub fn DwgScan.opening_geometry(scan: DwgScan, index: u64) -> Option<OpeningGeometry> {
-    if index >= scan.records.len() { return .None }
+priv struct Opening {
+    origin: bits.version.Pt3
+    along: bits.version.Pt3
+    across: bits.version.Pt3
+    width: f64
+    height: f64
+    width_at: u64
+    lines: Vec<Vec<model.types.Vec3>>
+}
+
+priv fn measured(x: f64) -> bool { std.f64.is_finite(x) && x > std.f64.from_bits(0x3CB0000000000000u64) }
+
+priv fn measured_frame(mut r: bits.stream.MergedBitCursor, data: [u8], schema: i16) -> Option<[bits.version.Pt3; 4]> {
+    let marker = r.read_bit_short(data)
+    if (marker != 50i16 && marker != 60i16 && marker != 70i16 && marker != 80i16) || !r.read_bit(data) || !r.read_bit(data) { return .None }
+    if r.read_bit_short(data) != schema || r.read_bit_short(data) != marker { return .None }
+    let _ = r.read_variable_text(data)
+    let second = if marker == 50i16 { 51i16 } else { marker }
+    if r.read_bit_short(data) != second || r.read_bit_short(data) != 0i16 { return .None }
+    let flag = r.read_byte(data)
+    let _ = r.read_bit(data)
+    if flag == 0u8 {
+        if frame_points(mut r, data) is .None { return .None }
+        let _ = r.read_bit(data)
+    }
+    if r.read_bit_short(data) != marker { return .None }
+    let _ = r.read_variable_text(data)
+    let v = frame_points(mut r, data) ?? return .None
+    if r.read_variable_text(data).len() != 0u64 { return .None }
+    let _ = r.read_handle_resolved(data)
+    if r.read_bit_short(data) != marker || r.main.has_error || r.handle.has_error || (r.has_text && r.text.has_error) { return .None }
+    let a = v[1u64]
+    let b = v[2u64]
+    let turn = bits.version.Pt3 { x: b.x + a.y, y: b.y - a.x, z: b.z }
+    let up = bits.version.Pt3 { x: v[3u64].x, y: v[3u64].y, z: v[3u64].z - 1.0 }
+    if std.f64.abs(a.z) > 1e-9 || std.f64.abs(b.z) > 1e-9 || std.f64.abs(std.f64.sqrt(dot(a, a)) - 1.0) > 1e-6
+        || std.f64.sqrt(dot(turn, turn)) > 1e-6 || std.f64.sqrt(dot(up, up)) > 1e-6 { return .None }
+    if std.f64.abs(std.f64.sqrt(dot(b, b)) - 1.0) > 1e-6 || std.f64.abs(dot(a, b)) > 1e-6 { return .None }
+    .Some(v)
+}
+
+priv fn opening_read(scan: DwgScan, index: u64) -> Option<Opening> {
+    if index >= scan.records.len() || scan.version != .AC1032 { return .None }
     let row = scan.records[index]
-    if row.is_object || (row.kind != .Opening && row.kind != .Door && row.kind != .Window) { return .None }
+    let (kind, _) = dwg.architecture.entity_class(row.dxf_name) ?? return .None
+    let schema = if kind == .Door { 558i16 } else if kind == .Window { 559i16 } else if kind == .Opening { 560i16 } else { return .None }
+    if row.is_object { return .None }
     let data = scan.object_bytes.view_of()
     let preview = bits.stream.BitCursor.empty(.AC1032)
     let r = class_record(scan, index, row.dxf_name, mut preview) ?? return .None
-    let p = placement(mut r, data, row.handle) ?? return .None
-    let size = plan_size(mut r, data, mut p, row.kind) ?? return .None
-    let g = read_graphics(preview, data) ?? return .None
-    if g.points.len() == 0u64 { return .None }
-    let depth = extent(g, p.y_axis)
-    if !positive(depth) || depth >= size.width {
-        depth = size.width * 0.1
+    let lines = profile_lines(preview, data) ?? return .None
+    let v = measured_frame(mut r, data, schema) ?? return .None
+    let width_at = r.main.bit_position()
+    let at = r.main
+    let width = full_double(mut at, data, width_at, 0u64)
+    let height = full_double(mut at, data, width_at, 66u64)
+    if at.has_error || !measured(width) || !measured(height) { return .None }
+    if lines.len() == 0u64 { return .None }
+    .Some(move Opening { origin: v[0u64], along: v[1u64], across: v[2u64], width, height, width_at, lines: move lines })
+}
+
+pub fn DwgScan.opening_geometry(scan: DwgScan, index: u64) -> Option<OpeningGeometry> {
+    let o = opening_read(scan, index) ?? return .None
+    let depth = profile_extent(o.lines.view_of(), o.across) ?? 0.0
+    if !measured(depth) || depth >= o.width {
+        depth = o.width * 0.1
         if depth < 1.0 { depth = 1.0 }
     }
     .Some(move OpeningGeometry {
-        origin: p.origin, along: p.x_axis, across: p.y_axis,
-        width: size.width, height: size.height, depth,
+        origin: o.origin, along: o.along, across: o.across,
+        width: o.width, height: o.height, depth,
     })
+}
+
+pub fn DwgScan.architecture_sizes(scan: DwgScan, index: u64) -> Vec<StoredNumber> {
+    let sizes = Vec.new<StoredNumber>()
+    if opening_read(scan, index) is .Some(o) {
+        sizes.push(StoredNumber { bit: o.width_at, value: o.width, role: .Width })
+        sizes.push(StoredNumber { bit: o.width_at + 66u64, value: o.height, role: .Height })
+        return sizes
+    }
+    if index >= scan.records.len() || scan.version != .AC1032 { return sizes }
+    let row = scan.records[index]
+    let (kind, _) = dwg.architecture.entity_class(row.dxf_name) ?? return sizes
+    if row.is_object || (kind != .Stair && kind != .StructuralMember) { return sizes }
+    let data = scan.object_bytes.view_of()
+    let preview = bits.stream.BitCursor.empty(.AC1032)
+    let r = class_record(scan, index, row.dxf_name, mut preview) ?? return sizes
+    let base = preview.end_bit
+    if base == 0u64 || profile_lines(preview, data) is .None { return sizes }
+    if kind == .Stair {
+        let any = bits.version.Pt3.zero()
+        let frame = Placement {
+            handle: row.handle, schema: 0i16, marker: 0i16, description: "", identifier: "", rigid: true, local_box: .None,
+            origin: any, x_axis: any, y_axis: any, z_axis: any,
+        }
+        let s = stair(r.main, data, base, frame, 0.0) ?? return sizes
+        if !measured(s.run) || !measured(s.width) || !measured(s.height) { return sizes }
+        sizes.push(StoredNumber { bit: base + 482u64, value: s.run, role: .Length })
+        sizes.push(StoredNumber { bit: base + 3040u64, value: s.width, role: .Width })
+        sizes.push(StoredNumber { bit: base + 350u64, value: s.height, role: .Height })
+        return sizes
+    }
+    let m = member_extent(r.main, data, base) ?? return sizes
+    if !measured(m.0) || !measured(m.1) || !measured(m.2) { return sizes }
+    sizes.push(StoredNumber { bit: base + 232u64, value: m.0, role: .Length })
+    sizes.push(StoredNumber { bit: base + 304u64, value: m.1, role: .Section })
+    sizes.push(StoredNumber { bit: base + 376u64, value: m.2, role: .Section })
+    sizes
 }
 
 pub struct LayoutGeometry {
@@ -81,11 +170,14 @@ priv fn profile_extent(lines: [Vec<model.types.Vec3>], axis: bits.version.Pt3) -
     .Some(high - low)
 }
 
-priv fn profile_lines(preview: bits.stream.BitCursor, data: [u8]) -> Vec<Vec<model.types.Vec3>> {
+priv fn profile_lines(preview: bits.stream.BitCursor, data: [u8]) -> Option<Vec<Vec<model.types.Vec3>>> {
     let r = preview
     let bytes = Vec.new<u8>()
     while r.remaining_bits() >= 8u64 { bytes.push(r.read_byte(data)) }
-    model.preview.decode_profiles(bytes.view_of())
+    let all = model.preview.toolset_preview(bytes.view_of()) ?? return .None
+    let lines = Vec.new<Vec<model.types.Vec3>>()
+    for item in move all { if item is .Polyline(points) { lines.push(move points) } }
+    .Some(move lines)
 }
 
 pub fn DwgScan.layout_geometry(scan: DwgScan, index: u64) -> Option<LayoutGeometry> {
@@ -101,14 +193,14 @@ pub fn DwgScan.layout_geometry(scan: DwgScan, index: u64) -> Option<LayoutGeomet
     let along = plan_axis(p.x_axis) ?? return .None
     let across = plan_axis(p.y_axis) ?? return .None
     if kind == .Stair {
-        if scan.version != .AC1032 || read_graphics(preview, data) is .None { return .None }
+        if scan.version != .AC1032 || profile_lines(preview, data) is .None { return .None }
         let s = stair(r.main, data, preview.end_bit, p, 0.0) ?? return .None
         return .Some(LayoutGeometry { origin: p.origin, along, across, length: s.run, width: s.width, height: s.height })
     }
-    let lines = profile_lines(preview, data)
+    let lines = profile_lines(preview, data) ?? return .None
     let length = profile_extent(lines.view_of(), along) ?? return .None
     if kind == .Railing {
-        if !positive(length) || read_graphics(preview, data) is .None { return .None }
+        if !positive(length) { return .None }
         if p.marker < 60i16 { let _ = r.read_variable_text(data) }
         if r.read_variable_text(data).len() != 0u64 { return .None }
         let _ = r.read_handle_resolved(data)
@@ -148,7 +240,7 @@ pub fn DwgScan.member_geometry(scan: DwgScan, index: u64) -> Option<model.aec.ar
     let data = scan.object_bytes.view_of()
     let preview = bits.stream.BitCursor.empty(.AC1032)
     let r = class_record(scan, index, row.dxf_name, mut preview) ?? return .None
-    if preview.end_bit == 0u64 || read_graphics(preview, data) is .None { return .None }
+    if preview.end_bit == 0u64 || profile_lines(preview, data) is .None { return .None }
     structural_member(r.main, data, preview.end_bit, row.handle)
 }
 
