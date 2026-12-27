@@ -30,6 +30,15 @@ Pass a `dwg.headers.Limits` value to `dwg.reader.read_dwg_limited(data, limits)`
 
 The limits apply to section extraction from R13 onward. R13 through R2000 use absolute object offsets, so the retained copy of the file also counts against the total. Memory for the input, decoded entities and temporary worker buffers is separate. Annotations and spatial filters reuse the extracted object bytes.
 
+## Page compression
+
+Use `bits.lz.Encoder.new()` to compress a sequence of DWG pages. Call
+`encoder.compress_ac18(page)` or `encoder.compress_ac21(page)` for each
+page. Each call returns a self-contained block. The encoder reuses its
+lookup tables across pages, even when switching formats. Give each worker
+its own encoder. The one-shot functions in `bits.lz` still handle individual
+blocks.
+
 ## R2007 page metadata
 
 `dwg.headers.read_metadata21(data)` reads the AC1021 file directory without decoding the drawing sections. The result includes file and section sizes, page counts, both copies of the map addresses, CRC values and seeds. Call `crc_valid()` to check just the directory checksum.
