@@ -130,11 +130,13 @@ Use `doc.legacy_at(ordinal)` to inspect `REPEAT`, `ENDREP`, `LOAD` or `JUMP` in 
 
 Some readers discard these obsolete records. In particular, ezdxf audits flag all four on R12 input. Keep the original when using a reader that removes them.
 
-## Proxy entities
+## Proxy entities and objects
 
 ASCII DXF, binary DXF and native DWG type 498 expose `proxy_entities` on `model.entities_ext.ExtendedEntities`. Each entry carries cached graphics, opaque object and text streams with independent bit counts, and typed references. Class numbers from 500 index `proxy_classes` in first-use order. Compare class names across files because each save can renumber classes. An unresolved class becomes zero.
 
 R2018 DWG remaps references to known drawing handles. Missing targets become null. Original DXF groups following `70 1` survive DXF saves. Converting these vendor-specific groups to DWG requires the originating application's binary format, so the native writer keeps only the available binary streams. DXF has no slot for the separate DWG subclass string.
+
+The DWG extended reader also collects type 499 objects in `proxy_objects`. DWG to DXF conversion restores each object's class, references, direct dictionary key and one enclosing named dictionary when available. A DXF-origin proxy can store its original groups in several bit streams. Vellum decodes them together, including implicit point axes and separate Unicode values. A malformed stream, missing handle or nonzero padding keeps the binary payload in the DXF. Nested dictionary trees and unrelated extension records still need their original drawing.
 
 For `LAYOUTPRINTCONFIG` and SPDS `Format`, inspect `proxy_entities[i].native`. The layout configuration stores its class version and print flag in DWG. DXF carries only the flag. SPDS data stays opaque. DXF subclass groups survive DXF saves. The R2018 writer needs matching R2018 binary streams to save a `Format` record. It returns an empty buffer for incompatible input and the CLI leaves the destination untouched.
 
