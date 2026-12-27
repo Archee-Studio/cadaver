@@ -153,19 +153,66 @@ priv fn placement(d: model.doc.CadDocument, index: DrawingIndex, i: u64, m: mode
     .Some((id,m.mul(local).mul(model.transform.Mat4.translation(-p.x,-p.y,-p.z))))
 }
 
+priv fn frame(b: model.types.BBox3) -> Vec<OutlinePiece> {
+    let a = model.types.Vec3 { x: b.min_x, y: b.min_y, z: b.min_z }
+    let c = model.types.Vec3 { x: b.max_x, y: b.min_y, z: b.min_z }
+    let f = model.types.Vec3 { x: b.max_x, y: b.max_y, z: b.min_z }
+    let g = model.types.Vec3 { x: b.min_x, y: b.max_y, z: b.min_z }
+    let out = Vec.with_capacity<OutlinePiece>(4u64)
+    out.push(.Segment(a, c))
+    out.push(.Segment(c, f))
+    out.push(.Segment(f, g))
+    out.push(.Segment(g, a))
+    move out
+}
+
+fn OutlinePiece.placed(piece: OutlinePiece, m: model.transform.Mat4) -> OutlinePiece {
+    match piece {
+        .Segment(a, b) => .Segment(m.transform_point(a), m.transform_point(b))
+        .Conic(c, u, v, from, to) => .Conic(m.transform_point(c), m.transform_vector(u), m.transform_vector(v), from, to)
+        .Bezier(points) => {
+            let origin = m.transform_point(model.types.Vec3.zero())
+            let out = Vec.with_capacity<(f64, f64, f64, f64)>(points.len())
+            for p in points {
+                let v = m.transform_vector(model.types.Vec3 { x: p.0, y: p.1, z: p.2 })
+                out.push((v.x + origin.x * p.3, v.y + origin.y * p.3, v.z + origin.z * p.3, p.3))
+            }
+            .Bezier(move out)
+        }
+    }
+}
+
+priv fn nest(d: model.doc.CadDocument, index: DrawingIndex, ord: u64, m: model.transform.Mat4) -> Option<(u64, model.transform.Mat4)> {
+    let k = d.order_kind[ord]
+    let i = d.order_index[ord].to_u64()
+    if k == model.entities.KIND_INSERT { return placement(d,index,i,m) }
+    if k != model.entities.KIND_RAW || index.blocks.len() == 0u64 { return .None }
+    let (id, local) = index.blocks.lookup(d.raw_entities[i].handle) ?? return .None
+    .Some((id, m.mul(local)))
+}
+
 priv fn enclosed(d: model.doc.CadDocument, index: DrawingIndex, ord: u64, m: model.transform.Mat4, ring: [model.types.Vec2], depth: u64) -> bool {
     let k = d.order_kind[ord]
     let i = d.order_index[ord].to_u64()
-    if k == model.entities.KIND_INSERT {
+    if nest(d,index,ord,m) is .Some(inner) {
         if depth > 8u64 { return false }
-        let (id, t) = match placement(d,index,i,m) { .Some(p) => p, .None => return false }
-        let j = 0u64
-        while j < index.plan.members[id].len() {
-            let child = index.plan.members[id][j]
-            if !enclosed(d,index,child,t,ring,depth+1u64) { return false }
-            j = j + 1u64
+        let seen = 0u64
+        for j in 0u64..index.plan.members[inner.0].len() {
+            let child = index.plan.members[inner.0][j]
+            if d.order_kind[child] == model.entities.KIND_RAW && d.raw_entities[d.order_index[child].to_u64()].type_name == "ATTDEF" { continue }
+            if !enclosed(d,index,child,inner.1,ring,depth+1u64) { return false }
+            seen = seen + 1u64
         }
-        return j != 0u64
+        return seen != 0u64
+    }
+    if k == model.entities.KIND_INSERT { return false }
+    if k == model.entities.KIND_RAW {
+        if index.shapes.get_view(d.raw_entities[i].handle) is .Some(pieces) {
+            let moved = Vec.with_capacity<OutlinePiece>(pieces.len())
+            for p in 0u64..pieces.len() { moved.push(pieces[p].placed(m)) }
+            return outline_inside(moved.view_of(), ring)
+        }
+        return false
     }
     if k == model.entities.KIND_LINE {
         let v = d.lines.view_of()
@@ -195,6 +242,13 @@ priv fn enclosed(d: model.doc.CadDocument, index: DrawingIndex, ord: u64, m: mod
             v: xy(m.transform_vector(model.types.Vec3 { x:-v.my[i]*v.ratio[i], y:v.mx[i]*v.ratio[i] })),
             start: v.start_param[i], span: if span < 1e-12 { TAU_COUNT } else { span },
         })
+    }
+    if k != model.entities.KIND_LWPOLYLINE {
+        let g = model.geometry.from_row(d, k, i) ?? return false
+        let b = model.geometry.bounds(g) ?? return false
+        let sides = frame(b)
+        for p in 0u64..sides.len() { sides[p] = sides[p].placed(m) }
+        return outline_inside(sides.view_of(), ring)
     }
     if k == model.entities.KIND_LWPOLYLINE {
         let p = d.lwpolylines.view_of()
