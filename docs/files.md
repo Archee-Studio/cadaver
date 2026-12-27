@@ -284,6 +284,8 @@ A POLYLINE can also hold a polyface mesh or a rectangular polygon mesh. The poly
 
 Use `edit.mesh.explode(geometry, source, mode, limit)` to get a document of parts. Choose `.Mesh(row)` for MESH and `.Polyline(row)` for a polyface or polygon mesh. In `.Native` mode, MESH emits triangles and quads, skipping larger faces. A polyface emits points, lines or faces and honors explicit face colors. A polygon mesh wraps closed rows and columns. In `.Facets` mode, MESH emits a fan of triangles, a polyface emits faces in the parent color, and polygon grids stay open. Both modes skip invalid vertex references. A malformed span, truncated mesh, unsupported source or result over the entity limit returns `.None`.
 
+`edit.explode_path.mline(geometry, row, limit)` returns a document with one line per style element and segment, fill solids when the style has fill on, and square or round end caps. It uses the named MLINESTYLE, or one line along the path when there is none. `edit.explode_path.wipeout(geometry, row, limit)` returns the sides of the wipeout boundary. Both return `.None` for a bad row, a broken vertex span or more parts than the limit. Parts keep the owner and layer of the source; assign handles before inserting them into a drawing.
+
 `SolidRow.invisible_edges` keeps the four edge bits of 3DFACE in DWG and DXF group 70. The low bit hides the edge from the first to the second corner. The high bit of the four hides the edge back to the first corner. Wireframe plots skip masked and zero-length edges. Shaded plots fill the face even if every edge is hidden.
 
 ## Filled quadrilaterals
