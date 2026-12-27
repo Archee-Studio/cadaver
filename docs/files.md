@@ -236,7 +236,7 @@ R2018 output links DIMENSION and LEADER to their named styles and resolves arrow
 
 When a picture is absent, the plotter uses the named style for label height, color and numeric formatting. Use `model.dimensions.label` with a length in drawing units or an angle in degrees. It handles rounding, scale factors, precision, zero suppression, decimal commas, prefixes, suffixes and text overrides. A single space hides the label. The first `\X` starts a second line.
 
-The geometry readers retain per-dimension ACAD XDATA in `dimension_xdata`. Use `model.dimstyle.apply` on a copy of the named style to apply the DSTYLE record. Picture construction and fallback labels use the overrides. DSTYLE stores the jog angle in radians.
+The geometry readers retain per-dimension application XDATA in `dimension_xdata`. Use `model.dimstyle.apply` on a copy of the named style to apply the DSTYLE record. Picture construction and fallback labels use the overrides. DSTYLE stores the jog angle in radians. R2018 output registers application names and remaps handles to known geometry, layers, text styles, linetypes and blocks. An unresolved handle fails the write.
 
 The DWG reader uses block control order to resolve anonymous picture names. A dimension keeps its picture block across conversions. DXF group 70 bit 128 marks user placement of the text. DWG bit zero marks default placement.
 
