@@ -1,0 +1,231 @@
+namespace plot.viewport
+
+const GRID: u64 = 64u64
+const GRID_ENTRIES: u64 = 4000000u64
+const HIDDEN_TESTS: u64 = 60000000u64
+
+pub struct Occlusion {
+    on: bool = false
+    faces: Vec<Occluder> = Vec.new<Occluder>()
+    heights: Vec<(f64, f64)> = Vec.new<(f64, f64)>()
+    order: Vec<f64> = Vec.new<f64>()
+}
+
+@derive(Copy)
+struct Occluder {
+    x: [f64; 3]
+    y: [f64; 3]
+    d: [f64; 3]
+}
+
+fn view_depth(vp: Spec, x: f64, y: f64, z: f64) -> f64 {
+    if vp.plane is .Some(basis) {
+        let u = basis.0
+        let w = basis.1
+        return (u.y * w.z - u.z * w.y) * x + (u.z * w.x - u.x * w.z) * y + (u.x * w.y - u.y * w.x) * z
+    }
+    z
+}
+
+fn Occlusion.add_faces(mut o: Occlusion, src: plot.render.Scene, first: u64, end: u64, vp: Spec, cull: bool) {
+    let i = first
+    while i + 2u64 < end {
+        let x: [f64; 3] = [0.0f64; 3]
+        let y: [f64; 3] = [0.0f64; 3]
+        let d: [f64; 3] = [0.0f64; 3]
+        for j in 0u64..3u64 {
+            let id = src.tri_idx[i + j].to_u64()
+            let (mx, my) = src.vertex(id)
+            let z = src.face_height(id)
+            let (px, py) = paper_point(vp, mx, my, z)
+            x[j] = px
+            y[j] = py
+            d[j] = view_depth(vp, mx, my, z)
+        }
+        let area = (x[1u64] - x[0u64]) * (y[2u64] - y[0u64]) - (y[1u64] - y[0u64]) * (x[2u64] - x[0u64])
+        if std.f64.is_finite(area + d[0u64] + d[1u64] + d[2u64]) && std.f64.abs(area) > 1e-12 && !(cull && area < 0.0) {
+            o.faces.push(Occluder { x, y, d })
+        }
+        i = i + 3u64
+    }
+}
+
+fn Occlusion.add_heights(
+    mut o: Occlusion, src: plot.render.Scene, index: u64, vp: Spec, segments: Vec<PlotSeg>, from: u64,
+) {
+    if segments.len() <= from { return }
+    let (z0, z1) = src.segment_height(index)
+    let (ax, ay, bx, by) = src.segment(index)
+    let (x0, y0) = paper_point(vp, ax, ay, z0)
+    let (x1, y1) = paper_point(vp, bx, by, z1)
+    let d0 = view_depth(vp, ax, ay, z0)
+    let d1 = view_depth(vp, bx, by, z1)
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let long = dx * dx + dy * dy
+    while o.heights.len() < from { o.heights.push((0.0, 0.0)) }
+    for k in from..segments.len() {
+        let s = segments[k]
+        let a = if long > 1e-18 { ((s.x1 - x0) * dx + (s.y1 - y0) * dy) / long } else { 0.0 }
+        let b = if long > 1e-18 { ((s.x2 - x0) * dx + (s.y2 - y0) * dy) / long } else { 1.0 }
+        o.heights.push((d0 + (d1 - d0) * a, d0 + (d1 - d0) * b))
+    }
+}
+
+priv fn cell_of(value: f64, low: f64, size: f64) -> u64 {
+    let c = (value - low) / size * GRID.to_f64()
+    if !(c > 0.0) { return 0u64 }
+    std.num.min(c.to_u64(), GRID - 1u64)
+}
+
+priv fn covered(face: Occluder, s: PlotSeg, heights: (f64, f64), slack: f64) -> Option<(f64, f64)> {
+    let turn = (face.x[1u64] - face.x[0u64]) * (face.y[2u64] - face.y[0u64]) - (face.y[1u64] - face.y[0u64]) * (face.x[2u64] - face.x[0u64])
+    let side = if turn > 0.0 { 1.0 } else { 0.0 - 1.0 }
+    let low = 0.0
+    let high = 1.0
+    for k in 0u64..3u64 {
+        let n = (k + 1u64) % 3u64
+        let ex = face.x[n] - face.x[k]
+        let ey = face.y[n] - face.y[k]
+        let at = side * (ex * (s.y1 - face.y[k]) - ey * (s.x1 - face.x[k]))
+        let end = side * (ex * (s.y2 - face.y[k]) - ey * (s.x2 - face.x[k]))
+        if at < 0.0 && end < 0.0 { return .None }
+        if at < 0.0 { low = std.f64.max(low, at / (at - end)) }
+        else if end < 0.0 { high = std.f64.min(high, at / (at - end)) }
+    }
+    if high - low <= 1e-9 { return .None }
+    let ax = face.x[1u64] - face.x[0u64]
+    let ay = face.y[1u64] - face.y[0u64]
+    let bx = face.x[2u64] - face.x[0u64]
+    let by = face.y[2u64] - face.y[0u64]
+    let da = face.d[1u64] - face.d[0u64]
+    let db = face.d[2u64] - face.d[0u64]
+    let slope_x = (da * by - db * ay) / turn
+    let slope_y = (db * ax - da * bx) / turn
+    let first = face.d[0u64] + slope_x * (s.x1 - face.x[0u64]) + slope_y * (s.y1 - face.y[0u64]) - heights.0 - slack
+    let last = face.d[0u64] + slope_x * (s.x2 - face.x[0u64]) + slope_y * (s.y2 - face.y[0u64]) - heights.1 - slack
+    let p = first + (last - first) * low
+    let q = first + (last - first) * high
+    if p <= 0.0 && q <= 0.0 { return .None }
+    if p <= 0.0 { low = low + (high - low) * p / (p - q) }
+    else if q <= 0.0 { high = low + (high - low) * p / (p - q) }
+    if high - low <= 1e-9 { return .None }
+    .Some((low, high))
+}
+
+priv fn piece(s: PlotSeg, a: f64, b: f64) -> PlotSeg {
+    let out = s
+    out.x1 = s.x1 + (s.x2 - s.x1) * a
+    out.y1 = s.y1 + (s.y2 - s.y1) * a
+    out.x2 = s.x1 + (s.x2 - s.x1) * b
+    out.y2 = s.y1 + (s.y2 - s.y1) * b
+    out
+}
+
+fn Occlusion.hide(o: Occlusion, frame: model.types.BBox3, first: u64, mut segments: Vec<PlotSeg>) {
+    if o.faces.is_empty() || segments.len() <= first { return }
+    let wide = std.f64.max(frame.max_x - frame.min_x, 1e-9)
+    let tall = std.f64.max(frame.max_y - frame.min_y, 1e-9)
+    let near = std.f64.MAX
+    let far = std.f64.MIN
+    let cells = Vec.with_capacity<Vec<u64>>(GRID * GRID)
+    for c in 0u64..GRID * GRID { cells.push(Vec.new<u64>()) }
+    let entries = 0u64
+    for n in 0u64..o.faces.len() {
+        let f = o.faces[n]
+        for k in 0u64..3u64 {
+            near = std.f64.max(near, f.d[k])
+            far = std.f64.min(far, f.d[k])
+        }
+        let x0 = cell_of(std.f64.min(f.x[0u64], std.f64.min(f.x[1u64], f.x[2u64])), frame.min_x, wide)
+        let x1 = cell_of(std.f64.max(f.x[0u64], std.f64.max(f.x[1u64], f.x[2u64])), frame.min_x, wide)
+        let y0 = cell_of(std.f64.min(f.y[0u64], std.f64.min(f.y[1u64], f.y[2u64])), frame.min_y, tall)
+        let y1 = cell_of(std.f64.max(f.y[0u64], std.f64.max(f.y[1u64], f.y[2u64])), frame.min_y, tall)
+        entries = entries + (x1 - x0 + 1u64) * (y1 - y0 + 1u64)
+        if entries > GRID_ENTRIES { return }
+        for y in y0..y1 + 1u64 {
+            for x in x0..x1 + 1u64 { cells[y * GRID + x].push(n) }
+        }
+    }
+    let slack = std.f64.max((near - far) * 0.002, 1e-7)
+    let seen = Vec.filled<u64>(o.faces.len(), 0u64)
+    let kept = Vec.new<PlotSeg>()
+    let tests = 0u64
+    for i in first..segments.len() {
+        let s = segments[i]
+        let heights = if i < o.heights.len() { o.heights[i] } else { (std.f64.MAX, std.f64.MAX) }
+        let x0 = cell_of(std.f64.min(s.x1, s.x2), frame.min_x, wide)
+        let x1 = cell_of(std.f64.max(s.x1, s.x2), frame.min_x, wide)
+        let y0 = cell_of(std.f64.min(s.y1, s.y2), frame.min_y, tall)
+        let y1 = cell_of(std.f64.max(s.y1, s.y2), frame.min_y, tall)
+        let cuts = Vec.new<(f64, f64)>()
+        for y in y0..y1 + 1u64 {
+            for x in x0..x1 + 1u64 {
+                if tests > HIDDEN_TESTS { continue }
+                for n in cells[y * GRID + x] {
+                    if seen[n] == i + 1u64 { continue }
+                    seen[n] = i + 1u64
+                    tests = tests + 1u64
+                    if covered(o.faces[n], s, heights, slack) is .Some(span) {
+                        let at = cuts.len()
+                        while at > 0u64 && cuts[at - 1u64].0 > span.0 { at = at - 1u64 }
+                        cuts.push(span)
+                        let j = cuts.len() - 1u64
+                        while j > at {
+                            cuts[j] = cuts[j - 1u64]
+                            j = j - 1u64
+                        }
+                        cuts[at] = span
+                    }
+                }
+            }
+        }
+        if cuts.is_empty() {
+            kept.push(s)
+            continue
+        }
+        let from = 0.0
+        for cut in cuts {
+            if cut.0 - from > 1e-6 { kept.push(piece(s, from, cut.0)) }
+            from = std.f64.max(from, cut.1)
+        }
+        if 1.0 - from > 1e-6 { kept.push(piece(s, from, 1.0)) }
+    }
+    segments.truncate(first)
+    for s in kept { segments.push(s) }
+}
+
+fn sort_faces(depths: Vec<f64>, first: u64, mut scene: plot.render.Scene) {
+    let count = (scene.tri_idx.len() - first) / 3u64
+    if count < 2u64 || depths.len() != count { return }
+    let order = Vec.with_capacity<u64>(count)
+    for i in 0u64..count { order.push(i) }
+    let spare = Vec.filled<u64>(count, 0u64)
+    let width = 1u64
+    while width < count {
+        let low = 0u64
+        while low < count {
+            let mid = std.num.min(low + width, count)
+            let high = std.num.min(low + 2u64 * width, count)
+            let a = low
+            let b = mid
+            for k in low..high {
+                if a < mid && (b >= high || depths[order[a]] <= depths[order[b]]) {
+                    spare[k] = order[a]
+                    a = a + 1u64
+                } else {
+                    spare[k] = order[b]
+                    b = b + 1u64
+                }
+            }
+            low = high
+        }
+        for k in 0u64..count { order[k] = spare[k] }
+        width = width * 2u64
+    }
+    let held = Vec.with_capacity<u32>(count * 3u64)
+    for k in first..scene.tri_idx.len() { held.push(scene.tri_idx[k]) }
+    for k in 0u64..count {
+        for j in 0u64..3u64 { scene.tri_idx[first + k * 3u64 + j] = held[order[k] * 3u64 + j] }
+    }
+}

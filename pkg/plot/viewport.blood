@@ -35,6 +35,7 @@ pub struct Spec {
 }
 
 pub struct ComposedSheet {
+    hidden: Occlusion = Occlusion {}
     pub sheet_w: f64 = 0.0
     pub sheet_h: f64 = 0.0
     pub segments: Vec<PlotSeg>
@@ -1016,6 +1017,7 @@ pub fn pack_segments_gpu(segs: [PlotSeg], target_dpi: f64) -> GpuDrawBatch {
 
 priv fn project_triangles(
     src: plot.render.Scene, first: u64, end: u64, vp: Spec, frame: model.types.BBox3, color: u32, cull: bool, mut scene: plot.render.Scene,
+    mut depths: Vec<f64>,
 ) {
     let i = first
     while i + 2u64 < end {
@@ -1050,6 +1052,13 @@ priv fn project_triangles(
         j = 2u64
         while j < cx.len() {
             scene.push_tri(cx[0u64], cy[0u64], cx[j - 1u64], cy[j - 1u64], cx[j], cy[j], color)
+            let sum = 0.0
+            for k in 0u64..3u64 {
+                let id = src.tri_idx[i + k].to_u64()
+                let (mx, my) = src.vertex(id)
+                sum = sum + view_depth(vp, mx, my, src.face_height(id))
+            }
+            depths.push(sum / 3.0)
             j = j + 1u64
         }
         i = i + 3u64
@@ -1073,7 +1082,8 @@ priv fn window_style(e: model.entities_ext.ExtendedEntities, index: u64) -> plot
 priv fn project_image(p: plot.render.Stamp, vp: Spec, frame: model.types.BBox3, mut out: plot.render.Scene) {
     let mask = p.mask()
     let clipped = plot.render.Scene.new()
-    project_triangles(mask, 0u64, mask.tri_idx.len(), vp, frame, 0u32, false, mut clipped)
+    let unused = Vec.new<f64>()
+    project_triangles(mask, 0u64, mask.tri_idx.len(), vp, frame, 0u32, false, mut clipped, mut unused)
     if clipped.triangle_count() == 0u64 { return }
     let (x, y) = paper_point(vp, p.x, p.y, 0.0)
     let (ax, ay) = paper_point(vp, p.x + p.ux, p.y + p.uy, 0.0)
@@ -1098,9 +1108,11 @@ priv fn project_strokes(
             j = j + 1u64
             continue
         }
+        let from = out.segments.len()
         emit_vp_seg(vp, scale, sn, cs,
             frame.min_x, frame.min_y, frame.max_x, frame.max_y, vp.clip_x.len() >= 3u64,
             x0, y0, x1, y1, 0.0, color, weight, mut out)
+        if out.hidden.on { out.hidden.add_heights(model_scene, j, vp, out.segments, from) }
         j = j + 1u64
     }
 }
@@ -1165,7 +1177,7 @@ priv fn project_ranges(
                         if plot.render.draw_annotation(d, e, choice, row, placed, sources.tolerance, color, mut label) {
                             if transform is .Some(m) { plot.render.transform_annotation(mut label, m) }
                             project_strokes(label, 0u64, label.segment_count(), vp, scale, sn, cs, frame, color, pen.lineweight_mm, false, mut out)
-                            project_triangles(label, 0u64, label.tri_idx.len(), vp, frame, color, false, mut out.scene)
+                            project_triangles(label, 0u64, label.tri_idx.len(), vp, frame, color, false, mut out.scene, mut out.hidden.order)
                             continue
                         }
                     }
@@ -1182,7 +1194,8 @@ priv fn project_ranges(
             if !skip_edges { project_strokes(model_scene, src.first_segment, end, vp, scale, sn, cs, frame, color, pen.lineweight_mm, src.geometry == .Body, mut out) }
             if !styled || style.show_fills {
                 let fill = if styled && !src.highlighted { style.fill(color) } else { color }
-                project_triangles(model_scene, src.first_triangle, tri_end, vp, frame, fill, src.geometry == .Body, mut out.scene)
+                project_triangles(model_scene, src.first_triangle, tri_end, vp, frame, fill, src.geometry == .Body, mut out.scene, mut out.hidden.order)
+                if out.hidden.on && styled { out.hidden.add_faces(model_scene, src.first_triangle, tri_end, vp, src.geometry == .Body) }
             }
         }
     }
@@ -1256,7 +1269,7 @@ priv fn in_view(vp: Spec, x: f64, y: f64, z: f64) -> (f64,f64) {
 }
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
-priv fn paper_point(vp: Spec, x: f64, y: f64, z: f64) -> (f64,f64) {
+fn paper_point(vp: Spec, x: f64, y: f64, z: f64) -> (f64,f64) {
     let (u,v) = in_view(vp,x,y,z)
     model_to_paper(vp,u,v)
 }
@@ -1305,6 +1318,10 @@ priv fn project_window(
     if frame.max_x > out.scene.bounds.max_x { frame.max_x = out.scene.bounds.max_x }
     if frame.max_y > out.scene.bounds.max_y { frame.max_y = out.scene.bounds.max_y }
     let vp = window_spec(e, index) ?? return
+    let look = window_style(e, index)
+    out.hidden = Occlusion { on: look.hidden_removal && look.show_fills }
+    let lines = out.segments.len()
+    let corners = out.scene.tri_idx.len()
     let frozen = Map.new<u64, bool>()
     let k = v.frozen_start[index].to_u64()
     let stop = k + v.frozen_len[index].to_u64()
@@ -1332,10 +1349,20 @@ priv fn project_window(
                 }
                 project_ranges(d, model_scene, vp, frame, e, v.handle[index], frozen, sources, false, window_style(e, index), pens, mut out)
             }
+            out.settle(frame, lines, corners)
             return
         }
     }
     project_ranges(d, model_scene, vp, frame, e, v.handle[index], frozen, sources, false, window_style(e, index), pens, mut out)
+    out.settle(frame, lines, corners)
+}
+
+priv fn ComposedSheet.settle(mut out: ComposedSheet, frame: model.types.BBox3, lines: u64, corners: u64) {
+    if out.hidden.on && !out.hidden.faces.is_empty() {
+        sort_faces(out.hidden.order, corners, mut out.scene)
+        out.hidden.hide(frame, lines, mut out.segments)
+    }
+    out.hidden = Occlusion {}
 }
 
 priv fn dash_factor(e: model.entities_ext.ExtendedEntities, index: u64) -> f64 {
@@ -1343,12 +1370,6 @@ priv fn dash_factor(e: model.entities_ext.ExtendedEntities, index: u64) -> f64 {
     let scale = std.f64.abs(viewport_scale(spec))
     if !(scale > 0.0) || !std.f64.is_finite(scale) || std.f64.abs(scale - 1.0) < 0.000000001 { return 1.0 }
     1.0 / scale
-}
-
-priv fn switched_on(e: model.entities_ext.ExtendedEntities, i: u64) -> bool {
-    let v = e.viewports.view_of()
-    let flags = v.status_flags[i]
-    v.dxf_status[i] is .Some(_) || flags == 0u32 || (flags & 0x8000u32) != 0u32
 }
 
 priv fn near(a: f64, b: f64) -> bool {
@@ -1389,7 +1410,7 @@ priv fn project_sheet(
         if !bounds.valid { continue }
         if layout && v.vp_id[j] == 1i16 {
             page = bounds
-        } else if e.viewport_visible(j) && switched_on(e, j) && (!layout || !template_window(e, j)) {
+        } else if e.viewport_visible(j) && (!layout || !template_window(e, j)) {
             extent.expand_box(bounds)
             windows.push(j)
         }
@@ -1400,7 +1421,7 @@ priv fn project_sheet(
         let model_scene = plot.render.Scene.new()
         model_scene.collect_representations = true
         model_scene.collect_sources = true
-        if e.solid3ds.len() > 0u64 || d.solids.len() > 0u64 {
+        if e.solid3ds.len() > 0u64 || d.solids.len() > 0u64 || e.meshes.len() > 0u64 || e.polylines.len() > 0u64 && e.poly_faces.len() > 0u64 {
             for window in windows {
                 if window_style(e, window).show_fills {
                     model_scene.visual_style = .FlatShadedWithEdges
