@@ -101,3 +101,9 @@ In a DXF, `\U+` escapes in names are decoded in every version, a byte that is no
 A SAT counted string longer than the data is refused, where acadrust takes what is left. An OLE object is read through the one compound file reader, which requires the file signature, where acadrust reads past a damaged one, and a TIFF picture stored natively is plotted, where acadrust takes the cached preview.
 
 The bit writer writes a unicode string of a pre-2007 record as length, code page byte and code page bytes, which is what both readers read, where acadrust writes UTF-16. A record written again from an existing drawing is padded with one bits, as a new record is.
+
+Removing a sample line also lowers the line count its group keeps, as the CAD application does. acadrust leaves the count as it was.
+
+Setting the size of a pipe writes the chosen size's definition and moves the ends to keep the invert. acadrust writes the family's standard definition under the chosen size's name and leaves the ends.
+
+The identifier of a new pipe or structure comes from its handle, so the same edit writes the same bytes. acadrust draws it from the clock.
