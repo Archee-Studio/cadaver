@@ -140,6 +140,12 @@ TIFF previews use the first image. The reader accepts both byte orders, strips w
 
 R2018 and DXF writers update the upper left and lower right corners in a recognized 128-byte header. They preserve the two other corners, extension bytes, stored size and compound sector layout. An unknown envelope passes through unchanged. DWG mode 2 becomes model space when crossing DXF because group 72 is a boolean.
 
+## External drawings
+
+`vellum convert host.dwg plan.svg svg --xref site.dwg --xref details.dxf` draws the supplied references in SVG, PDF or PNG. Use one `--xref` per file. The library accepts the same filename and byte pairs in `Drawing.xref_files`. The reader never opens a path found inside the drawing.
+
+Names compare without ASCII case or slash direction. An exact path wins, followed by the first matching filename. One plot reads each matching file once. Inserts use the referenced drawing’s insertion base. Host overrides for dependent layers apply when `VISRETAIN` is set. Nested overlays, cycles and unreadable attachments are skipped. The limits are 16 levels and 256 attachments. Referenced files remain separate from the host.
+
 ## Shape files
 
 DWG identifies a SHAPE by its number and STYLE handle. DXF uses the shape name. Supply the SHX file that pairs these values when converting between formats or plotting the strokes.
@@ -218,7 +224,7 @@ This option also accepts SVG and PNG. It plots 2D top views, clips projected geo
 
 A visible ATTRIB is drawn once at its stored position in the parent coordinate system, even for an array. Standalone ATTDEF shows the tag. In a block the attached values replace the definitions. TEXT and attribute labels respect alignment, fit, mirror flags, width, oblique angle and extrusion. Built-in stroke glyphs approximate font metrics.
 
-When an INSERT links to a SPATIAL_FILTER through its ACAD_FILTER dictionary, the plotter clips every cell to its transformed boundary. A pair of corners defines a rectangle. More points define a polygon, including concave shapes. Nested references inherit the outer boundary. The top view preserves front and back clip distances for saving but does not cull by depth. For inverted XCLIP the plotter removes the drawn region from strokes and filled triangles when its comparison points still match the filter. A stale comparison leaves the stored polygon in force. Modern ASCII and binary DXF and R2018 DWG retain these filters. DXF also keeps unrelated entries in the same roundtrip record. External references are unsupported.
+When an INSERT links to a SPATIAL_FILTER through its ACAD_FILTER dictionary, the plotter clips every cell to its transformed boundary. A pair of corners defines a rectangle. More points define a polygon, including concave shapes. Nested references inherit the outer boundary. The top view preserves front and back clip distances for saving but does not cull by depth. For inverted XCLIP the plotter removes the drawn region from strokes and filled triangles when its comparison points still match the filter. A stale comparison leaves the stored polygon in force. Modern ASCII and binary DXF and R2018 DWG retain these filters. DXF also keeps unrelated entries in the same roundtrip record. Modern DXF and R2018 DWG retain the path, attachment and overlay flags, insertion point and unloaded state of an external block. An external block cannot own local entities.
 
 The top view expands nested INSERT and MINSERT references. Each array cell starts at the block base point. Rotation applies to the row and column spacing, and scale applies to the block geometry. A member on layer 0 inherits the insertion layer. BYBLOCK color and lineweight follow the parent. With `Scene.collect_sources` enabled, `SourceRange.handle` identifies the outer reference and `member` identifies the original geometry.
 
