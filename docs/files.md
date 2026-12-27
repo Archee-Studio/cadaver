@@ -437,6 +437,10 @@ Set `scene.visual_style` before `Drawing.compile_into` to request fills. The sha
 
 ### Viewport rendering
 
+The DWG reader numbers viewports independently on each layout. The first viewport in the layout list owns the paper boundary, even when its handle comes last. The active viewport is a fallback when the list is missing. On R2004 and newer layouts without either link, authored windows begin at 2. IDs above 32767 remain unassigned.
+
+DXF group 68 preserves stacking order and off-screen windows alongside group 90. Sheets skip zero and negative display states. When converting to DWG, a zero state without the always-enabled flag sets the viewport off bit. A parked window can be visible again on a different display.
+
 A layout uses each viewport’s saved render mode. Wireframe modes draw the solid edges. Flat and Gouraud modes select projected front faces, with edges for modes 5 and 6. Hidden mode uses background fills and edges. Mixed sheets compile one shared model and select the geometry per window. The planar renderer does not compute per-pixel lighting or a depth buffer.
 
 `plot.sheet.VisualStylePreset.from_name` recognizes the 14 standard styles and their alternate spellings. `VisualStyleConfig.from_preset` resolves the face, edge, lighting, opacity and visibility settings. `from_fields` accepts the corresponding custom style fields. The resolved flags describe the requested appearance. Individual export formats support different subsets.
