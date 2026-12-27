@@ -28,6 +28,16 @@ The DWG reader exposes `AcDb:FileDepList` as `CadDocument.file_dependencies`. R2
 
 A malformed dependency section leaves the list empty. Expanded feature names have a 64 MiB budget per drawing. Use `dwg.dependencies.read` on the section bytes to distinguish an invalid list from an empty one.
 
+## Highlight by handle
+
+```sh
+vellum convert network.dwg valves.svg svg --highlight C38A --highlight 0x91
+```
+
+Repeat `--highlight` with nonzero hexadecimal handles for SVG, PDF or PNG. A selection colors visible strokes and fills cyan. It respects viewport clipping, frozen layers and plot pen widths. Selecting an outer INSERT includes its nested geometry and every cell of that insert array. Other instances of the block keep their own colors. Missing handles have no effect. The drawing and embedded pictures stay unchanged.
+
+Use `drawing.selection.set(handles)` before rendering. `drawing.selection.contains(handle)` tests membership. `drawing.selection.clear()` restores the original colors on the next render. For an existing scene compiled with `collect_sources`, `selection.highlight(mut scene, 0u64)` recolors the scene in place.
+
 ## Editing and inspection
 
 The R10 DWG reader accepts AC1006 drawings with 158 or 160 header variables. It follows relocation records and assigns handles when the file omits them. Converting these drawings to DXF uses R12. An unknown numeric DWG signature returns an error.
