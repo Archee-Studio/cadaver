@@ -116,3 +116,13 @@ The extended reader returns plain SAT for inline text and SAB bytes for binary b
 Both DXF writers emit inline SAT for older 3D solids and associate R2013 and newer solid handles with binary bodies in ACDSDATA. An unrecognized binary payload stays binary. Conversion to an older release can retain a newer modeler version when a computed surface requires it. For strict conversion, call [the modeler version check](files.md#exporting-sat) before export.
 
 For ezdxf 1.4.5, use ASCII DXF for R2000 through R2010 solids. Its binary reader can drop the character following an encoded caret in the SAT end marker even when the document audit succeeds. Vellum and acadrust both read these binary records. Converting them with `dxf.binary.binary_to_ascii_dxf` before loading them in ezdxf preserves the marker.
+
+## Associative networks
+
+Read `ExtendedDxfDoc.associations` by object handle. Each record stores its owner, reactors, extension dictionary and one of four payloads. Actions, networks, variables and dependencies share the `model.assoc` types with DWG. Dependency targets can refer to an object, a named value or a persistent geometry identifier.
+
+Use `write_dxf_extended` to save changes. Keep the action version consistent with the drawing. Version 1 omits the action parameter and value lists. Version 2 carries them on the action. Editing the expression of a variable does not recalculate its cached value.
+
+In a value parameter, group 330 can mean either a handle value or the reference that follows a value. Empty values have no tag. When several interpretations fit, the reader assigns extra handles to the earliest eligible arguments, as acadrust does. The order on disk stays intact.
+
+Records with unsupported subclasses, unexpected trailing groups or impossible counts remain in `stored_objects`. A failed parse leaves the following record available to the reader.
