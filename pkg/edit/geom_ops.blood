@@ -666,3 +666,180 @@ pub fn polygon_signed_area_2d(xs: [f64], ys: [f64]) -> f64 {
     }
     sum * 0.5
 }
+
+pub fn explode_circle(doc: model.doc.CadDocument, row: u64, mut out: model.doc.CadDocument) -> u64 {
+    if row >= doc.circles.len() { return 0u64 }
+    let v = doc.circles.view_of()
+    let look = Look { owner: v.owner[row], layer: v.layer[row], color_aci: v.color_aci[row], color_rgb: v.color_rgb[row], line_weight: v.line_weight[row], flags: v.flags[row], thickness: v.thickness[row] }
+    let h: u64 = alloc_handle(mut out)
+    let _ = out.push_arc(move model.entities.ArcRow {
+        handle: h, owner: look.owner, layer: look.layer, color_aci: look.color_aci, color_rgb: look.color_rgb,
+        line_weight: look.line_weight, flags: look.flags, thickness: look.thickness,
+        cx: v.cx[row], cy: v.cy[row], cz: v.cz[row], radius: v.radius[row], start_angle: 0.0, end_angle: 360.0,
+        nx: v.nx[row], ny: v.ny[row], nz: v.nz[row],
+    })
+    1u64
+}
+
+pub fn explode_ellipse(doc: model.doc.CadDocument, row: u64, mut ext: model.entities_ext.ExtendedEntities) -> bool {
+    if row >= doc.ellipses.len() { return false }
+    let v = doc.ellipses.view_of()
+    let major = model.types.Vec3 { x: v.mx[row], y: v.my[row], z: v.mz[row] }
+    let a = std.f64.sqrt(major.x * major.x + major.y * major.y + major.z * major.z)
+    let b = a * v.ratio[row]
+    if a < 1e-10 { return false }
+    let toward = unit(major)
+    let normal = model.types.Vec3 { x: v.nx[row], y: v.ny[row], z: v.nz[row] }
+    let side = unit(model.types.Vec3 {
+        x: normal.y * toward.z - normal.z * toward.y,
+        y: normal.z * toward.x - normal.x * toward.z,
+        z: normal.x * toward.y - normal.y * toward.x,
+    })
+    let full = std.f64.abs(v.end_param[row] - v.start_param[row] - 6.28318530717958647692) < 1e-10
+    let count = if full { 36u64 } else { 24u64 }
+    let first = if full { 0.0 } else { v.start_param[row] }
+    let last = if full { 6.28318530717958647692 } else { v.end_param[row] }
+    let knot_start = ext.spline_knots.len().to_u32()
+    let ctrl_start = ext.spline_ctrls.len().to_u32()
+    for i in 0u64..count + 1u64 {
+        let t = first + (last - first) * (i.to_f64() / count.to_f64())
+        let along = a * std.f64.cos(t)
+        let across = b * std.f64.sin(t)
+        ext.spline_ctrls.push(move model.entities_ext.SplineCtrlRow {
+            x: v.cx[row] + toward.x * along + side.x * across,
+            y: v.cy[row] + toward.y * along + side.y * across,
+            z: v.cz[row] + toward.z * along + side.z * across,
+            w: 1.0,
+        })
+    }
+    let inner = count - 3u64
+    for _ in 0u64..4u64 { ext.spline_knots.push(0.0) }
+    for i in 1u64..inner + 1u64 { ext.spline_knots.push(i.to_f64() / (inner + 1u64).to_f64()) }
+    for _ in 0u64..4u64 { ext.spline_knots.push(1.0) }
+    ext.splines.push(move model.entities_ext.SplineRow {
+        owner: v.owner[row], layer: v.layer[row], color_aci: v.color_aci[row], color_rgb: v.color_rgb[row],
+        line_weight: v.line_weight[row], flags: v.flags[row],
+        spline_flags: if full { model.entities_ext.SPLINE_FLAG_CLOSED } else { 0u16 },
+        knot_start, knot_len: ext.spline_knots.len().to_u32() - knot_start,
+        ctrl_start, ctrl_len: ext.spline_ctrls.len().to_u32() - ctrl_start,
+    })
+    true
+}
+
+priv fn unit(v: model.types.Vec3) -> model.types.Vec3 {
+    let length = std.f64.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+    if length > 0.0 { model.types.Vec3 { x: v.x / length, y: v.y / length, z: v.z / length } } else { v }
+}
+
+priv fn nurbs_points(
+    degree: u64, points: [model.types.Vec3], weights: [f64], stored: [f64], segments: u64,
+) -> Vec<model.types.Vec3> {
+    let n = points.len()
+    let p = std.num.min(std.num.max(degree, 1u64), n - 1u64)
+    let knots = Vec.with_capacity<f64>(n + p + 1u64)
+    let usable = stored.len() == n + p + 1u64
+    if usable {
+        for i in 1u64..stored.len() { if !(stored[i] >= stored[i - 1u64]) { usable = false } }
+    }
+    if usable {
+        for k in stored { knots.push(k) }
+    } else {
+        for i in 0u64..n + p + 1u64 {
+            knots.push(if i <= p { 0.0 } else if i >= n { 1.0 } else { (i - p).to_f64() / (n - p).to_f64() })
+        }
+    }
+    let rational = false
+    for w in weights { if std.f64.abs(w - 1.0) > 1e-12 { rational = true } }
+    let out = Vec.new<model.types.Vec3>()
+    let d = Vec.with_capacity<(f64, f64, f64, f64)>(p + 1u64)
+    let steps = std.num.max(segments, 1u64)
+    for k in p..n {
+        let u0 = knots[k]
+        let u1 = knots[k + 1u64]
+        if !(u1 - u0 <= 1e-15) {
+            let first = if out.len() == 0u64 { 0u64 } else { 1u64 }
+            for s in first..steps + 1u64 {
+                let u = u0 + (u1 - u0) * s.to_f64() / steps.to_f64()
+                d.clear()
+                for j in 0u64..p + 1u64 {
+                    let at = j + k - p
+                    let w = if rational && weights[at] > 0.0 { weights[at] } else { 1.0 }
+                    d.push((points[at].x * w, points[at].y * w, points[at].z * w, w))
+                }
+                for r in 1u64..p + 1u64 {
+                    let j = p
+                    while j >= r {
+                        let i = j + k - p
+                        let denom = knots[i + p + 1u64 - r] - knots[i]
+                        let alpha = if std.f64.abs(denom) < 1e-15 { 0.0 } else { (u - knots[i]) / denom }
+                        let prev = d[j - 1u64]
+                        let cur = d[j]
+                        d[j] = (
+                            (1.0 - alpha) * prev.0 + alpha * cur.0, (1.0 - alpha) * prev.1 + alpha * cur.1,
+                            (1.0 - alpha) * prev.2 + alpha * cur.2, (1.0 - alpha) * prev.3 + alpha * cur.3,
+                        )
+                        j = j - 1u64
+                    }
+                }
+                let top = d[p]
+                let w = if std.f64.abs(top.3) < 1e-15 { 1.0 } else { top.3 }
+                out.push(model.types.Vec3 { x: top.0 / w, y: top.1 / w, z: top.2 / w })
+            }
+        }
+    }
+    if out.len() == 0u64 { for q in points { out.push(q) } }
+    move out
+}
+
+pub fn spline_path(ext: model.entities_ext.ExtendedEntities, row: u64) -> Vec<model.types.Vec3> {
+    let points = Vec.new<model.types.Vec3>()
+    if row >= ext.splines.len() { return move points }
+    let v = ext.splines.view_of()
+    let closed = (v.spline_flags[row] & model.entities_ext.SPLINE_FLAG_CLOSED) != 0u16
+    let start = v.ctrl_start[row].to_u64()
+    let count = v.ctrl_len[row].to_u64()
+    if count >= 2u64 && start + count <= ext.spline_ctrls.len() {
+        let weights = Vec.with_capacity<f64>(count)
+        let c = ext.spline_ctrls.view_of()
+        for i in start..start + count {
+            points.push(model.types.Vec3 { x: c.x[i], y: c.y[i], z: c.z[i] })
+            weights.push(c.w[i])
+        }
+        let knots = Vec.new<f64>()
+        let first = v.knot_start[row].to_u64()
+        let total = v.knot_len[row].to_u64()
+        if first + total <= ext.spline_knots.len() {
+            for i in first..first + total { knots.push(ext.spline_knots[i]) }
+        }
+        let degree = if v.degree[row] < 0i32 { 3u64 } else { v.degree[row].to_u64() }
+        let out = nurbs_points(degree, points.view_of(), weights.view_of(), knots.view_of(), 16u64)
+        if closed && out.len() > 2u64 && !same(out[0u64], out[out.len() - 1u64]) { let head = out[0u64]; out.push(head) }
+        return move out
+    }
+    let first = v.fit_start[row].to_u64()
+    let total = v.fit_len[row].to_u64()
+    if first + total <= ext.spline_fits.len() {
+        let f = ext.spline_fits.view_of()
+        for i in first..first + total { points.push(model.types.Vec3 { x: f.x[i], y: f.y[i], z: f.z[i] }) }
+    }
+    if closed && points.len() > 2u64 { let head = points[0u64]; points.push(head) }
+    move points
+}
+
+priv fn same(a: model.types.Vec3, b: model.types.Vec3) -> bool { a.x == b.x && a.y == b.y && a.z == b.z }
+
+pub fn explode_spline(ext: model.entities_ext.ExtendedEntities, row: u64, mut out: model.doc.CadDocument) -> u64 {
+    let points = spline_path(ext, row)
+    if points.len() < 2u64 { return 0u64 }
+    let v = ext.splines.view_of()
+    let look = Look { owner: v.owner[row], layer: v.layer[row], color_aci: v.color_aci[row], color_rgb: v.color_rgb[row], line_weight: v.line_weight[row], flags: v.flags[row], thickness: 0.0 }
+    let normal = model.types.Vec3 { x: v.nx[row], y: v.ny[row], z: v.nz[row] }
+    let emitted = 0u64
+    for i in 1u64..points.len() {
+        if !same(points[i - 1u64], points[i]) {
+            emit_line(mut out, look, points[i - 1u64], points[i], normal)
+            emitted = emitted + 1u64
+        }
+    }
+    emitted
+}

@@ -260,6 +260,7 @@ priv fn Plane.vector(p: Plane, x: f64, y: f64) -> model.types.Vec3 {
 }
 
 priv fn Plane.angle(p: Plane, radians: f64) -> f64 {
+    if model.entities.shifts_only(p.m) { return radians }
     let v = p.vector(std.f64.cos(radians), std.f64.sin(radians))
     std.f64.atan2(v.y, v.x)
 }
@@ -413,12 +414,22 @@ priv fn hatch(mut e: ExtendedEntities, i: u64, m: model.transform.Mat4) {
             } else if kind == HATCH_EDGE_SPLINE {
                 controls(mut e, e.hatch_edges.ctrl_start[k], e.hatch_edges.ctrl_len[k], p, false)
                 hatch_points(mut e, e.hatch_edges.fit_start[k], e.hatch_edges.fit_len[k], p)
+                let begin = p.vector(e.hatch_edges.x1[k], e.hatch_edges.y1[k])
+                let finish = p.vector(e.hatch_edges.x2[k], e.hatch_edges.y2[k])
+                e.hatch_edges.x1[k] = begin.x
+                e.hatch_edges.y1[k] = begin.y
+                e.hatch_edges.x2[k] = finish.x
+                e.hatch_edges.y2[k] = finish.y
             }
             k = k + 1u64
         }
         j = j + 1u64
     }
     hatch_points(mut e, e.hatches.seed_start[i], e.hatches.seed_len[i], p)
+    let gradient = e.hatches.gradient[i].to_u64()
+    if gradient > 0u64 && gradient <= e.hatch_gradients.len() && e.hatch_gradients[gradient - 1u64].enabled {
+        e.hatch_gradients[gradient - 1u64].angle = p.angle(e.hatch_gradients[gradient - 1u64].angle)
+    }
     if !e.hatches.is_solid[i] || e.hatches.is_mpolygon[i] {
         e.hatches.pattern_angle[i] = p.angle(e.hatches.pattern_angle[i] * DEG) * RAD
         e.hatches.pattern_scale[i] = e.hatches.pattern_scale[i] * scale_x
@@ -571,6 +582,68 @@ pub fn ExtendedEntities.stored_measurement(e: ExtendedEntities, i: u64) -> f64 {
         return radius * sweep
     }
     e.dimensions.actual_measurement[i]
+}
+
+pub fn ExtendedEntities.measurement(e: ExtendedEntities, i: u64) -> f64 {
+    if i >= e.dimensions.len() { return 0.0 }
+    let kind = e.dimensions.dim_type[i]
+    let value = e.stored_measurement(i)
+    if kind == DIM_ANGULAR_2LN || kind == DIM_ANGULAR_3PT { value * RAD } else { value }
+}
+
+pub fn ExtendedEntities.dimension_offset(e: ExtendedEntities, i: u64) -> f64 {
+    if i >= e.dimensions.len() || e.dimensions.dim_type[i] != DIM_ALIGNED { return 0.0 }
+    distance(v3(e.dimensions.d3x[i], e.dimensions.d3y[i], e.dimensions.d3z[i]), v3(e.dimensions.d1x[i], e.dimensions.d1y[i], e.dimensions.d1z[i]))
+}
+
+pub fn ExtendedEntities.set_dimension_offset(mut e: ExtendedEntities, i: u64, offset: f64) -> bool {
+    if i >= e.dimensions.len() { return false }
+    let kind = e.dimensions.dim_type[i]
+    let second = v3(e.dimensions.d3x[i], e.dimensions.d3y[i], e.dimensions.d3z[i])
+    let side = if kind == DIM_ALIGNED {
+        let x = -(second.y - e.dimensions.d2y[i])
+        let y = second.x - e.dimensions.d2x[i]
+        let length = std.f64.sqrt(x * x + y * y + 0.0 * 0.0)
+        if length > 0.0 { v3(x / length, y / length, 0.0 / length) } else { v3(x, y, 0.0) }
+    } else if kind == DIM_LINEAR {
+        let angle = e.dimensions.rotation[i] * DEG
+        v3(-std.f64.sin(angle), std.f64.cos(angle), 0.0)
+    } else {
+        return false
+    }
+    e.dimensions.d1x[i] = second.x + side.x * offset
+    e.dimensions.d1y[i] = second.y + side.y * offset
+    e.dimensions.d1z[i] = second.z + side.z * offset
+    true
+}
+
+pub fn ExtendedEntities.ordinate_leader(
+    e: ExtendedEntities, i: u64, dogleg_length: f64, extension_offset: f64, fixed_extension_length: Option<f64>,
+) -> Option<[model.types.Vec3; 4]> {
+    if i >= e.dimensions.len() || e.dimensions.dim_type[i] != DIM_ORDINATE { return .None }
+    let feature = v3(e.dimensions.d2x[i], e.dimensions.d2y[i], e.dimensions.d2z[i])
+    let end = v3(e.dimensions.d3x[i], e.dimensions.d3y[i], e.dimensions.d3z[i])
+    let normal = v3(e.dimensions.nx[i], e.dimensions.ny[i], e.dimensions.nz[i])
+    let (sin, cos) = std.f64.sin_cos(-(e.dimensions.horiz_dir[i] * DEG))
+    let x_axis = model.transform.ocs_to_wcs(v3(cos, sin, 0.0), normal)
+    let y_axis = model.transform.ocs_to_wcs(v3(-sin, cos, 0.0), normal)
+    let along_x = (e.dimensions.dim_flags[i] & 64u8) != 0u8
+    let main = if along_x { y_axis } else { x_axis }
+    let across = if along_x { x_axis } else { y_axis }
+    let delta = model.entities.apply_sub(end, feature)
+    let toward = model.entities.apply_mul(main, if model.entities.apply_dot(delta, main) < 0.0 { -1.0 } else { 1.0 })
+    let landing = model.entities.apply_mul(across, if model.entities.apply_dot(delta, across) < 0.0 { -1.0 } else { 1.0 })
+    let reach = std.f64.abs(model.entities.apply_dot(delta, toward))
+    let dogleg = if dogleg_length > 0.0 { dogleg_length } else { 0.0 }
+    let first = if reach - 2.0 * dogleg > dogleg { reach - 2.0 * dogleg } else { dogleg }
+    let elbow = model.entities.apply_add(feature, model.entities.apply_mul(toward, first))
+    let shoulder = model.entities.apply_sub(end, model.entities.apply_mul(landing, dogleg))
+    let start = if fixed_extension_length is .Some(length) {
+        model.entities.apply_sub(elbow, model.entities.apply_mul(toward, if length > 0.0 { length } else { 0.0 }))
+    } else {
+        model.entities.apply_add(feature, model.entities.apply_mul(toward, if extension_offset > 0.0 { extension_offset } else { 0.0 }))
+    }
+    .Some([start, elbow, shoulder, end])
 }
 
 priv fn definitions(mut e: ExtendedEntities, i: u64, m: model.transform.Mat4) {
