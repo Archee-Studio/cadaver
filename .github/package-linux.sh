@@ -17,6 +17,7 @@ mkdir "$work/unpack"
 cd "$work/unpack"
 tar -xzf "$dest/$name.tar.gz"
 test "$(cat "$name/VERSION")" = "$version"
+test "$("$name/vellum" --version)" = "vellum $version"
 printf '%s\n' 0 SECTION 2 ENTITIES 0 LINE 5 100 8 0 10 1 20 2 11 4 21 6 0 ENDSEC 0 EOF > sample.dxf
 "$name/vellum" convert sample.dxf sample.dwg dwg-ac32
 "$name/vellum" parity sample.dwg > report.json

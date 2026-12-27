@@ -2,11 +2,21 @@
 
 ## Why do you need a window to open a drawing?
 
-The first release is on its way. Then it's one line:
+**[Vellum 0.0.1 Research Preview](https://github.com/Archee-Studio/vellum/releases/tag/v0.0.1)** is available for Linux x86-64. Expect bugs. Work on copies and check the result in a second reader before relying on it.
+
+Download both files from the release into one directory.
 
 ```sh
-brew install archee-studio/tap/vellum
+sha256sum -c vellum-0.0.1-linux-x86_64.tar.gz.sha256
+tar -xzf vellum-0.0.1-linux-x86_64.tar.gz
+cd vellum-0.0.1-linux-x86_64
+./vellum --version
+./vellum parity ../drawing.dwg
+./vellum audit ../drawing.dwg
+./vellum render-png ../drawing.dwg preview.png
 ```
+
+[Known limits](docs/release.md) · [Drawing formats](docs/files.md) · [Rust → Blood benchmarks](bench/README.md)
 
 ## Vellum lasts.
 
@@ -16,7 +26,7 @@ Now think about the drawing of the bridge you crossed today. It says how thick t
 
 That's a strange way to keep the plans of the world we live in. Water mains, hospitals, turbines and ships are all in there. A town should be able to read its own pipes.
 
-So Vellum has no window. It opens the drawing, reads it, changes what you ask, and leaves everything else exactly as it was. A person can use it, and so can an agent working through forty years of drawings overnight, looking for the one valve that keeps failing.
+So Vellum has no window. It opens the drawing, reads it, changes what you ask, and writes a separate drawing when you give it a new path. A person can use it, and so can an agent working through forty years of drawings overnight, looking for the one valve that keeps failing.
 
 Skin and ink lasted a thousand years because nobody needed permission to read them. Drawings deserve the same.
 
