@@ -38,6 +38,10 @@ Visual properties keep the DWG order and each operation flag. R2004 and R2007 st
 
 For table styles, `base` and `overrides` hold the modern named cell styles. Older drawings have `legacy_rows` in data, title and header order. An extension dictionary can also hold a `cell_map`, a starting table and row formats. Each cell style keeps its content format, margins, border masks and line type handles.
 
+In DXF, `ExtendedDxfDoc.named_table_styles` exposes each `model.cells.TableStyle` with its dictionary name and legacy rows. The reader follows the extension dictionary to recover named cells, template handles and pre-2007 row formats. Call `ensure_cell_styles` to populate an empty map from the legacy rows, then use `create_cell_style`, `rename_cell_style` or `delete_cell_style`. Use `edge_hidden` and `set_edge_hidden` for named borders. Their stored flag has the opposite meaning from row visibility.
+
+`write_dxf_extended` writes new maps and updates recognized maps on existing styles. It keeps the original TABLESTYLE record and unrelated extension entries. Changes to the summary and legacy row fields in that raw record require a separate edit. A malformed map stays intact and adds a diagnostic to `table_issues`.
+
 The creation API accepts a subset of the settings. Keep the source file when preserving custom style properties and texture trees across edits.
 
 ## Table entities
