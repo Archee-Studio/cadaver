@@ -1,15 +1,38 @@
 # 0.0.1 Research Preview
 
-Vellum reads and writes DWG and DXF in Blood. This preview is for experiments with drawing inspection, conversion, editing and plotting. Bugs are expected. Keep the original drawing, use a different output path and inspect any output in a second reader. An audit checks the records Vellum understands. It cannot establish that every record survived a conversion.
+Vellum reads and writes DWG and DXF in Blood. This preview is for experiments with drawing inspection, conversion, editing and plotting. Bugs are expected. Keep the original drawing, use a different output path and inspect any output in a second reader.
 
 ## Known limits
 
-- Record inventories still differ from acadrust on some modern DWGs. Uncommon objects, proxy data and older drawing versions need more round-trip testing.
-- Dynamic block actions and constraints have partial support. Verify the resulting geometry and editability in the application that owns the drawing.
-- Civil 3D and Architecture support varies by object and version. Connected grading edits and changes to existing sites need further testing.
-- Fonts, complex annotation, custom arrowheads, clipped references and modeler surfaces can affect plots and 3D exports.
+These describe current main. The 0.0.1 download is older; its release notes list what was checked then.
 
-See [drawing formats](files.md), [dynamic blocks](dynamic-blocks.md), [Civil objects](civil.md) and [benchmarks](../bench/README.md). The port is in progress.
+Only early output files were ever audited, in AutoCAD 2027 before the 0.0.1 release. AutoCAD rejected modern text DXF then; it was repaired later, and nothing written since has been opened in AutoCAD.
+
+**Saving**
+
+- `convert` writes DWG as R2018, R2007, R2004, R2000 or R12, not as R2010, R2013, R13 or R14. R10 and R11 are read only. `edit` can also change an R2010 or R2013 DWG in place.
+- `not_written` in the JSON of `convert` counts, by type, what the output has no place for. It is also printed as a warning. The output is still written and the exit code is 0.
+- `converted` counts what was written as another kind, such as `MTEXT to TEXT`.
+- R2018 DWG output from an older drawing loses its groups, scales, visual styles, table styles and similar named records. They are counted.
+- R2000 to R2007 DWG output also leaves out tables, solids, OLE objects, lights, underlays, point clouds, proxies and other records that only the R2018 writer encodes, plus materials.
+- R12 has no true colour, lineweight, transparency or linetype scale and only one paper layout. Newer entities become simpler ones or are lost. [Drawing formats](files.md#saving-and-converting) lists each.
+- DXF output does not count its losses in full. DXF to DXF can drop dictionaries, visual styles, scales, table styles and data tables without a warning.
+
+**Reading and editing**
+
+- An entity type Vellum does not read survives DXF to DXF. DWG and R12 output from that DXF leave it out and count it. Proxy and custom entities from a DWG can be left out too.
+- Constraints are stored data to Vellum. It does not solve them or run dynamic block actions, so an edit does not move what a constraint ties to it.
+- Password protected R2007 drawings cannot be opened, and nothing is saved with a password.
+- Civil 3D and Architecture support varies by object and version. Connected grading edits and changes to existing sites need further testing.
+- An audit checks the records Vellum understands. It cannot show that every record survived a conversion.
+
+**Plots**
+
+- There is no hidden-line removal. No visual style hides what lies behind another object.
+- Referenced raster images are not drawn and wipeouts mask nothing.
+- Without `--font-dir`, text is drawn in the built-in stroke font. Custom arrowheads, complex annotation, clipped references and modeler surfaces can differ from the program that made the drawing.
+
+See [drawing formats](files.md), [plotting](plot.md), [dynamic blocks](dynamic-blocks.md), [Civil objects](civil.md), [Architecture](architecture.md) and [port progress](port.md). The port is in progress.
 
 ## Packaging
 

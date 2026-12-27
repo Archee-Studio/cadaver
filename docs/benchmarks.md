@@ -4,6 +4,8 @@
 
 Measured on 100,000-entity stress drawings (10-iteration median) on Apple Silicon. Both `Vellum` (Blood, `--opt 3 --lto thin`) and `acadrust` (Rust, `--release`) run on the same drawings with matching handles, entity counts, and bounding boxes.
 
+These figures arrived with the first commit of the port, `c776b710`, and the measured build was not recorded. They do not describe current main: its macOS arm64 release binary, for one, is 8.5 MB.
+
 ## Results
 
 | Workload | Metric | Vellum (Blood) | acadrust (Rust) | AutoCAD 2027 |
@@ -26,14 +28,9 @@ Measured on 100,000-entity stress drawings (10-iteration median) on Apple Silico
 
 *\*`AcCoreConsole` wall-clock time includes process and Qt startup.*
 
-## AutoCAD check
-
-Writer outputs pass `AcCoreConsole _.AUDIT _N` with `0 errors / 0 fixed / 0 erased`: `AC1032` DWG, `AC1018` DWG, `AC1009` DWG, R12 DXF, delta DXF, and binary delta DWG.
-
 ## Reproduce
 
 ```sh
-blood test pkg/bits --release
 vellum bench path/to/drawing.dxf
 vellum bench path/to/drawing.dwg
 ```
@@ -47,9 +44,11 @@ blood build examples/headless-pipeline --release -o /tmp/headless-pipeline
 /tmp/headless-pipeline --stress --out /tmp/network
 ```
 
-This preset generates one million entities and translates 1,024 circles distributed across the network. It fails if the open counts or spatial counts disagree, the handle lookup misses, the patch falls back to a full rewrite, the semantic diff deviates from 1,024 changes and 998,976 unchanged entities, or the internal audit reports a problem. AutoCAD 2027 for Mac counted one million entities on both files and found zero errors and zero erasures on copies.
+This preset generates one million entities and translates 1,024 circles distributed across the network. It fails if the open counts or spatial counts disagree, the handle lookup misses, the patch falls back to a full rewrite, the semantic diff deviates from 1,024 changes and 998,976 unchanged entities, or the internal audit reports a problem.
 
 ### Linux results
+
+These figures were added in `92988fe7`; the measured build was not recorded.
 
 Medians of five consecutive release runs on a four-CPU Linux x86-64 VM with Blood 0.0.24. The original file occupied 18,293,383 bytes. Each reader started with the bytes in memory. The measurements exclude disk I/O.
 
@@ -71,7 +70,7 @@ An independent comparison checked ordered handles, entity kinds, 8.1 million bin
 
 ### Parallel reader and page cache
 
-A follow-up run on the same four-CPU VM alternated the old and new executables five times each. The new reader decodes each catalog shard directly and appends numeric columns in bulk. The patcher addresses edited pages by index. Both original drawings matched byte for byte, as did both patched drawings.
+Added in `7ea1a567`. A follow-up run on the same four-CPU VM alternated the old and new executables five times each. The new reader decodes each catalog shard directly and appends numeric columns in bulk. The patcher addresses edited pages by index. Both original drawings matched byte for byte, as did both patched drawings.
 
 | Operation | Before | After |
 | --- | ---: | ---: |
@@ -84,4 +83,4 @@ The single-thread reader and spatial query were unchanged. Their timings show th
 
 ### Reverse-order DXF edits
 
-One release executable compared the previous and new ordering routines on macOS. It translated 10,000 lines in reverse file order in a 1,047,035-byte text DXF. After two warmups, 24 paired trials alternated which routine ran first. The median write took 138.93 ms with insertion sorting and 3.03 ms with packed keys. Each pair produced identical 1,047,051-byte output. The machine was shared. This case stresses ordering and does not predict the cost of a single edit.
+Added in `344d85ba`. One release executable compared the previous and new ordering routines on macOS. It translated 10,000 lines in reverse file order in a 1,047,035-byte text DXF. After two warmups, 24 paired trials alternated which routine ran first. The median write took 138.93 ms with insertion sorting and 3.03 ms with packed keys. Each pair produced identical 1,047,051-byte output. The machine was shared. This case stresses ordering and does not predict the cost of a single edit.
