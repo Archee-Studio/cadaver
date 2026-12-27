@@ -28,6 +28,8 @@ DXF from R2007 onward uses UTF-8. Earlier drawings declare their encoding in `$D
 
 `dxf.codepage` maps the 44 DWG indices and DXF aliases. Single-byte pages use an upper-half table with a separate Arabic percent sign for DOS864. `bits.cjk` handles Shift JIS, GBK, Big5, Korean and Johab. Johab reuses the Korean table for KS rows. An invalid unit becomes U+FFFD.
 
+For R13 through R2004, set `CadDocument.code_page` or `ExtendedDxfDoc.header.code_page` before writing. A legacy DXF read sets this field automatically. Full saves and edits use native bytes when they decode back to the original character. For an unavailable character the writer emits `\U+XXXX`, with two escapes for a surrogate pair. A literal backslash starting an escape is protected. MTEXT is split again at 250 bytes after encoding. The R12 ASCII exporter continues to use Unicode escapes for non-ASCII text.
+
 Each nonempty row in `bits/cjk_pages.blood` covers 256 codes. The first 64 bytes store sixteen groups of a 16-bit occupancy mask and an 8-bit count of preceding values. A population count below the queried bit locates the value in the packed tail. Each value takes three six-bit digits, least significant first, starting at ASCII 48 and skipping the backslash. This permits direct lookup in both directions without runtime table construction. See [third-party notices](../THIRD_PARTY_NOTICES.md) for the data sources.
 
 ## Text and columns
