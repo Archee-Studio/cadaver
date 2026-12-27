@@ -113,3 +113,5 @@ The identifier of a new pipe or structure comes from its handle, so the same edi
 The default Civil style trees an edit writes into a drawing without them carry zero time stamps, where acadrust writes the clock.
 
 A pipe whose two ends are equal is refused, also when it is added by size, where acadrust writes it. A section view whose origin has a zero or one coordinate is moved, where acadrust refuses it.
+
+MTEXT: an SHX font is written back with `\F` and keeps a comma in its name, which names the big font beside it, where acadrust writes `\f` and splits it. `\p;` takes its semicolon. Indents inside `\p` may start with a point or a minus. A height or width code of zero or without a finite number is ignored. Stacked text keeps an escaped semicolon.
