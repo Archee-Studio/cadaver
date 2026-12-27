@@ -30,6 +30,12 @@ Pass a `dwg.headers.Limits` value to `dwg.reader.read_dwg_limited(data, limits)`
 
 The limits apply to section extraction from R13 onward. R13 through R2000 use absolute object offsets, so the retained copy of the file also counts against the total. Memory for the input, decoded entities and temporary worker buffers is separate. Annotations and spatial filters reuse the extracted object bytes.
 
+## R2007 page metadata
+
+`dwg.headers.read_metadata21(data)` reads the AC1021 file directory without decoding the drawing sections. The result includes file and section sizes, page counts, both copies of the map addresses, CRC values and seeds. Call `crc_valid()` to check just the directory checksum.
+
+`dwg.headers.R2007Metadata.from_bytes(bytes)` accepts the 272-byte decoded directory. `to_bytes()` preserves every word, including the stored checksum. After editing a field, assign `header.header_crc64 = header.computed_crc()` before encoding the directory.
+
 ## Handle sections
 
 Pass the decompressed `AcDb:Handles` bytes to `dwg.sections.read_checked_handles` for a structural check and a separate `crc_valid` flag. On damage, inspect the recovered `entries` even if `complete` is false. The ordinary reader skips checksums. Both stop an incomplete pair before the next checksum. Binary delta edits require a complete map with valid checksums.
