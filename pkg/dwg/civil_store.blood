@@ -1,5 +1,14 @@
 namespace dwg.aec
 
+struct PendingDictionary {
+    handle: u64
+    owner: u64
+    hard: bool = false
+    fresh: bool = false
+    names: Vec<str> = Vec.new<str>()
+    targets: Vec<u64> = Vec.new<u64>()
+}
+
 struct Stored {
     data: Vec<u8>
     scan: DwgScan
@@ -12,8 +21,10 @@ struct Stored {
     reactors: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
     layers: Map<u64, u64> = Map.new<u64, u64>()
     gone: Vec<u64> = Vec.new<u64>()
-    dictionaries: Vec<u64> = Vec.new<u64>()
-    entries: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    dictionaries: Vec<PendingDictionary> = Vec.new<PendingDictionary>()
+    extended: Vec<u64> = Vec.new<u64>()
+    extensions: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    owned: Map<u64, u64> = Map.new<u64, u64>()
     named: u64
     next: u64
 }
@@ -214,8 +225,98 @@ fn Stored.rewritten(s: Stored, body: Body) -> Option<Vec<u8>> {
     .Some(stored_record(move b, body))
 }
 
-fn Stored.appended_entry(s: Stored, dictionary: u64, name: str, target: u64) -> Option<Vec<u8>> {
+fn Stored.stored_entries(s: Stored, dictionary: u64) -> Option<(Vec<str>, Vec<u64>)> {
     let row = s.scan.records[s.rows.lookup(dictionary) ?? return .None]
+    let data = s.scan.object_bytes.view_of()
+    let rec = read_object_record_at(data, row.span_start.to_u64(), .AC1032)
+    if !rec.ok || !row.is_object { return .None }
+    let _ = dwg.objects_reader.read_common_non_entity_data(mut rec.mr, data, .AC1032)
+    let count = rec.mr.main.read_bit_long(data)
+    let _ = rec.mr.main.read_bit_short(data)
+    let _ = rec.mr.main.read_byte(data)
+    if count < 0i32 || count > 100000i32 || rec.mr.main.has_error { return .None }
+    let names = Vec.new<str>()
+    let targets = Vec.new<u64>()
+    for _ in 0i32..count {
+        names.push(rec.mr.read_variable_text(data))
+        targets.push(rec.mr.read_handle_resolved(data))
+    }
+    if rec.mr.text.has_error || rec.mr.handle.has_error { return .None }
+    .Some((move names, move targets))
+}
+
+fn Stored.pending_dictionary(s: Stored, handle: u64) -> Option<u64> {
+    for i in 0u64..s.dictionaries.len() { if s.dictionaries[i].handle == handle { return .Some(i) } }
+    .None
+}
+
+fn Stored.entry_of(s: Stored, dictionary: u64, name: str) -> Option<u64> {
+    if s.pending_dictionary(dictionary) is .Some(at) {
+        for i in 0u64..s.dictionaries[at].names.len() {
+            if model.objects.eq_ignore_ascii_case(s.dictionaries[at].names[i], name) { return .Some(s.dictionaries[at].targets[i]) }
+        }
+    }
+    let held = s.stored_entries(dictionary) ?? return .None
+    for i in 0u64..held.0.len() {
+        if model.objects.eq_ignore_ascii_case(held.0[i], name) { return .Some(held.1[i]) }
+    }
+    .None
+}
+
+fn Stored.dictionary_add(mut s: Stored, dictionary: u64, name: str, target: u64) -> bool {
+    if s.entry_of(dictionary, name) is .Some(_) { return false }
+    if s.pending_dictionary(dictionary) is .None {
+        if !s.rows.contains(dictionary) { return false }
+        s.dictionaries.push(PendingDictionary { handle: dictionary, owner: 0u64 })
+    }
+    let at = s.pending_dictionary(dictionary) ?? return false
+    s.dictionaries[at].names.push(name.clone())
+    s.dictionaries[at].targets.push(target)
+    true
+}
+
+fn Stored.dictionary_new(mut s: Stored, owner: u64, hard: bool) -> u64 {
+    let handle = s.allocate()
+    s.dictionaries.push(PendingDictionary { handle, owner, hard, fresh: true })
+    handle
+}
+
+fn Stored.extension_dictionary(mut s: Stored, object: u64) -> u64 fails { Error } {
+    if s.owned.lookup(object) is .Some(held) { return held }
+    let handle = s.next
+    let (existing, record) = try { dwg.delta.record_with_extension(s.data.view_of(), object, handle)? }
+    catch { dwg.delta.Error { msg } => fail Error { msg } }
+    if existing != 0u64 {
+        s.owned.insert(object, existing)
+        return existing
+    }
+    let made = s.dictionary_new(object, false)
+    s.extended.push(object)
+    s.extensions.push(move record)
+    s.owned.insert(object, made)
+    made
+}
+
+fn Stored.dictionary_record(s: Stored, at: u64) -> Option<Vec<u8>> {
+    let held = s.dictionaries[at]
+    let code = if held.hard { 3u8 } else { 2u8 }
+    if held.fresh {
+        let b = dwg.writer_ac32.ObjBuilder32.new()
+        let reactors = Vec.new<u64>()
+        reactors.push(held.owner)
+        dwg.writer_ac32.ob_common_reactors(mut b, 42i16, held.handle, held.owner, 0u64, reactors.view_of())
+        b.main.write_bit_long(held.names.len().to_i32())
+        b.main.write_bit_short(1i16)
+        b.main.write_byte(if held.hard { 1u8 } else { 0u8 })
+        for i in 0u64..held.names.len() {
+            b.text.write_variable_text(held.names[i])
+            b.handle.write_handle(code, held.targets[i])
+        }
+        let (payload, tail) = b.finish_three_stream()
+        let start = payload.len() * 8u64 - tail
+        return .Some(dwg.delta.wrap_body(move payload, start))
+    }
+    let row = s.scan.records[s.rows.lookup(held.handle) ?? return .None]
     let data = s.scan.object_bytes.view_of()
     let rec = read_object_record_at(data, row.span_start.to_u64(), .AC1032)
     if !rec.ok { return .None }
@@ -228,32 +329,25 @@ fn Stored.appended_entry(s: Stored, dictionary: u64, name: str, target: u64) -> 
     let hard = rec.mr.main.read_byte(data)
     if count <= 0i32 || count > 100000i32 || text < 0i64 || rec.mr.main.has_error { return .None }
     for _ in 0i32..count {
-        let held = rec.mr.read_variable_text(data)
+        let _ = rec.mr.read_variable_text(data)
         let _ = rec.mr.read_handle_resolved(data)
-        if model.objects.eq_ignore_ascii_case(held, name) { return .None }
     }
     if rec.mr.text.has_error || rec.mr.handle.has_error { return .None }
     let raw = data[rec.mr.main.base..row.span_end.to_u64()]
     let b = dwg.writer_ac32.ObjBuilder32.new()
     dwg.delta.copy_bit_range(mut b.main, raw, 0u64, counted)
-    b.main.write_bit_long(count + 1i32)
+    b.main.write_bit_long(count + held.names.len().to_i32())
     b.main.write_bit_short(cloning)
     b.main.write_byte(hard)
     dwg.delta.copy_bit_range(mut b.text, raw, text.to_u64(), rec.mr.text.text_stream_pos.to_u64())
-    b.text.write_variable_text(name)
     dwg.delta.copy_bit_range(mut b.handle, raw, refs, rec.mr.handle.bit_position())
-    b.handle.write_handle(2u8, target)
+    for i in 0u64..held.names.len() {
+        b.text.write_variable_text(held.names[i])
+        b.handle.write_handle(if hard != 0u8 { 3u8 } else { 2u8 }, held.targets[i])
+    }
     let (payload, tail) = b.finish_three_stream()
-    let at = payload.len() * 8u64 - tail
-    .Some(dwg.delta.wrap_body(move payload, at))
-}
-
-fn Stored.dictionary_add(mut s: Stored, dictionary: u64, name: str, target: u64) -> bool {
-    for held in s.dictionaries { if held == dictionary { return false } }
-    let record = s.appended_entry(dictionary, name, target) ?? return false
-    s.dictionaries.push(dictionary)
-    s.entries.push(move record)
-    true
+    let at_bit = payload.len() * 8u64 - tail
+    .Some(dwg.delta.wrap_body(move payload, at_bit))
 }
 
 priv fn Stored.is_root(s: Stored, b: Body) -> bool {
@@ -339,7 +433,7 @@ priv fn grown_classes(section: [u8], fresh: [dwg.sections.DwgClass]) -> Option<V
 }
 
 fn Stored.finish(mut s: Stored) -> Vec<u8> fails { Error } {
-    if s.pending.is_empty() && s.dictionaries.is_empty() && s.gone.is_empty() { return s.data.clone() }
+    if s.pending.is_empty() && s.dictionaries.is_empty() && s.gone.is_empty() && s.extended.is_empty() { return s.data.clone() }
     let plan = dwg.delta.RecordPlan.new()
     let i = 0u64
     while i < s.pending.len() {
@@ -357,14 +451,61 @@ fn Stored.finish(mut s: Stored) -> Vec<u8> fails { Error } {
         }
         i = i + 1u64
     }
-    i = 0u64
-    while i < s.dictionaries.len() {
-        let _ = plan.change(s.dictionaries[i], s.entries[i].clone())
-        i = i + 1u64
+    for k in 0u64..s.extended.len() { let _ = plan.change(s.extended[k], s.extensions[k].clone()) }
+    for k in 0u64..s.dictionaries.len() {
+        let record = s.dictionary_record(k) ?? fail Error { msg: "A dictionary cannot be written" }
+        if s.dictionaries[k].fresh { let _ = plan.add(s.dictionaries[k].handle, move record) }
+        else { let _ = plan.change(s.dictionaries[k].handle, move record) }
     }
     for handle in s.gone { let _ = plan.remove(handle) }
     if !s.fresh.is_empty() {
         plan.replace_classes(grown_classes(s.section.view_of(), s.fresh.view_of()) ?? fail Error { msg: "The class section cannot be extended" })
     }
     try { dwg.delta.patch_record_plan(s.data.view_of(), plan)? } catch { dwg.delta.Error { msg } => fail Error { msg } }
+}
+
+fn Body.links(b: Body) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let raw = b.references.buffer.view_of()
+    let r = bits.stream.BitCursor.slice(0u64, raw.len(), .AC1032)
+    while r.remaining_bits() >= 8u64 {
+        let before = r.remaining_bits()
+        let (code, value) = r.read_handle(raw)
+        if r.has_error || r.remaining_bits() >= before { break }
+        out.push(match code {
+            6u8 => b.handle + 1u64
+            8u8 => b.handle - 1u64
+            10u8 => b.handle + value
+            12u8 => b.handle - value
+            _ => value
+        })
+    }
+    out
+}
+
+fn Stored.links(s: Stored, handle: u64) -> Vec<u64> {
+    if s.body(handle) is .Some(b) { return b.links() }
+    Vec.new<u64>()
+}
+
+fn Stored.civil_records(s: Stored) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for row in s.scan.records {
+        if row.dxf_name.starts_with("AECC_") && !s.gone.contains(row.handle) { out.push(row.handle) }
+    }
+    for b in s.pending {
+        if !s.rows.contains(b.handle) && b.dxf_name.starts_with("AECC_") { out.push(b.handle) }
+    }
+    out
+}
+
+fn Stored.node_remove(mut s: Stored, node: u64, child: u64) -> bool {
+    let b = s.body(node) ?? return false
+    let c = collection(b) ?? return false
+    let kept = Vec.new<Member>()
+    for held in c.children { if held.handle != child { kept.push(Member { key: held.key, handle: held.handle, name: held.name.clone() }) } }
+    if kept.len() == c.children.len() { return false }
+    c.children = move kept
+    if !c.store(mut b, false) { return false }
+    s.put(move b)
 }

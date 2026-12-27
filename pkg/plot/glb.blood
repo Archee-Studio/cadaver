@@ -7,9 +7,72 @@ struct ModelOutput {
     surfaces: Vec<solid.split.Surface> = Vec.new<solid.split.Surface>()
     points: Vec<model.types.Vec3> = Vec.new<model.types.Vec3>()
     normals: Vec<model.types.Vec3> = Vec.new<model.types.Vec3>()
+    material_apps: Vec<str> = Vec.new<str>()
+    chain: Vec<u64> = Vec.new<u64>()
+    by_top: bool = false
+    tops: Vec<u64> = Vec.new<u64>()
+    slots: Map<u64, u64> = Map.new<u64, u64>()
+    held: Vec<solid.gltf.Builder> = Vec.new<solid.gltf.Builder>()
+}
+
+fn ModelOutput.tracks(sink: ModelOutput) -> bool { sink.by_top || !sink.material_apps.is_empty() }
+
+priv fn without_category(name: str) -> str {
+    if !name.ends_with(")") { return name.clone() }
+    let found = try { Option.Some(std.text.rsplit_once(name, " (")?) } catch { std.NotFound { .. } => Option<std.text.Pair>.None }
+    let pair = found ?? return name.clone()
+    if pair.before.trim().len() == 0u64 { return name.clone() }
+    pair.before.clone()
+}
+
+priv fn tag_of(d: model.doc.CadDocument, handle: u64, app: str) -> Option<str> {
+    let at = d.attached.find(handle) ?? return .None
+    let wanted = std.text.upper(app)
+    for held in d.attached.items[at].apps {
+        if std.text.upper(held.app_name) != wanted { continue }
+        for value in held.values {
+            if value is .Str(text) {
+                if text.trim().len() > 0u64 { return .Some(without_category(text)) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn material_tag(d: model.doc.CadDocument, handle: u64, chain: Vec<u64>, apps: Vec<str>) -> Option<(str, str)> {
+    for app in apps {
+        if tag_of(d, handle, app) is .Some(name) { return .Some((name.clone(), app.clone())) }
+        let k = chain.len()
+        while k > 0u64 {
+            k = k - 1u64
+            if tag_of(d, chain[k], app) is .Some(name) { return .Some((name.clone(), app.clone())) }
+        }
+    }
+    .None
 }
 
 fn ModelOutput.place(mut sink: ModelOutput, d: model.doc.CadDocument, style: SourceRange, m: model.transform.Mat4, placed: bool) {
+    if !placed { sink.chain.clear() }
+    if !sink.by_top {
+        sink.draw(d, style, m, placed)
+        return
+    }
+    let top = if sink.chain.is_empty() { style.handle } else { sink.chain[0u64] }
+    let slot = sink.slots.lookup(top) ?? {
+        let next = sink.held.len()
+        sink.slots.insert(top, next)
+        sink.tops.push(top)
+        sink.held.push(move solid.gltf.Builder { settings: sink.writer.settings })
+        next
+    }
+    let part = std.mem.replace(mut sink.held[slot], solid.gltf.Builder { settings: sink.writer.settings })
+    let main = std.mem.replace(mut sink.writer, move part)
+    sink.draw(d, style, m, placed)
+    let done = std.mem.replace(mut sink.writer, move main)
+    sink.held[slot] = move done
+}
+
+priv fn ModelOutput.draw(mut sink: ModelOutput, d: model.doc.CadDocument, style: SourceRange, m: model.transform.Mat4, placed: bool) {
     if (style.flags & 2u16) != 0u16 || (style.owner == 0u64 && (style.flags & 1u16) != 0u16) || sink.paper.contains(style.owner) { return }
     let opacity = 1.0f32
     if d.tables.layers.get_view(model.tables.LayerId { id:style.layer }) is .Some(layer) {
@@ -22,6 +85,12 @@ fn ModelOutput.place(mut sink: ModelOutput, d: model.doc.CadDocument, style: Sou
     }
     let rgb = model_rgb(d,style)
     let paint = solid.gltf.Paint { layer:d.tables.layer_name(style.layer), rgb, opacity, double_sided:style.geometry != .Body }
+    if !sink.material_apps.is_empty() {
+        if material_tag(d, style.handle, sink.chain, sink.material_apps) is .Some(found) {
+            paint.tag = found.0.clone()
+            paint.app = found.1.clone()
+        }
+    }
     let i = style.first_triangle
     if style.geometry == .Face {
         let c = model.entities.solid_corners(d.solids,i)
@@ -171,8 +240,7 @@ priv fn ModelOutput.extended(mut sink: ModelOutput, mut input: Scene, d: model.d
     merge_sources(mut input,split)
 }
 
-pub fn export_glb(d: model.doc.CadDocument, ext: Option<model.entities_ext.ExtendedEntities>, settings: solid.gltf.Settings) -> solid.gltf.Export fails { solid.gltf.Error } {
-    let sink = ModelOutput { active:true, writer:solid.gltf.Builder { settings } }
+priv fn ModelOutput.collect(mut sink: ModelOutput, d: model.doc.CadDocument, ext: Option<model.entities_ext.ExtendedEntities>, tol: f64) {
     let input = Scene.new()
     let i = 0u64
     while i < d.tables.block_records.len() {
@@ -183,12 +251,38 @@ pub fn export_glb(d: model.doc.CadDocument, ext: Option<model.entities_ext.Exten
         i = i+1u64
     }
     sink.faces(mut input,d)
-    if ext is .Some(e) { sink.extended(mut input,d,e,settings.chord_tolerance ?? 0.1) }
+    if ext is .Some(e) { sink.extended(mut input,d,e,tol) }
     if !input.sources.is_empty() {
         let plan = model.blocks.Plan.from_tables(d.tables)
         let out = Scene.new()
         walk_blocks(d,input,Vec.new<Picture>(),mut plan,mut out,mut sink)
         sink.writer.report.dropped = sink.writer.report.dropped+out.skipped_inserts
     }
+}
+
+pub fn export_glb(d: model.doc.CadDocument, ext: Option<model.entities_ext.ExtendedEntities>, settings: solid.gltf.Settings) -> solid.gltf.Export fails { solid.gltf.Error } {
+    export_glb_tagged(d, ext, settings, Vec.new<str>())?
+}
+
+pub fn export_glb_tagged(d: model.doc.CadDocument, ext: Option<model.entities_ext.ExtendedEntities>, settings: solid.gltf.Settings, move material_apps: Vec<str>) -> solid.gltf.Export fails { solid.gltf.Error } {
+    let sink = ModelOutput { active:true, writer:solid.gltf.Builder { settings }, material_apps }
+    sink.collect(d, ext, settings.chord_tolerance ?? 0.1)
     solid.gltf.Builder.finish(move sink.writer)?
+}
+
+pub struct PartExport {
+    pub handle: u64
+    pub glb: solid.gltf.Export
+}
+
+pub fn export_glb_parts(d: model.doc.CadDocument, ext: Option<model.entities_ext.ExtendedEntities>, settings: solid.gltf.Settings, move material_apps: Vec<str>) -> Vec<PartExport> fails { solid.gltf.Error } {
+    let sink = ModelOutput { active:true, writer:solid.gltf.Builder { settings }, material_apps, by_top: true }
+    sink.collect(d, ext, settings.chord_tolerance ?? 0.1)
+    let out = Vec.new<PartExport>()
+    for i in 0u64..sink.held.len() {
+        let part = std.mem.replace(mut sink.held[i], solid.gltf.Builder { settings })
+        let built = solid.gltf.Builder.finish(move part)?
+        if built.report.triangles > 0u64 { out.push(move PartExport { handle: sink.tops[i], glb: move built }) }
+    }
+    move out
 }
