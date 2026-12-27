@@ -477,7 +477,7 @@ fn next_ws_token(line: [u8], mut pos: u64) -> Option<(u64, u64)> {
     .Some((s, pos))
 }
 
-fn read_counted_at_str(line: [u8], mut pos: u64) -> Option<str> {
+fn counted_span(line: [u8], mut pos: u64) -> Option<(u64, u64)> {
     let n: u64 = line.len()
     while pos < n && is_hws(line[pos]) { pos = pos + 1u64 }
     if pos >= n || line[pos] != 64u8 { return .None }
@@ -499,9 +499,14 @@ fn read_counted_at_str(line: [u8], mut pos: u64) -> Option<str> {
         .None => return .None,
     }
     if end > n { return .None }
-    let s: str = str_of_slice(line[pos..end])
+    let start = pos
     pos = end
-    .Some(s)
+    .Some((start, end))
+}
+
+fn read_counted_at_str(line: [u8], mut pos: u64) -> Option<str> {
+    if counted_span(line, mut pos) is .Some((start, end)) { return .Some(str_of_slice(line[start..end])) }
+    .None
 }
 
 fn read_legacy_len_str(line: [u8], mut pos: u64) -> Option<str> {
@@ -664,39 +669,6 @@ fn is_v400_normalized_base(base: str) -> bool {
         || base == "pcurve"
 }
 
-fn starts_sat_record(fragment: [u8]) -> bool {
-    let t: [u8] = trim_slice(fragment)
-    if t.len() == 0u64 { return false }
-    let p: u64 = 0u64
-    let (s0, e0) = match next_ws_token(t, mut p) {
-        .Some(pair) => pair,
-        .None => return false,
-    }
-    let first: [u8] = t[s0..e0]
-    if starts_with_ascii(first, 0u64, "End-of-ACIS-data")
-        || starts_with_ascii(first, 0u64, "End-of-ASM-data")
-    {
-        return true
-    }
-    let name: [u8] = if looks_like_negative_index(first) {
-        match next_ws_token(t, mut p) {
-            .Some((s1, e1)) => t[s1..e1],
-            .None => return false,
-        }
-    } else {
-        first
-    }
-    if name.len() == 0u64 { return false }
-    let c0: u8 = name[0u64]
-    if !((c0 >= 97u8 && c0 <= 122u8) || (c0 >= 65u8 && c0 <= 90u8) || c0 == 95u8) {
-        return false
-    }
-    match next_ws_token(t, mut p) {
-        .Some((s2, e2)) => e2 > s2 && t[s2] == 36u8,
-        .None => false,
-    }
-}
-
 priv fn push_sense_or_side(ident: str, mut sense: bool, mut single: bool) {
     if ident == "reversed" || ident == "reversed_v" {
         sense = false
@@ -709,26 +681,33 @@ priv fn push_sense_or_side(ident: str, mut sense: bool, mut single: bool) {
     }
 }
 
-fn find_end_marker_offset(data: [u8]) -> Option<u64> {
-    let n: u64 = data.len()
-    let i: u64 = 0u64
-    while i < n {
-        if data[i] == 69u8 {
-            if starts_with_ascii(data, i, "End-of-ACIS-data")
-                || starts_with_ascii(data, i, "End-of-ASM-data")
-            {
-                return .Some(i)
-            }
+fn sat_piece(data: [u8], version: i32, mut pos: u64) -> [u8] fails { Error } {
+    let start = pos
+    while pos < data.len() {
+        let c = data[pos]
+        if c == 35u8 {
+            pos = pos + 1u64
+            return data[start..pos - 1u64]
         }
-        i = i + 1u64
+        if c == 64u8 && version >= 700i32 && (pos == start || is_ws_byte(data[pos - 1u64])) {
+            if counted_span(data, mut pos) is .None { fail Error { msg: "Invalid SAT string length" } }
+            continue
+        }
+        if c == 69u8 && (starts_with_ascii(data, pos, "End-of-ACIS-data") || starts_with_ascii(data, pos, "End-of-ASM-data")) {
+            let end = pos
+            pos = data.len()
+            return data[start..end]
+        }
+        pos = pos + 1u64
     }
-    .None
+    data[start..pos]
 }
 
 fn parse_single_sat_record(
     raw: [u8],
     version: i32,
     mut auto_index: i64,
+    index_fields: bool,
 ) -> Option<AcisRecord> {
     let text: [u8] = trim_slice(raw)
     if text.len() == 0u64 {
@@ -795,7 +774,7 @@ fn parse_single_sat_record(
     let refs: Vec<i64> = Vec.new<i64>()
     let nums: Vec<f64> = Vec.new<f64>()
     let strings: Vec<str> = Vec.new<str>()
-    let tokens: Vec<AcisToken> = Vec.new<AcisToken>()
+    let tokens = Vec.with_capacity<AcisToken>(if index_fields { 4u64 } else { 16u64 })
     let sense: bool = true
     let sidedness_single: bool = true
 
@@ -813,7 +792,7 @@ fn parse_single_sat_record(
         if use_counted && text[pos] == 64u8 {
             match read_counted_at_str(text, mut pos) {
                 .Some(s) => {
-                    strings.push(s.clone())
+                    if index_fields { strings.push(s.clone()) }
                     tokens.push(AcisToken.Str(s))
                 }
                 .None => {
@@ -840,7 +819,7 @@ fn parse_single_sat_record(
         if tok.len() == 0u64 { continue }
         if tok[0u64] == 36u8 && tok.len() > 1u64 {
             let ptr: i64 = parse_strict_i64(tok[1u64..tok.len()]) ?? -1i64
-            refs.push(ptr)
+            if index_fields { refs.push(ptr) }
             tokens.push(AcisToken.Pointer(ptr))
         } else if bytes_eq_str(tok, "T") {
             tokens.push(AcisToken.Bool(true))
@@ -849,18 +828,18 @@ fn parse_single_sat_record(
         } else {
             match parse_strict_i64(tok) {
                 .Some(iv) => {
-                    nums.push(iv.to_f64())
+                    if index_fields { nums.push(iv.to_f64()) }
                     tokens.push(AcisToken.Int(iv))
                 }
                 .None => match parse_strict_f64(tok) {
                     .Some(fv) => {
-                        nums.push(fv)
+                        if index_fields { nums.push(fv) }
                         tokens.push(AcisToken.Float(fv))
                     }
                     .None => {
                         let ident: str = str_of_slice(tok)
-                        push_sense_or_side(ident, mut sense, mut sidedness_single)
-                        strings.push(ident.clone())
+                        if index_fields { push_sense_or_side(ident, mut sense, mut sidedness_single) }
+                        if index_fields { strings.push(ident.clone()) }
                         tokens.push(AcisToken.Ident(ident))
                     }
                 },
@@ -973,13 +952,10 @@ fn strip_newlines_vec(data: [u8]) -> Vec<u8> {
     out
 }
 
-pub fn parse_sat_records(text: str) -> AcisModel fails { Error } {
-    let raw: Vec<u8> = std.bytes.of_str(text)
-    let data: [u8] = trim_slice(raw.view_of())
+fn sat_header(data: [u8], mut pos: u64) -> AcisHeaderInfo fails { Error } {
     if data.len() == 0u64 {
         fail Error { msg: "SAT input is empty" }
     }
-    let pos: u64 = 0u64
     let (h0, h1) = match next_line_range(data, mut pos) {
         .Some(pair) => pair,
         .None => fail Error { msg: "SAT header line missing" },
@@ -1016,98 +992,38 @@ pub fn parse_sat_records(text: str) -> AcisModel fails { Error } {
         }
     }
 
-    let flat: Vec<u8> = strip_newlines_vec(data[pos..data.len()])
-    let flat_view: [u8] = flat.view_of()
-    let records: Vec<AcisRecord> = Vec.new<AcisRecord>()
-    let auto_index: i64 = 0i64
-
-    let chunk_starts: Vec<u64> = Vec.new<u64>()
-    let chunk_ends: Vec<u64> = Vec.new<u64>()
-
-    let ci: u64 = 0u64
-    let seg_start: u64 = 0u64
-    let fn_len: u64 = flat_view.len()
-    while ci < fn_len {
-        if flat_view[ci] == 35u8 {
-            if chunk_starts.len() == 0u64 {
-                chunk_starts.push(seg_start)
-                chunk_ends.push(ci)
-            } else {
-                if starts_sat_record(flat_view[seg_start..ci]) {
-                    chunk_starts.push(seg_start)
-                    chunk_ends.push(ci)
-                } else {
-                    let last_i: u64 = chunk_ends.len() - 1u64
-                    chunk_ends[last_i] = ci
-                }
-            }
-            seg_start = ci + 1u64
-        }
-        ci = ci + 1u64
+    AcisHeaderInfo {
+        version,
+        num_records: num_records_hdr,
+        num_bodies,
+        has_history,
+        is_asm: starts_with_ascii(std.bytes.of_str(product_version).view_of(), 0u64, "ASM"),
+        product_id,
+        product_version,
+        date,
+        spatial_resolution,
+        normal_tolerance,
+        resfit_tolerance,
     }
-    if seg_start < fn_len {
-        if chunk_starts.len() == 0u64 || starts_sat_record(flat_view[seg_start..fn_len]) {
-            chunk_starts.push(seg_start)
-            chunk_ends.push(fn_len)
-        } else {
-            let last_i: u64 = chunk_ends.len() - 1u64
-            chunk_ends[last_i] = fn_len
+}
+
+pub fn parse_sat_records(text: str) -> AcisModel fails { Error } {
+    let raw = std.bytes.of_str(text)
+    let data = trim_slice(raw.view_of())
+    let pos = 0u64
+    let header = sat_header(data, mut pos)?
+    let flat = strip_newlines_vec(data[pos..data.len()])
+    let records = Vec.new<AcisRecord>()
+    let auto_index = 0i64
+    pos = 0u64
+    while pos < flat.len() {
+        let piece = sat_piece(flat.view_of(), header.version, mut pos)?
+        if parse_single_sat_record(piece, header.version, mut auto_index, true) is .Some(rec) {
+            records.push(move rec)
         }
     }
-
-    let k: u64 = 0u64
-    while k < chunk_starts.len() {
-        let piece: [u8] = trim_slice(flat_view[chunk_starts[k]..chunk_ends[k]])
-        k = k + 1u64
-        if piece.len() == 0u64 { continue }
-        if starts_with_ascii(piece, 0u64, "End-of-ACIS-data")
-            || starts_with_ascii(piece, 0u64, "End-of-ASM-data")
-        {
-            break
-        }
-        match find_end_marker_offset(piece) {
-            .Some(end_off) => {
-                let before: [u8] = trim_slice(piece[0u64..end_off])
-                if before.len() > 0u64 {
-                    match parse_single_sat_record(before, version, mut auto_index) {
-                        .Some(rec) => { records.push(move rec) }
-                        .None => {}
-                    }
-                }
-                break
-            }
-            .None => {
-                match parse_single_sat_record(piece, version, mut auto_index) {
-                    .Some(rec) => { records.push(move rec) }
-                    .None => {}
-                }
-            }
-        }
-    }
-
-    let is_asm: bool = starts_with_ascii(std.bytes.of_str(product_version).view_of(), 0u64, "ASM")
-    let final_count: i32 = if records.len() > 0u64 {
-        records.len().to_i32()
-    } else {
-        num_records_hdr
-    }
-
-    AcisModel {
-        header: AcisHeaderInfo {
-            version,
-            num_records: final_count,
-            num_bodies,
-            has_history,
-            is_asm,
-            product_id,
-            product_version,
-            date,
-            spatial_resolution,
-            normal_tolerance,
-            resfit_tolerance,
-        },
-        records: move records,
-    }
+    if records.len() > 0u64 { header.num_records = records.len().to_i32() }
+    AcisModel { header, records: move records }
 }
 
 fn sab_read_u32(data: [u8], mut pos: u64) -> u32 fails { Error } {
