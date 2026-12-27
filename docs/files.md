@@ -228,6 +228,8 @@ The DXF readers and the serial and parallel DWG readers store DIMSTYLE entries i
 
 R2018 output links DIMENSION and LEADER to their named styles and resolves arrow blocks against the new block table. Unknown styles use Standard. R2018 writes preserve text style links and omit custom dimension linetype references. Native true colors and measurement suffixes survive a DWG round trip. DXF output uses indexed colors.
 
+When a picture is absent, the plotter uses the named style for label height, color and numeric formatting. Use `model.dimensions.label` with a length in drawing units or an angle in degrees. It handles rounding, scale factors, precision, zero suppression, decimal commas, prefixes, suffixes and text overrides. A single space hides the label. The first `\X` starts a second line.
+
 The DWG reader uses block control order to resolve anonymous picture names. A dimension keeps its picture block across conversions. DXF group 70 bit 128 marks user placement of the text. DWG bit zero marks default placement.
 
 ## Feature control frames
