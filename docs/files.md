@@ -70,6 +70,10 @@ The filenames describe resources referenced by the drawing. Reading a drawing do
 
 MTEXT uses the built-in font advances for both wrapping and drawing. Width, tracking, oblique angle, inline color, stacked fractions and the entity line spacing factor affect the plot. An italic run without an explicit angle uses a 12 degree slant. Font family and bold weight remain stored in the style.
 
+Paragraph codes keep left, centered, right and decimal tab stops. A tab positions the following field using that field’s glyph advances, even when its style changes. With no later stop, the next tab falls on a multiple of four text heights. The `\px` form measures indents, margins and tab positions in text heights for the rest of the label.
+
+Use `Paragraph.line_pitch` for the baseline interval and `Paragraph.baseline_offset` for the distance from the top of a line to its baseline. Both take drawing units for height. The default pitch is five thirds of the height times the entity spacing factor. Exact spacing changes the first baseline too. Spacing before and after a paragraph always uses multiples of the entity height.
+
 ## Express Tools text
 
 `ARCALIGNEDTEXT` keeps the arc link separately from the owner. The DXF reader switches the meaning of group 330 at the `AcDbArcAlignedText` subclass. The DWG writer remaps that link to the new arc handle and stores size, scale, spacing and the three offsets as decimal strings. Use degrees for the arc angles in `ArcTextRow`.
@@ -92,7 +96,11 @@ For radial and diameter dimensions, `DimensionRow` uses `d1` for DXF group 10 an
 
 PDF, DWF and DGN references use separate dictionaries. Each entry identifies the source file and page, sheet or model. The extended readers link every placement to its definition by handle. The R2018 and DXF writers rebuild these dictionaries and record all placements as reactors. The ACAD `NOLOAD` marker survives conversion.
 
-A placement keeps its insertion point, extrusion direction, three scale factors, rotation, clipping polygon, contrast and fade. Use `clip_inverted` to edit the clipping direction. Angles in the model use degrees. The engine never opens a file named in an underlay and does not plot its contents.
+A placement keeps its insertion point, extrusion direction, three scale factors, rotation, clipping polygon, contrast and fade. Use `clip_inverted` to edit the clipping direction. Angles in the model use degrees. The engine never opens a path from a drawing.
+
+Use `vellum convert drawing.dwg plan.svg svg --underlay survey.dwf` to plot ASCII DWF line records. Repeat the option for more files. SVG, PDF and PNG honor placement, visibility, clipping, monochrome and fade. The compiler shares each decoded file between placements and limits expansion to eight million line or clip edge operations.
+
+In Blood, call `Drawing.bind_dwf(path, bytes)` after `Drawing.open_plot`. An exact normalized path takes priority over matching filenames. Unloaded definitions stay unloaded. The reader accepts finite coordinates in `(Line x,y x,y)` records and skips other opcodes. Packaged DWFx files and files without supported lines return an error. Page selection, contrast adjustment, PDF and DGN content remain unsupported.
 
 ## Drawing views and section lines
 
