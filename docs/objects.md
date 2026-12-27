@@ -16,6 +16,12 @@ For an existing DXF call `ExtendedDxfDoc.rename_dictionary_keys(handle, changes)
 
 Use source patches to keep ordinary entities and the original annotation data attached to them. `write_dxf_extended` writes the geometry held by the extended reader. That collection excludes ordinary geometry that can be needed to reconstruct annotative representations.
 
+## R13 to R2000 entity chains
+
+Use `catalog.entity_links(handle)` to read the previous and next entity handles in a block. The R2000 writer omits both references when the neighbors have consecutive handles and the previous handle is nonzero.
+
+`catalog.relinked_record(handle, previous, next)` returns one complete replacement record with its modular length and CRC. Pass zero at a chain endpoint. The caller assembles the block and handle map. To work on a raw body without framing, use `dwg.chain.read_links(bytes, version)` and `dwg.chain.relinked(bytes, version, previous, next)`. The latter returns `.None` for an unchanged or unreadable body. Only the link flag and the two references change.
+
 ## Legacy DXF object text
 
 Read the extended drawing before editing. It uses the source code page for dictionary keys, variable values, XRecords, group descriptions, sheet settings, image definitions and scale names. Supply Unicode text for replacements. Source patches keep the original character encoding in both text and binary DXF. A code page mismatch rejects the patch. Unchanged groups retain their source spelling when the record structure stays in place.
