@@ -586,3 +586,7 @@ A DXF is edited as text. Only the groups an operation changes are rewritten, so 
 DWG output is limited on purpose. The full DWG writers renumber handles and leave out records, so only `move` writes DWG, by patching the original records of simple entities with a `+Z` normal in R2004, R2010, R2013 and R2018 files. The result is read back and has to match the DXF result, or nothing is written.
 
 Anything that cannot be changed faithfully is refused with its handle and kind before a file is touched. That includes dimensions and tables, whose drawn pictures would not follow, a layout viewport for anything but `move` and `delete`, and records holding points the writer does not know, such as the fit points of a spline.
+
+## Linetypes in plots
+
+Plots cut lines, circles, arcs, ellipses, splines and 2D and 3D polylines to their linetype. The pattern runs across polyline vertices and is scaled by `$LTSCALE`. A block member on layer `0` or with a ByBlock linetype takes the linetype of its insert. A linetype or linetype scale set on one entity applies to ASCII DXF input only. DWG and binary DXF input use the layer linetype. Text and shapes inside a linetype are drawn on straight lines only. `PSLTSCALE` is not applied in layouts.
