@@ -53,3 +53,5 @@ Moving, turning or mirroring a dimension keeps its stored measurement while the 
 Extended data distances are scaled by a correctly rounded cube root of the volume factor, so they do not depend on the math library of the machine. acadrust uses that library and can differ in the last bit.
 
 `model.geometry` gives an exact box for an ellipse and follows the bulges of a polyline, where acadrust takes a square of the longer axis and the vertices alone. A ray or construction line has no box there, where acadrust returns one 2e10 long. Text and shape boxes stay ordered for a negative height, and a zero normal reads as +Z.
+
+A move keeps the stored angles of an arc, where acadrust brings them into one turn.
