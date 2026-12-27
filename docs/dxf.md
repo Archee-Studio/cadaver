@@ -48,6 +48,12 @@ For conversion from AC1032, `write_dwg_geometry` groups attached attributes by t
 
 Group and XRECORD names are resolved from dictionary entries after all objects have been read.
 
+### Viewport and mesh properties
+
+On an extended DXF document, call `viewport_annotation_scale`, `mesh_texture_coordinates` or `layer_viewport_overrides` with the owning handle. For layer overrides also pass a `model.objects.RecordKind` for color, alpha, linetype or lineweight.
+
+Use `set_viewport_annotation_scale`, `set_mesh_texture_coordinates` and `set_layer_viewport_override` to edit or create those records. Each returns a Boolean. The owner must already exist and a layer override also needs a viewport. Scale and linetype handles refer to existing drawing objects. A scale edit writes the standard annotation scale key even if the source used an alias. Save the extended document to keep its extension dictionaries.
+
 ## Embedded text and position markers
 
 The R2018 DWG writer stores a multiline attribute's display text, single-line fallback and embedded MTEXT layout separately. Read the payload through `ext_entities.attribute_text` using the attribute's one-based `embedded_index`.
