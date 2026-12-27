@@ -71,6 +71,9 @@ priv fn object_item(o: DwgObjectsResult, h: u64) -> Option<model.attached.Item> 
         let schema = rec.mr.read_byte(data)
         let value = rec.mr.read_variable_text(data)
         if !truncated(rec.mr) { item.body = .Variable(schema, move value) }
+    } else if plain == "SORTENTSTABLE" {
+        let found = read_sortentstable_obj(mut rec.mr, data, common)
+        if !truncated(rec.mr) { item.body = .Order(move found) }
     } else if tc == OBJ_GROUP {
         let found = read_group_obj(mut rec.mr, data, common)
         if !truncated(rec.mr) { item.body = .Group(move found) }
@@ -136,10 +139,11 @@ priv fn stored_record(o: DwgObjectsResult, h: u64) -> Option<model.objects.XReco
 priv fn plain_name(o: DwgObjectsResult, tc: i16) -> str {
     if tc == 121i16 { return "DICTIONARYVAR" }
     if tc == 126i16 { return "SCALE" }
+    if tc == 127i16 { return "SORTENTSTABLE" }
     if tc < 500i16 { return "" }
     let at = o.class_positions.lookup(tc) ?? return ""
     let name = std.text.upper(o.classes[at].dxf_name)
-    if name == "SCALE" || name == "DICTIONARYVAR" { name } else { "" }
+    if name == "SCALE" || name == "DICTIONARYVAR" || name == "SORTENTSTABLE" { name } else { "" }
 }
 
 priv fn stored_object(o: DwgObjectsResult, h: u64, tc: i16) -> Option<model.attached.Stored> {
@@ -253,8 +257,7 @@ priv struct Opened {
     end: u64
 }
 
-priv fn opened(found: model.attached.Stored, h: u64, from: model.types.DxfVersion) -> Option<Opened> {
-    let kind = canonical_component(ascii_upper(found.dxf_name))
+priv fn framed(found: model.attached.Stored, h: u64, from: model.types.DxfVersion) -> Option<(Vec<u8>, bits.stream.MergedBitCursor)> {
     let data = Vec.with_capacity<u8>(found.bytes.len() + 16u64)
     dwg.writer_ac32.push_modular_short(mut data, found.bytes.len())
     if from == .AC1024 || from == .AC1027 || from == .AC1032 { dwg.writer_ac32.push_modular_char_unsigned(mut data, found.handle_bits) }
@@ -265,15 +268,21 @@ priv fn opened(found: model.attached.Stored, h: u64, from: model.types.DxfVersio
     if !rec.ok { return .None }
     let common = read_common_non_entity_data(mut rec.mr, data.view_of(), from)
     if common.handle != h || truncated(rec.mr) { return .None }
-    let start = rec.mr.handle.bit_position()
+    .Some((move data, move rec.mr))
+}
+
+priv fn opened(found: model.attached.Stored, h: u64, from: model.types.DxfVersion) -> Option<Opened> {
+    let kind = canonical_component(ascii_upper(found.dxf_name))
+    let (data, mr) = framed(found, h, from) ?? return .None
+    let start = mr.handle.bit_position()
     let def = if kind == "ASSOCASMBODYACTIONPARAM" || kind == "ASSOCTRIMMINGBODYACTIONPARAM" {
-        let body = dwg.dynamic.read_component(mut rec.mr, data.view_of(), kind) ?? return .None
+        let body = dwg.dynamic.read_component(mut mr, data.view_of(), kind) ?? return .None
         dwg.dynamic.DefinitionRecord.Component(h, kind.clone(), move body)
     } else {
-        dwg.dynamic.definition(mut rec.mr, data.view_of(), h, kind) ?? return .None
+        dwg.dynamic.definition(mut mr, data.view_of(), h, kind) ?? return .None
     }
-    let end = rec.mr.handle.bit_position()
-    .Some(Opened { data: move data, def: move def, mr: move rec.mr, start, end })
+    let end = mr.handle.bit_position()
+    .Some(Opened { data: move data, def: move def, mr: move mr, start, end })
 }
 
 priv fn pairs(mut o: Opened, h: u64, mut out: Vec<(u64, u8)>) {
@@ -556,6 +565,15 @@ priv fn converted(move def: dwg.dynamic.DefinitionRecord, a: model.attached.Atta
 
 fn recast(a: model.attached.Attached, at: u64, from: model.types.DxfVersion, to: bits.version.Version) -> Option<(dwg.dynamic.Encoded, Vec<u8>, u64)> {
     let h = a.items[at].handle
+    if a.items[at].body is .Stored(found) && found.dxf_name.ends_with("CONTEXTDATA_CLASS") {
+        let (data, source) = framed(found, h, from) ?? return .None
+        let mr = source
+        let leaf = dwg.context.read(ascii_upper(found.dxf_name), mut mr, data.view_of()) ?? return .None
+        let (main, references) = dwg.delta.encode_leaf(leaf, to) ?? return .None
+        let kinds = Vec.with_capacity<u8>(references.len())
+        for _ in references { kinds.push(5u8) }
+        return .Some((dwg.dynamic.Encoded { main: move main, text: bits.stream.BitWriter.new(to), references: move references }, move kinds, a.items[at].owner))
+    }
     let o = held(a, h, from) ?? return .None
     let codes = Vec.new<(u64, u8)>()
     pairs(mut o, h, mut codes)
