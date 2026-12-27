@@ -170,9 +170,15 @@ Read `design.curb` for the road references, station intervals, turn direction, a
 
 `dwg.civil_surface.add_intersection` takes the named objects and an `Intersection` with a new handle, name and two existing road handles in `main` and `other`. The roads must meet once on straight segments. A tee puts the through road first even when the caller passes the branch first. The writer creates a profile lock and an intersection action.
 
-Set `offsets` to `.Some(IntersectionOffsets { first: 700u64 })` to create two road edges on each side of the junction. Reserve 13 consecutive unused handles starting at `first`. The first four identify main left, main right, other left and other right, in that order. Each width defaults to 12 drawing units. Override `main_left`, `main_right`, `other_left` and `other_right` with positive distances. The optional `style` applies to all four offsets.
+Set `offsets` to `.Some(IntersectionOffsets { first: 700u64 })` to create two road edges on each side of the junction. Reserve 14 consecutive unused handles starting at `first`. The first four identify main left, main right, other left and other right, in that order. Each width defaults to 12 drawing units. Override `main_left`, `main_right`, `other_left` and `other_right` with positive distances. The optional `style` applies to all four offsets.
 
-This mode takes two unlinked centerlines from `alignment_body` and creates a siteless collection, four full-length offsets, their paired anchors and four offset actions. It does not add labels, profiles or curb returns. Use `scan.intersection_layout(index)` for the stations and angles. For standard two-road records, `roads` and `corners` hold the resolved road, profile, offset and curb handles. Missing references are zero.
+This mode takes two unlinked centerlines from `alignment_body` and creates a siteless collection, four full-length offsets, their paired anchors and four offset actions. It places a location label at the last reserved handle. Profiles and curb returns are outside this operation. Use `scan.intersection_layout(index)` for the stations and angles. For standard two-road records, `roads` and `corners` hold the resolved road, profile, offset and curb handles. Missing references are zero.
+
+### Intersection labels
+
+Call `dwg.aec.add_intersection_location_label` with the named objects, intersection handle, free label handle and layer ID. The first label installs the default Civil label collections and the Basic intersection style. Later labels share that style. The writer leaves the two creation and modification timestamps zeroed.
+
+Use `scan.intersection_label(index)` to resolve the intersection and style handles. The two intersection references must agree. Default label definitions live in `records/aec/labels.blood`. Each style row specifies its class, owner index, four field runs and half-open ranges for children, reference targets and text. A target of -1 denotes a null handle. The values -2, -3 and -4 select layer 0, ByBlock and the Standard text style.
 
 ## Pipe networks
 
