@@ -72,6 +72,8 @@ An empty assembly can be removed, where acadrust refuses an assembly with no sub
 
 A move keeps the stored angles of an arc, where acadrust brings them into one turn. An image definition with no pixel height has no aspect ratio, where acadrust answers 1.
 
+An entity that claims an ordinary block which the block header does not list is left out of the document, where acadrust keeps it outside the block. The lazy reader does not apply the member lists.
+
 A read that folds the copies of an annotative object back into one keeps their layers, where acadrust removes a layer nothing else uses and reports its handle. Every entity names its layer by position, so a read does not renumber the layers.
 
 A solid history kept from a source drawing is written as it was stored, so one without an evaluation graph stays without one, where acadrust adds a graph before it writes. A history opened for editing and written by Vellum has the graph.
