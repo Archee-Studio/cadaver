@@ -1,0 +1,142 @@
+namespace dxf.ext
+
+priv struct VisualBody {
+    style: model.objects.VisualStyle
+    counted: bool = false
+    legacy: bool = false
+}
+
+priv fn legacy_codes() -> [i64;24] {
+    [40i64,41i64,63i64,64i64,65i64,75i64,42i64,92i64,66i64,43i64,76i64,77i64,
+        78i64,67i64,79i64,170i64,171i64,290i64,174i64,175i64,93i64,44i64,173i64,45i64]
+}
+
+priv fn core_codes() -> [i64;28] {
+    [71i64,72i64,73i64,90i64,40i64,41i64,63i64,74i64,91i64,64i64,65i64,75i64,175i64,42i64,
+        92i64,66i64,43i64,76i64,77i64,78i64,67i64,79i64,170i64,171i64,290i64,93i64,44i64,173i64]
+}
+
+priv fn visual_value(raw: [u8], mut r: ExtCursor, p: ExtPair, legacy: bool) -> model.objects.VisualValue fails { InvalidTable } {
+    let c = p.code
+    if c >= 62i64 && c <= 67i64 {
+        let before = r
+        let true_color = next_pair(raw,mut r)
+        if true_color.code >= 420i64 && true_color.code <= 427i64 {
+            let rgb = pair_i64(raw,true_color).to_u32() & 0xFFFFFFu32
+            return .Color(bits.stream.cm_color_from_packed_long(0xC2000000u32 | rgb))
+        }
+        r = before
+        return .Color(style_color(pair_i64(raw,p)))
+    }
+    if c == 1i64 { return .Text(pair_raw_str(raw,p)) }
+    if c == 290i64 { return .Boolean(pair_i64(raw,p) != 0i64) }
+    if c == 44i64 && legacy { return .Integer(pair_f64(raw,p).to_i32()) }
+    if c >= 40i64 && c <= 45i64 { return .Double(pair_f64(raw,p)) }
+    if legacy && (c == 76i64 || c == 77i64 || c == 79i64 || c == 171i64 || c == 174i64 || c == 175i64) {
+        return .Short(pair_i64(raw,p).to_i16())
+    }
+    if (c >= 71i64 && c <= 79i64) || (c >= 90i64 && c <= 93i64) || (c >= 170i64 && c <= 175i64) {
+        return .Integer(pair_i64(raw,p).to_i32())
+    }
+    fail InvalidTable {}
+}
+
+priv fn legacy_visual(raw: [u8], mut r: ExtCursor, mut s: model.objects.VisualStyle) fails { InvalidTable } {
+    let codes = legacy_codes()
+    let seen = [false;24]
+    s.properties.reserve(24u64)
+    for code in codes {
+        let initial: model.objects.VisualValue = match code {
+            40i64 => .Double(-0.6)
+            41i64 => .Double(-30.0)
+            42i64 | 43i64 => .Double(1.0)
+            45i64 => .Double(0.0)
+            63i64 => .Color(bits.stream.CmColor.from_index(7i16))
+            65i64 => .Color(bits.stream.CmColor.by_block())
+            64i64 | 66i64 | 67i64 => .Color(bits.stream.CmColor.by_layer())
+            76i64 | 175i64 => .Short(1i16)
+            77i64 => .Short(6i16)
+            79i64 => .Short(5i16)
+            171i64 | 174i64 => .Short(0i16)
+            75i64 | 93i64 => .Integer(1i32)
+            78i64 => .Integer(2i32)
+            290i64 => .Boolean(false)
+            _ => .Integer(0i32)
+        }
+        s.properties.push(model.objects.VisualProperty { value:move initial })
+    }
+    while true {
+        let p = next_pair(raw,mut r)
+        if !p.valid { break }
+        let c = p.code
+        if c >= 1000i64 || c == 100i64 || c == 102i64 { r.at = p.pair_start; break }
+        if c == 71i64 { s.settings.face_lighting_model = pair_i64(raw,p).to_i32() }
+        else if c == 72i64 { s.settings.face_lighting_quality = pair_i64(raw,p).to_i32() }
+        else if c == 73i64 { s.settings.face_color_mode = pair_i64(raw,p).to_i32() }
+        else if c == 90i64 { s.settings.face_modifier = pair_i64(raw,p).to_i32() }
+        else if c == 74i64 { s.settings.edge_model = pair_i64(raw,p).to_i32() }
+        else if c == 91i64 { s.settings.edge_style = pair_i64(raw,p).to_i32() }
+        else if c == 291i64 { s.internal_use_only = pair_i64(raw,p) != 0i64 }
+        else {
+            let i = 0u64
+            while i < 24u64 && codes[i] != c { i = i + 1u64 }
+            if i == 24u64 || seen[i] { fail InvalidTable {} }
+            seen[i] = true
+            s.properties[i].value = visual_value(raw,mut r,p,true)?
+        }
+    }
+}
+
+priv fn visual_body(raw: [u8], mut r: ExtCursor, move name: str) -> VisualBody fails { InvalidTable } {
+    let settings = model.objects.VisualSettings { name:move name,description:table_text(raw,mut r,2i64)?,style_type:table_int(raw,mut r,70i64)? }
+    let s = model.objects.VisualStyle { settings:move settings,properties:Vec.new<model.objects.VisualProperty>() }
+    let probe = r
+    let group = next_pair(raw,mut probe)
+    if group.code != 177i64 {
+        legacy_visual(raw,mut r,mut s)?
+        return VisualBody { style:move s,legacy:true }
+    }
+    s.extended_lighting_model = table_int(raw,mut r,177i64)?.to_i16()
+    s.internal_use_only = table_int(raw,mut r,291i64)? != 0i32
+    probe = r
+    let counted = next_pair(raw,mut probe).code == 70i64
+    let n = if counted { table_count(raw,mut r,70i64)? } else { 28u64 }
+    if n > 32767u64 || n > (r.len - r.at) / 9u64 { fail InvalidTable {} }
+    let codes = core_codes()
+    s.properties.reserve(n)
+    while s.properties.len() < n {
+        let i = s.properties.len()
+        let p = next_pair(raw,mut r)
+        if !p.valid || (!counted && p.code != codes[i]) { fail InvalidTable {} }
+        if counted && p.code != 90i64 && p.code != 40i64 && p.code != 290i64 && p.code != 62i64 && p.code != 1i64 {
+            fail InvalidTable {}
+        }
+        let value = visual_value(raw,mut r,p,false)?
+        let enabled = table_int(raw,mut r,176i64)?.to_i16()
+        if value is .Integer(x) {
+            if i == 0u64 { s.settings.face_lighting_model = x }
+            if i == 1u64 { s.settings.face_lighting_quality = x }
+            if i == 2u64 { s.settings.face_color_mode = x }
+            if i == 3u64 { s.settings.face_modifier = x }
+            if i == 7u64 { s.settings.edge_model = x }
+            if i == 8u64 { s.settings.edge_style = x }
+        }
+        s.properties.push(model.objects.VisualProperty { value:move value,enabled })
+    }
+    VisualBody { style:move s,counted }
+}
+
+priv fn visual_name(d: ExtendedDxfDoc, h: u64) -> str {
+    let record = d.objects.get_unknown(h) ?? return ""
+    let owner = d.objects.get_dictionary(record.owner) ?? return ""
+    for entry in owner.entries { if entry.1 == h { return entry.0.clone() } }
+    ""
+}
+
+pub fn ExtendedDxfDoc.visual_style(d: ExtendedDxfDoc, h: u64) -> Option<model.objects.VisualStyle> {
+    let (i,r) = native_object(d,h,"VISUALSTYLE") ?? return .None
+    let raw = d.app_objects.records[i].body.view_of()
+    let body = try { visual_body(raw,mut r,visual_name(d,h))? } catch { InvalidTable { .. } => return .None }
+    if body.legacy { body.style.restore(d.objects,d.extensions.lookup(h) ?? 0u64) }
+    .Some(move body.style)
+}

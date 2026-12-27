@@ -118,3 +118,9 @@ The bounded test checks every four-request sequence over three present handles, 
 Index expressions and edge IDs once. Follow each incoming list once, storing the operands in consecutive ranges. A stack holds the active path. An edge to a pending step closes a cycle. A completed step already precedes its consumer, so it needs no second visit. Shared operands keep their positions even when the evaluation order contains each step only once.
 
 For V operations and E links the indexed traversal uses expected O(V + E) time and O(V + E) space including the output, independent of the number of paths through a shared graph. This assumes constant expected hash access. Loading the records also scans the object catalog. Tests include a 4,096-step parent chain, reversed subtraction inputs, shared operands, invalid links and cycles.
+
+## PNG rows
+
+The [PNG filters](https://www.w3.org/TR/png-3/) predict each byte from reconstructed neighbors. For an 8-bit RGBA Sub row, each color channel forms a prefix sum modulo 256. Four adjacent pixels fit in one 16-byte vector. Add the previous vector’s last pixel to the first pixel, then add shifted copies at distances of four and eight bytes. This is a horizontal [SIMD prefix scan](https://arxiv.org/abs/2312.14874) across four interleaved channels. The last partial vector uses the same recurrence one byte at a time.
+
+Average and Paeth depend on the previous decoded pixel. Their RGBA loops evaluate the four channels together. Noninterlaced 8-bit RGBA rows reuse the inflation buffer. Once a row has supplied its neighbors to the next row, its filter byte can be removed without disturbing any later prediction.

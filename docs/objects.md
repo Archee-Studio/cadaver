@@ -363,3 +363,15 @@ Use `doc.proxy_object(handle)` on an extended DXF document to inspect an `ACAD_P
 Read a standalone `DATATABLE` or `ACDBDATATABLE` with `doc.data_table(handle)`. Call `doc.replace_data_table(handle, table)` after changing values, flags or column labels. The table name, dimensions, column kinds and referenced objects must stay the same. The reference kinds distinguish object IDs, hard and soft owners, and hard and soft pointers. Unsupported column types stay in the saved document.
 
 Use `doc.data_link(handle)` for the connection settings, timestamp, linked handles and optional custom data map. `doc.replace_data_link(handle, link)` rejects changed targets, changed map sizes and invalid values. It never opens the external data source. Both replacement methods return false on failure and leave the record intact.
+
+### DXF materials
+
+Use `doc.material(handle)` to read surface colors, six mapping channels, transform matrices and nested procedural textures. A map with no source group defaults to a file texture. Missing matrix entries use the identity matrix. The reader recognizes textures placed after the source or after the matrix. The writer places a procedural texture beside its source so the reader can associate it with the correct map.
+
+Pass the edited material to `doc.replace_material(handle, material)`. It can also update `assets.advanced` in an existing `ADVMATERIAL` XRecord while preserving unrelated entries. The material name and checker links stay fixed. Built-in materials, unknown body groups and unsupported texture structures keep their original bytes and reject replacement.
+
+### DXF visual styles
+
+`doc.visual_style(handle)` reads the display settings and ordered properties. Older records use 24 fixed slots. R2010 uses 28 named groups with an operation flag per value. Later records declare the number of properties. Vellum reads the layout from the record, including files where it differs from the header version.
+
+Use `doc.replace_visual_style(handle, style)` to update a style. Change either a named display setting or its corresponding property. Conflicting values, property type changes and layout changes reject the edit. A successful edit updates `doc.ext_entities.visual_styles` immediately. Legacy styles restored from `ACAD_XREC_ROUNDTRIP` are read-only.
