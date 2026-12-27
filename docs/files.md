@@ -18,7 +18,7 @@
 
 Only whole records are kept. In DWG every object carries a checksum, so an object with a wrong one is dropped and never guessed. When the handle map is damaged, objects are found by scanning, and how many were lost cannot be known. For R2004, R2010, R2013 and R2018 the data pages are found by their headers when the page map is gone. A polyline with a lost vertex, a block reference whose block is lost and an entity whose block is lost are left out whole. An entity whose layer is lost moves to layer 0, and lost styles read as their defaults.
 
-Text DXF has no checksums. Records with a broken group code, a number that does not parse or unreadable bytes are dropped, and so is the last record of a cut file. A byte changed into another valid byte cannot be noticed.
+Text DXF has no checksums. Records with a broken group code, a number that does not parse or unreadable bytes are dropped, and so is the last record of a cut file. A byte changed into another valid byte cannot be noticed there, nor in R10, so the report says `"checksums":false` for both.
 
 An R2007 drawing whose section map is damaged cannot be recovered, because nothing else says where its data is. R10 has no checksums, so only a cut file is handled there.
 
