@@ -581,7 +581,7 @@ Native mode makes a LEADER into a hook-aware polyline or spline with a separate 
 
 ## Editing from the command line
 
-`vellum edit in.dwg out.dxf move 10 0 --layer WALL` changes a selection and leaves the rest alone. Operations are `move`, `copy`, `rotate`, `rotate3d`, `mirror`, `scale`, `explode` and `delete`. The selection is a list of `--handle` values, or everything matching `--layer` and `--kind`. The answer is JSON with each old handle and the handles that now hold its geometry.
+`vellum edit in.dwg out.dxf move 10 0 --layer WALL` changes a selection and leaves the rest alone. Operations are `move`, `copy`, `rotate`, `rotate3d`, `mirror`, `scale`, `explode` and `delete`. The selection is a list of `--handle` values, or everything matching `--layer` and `--kind`. The answer is JSON with each old handle and the handles that now hold its geometry. `explode` takes lightweight and 2D or 3D polylines, solids, 3D faces, MTEXT, inserts without attributes or arrays, multilines, wipeouts and helixes, which become their spline.
 
 A DXF is edited as text. Only the groups an operation changes are rewritten, so linetypes, extended data and records Vellum does not model stay byte for byte, and new handles move `$HANDSEED` forward. Changed numbers are written with six decimals. A DWG input is first converted to DXF exactly as `convert` does, and is refused when that conversion would lose a record.
 
@@ -591,4 +591,4 @@ Anything that cannot be changed faithfully is refused with its handle and kind b
 
 ## Linetypes in plots
 
-Plots cut lines, circles, arcs, ellipses, splines and 2D and 3D polylines to their linetype. The pattern runs across polyline vertices and is scaled by `$LTSCALE`. A block member on layer `0` or with a ByBlock linetype takes the linetype of its insert. A linetype or linetype scale set on one entity applies to ASCII DXF input only. DWG and binary DXF input use the layer linetype. Text and shapes inside a linetype are drawn on straight lines only. `PSLTSCALE` is not applied in layouts.
+Plots cut lines, circles, arcs, ellipses, splines, helixes and 2D and 3D polylines to their linetype. The pattern runs across polyline vertices and is scaled by `$LTSCALE`. A block member on layer `0` or with a ByBlock linetype takes the linetype of its insert. A linetype or linetype scale set on one entity applies to ASCII DXF input only. DWG and binary DXF input use the layer linetype. Text and shapes inside a linetype are drawn on straight lines only. `PSLTSCALE` is not applied in layouts.
