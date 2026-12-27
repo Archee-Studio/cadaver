@@ -1,0 +1,125 @@
+namespace model.pkt
+
+priv fn argument(d: model.civil_xml.Document, i: u64) -> Option<Argument> {
+    let output = d.nodes[i].name == "OutArgument"
+    if !output && d.nodes[i].name != "InArgument" { return .None }
+    .Some(Argument {
+        output, type_name: d.nodes[i].attrs.lookup("x:TypeArguments") ?? return .None,
+        key: d.nodes[i].attrs.lookup("x:Key"),
+        value: if d.nodes[i].children.len() == 0u64 { .None } else { .Some(d.inner(i)) },
+        preserve_space: d.nodes[i].attrs.lookup("xml:space") == .Some("preserve"),
+    })
+}
+
+priv fn codes(d: model.civil_xml.Document, i: u64, key: str, mut out: Vec<str>) -> bool {
+    if d.first(i, key) is .Some(j) {
+        let list = d.first(j, "scg:List") ?? return false
+        for k in d.elements(list) { out.push(move d.inner(k)) }
+    }
+    true
+}
+
+fn joined(links: [str]) -> str {
+    let names = std.bytes.Bytes.new()
+    let first = true
+    for name in links {
+        if !first { names.push_byte(44u8) }
+        first = false
+        names.push_str(name)
+    }
+    names.to_str() ?? ""
+}
+
+priv fn read_geometry(d: model.civil_xml.Document, i: u64, tag: str, mut a: Activity) -> bool {
+    let attrs = d.nodes[i].attrs
+    if a.kind == .Shape {
+        a.name = attrs.lookup("ShapeNumber") ?? return false
+        if d.first(i, "$tag.ComponentNames") is .Some(j) {
+            for k in d.elements(j) { a.components.push(move d.inner(k)) }
+        }
+        return attrs.lookup("Links") == .Some(joined(a.components.view_of())) && codes(d, i, "$tag.ShapeCodes", mut a.codes)
+    }
+    a.apply_aor = boolean(d, i, "ApplyAOR") ?? return false
+    if a.kind == .Link {
+        a.name = attrs.lookup("LinkNumber") ?? return false
+        a.start = attrs.lookup("StartPoint") ?? return false
+        a.end = attrs.lookup("EndPoint") ?? return false
+        a.enabled = boolean(d, i, "IsEnabled") ?? return false
+        return codes(d, i, "$tag.LinkCodes", mut a.codes)
+    }
+    a.name = attrs.lookup("PointNumber") ?? return false
+    a.positioning = attrs.lookup("Positioning") ?? return false
+    a.auto_link = boolean(d, i, "AutoLink") ?? return false
+    if attrs.lookup("FromPoint") is .Some(n) { if n != "{x:Null}" { a.start = move n } }
+    if attrs.lookup("AutoLinkGeometryName") is .Some(n) { if n != "{x:Null}" { a.link_name = move n } }
+    if d.first(i, "$tag.Arguments") is .Some(args) {
+        for k in d.elements(args) {
+            let arg = argument(d, k) ?? return false
+            a.arguments.push(move arg)
+        }
+    }
+    codes(d, i, "$tag.PointCodes", mut a.codes) && codes(d, i, "$tag.AutoLinkCodes", mut a.link_codes)
+}
+
+priv fn read_assignment(d: model.civil_xml.Document, i: u64, tag: str, mut a: Activity) -> bool {
+    let target = if a.kind == .Define { "Variable" } else if a.kind == .SetVariable { "VariableName" } else { "OutputParammeter" }
+    let value = if a.kind == .Define { "DefaultValue" } else if a.kind == .SetVariable { "VariableValue" } else { "Value" }
+    if a.kind == .Define {
+        a.name = d.nodes[i].attrs.lookup("VariableName") ?? return false
+        a.type_name = d.nodes[i].attrs.lookup("VariableType") ?? return false
+        a.old_name = d.nodes[i].attrs.lookup("OldVariableName") ?? return false
+    }
+    for k in [target, value] {
+        let sub = d.first(i, "$tag.$k") ?? return false
+        let args = d.elements(sub)
+        if args.len() != 1u64 { return false }
+        let arg = argument(d, args[0u64]) ?? return false
+        a.arguments.push(move arg)
+    }
+    true
+}
+
+priv fn action(local: str) -> Option<Action> {
+    if local == "CreatePoint" || local == "CreateAuxPoint" { return .Some(.Point) }
+    if local == "CreateLink" || local == "CreateAuxLink" { return .Some(.Link) }
+    if local == "CreateShape" { return .Some(.Shape) }
+    if local == "Sequence" { return .Some(.Sequence) }
+    if local == "InternalVariableDefine" { return .Some(.Define) }
+    if local == "SetVariableValue" { return .Some(.SetVariable) }
+    if local == "SetOutputParameterValue" { return .Some(.SetOutput) }
+    .None
+}
+
+fn activities(d: model.civil_xml.Document, root: u64, mut out: Vec<Activity>) -> bool {
+    let stack = Vec.new<(u64, Option<u64>)>()
+    stack.push((root, .None))
+    while stack.len() > 0u64 {
+        let x = stack.pop() ?? return false
+        let i = x.0
+        let tag = d.nodes[i].name
+        let k = tag.len()
+        while k != 0u64 && tag.byte(k - 1u64) != 58u8 { k = k - 1u64 }
+        let local = tag[k..tag.len()]
+        let kind = action(local) ?? return false
+        let a = Activity { kind, parent: x.1, view: read_view(d, i) ?? return false, auxiliary: local.starts_with("CreateAux") }
+        if kind == .Sequence {
+            a.display = d.nodes[i].attrs.lookup("DisplayName") ?? ""
+            let ids = d.elements(i)
+            while ids.len() > 0u64 {
+                let j = ids.pop() ?? return false
+                if d.nodes[j].name != VIEW { stack.push((j, .Some(out.len()))) }
+            }
+        } else {
+            let id = std.num.parse_i64(d.nodes[i].attrs.lookup("ActivityId") ?? return false) ?? return false
+            if id < -2147483648i64 || id > 2147483647i64 { return false }
+            a.id = id.to_i32()
+            a.display = d.nodes[i].attrs.lookup("DisplayName") ?? return false
+            a.show_errors = boolean(d, i, "ShowErrors") ?? return false
+            if kind == .Point || kind == .Link || kind == .Shape {
+                if !read_geometry(d, i, tag, mut a) { return false }
+            } else if !read_assignment(d, i, tag, mut a) { return false }
+        }
+        out.push(move a)
+    }
+    true
+}
