@@ -212,6 +212,18 @@ Use `label.station()` and `label.dragged_offset()` for the stored station and fi
 
 `dwg.aec.patch_label_group(data, handle, group)` updates values on R2018 drawings. It verifies the original encoding bit for bit, retains the text and handle streams and reads back the replacement. Keep the original header, node IDs, key IDs, property types, nesting, label count and remaining class data. The patch leaves the graphic preview unchanged.
 
+### Writing label entities
+
+`scan.label_entity(index)` returns a label group with its class name, strings and ordered references. Each reference is a pair of pointer code and target handle. For a fresh drawing, replace each nonzero target with the matching draft handle, call `entity.body(handle, layer)` and append the result to `NamedObjects.aec`. The writer registers the label classes listed in `records/aec/label_classes.blood`. This transfer carries the native data without the cached preview.
+
+Use `dwg.aec.install_label_styles(mut objects)` to install the standard collector, marker and intersection style trees and get the default sample line, point, intersection and marker handles. The call reuses the existing trees. Use a collector appropriate to the label being added.
+
+- `dwg.aec.add_sample_line_labels` takes the draft objects, label handle, sample group, collector, ordered sample line handles and layer. A line can appear once and must belong to the group.
+- `dwg.aec.add_station_elevation_label` takes the draft objects, label handle, profile view, collector, marker, station, elevation, drawing anchor and layer.
+- `dwg.aec.add_profile_depth_label` takes the draft objects, label handle, profile view, collector, four values, drawing anchor and layer. Supply the values in stored key order `02018011`, `02018010`, `02018012`, `0201800F`.
+
+Choose a drawing anchor explicitly for both profile labels. The station and elevation alone do not specify the placement on a scaled graph. Read it with `entity.anchor()` or change it with `entity.set_anchor(point)` before writing a fresh body.
+
 ### Label styles
 
 Use `model.civil_labels.parse_format(text)` for Civil templates or call `style.contents()` on a text label style. The result separates literal text, line breaks and fields with their numeric property IDs and options. Keep unknown properties until a matching data source is available. Invalid field syntax remains literal text.
