@@ -9,7 +9,7 @@
 
 - A drawing is untrusted. Every length and count in a file is checked against the file before it is used.
 - A change should touch only what was asked, and a record Vellum does not know should be kept where the output has a place for it.
-- A broken drawing opens as far as it can.
+- A damaged drawing is either refused or opens in part.
 - When a file and its written specification disagree, the file made by the original program wins, and the reason goes in this folder.
 
 The CLI requires a recognizable drawing header. Text DXF can start with a UTF-8 byte order mark or group 999 comments, followed by a named section or the EOF record.

@@ -20,6 +20,7 @@ Only early output files were ever audited, in AutoCAD 2027 before the 0.0.1 rele
 
 **Reading and editing**
 
+- A cut-off DXF opens with what could be read and no warning. A damaged DWG can be refused.
 - An entity type Vellum does not read survives DXF to DXF. DWG and R12 output from that DXF leave it out and count it. Proxy and custom entities from a DWG can be left out too.
 - Constraints are stored data to Vellum. It does not solve them or run dynamic block actions, so an edit does not move what a constraint ties to it. A DWG conversion can leave constraint groups and dynamic block data out, and counts them.
 - Password protected R2007 drawings cannot be opened, and nothing is saved with a password.
