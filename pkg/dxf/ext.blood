@@ -1781,6 +1781,7 @@ fn parse_solid3d(
         span_start: start_off.to_u32(),
     }
     let acis_start: u32 = doc.ext_entities.acis_bytes.len().to_u32()
+    let text = std.bytes.Bytes.new()
     let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
     let has_xd: bool = false
     let in_brace: bool = false
@@ -1818,13 +1819,22 @@ fn parse_solid3d(
         else if p.code == 1i64 || p.code == 3i64 {
             let e: u64 = p.val_end
             if e > p.val_start && src[e - 1u64] == 13u8 { e = e - 1u64 }
-            append_str_bytes(mut doc.ext_entities.acis_bytes, src[p.val_start..e])
-            doc.ext_entities.acis_bytes.push(10u8)
+            if p.code == 1i64 && text.len() > 0u64 { text.push_byte(10u8) }
+            dxf.text.push_decoded(mut text, src[p.val_start..e])
         }
         else if p.code == 310i64 {
             row.is_binary = true
             append_hex_bytes(mut doc.ext_entities.acis_bytes, raw)
         }
+    }
+    if !row.is_binary && text.len() > 0u64 {
+        text.push_byte(10u8)
+        let raw = text.view_of()
+        let head = model.types.trim_ascii(raw)
+        if row.acis_version == 1u8 && head.len() > 0u64 && (head[0u64] < 48u8 || head[0u64] > 57u8) {
+            let plain = solid.acis.decrypt_sat_line(raw)
+            append_str_bytes(mut doc.ext_entities.acis_bytes, std.bytes.of_str(plain).view_of())
+        } else { append_str_bytes(mut doc.ext_entities.acis_bytes, raw) }
     }
     row.acis_start = acis_start
     row.acis_len = (doc.ext_entities.acis_bytes.len() - acis_start.to_u64()).to_u32()
@@ -2168,6 +2178,7 @@ fn dispatch_ext_entity(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, k
     else if eq_kw(kw, "SHAPE") { parse_shapes(src, mut cur, mut doc, start_off) }
     else if eq_kw(kw, "LIGHT") { parse_lights(src, mut cur, mut doc, start_off) }
     else if eq_kw(kw, "CAMERA") { parse_camera(src, mut cur, mut doc, start_off) }
+    else if eq_kw(kw, "COORDINATION_MODEL") || eq_kw(kw, "NAVISWORKSMODEL") { parse_coordination(src, mut cur, mut doc, start_off) }
     else if eq_kw(kw, "SECTIONOBJECT") { parse_section_object(src, mut cur, mut doc, start_off) }
     else if eq_kw(kw, "OLE2FRAME") || eq_kw(kw, "OLEFRAME") { parse_ole2frames(src, mut cur, mut doc, start_off, eq_kw(kw, "OLEFRAME")) }
     else if eq_kw(kw, "PDFUNDERLAY") || eq_kw(kw, "DGNUNDERLAY") || eq_kw(kw, "DWFUNDERLAY") || eq_kw(kw, "PDFREFERENCE") || eq_kw(kw, "DWFREFERENCE") || eq_kw(kw, "DGNREFERENCE") { parse_underlays(src, mut cur, mut doc, start_off, kw) }
@@ -2638,6 +2649,9 @@ fn parse_objects_section(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc)
             else if eq_kw(tv, "XRECORD") { parse_xrecord(src, mut cur, mut doc) }
             else if eq_kw(tv, "SCALE") { parse_scale(src, mut cur, mut doc) }
             else if eq_kw(tv, "PLOTSETTINGS") { parse_plot_object(src, mut cur, mut doc, false) }
+            else if eq_kw(tv, "NAVISWORKSMODELDEF") || eq_kw(tv, "COORDINATION_MODEL_DEFINITION") {
+                parse_coordination_def(src, mut cur, mut doc)
+            }
             else if eq_kw(tv, "PDFDEFINITION") || eq_kw(tv, "DGNDEFINITION") || eq_kw(tv, "DWFDEFINITION") {
                 parse_underlay_definition(src, mut cur, mut doc, tv)
             }
@@ -2714,7 +2728,7 @@ priv fn read_ascii_extended(src: [u8]) -> ExtendedDxfDoc {
     doc.objects.resolve_names()
     doc.ext_entities.restore_attributes(doc.objects, doc.attribute_extensions, false)
     doc.ext_entities.bind_mline_styles()
-    if doc.objects.image_defs.len() + doc.ext_entities.underlay_defs.len() > 0u64 { bind_definitions(mut doc) }
+    if doc.objects.image_defs.len() + doc.ext_entities.underlay_defs.len() + doc.ext_entities.coordination_defs.len() > 0u64 { bind_definitions(mut doc) }
     doc
 }
 
@@ -2821,7 +2835,7 @@ priv fn entity_header(
     if flags != 0u16 { w_i64(mut out, 60i64, flags.to_i64()) }
 }
 
-fn write_geometry(ext: ExtendedDxfDoc, reactors: Reactors, sets: AttributeSets, initial_seed: u64, mut out: std.bytes.Bytes) {
+fn write_geometry(ext: ExtendedDxfDoc, reactors: Reactors, sets: AttributeSets, initial_seed: u64, mut bodies: ModelerBodies, mut out: std.bytes.Bytes) {
     let seed = initial_seed
     let e = ext.ext_entities
 
@@ -3309,6 +3323,7 @@ fn write_geometry(ext: ExtendedDxfDoc, reactors: Reactors, sets: AttributeSets, 
     }
 
     write_cameras(ext, reactors, mut out)
+    write_coordination(ext, reactors, mut out)
     write_sections(ext, reactors, mut out)
     write_markers(ext, reactors, mut out)
     write_arc_texts(ext, reactors, mut out)
@@ -3342,42 +3357,14 @@ fn write_geometry(ext: ExtendedDxfDoc, reactors: Reactors, sets: AttributeSets, 
         }
         w_entity_common(ext, reactors, mut out, kind, h, e.solid3ds.view_of().owner[i], e.solid3ds.view_of().layer[i], e.solid3ds.view_of().color_aci[i], e.solid3ds.view_of().color_rgb[i], e.solid3ds.view_of().line_weight[i], e.solid3ds.view_of().flags[i])
         w_str(mut out, 100i64, "AcDbModelerGeometry")
-        if ext.header.version >= .AC1027 && e.solid3ds.view_of().is_binary[i] && kind == "3DSOLID" {
-            w_i64(mut out, 290i64, 1i64)
-            w_str(mut out, 2i64, e.solid3ds.view_of().uid[i])
-            w_str(mut out, 100i64, "AcDb3dSolid")
-            w_hex(mut out, 350i64, e.solid3ds.view_of().history_handle[i])
-            w_xdata(ext, h, mut out)
-            i = i + 1u64
-            continue
-        }
-        w_i64(mut out, 70i64, e.solid3ds.view_of().acis_version[i].to_i64())
-        let a_start: u64 = e.solid3ds.view_of().acis_start[i].to_u64()
-        let a_len: u64 = e.solid3ds.view_of().acis_len[i].to_u64()
-        if e.solid3ds.view_of().is_binary[i] {
-            if a_len > 0u64 {
-                w_binary(mut out, 310i64, e.acis_bytes[a_start..(a_start + a_len)])
-            }
-        } else {
-            let p: u64 = a_start
-            let end: u64 = a_start + a_len
-            while p < end {
-                let ls: u64 = p
-                while p < end && e.acis_bytes[p] != 10u8 { p = p + 1u64 }
-                let line: str = std.text.from_utf8_slice(e.acis_bytes[ls..p]) ?? ""
-                w_str(mut out, 1i64, line)
-                if p < end && e.acis_bytes[p] == 10u8 { p = p + 1u64 }
-            }
-        }
-        if e.solid3ds.view_of().uid[i].len() > 0u64 { w_str(mut out, 2i64, e.solid3ds.view_of().uid[i]) }
-        if e.solid3ds.view_of().history_handle[i] != 0u64 { w_hex(mut out, 350i64, e.solid3ds.view_of().history_handle[i]) }
+        write_modeler(ext, i, kind, mut bodies, mut out)
         w_xdata(ext, h, mut out)
         i = i + 1u64
     }
 }
 
-fn write_model_geometry(ext: ExtendedDxfDoc, sets: AttributeSets, start: u64, mut out: std.bytes.Bytes) {
-    write_geometry(ext, index_reactors(ext), sets, start, mut out)
+fn write_model_geometry(ext: ExtendedDxfDoc, sets: AttributeSets, start: u64, mut bodies: ModelerBodies, mut out: std.bytes.Bytes) {
+    write_geometry(ext, index_reactors(ext), sets, start, mut bodies, mut out)
 }
 
 pub fn write_dxf_extended(ext: ExtendedDxfDoc, mut out: std.bytes.Bytes) {
@@ -3398,7 +3385,8 @@ pub fn write_dxf_extended(ext: ExtendedDxfDoc, mut out: std.bytes.Bytes) {
     w_str(mut out, 0i64, "SECTION")
     w_str(mut out, 2i64, "ENTITIES")
 
-    write_geometry(ext, reactors, sets, seed, mut out)
+    let bodies = ModelerBodies {}
+    write_geometry(ext, reactors, sets, seed, mut bodies, mut out)
     w_str(mut out, 0i64, "ENDSEC")
 
     w_str(mut out, 0i64, "SECTION")
@@ -3516,7 +3504,7 @@ pub fn write_dxf_extended(ext: ExtendedDxfDoc, mut out: std.bytes.Bytes) {
     for g in ext.geodata { write_geo(ext, g, mut out) }
     out.push_bytes(ext.stored_objects.view_of())
     w_str(mut out, 0i64, "ENDSEC")
-    if ext.header.version >= .AC1027 { write_acds(ext, mut out) }
+    write_acds(ext, bodies, mut out)
     w_str(mut out, 0i64, "EOF")
 }
 
@@ -3610,6 +3598,11 @@ pub fn recompose_annotative_layers(mut ext: ExtendedDxfDoc) -> u64 {
         i = i + 1u64
     }
     i = 0u64
+    while i < old.coordination_models.len() {
+        old.coordination_models[i].layer = remap_layer_id(old.coordination_models[i].layer, remap, mut remapped)
+        i = i + 1u64
+    }
+    i = 0u64
     while i < old.sections.len() {
         old.sections[i].layer = remap_layer_id(old.sections[i].layer, remap, mut remapped)
         i = i + 1u64
@@ -3666,6 +3659,9 @@ pub fn recompose_annotative_layers(mut ext: ExtendedDxfDoc) -> u64 {
         underlays: model.entities_ext.UnderlayRow.SoA.with_capacity(old.underlays.len()),
         clip_verts: move old.clip_verts,
         cameras: move old.cameras,
+        coordination_models: move old.coordination_models,
+        coordination_defs: move old.coordination_defs,
+        coordination_dictionary: move old.coordination_dictionary,
         sections: move old.sections,
         position_markers: move old.position_markers,
         attribute_text: move old.attribute_text,

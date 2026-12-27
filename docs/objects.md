@@ -220,7 +220,11 @@ For hatches the editable fields are pattern lines, pattern scale and base point.
 
 The object store resolves group and XRecord names after reading the dictionaries. If several dictionaries list a group, the lowest dictionary handle supplies its name. The unnamed flag stays independent. XRecords use the last key in UTF-8 byte order.
 
-`ObjectEdit.Group`, `.Scale`, `.Image` and `.Sort` accept the corresponding records from `DwgObjectsResult.decode`. On a new drawing `objects.add_unnamed_group(handles)` returns the first free `*An` dictionary key. Use `group.add_entity(handle)` and `group.remove_entity(handle)` before submitting a group edit. The writer changes the member list and the corresponding entity reactors together. Multiple groups may change the same entity in one transaction. Missing entities and duplicate members reject the update. Use `catalog.reactors(handle)` to inspect the result. Set the first item of a draw order entry to change its sort key, keeping its entity handle in the second item. Use `.Underlay` for PDF, DWF and DGN paths and pages. `.Variable` changes a dictionary variable's text while retaining its schema.
+`ObjectEdit.Group`, `.Scale`, `.Image` and `.Sort` accept the corresponding records from `DwgObjectsResult.decode`. On a new drawing `objects.add_unnamed_group(handles)` returns the first free `*An` dictionary key. Use `group.add_entity(handle)` and `group.remove_entity(handle)` before submitting a group edit. The writer changes the member list and the corresponding entity reactors together. Multiple groups may change the same entity in one transaction. Missing entities and duplicate members reject the update. Use `catalog.reactors(handle)` to inspect the result.
+
+Use `catalog.draw_order(catalog.model_space)` to open the model space sort table or pass a block handle. The editor indexes entities once. Use `set`, `remove`, `move_above`, `move_below`, `bring_to_front` or `send_to_back`. A relative move assigns the neighboring numeric key. `ordered(handles)` uses each entity handle as its default key and keeps input order for ties. Pass `ObjectEdit.Sort(order.finish())` to save. New members must belong to the same block. For a new drawing, `objects.draw_order` takes pairs of sort key and input entity handle in model space.
+
+Use `.Underlay` for PDF, DWF and DGN paths and pages. `.Variable` changes a dictionary variable's text while retaining its schema.
 
 `NamedObjects.raster_variables` writes drawing-wide frame mode, quality and image units. `ObjectEdit.RasterVariables` and `.Wipeout` update these display settings in existing drawings.
 
@@ -297,3 +301,13 @@ A spatial filter stores the polygon that remains visible in `boundary`. For an i
 The reader accepts an inversion only while its stored comparison list matches the filter boundary within one billionth of the largest absolute coordinate, with a minimum tolerance of one billionth. A stale record leaves the ordinary clip in effect.
 
 New R2018 drawings place both lists under the filter's own `ACAD_XREC_ROUNDTRIP` entry. A source edit through `ObjectEdit.SpatialFilter` updates that entry and the filter together. Clearing `inverted` removes both lists, keeps any other data and retains the record handle even when the record becomes empty. Adding an inversion to an existing drawing requires that entry to exist.
+
+## Measuring and plotting
+
+`Scale.metric()` and `Scale.imperial()` return the standard catalogs in drawing order. Their handles start at zero. Assign input handles to scales you reference from other objects. `factor()` converts drawing units to paper units and `inverse_factor()` reverses the conversion. A ratio label rounds to the nearest integer.
+
+`PlotSettings.set_standard_scale(code)` accepts codes 16 through 31 and writes both units and the factor. Use `set_custom_scale(paper,drawing)` for other ratios. `set_plot_window(a,b)` accepts opposite corners in either order. Printable dimensions subtract both margins on each axis.
+
+`ImageDef.with_dimensions(path,width,height)` starts with unit pixel size. Set dots per inch with `set_resolution_dpi` or pixels per centimeter with `set_resolution_ppcm`. The physical dimensions use the chosen unit. Path and extension queries work on the stored path without opening a file.
+
+`MLineStyle.standard()` places two lines half a unit to either side. Sort the elements before creating geometry when their offsets need to run from low to high. Ties retain their original order. Multiline style angles in the model use degrees.

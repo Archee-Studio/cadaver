@@ -108,3 +108,11 @@ Custom style definitions, attribute substitutions inside a content block, nonsta
 R12 records can omit entity and block handles. Vellum reserves source handles before allocating missing ones. When rebuilding an absent block record table, the declared handle seed sets a lower bound for allocation. Model and paper space headers participate in that sequence. For entities without an explicit owner, block membership and paper space group 67 determine the containing record.
 
 Legacy DWG strings and escaped DXF layer names use the same decoder for Unicode code units and supported MIF pairs.
+
+## Modeler bodies
+
+The extended reader returns plain SAT for inline text and SAB bytes for binary bodies. Use the byte span and `is_binary` flag of each `solid3ds` row. Group 3 continues a group 1 value without a newline. The reader removes the text encoding after joining continuations.
+
+Both DXF writers emit inline SAT for older 3D solids and associate R2013 and newer solid handles with binary bodies in ACDSDATA. An unrecognized binary payload stays binary. Conversion to an older release can retain a newer modeler version when a computed surface requires it. For strict conversion, call [the modeler version check](files.md#exporting-sat) before export.
+
+For ezdxf 1.4.5, use ASCII DXF for R2000 through R2010 solids. Its binary reader can drop the character following an encoded caret in the SAT end marker even when the document audit succeeds. Vellum and acadrust both read these binary records. Converting them with `dxf.binary.binary_to_ascii_dxf` before loading them in ezdxf preserves the marker.
