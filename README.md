@@ -14,9 +14,21 @@ cd vellum-0.0.1-linux-x86_64
 ./vellum parity ../drawing.dwg
 ./vellum audit ../drawing.dwg
 ./vellum render-png ../drawing.dwg preview.png
+./vellum convert ../drawing.dwg drawing.dxf dxf
 ```
 
-[Known limits](docs/release.md) · [Drawing formats](docs/files.md) · [Rust → Blood benchmarks](bench/README.md)
+`edit` came after 0.0.1 and needs a build from source. With Blood 0.0.24, from the repository root:
+
+```sh
+blood pkg fetch
+blood build app --release -o vellum
+./vellum --help
+./vellum edit ../drawing.dwg moved.dwg move 10 0 --kind LINE
+```
+
+This moves every line 10 units in X and writes a new drawing. It needs an R2004, R2010, R2013 or R2018 DWG; for any other drawing, name the output `.dxf`.
+
+[Known limits](docs/release.md) · [Drawing formats](docs/files.md) · [Edit from the command line](docs/files.md#editing-from-the-command-line) · [Rust → Blood benchmarks](bench/README.md)
 
 ## Vellum lasts.
 

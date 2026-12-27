@@ -43,9 +43,13 @@ The runner prints one CSV record with the mode, input bytes, elapsed nanoseconds
 | original.dwg | `2fc5f37d6cfd036d1c751777031167bc2b1a57efd7db67c34d7a64f3612f10d2` |
 | original.dxf | `5e2ac1525f2703872fc57fed4617766513f35850ed659f17b6268e9e0e9660c1` |
 
+These are the files of the run above. Later writer changes give different sizes, file hashes and handle hash, with the same entity counts and sums.
+
 For CPU profiling, build the benchmark with `--symbols` and run `perf record -e cycles:u -F 400 -- /tmp/measure dwg "$dir/original.dwg"` followed by `perf report --no-children`. Samples cover the whole process.
 
 ## In-memory operations
+
+Each row links to its method. The measured builds were not recorded unless the linked page says so.
 
 | Operation | Size | Rust | Blood | Speedup |
 | --- | ---: | ---: | ---: | ---: |
