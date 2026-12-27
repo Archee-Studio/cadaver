@@ -456,3 +456,7 @@ For a raw record use `dwg.filer.decode` and `dwg.filer.encode` with the body aft
 Vellum uses Acadrust Stroke for built-in lettering. The cap height is 72 units and the descender is 20 units. The 202 glyphs include distinct lowercase letters, accented forms, fractions and engineering symbols. The digits have equal advances. Use `plot.shx.builtin_shx()` for a compiled shapes 1.0 font or `plot.shx.builtin_shp()` for its text source.
 
 The renderer stores 277 distinct paths. The glyph table gives each character its path range and advance. Printable ASCII has a direct index. Other code points use a presence mask and a population count within a 64-code block. Horizontal text scales the precomputed bounds. Rotated text computes bounds from transformed strokes. See the [Linux lettering benchmark](../bench/lettering/README.md).
+
+## Dimension associations
+
+R2018 output uses the dimension and entity handles in `ExtendedEntities.dimension_links` to rebuild extension dictionaries, DIMASSOC objects and reactors. Use `model.assoc.Dimension.empty`, `model.assoc.snap` and `retarget` to prepare links before writing. A dimension owns one association with up to four active slots. The writer remaps source handles and coalesces repeated references to the same geometry. Missing targets and invalid chains fail the write. The geometry reader also imports DIMASSOC records from DWG and DXF.
