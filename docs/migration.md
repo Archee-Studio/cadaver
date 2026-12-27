@@ -122,3 +122,7 @@ Use `model.context` for `Leaf`, `Placement`, `Label`, `Paragraph`, `Columns`, `E
 ## Lightweight polyline bounds
 
 `LwPolylineRow.min_x`, `max_x`, `min_y` and `max_y` now hold world coordinates. Use the vertex columns for coordinates in the object plane. After direct column edits, refresh the bounds as described in [Lightweight polylines](files.md#lightweight-polylines).
+
+## Face rendering
+
+Use `source.geometry == .Body` in place of `source.modeler` on `plot.render.SourceRange`. A 3DFACE reports `.Face`. Other drawing primitives report `.Flat`. A wireframe scene now shows visible 3DFACE edges. Choose `.Shaded` or `.ShadedWithEdges` for filled faces.
