@@ -6,6 +6,10 @@ For a catalog handle, `records.lookup(handle)` gives its owner, extension dictio
 
 `decode(handle)` reads additional classes on demand. The result distinguishes wipeout and raster settings, image reactors, underlay definitions, block representations, ID buffers, index timestamps, layer indexes, sun settings, geodata, spatial filters and typed data tables. Unsupported schemas and damaged payloads return `.None`. The source bytes stay available. A record without a supported typed body can still have valid ownership and reactor information.
 
+## Drawing templates
+
+`CadDocument.measurement` selects imperial (0) or metric (1) hatch and linetype resources. It does not scale geometry. DXF and DWG also preserve the insertion base (`insbase`) and external reference visibility setting (`visretain`). For R2000 and later DWG saves, `template_description` holds the accompanying text. R2000 and R2004 use the drawing code page. Newer releases use UTF-16. A description longer than 32,767 encoded units or a measurement outside 0 and 1 fails a DWG save. A damaged template section leaves the default values in place.
+
 ## Drawing times
 
 `CadDocument.times` holds creation and update dates as Julian days. DXF keeps local dates and, from R2000, UTC dates. DWG headers and auxiliary headers use the UTC date when present and otherwise the local date. A DWG read supplies that same value for both dates. Editing and user timer durations are in days. DWG saves round to the nearest millisecond and leave unset times at zero. The 24 time bytes in the DWG summary section remain independent in `summary_info.time_data`.
@@ -317,6 +321,10 @@ Use `dxf.ext.patch_objects` for the selected handles. The extended writer also p
 `NamedObjects.model_layout` and `paper_layout` configure the two tabs in a fresh R2018 drawing. Set the paper tab name, coordinate system, limits and extents on the layout. Its `settings` hold the embedded page setup, including paper size, margins, plot window, scale factor and paper image origin. The layout's existing `plot_flags` field holds the layout flags. `settings.plot_flags` holds the separate plot settings flags. Use `NamedObjects.plots` for named page setups.
 
 `DwgObjectsResult.decode(handle)` returns an owned `.Layout` or `.Plot` for editing with `ObjectEdit.Layout` or `ObjectEdit.Plot`. The editor keeps tab order, names, model-space identity, viewport lists, UCS and plot references fixed. Set the paper size through `settings.paper_size` or the equivalent `Layout.paper_size`. Conflicting changes fail. A fresh drawing rejects external viewport, UCS, view and visual style references it cannot bind.
+
+## Drawing templates
+
+`CadDocument.measurement` selects imperial (0) or metric (1) hatch and linetype resources. It does not scale geometry. DXF and DWG also preserve the insertion base (`insbase`) and external reference visibility setting (`visretain`). For R2000 and later DWG saves, `template_description` holds the accompanying text. R2000 and R2004 use the drawing code page. Newer releases use UTF-16. A description longer than 32,767 encoded units or a measurement outside 0 and 1 fails a DWG save. A damaged template section leaves the default values in place.
 
 ## Drawing times
 

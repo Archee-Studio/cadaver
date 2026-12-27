@@ -322,6 +322,12 @@ Use `solid.split.check_mesh(positions)` on consecutive triples of double-precisi
 
 `solid.split.heal_cracks(positions, normals, tolerance)` welds corners within one hundredth of the tolerance, drops degenerate and needle triangles and splits open edges at nearby boundary vertices. Missing corner normals use the original face normal. The result gives the number of inserted vertices and the repaired surface. Use a positive tolerance in drawing units. The operation stops after eight passes or when a pass inserts nothing. Check the result before treating it as a closed volume.
 
+### Separating fused members
+
+Call `solid.split.partition(positions, normals, planes, tolerance)` with closed, outward-facing triangle shells. Each `AxisPlane` gives an axis (0 for X, 1 for Y, 2 for Z) and a coordinate. Supply up to 64 planes. A corner within the tolerance snaps to the plane. Cuts preserve holes and interpolate normals. Inspect `stray_edges` and `failed_caps` before using the pieces.
+
+The partition lists connected pieces by their minimum and maximum coordinates. Each piece has bounds, signed volume and triangle count. Pass one zero-based member index per piece to `partition.join(assignments, count)`. The count must be positive. Indices beyond the last member map to that member. Opposite copies of the same triangle cancel within a member. The result gives the number of cancelled pairs and each member's positions and normals.
+
 ## Plotting and editing
 
 `Drawing.open_plot` also decodes extended records for SVG, PDF and PNG output. When a DIMENSION references a populated drawing block, Vellum uses its stored lines, arrowheads and labels at the group 12 offset. Dimensions without a usable block use approximate geometry. [DXF](dxf.md#tables) and [DWG tables](objects.md#table-entities) use their saved row heights, column widths and merged borders. Unsupported hatch edges and large solid fills can appear as outlines. Use `plot.viewport.project` for a single viewport. For a full layout, select any viewport on it by zero-based index.
@@ -512,3 +518,13 @@ The renderer stores 277 distinct paths. The glyph table gives each character its
 ## Dimension associations
 
 R2018 output uses the dimension and entity handles in `ExtendedEntities.dimension_links` to rebuild extension dictionaries, DIMASSOC objects and reactors. Use `model.assoc.Dimension.empty`, `model.assoc.snap` and `retarget` to prepare links before writing. A dimension owns one association with up to four active slots. The writer remaps source handles and coalesces repeated references to the same geometry. Missing targets and invalid chains fail the write. The geometry reader also imports DIMASSOC records from DWG and DXF. Text and binary DXF export rebuild these links for targets in the core drawing. A missing dimension or target fails conversion. Retargeting leaves the dimension picture unchanged.
+
+## Modeler parts
+
+`solid.acis_brep.read_body(geometry, row)` reads the SAT text or SAB bytes of a solid, body, surface or region. `solid.acis_brep.explode(geometry, row, limit)` returns a document of curves and an extended collection of face records. It returns `.None` if the input is unsupported or the number of parts exceeds the limit.
+
+A 3DSOLID, BODY or PLANESURFACE produces detached first-loop wires in `parts.extended`. Planar faces become REGION records and curved faces become generic SURFACE records. Each wire follows the oriented edges in world coordinates. A wire describes the boundary only. It carries no editable ACIS body or inner loops.
+
+A REGION produces LINE, CIRCLE and ELLIPSE entities in `parts.curves`. Cached wire segments take precedence. A wire with three or more points closes automatically. For regions without cached wires the reader walks every loop, including holes, and applies the body placement. A collapsed apex contributes no edge.
+
+A B-spline edge in a REGION becomes a SPLINE in `parts.extended`. A complete span retains its knots, control points and weights. A trimmed span uses 33 fit points. Shared ACIS curve definitions resolve through the subtype index. Surface trimming and outline plots sample the same definitions, including reversed edges. The evaluator lives in `model.spline.evaluate`. The existing `edit.geom.eval_nurbs_point` entry point delegates to it.
