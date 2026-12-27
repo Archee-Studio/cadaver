@@ -110,3 +110,7 @@ Read coordinate groups as one `.Point3D(x,y,z)` entry. A missing Y or Z coordina
 ## DXF draw order
 
 DXF and DWG now return each `SortEntsTable.entries` pair as `(sort_key, entity_handle)`. Older DXF readers reversed those values.
+
+## Annotation scale contexts
+
+Use `model.context` for `Leaf`, `Placement`, `Label`, `Paragraph`, `Columns`, `Embedded`, `Dimension`, `Leader`, `MultiLeader`, `Hatch` and `PatternLine` from `dwg.context`. Existing DWG decode and edit calls work with the shared types.

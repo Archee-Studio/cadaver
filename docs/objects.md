@@ -252,6 +252,10 @@ In DXF use `ExtendedDxfDoc.book_color(handle)` and `replace_book_color`. A true 
 
 ## Annotation scale contexts
 
+For a DXF use `ExtendedDxfDoc.object_context(handle)` and `replace_object_context(handle, leaf)`. Save selected changes with `dxf.ext.patch_objects` or write the extended drawing. Both formats use `model.context.Leaf`. Angles in memory use radians. The DXF editor keeps the original dimension block name, embedded attribute scale, hatch loops and view data, multileader content, reactors and extension data. It preserves the older MTEXT subclass marker and its reversed point order when present.
+
+Keep the placement variant, version and references. A rejected edit leaves the record intact. A truncated placement that cannot be decoded stays in the drawing.
+
 `DwgObjectsResult.decode(handle)` returns `.Context` for native annotation scale records. Each leaf identifies its class, default flag, scale handle and placement. `ObjectEdit.Context` edits an existing R2010 or later placement while keeping its class, version, scale and object links. It supports block references, text, multiline text and its columns, embedded multiline attributes, dimension points and overrides, leaders and feature control frames.
 
 For hatches the editable fields are pattern lines, pattern scale and base point. Boundary loops and view projection data stay in the source. For multileaders the editable fields are scale factor, content base, text height, arrow size and landing gap. The reader checks both base layouts against the record boundary. Edits preserve the original root encoding, content and references.
@@ -451,3 +455,7 @@ Resolve a handle with `index.resolve(h)`. Zero identifies the document. A missin
 `index.outgoing(h)` borrows a contiguous slice of ownership, extension dictionary and reactor links without copying it. To include links from unresolved table controls, scan `index.links`. Both endpoints are handles. An undecodable application payload has absent values. The skipped count reports damaged records detected during indexing. A zero count alone does not prove file fidelity.
 
 For a text or binary DXF use `dxf.reader.inventory(bytes)`. The source index is the byte offset of the record. The inventory describes the file before a reader adds default tables, objects or classes. It includes BLOCK and ENDBLK delimiters and leaves VERTEX and SEQEND with their parent records. Table control links are available through `index.links`. Records without a stored handle can be visited by position. Handle zero still resolves to the document. Non-entity data uses the matching APPID handle, or zero if no entry matches by ASCII case.
+
+## Unused registered applications
+
+Call `dxf.reader.unused_app_ids(bytes)` or `objects.unused_app_ids()` on a DWG object reader result. Both return stored APPID handles. An incomplete scan returns `None`. This query leaves the file untouched. It protects ACAD, writer-generated applications, dictionary owners and applications referenced by extended data, including subordinate and unrecognized records. It also keeps applications on anonymous geometry used to render annotative text. Legacy DXF entries with no stored handle are omitted. DXF compares names with Unicode simple uppercase.
