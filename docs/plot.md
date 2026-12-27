@@ -61,7 +61,7 @@ Set `scene.collect_sources` and `scene.collect_representations` before precompil
 
 Lines, circles, arcs, ellipses, splines, helixes and 2D and 3D polylines are cut to their linetype, from DWG, text DXF or binary DXF. The pattern runs across polyline vertices, is scaled by `$LTSCALE`, and takes per-entity linetype and scale. With `PSLTSCALE` on, each viewport dashes model space so the pattern keeps its length on paper; one sheet compiles up to 16 viewport scales and further viewports use the model pattern.
 
-A stored pattern wins over a built-in one of the same name. Layer patterns on LINE entities fit a whole number of repeats to the 3D length before projection. Text and shapes inside a linetype are placed along lines and curves, text in the built-in font; a numbered shape needs `--shx`. Marks are centered on their fitted element, then offset along and across the line; relative rotations follow the tangent and absolute ones stay in drawing coordinates.
+A stored pattern wins over a built-in one of the same name. Layer patterns on LINE entities fit a whole number of repeats to the 3D length before projection. Text and shapes inside a linetype are placed along lines and curves, text in the built-in font; a numbered shape needs its shape file, from `--shx` or `--font-dir`. Marks are centered on their fitted element, then offset along and across the line; relative rotations follow the tangent and absolute ones stay in drawing coordinates.
 
 A lightweight or 2D polyline with width is filled as a band, tapers and dashes included, unless FILLMODE is off. Its centerline is stroked too, so a band narrower than the pen stays visible. A linetype inherited from a block reference dashes the centerline and leaves the band solid.
 
@@ -105,7 +105,7 @@ vellum convert drawing.dxf drawing.dwg dwg-ac32 --shx panel.shx
 vellum convert drawing.dxf view.svg svg --shx panel.shx
 ```
 
-`--shx` repeats and also takes UTF-8 shape source; `panel.shp` serves a style naming `panel.shx`. Files are matched to the STYLE by name and only named files are opened; if a DXF omits the STYLE, the first font holding the name wins. Conversion to R2018 DWG or modern DXF fails on a missing number or name, and a plot skips unresolved shapes. Files are limited to 8 MiB, numbers and record lengths to 16 bits. `plot.shx.load_font(bytes)` and `plot.shx.compile_shp(bytes)` (shapes 1.0, leading zero means hexadecimal, signed arc direction kept) load fonts, and `plot.render.bind_shapes(mut ext, style, font)` binds a parsed `plot.shx.Font` before plotting or saving. The low-level R2018 writer expects resolved numbers.
+`--shx` repeats and also takes UTF-8 shape source; `panel.shp` serves a style naming `panel.shx`. Files are matched to the STYLE by name and only named files are opened; if a DXF omits the STYLE, the first font holding the name wins. For svg, pdf and png, `--font-dir` also finds the shape files that STYLE records name. Conversion to R2018 DWG or modern DXF fails on a missing number or name, and a plot skips unresolved shapes. Files are limited to 8 MiB, numbers and record lengths to 16 bits. `plot.shx.load_font(bytes)` and `plot.shx.compile_shp(bytes)` (shapes 1.0, leading zero means hexadecimal, signed arc direction kept) load fonts, and `plot.render.bind_shapes(mut ext, style, font)` binds a parsed `plot.shx.Font` before plotting or saving. The low-level R2018 writer expects resolved numbers.
 
 ## External drawings
 
