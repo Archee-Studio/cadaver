@@ -12,7 +12,7 @@ A visible ATTRIB is drawn once at its stored position, even for an array. A stan
 
 ## Blocks and clipping
 
-Plots expand nested INSERT and MINSERT references. Each array cell starts at the block base point, rotation applies to the row and column spacing, and scale to the block geometry. A member on layer `0` takes the insert's layer, and ByBlock colour, lineweight and linetype follow the insert. Members are tessellated in local XY before placement, so the result is a top view without the depth of single vertices.
+Plots expand nested INSERT and MINSERT references. Each array cell starts at the block base point, rotation applies to the row and column spacing, and scale to the block geometry. A member on layer `0` takes the insert's layer, and ByBlock colour, lineweight and linetype follow the insert. A linetype a member takes from the insert also cuts its wide band. Members are tessellated in local XY before placement, so the result is a top view without the depth of single vertices.
 
 `Scene.skipped_inserts` counts missing targets, cycles, empty arrays and arrays over one million cells. A scene stops expanding after eight million work units (traversal steps, source ranges, segments and triangle indices) and counts that too. With `Scene.collect_sources`, `SourceRange.handle` names the outer reference and `member` the original geometry.
 
@@ -72,6 +72,8 @@ A lightweight or 2D polyline with width is filled as a band, tapers and dashes i
 The DWG readers resolve layer linetypes after the tables. R2000 to R2007 and R2018 output remap the pattern's text styles and definitions; the limit is 255 elements and 256 units of text including terminators, stored as bytes with Unicode escapes in R2000 and R2004 and as UTF-16 later. DXF elements keep lengths, flags, style handles, offsets, scale and rotation in degrees. R12 keeps lengths only.
 
 ## Color tables
+
+Without a pen table, a wireframe plot of a drawing with `LWDISPLAY` on draws each line at its object lineweight: ByLayer takes the layer's, and the default is 0.25 mm. With `LWDISPLAY` off, lines are hairlines.
 
 `vellum convert plan.dwg sheet.pdf pdf --ctb office.ctb` plots a white sheet; combine with `--viewport` for a layout. The pens work with DXF input and SVG and PNG output too. Indexed colors follow the table's color overrides, grayscale, screening and scaled widths. True colors keep their RGB and object width. PDF uses points, screen formats 96 pixels per inch, zero width is a hairline and raster strokes have round caps. Named styles, custom end and join settings and fill overrides are not applied.
 

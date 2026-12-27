@@ -54,7 +54,7 @@ A plot wraps a periodic spline stored by its control points into its closed curv
 
 Plots leave out what a CAD plot leaves out: invisible entities, layers that are off, frozen or marked not to plot, and the constraint dimensions of dynamic blocks on `*ADSK_CONSTRAINTS`. acadrust keeps non-plotting layers and draws the constraint dimensions.
 
-A plot places a TEXT whose normal points along -Z in object coordinates, as the file stores it, where acadrust reads its point as a world point, and turns and stretches aligned and fit TEXT between their two points. MTEXT holding format codes keeps its attachment point, draws its underlines, follows `\T` tracking and lies in the plane its normal and world X direction give, where acadrust drops the attachment and the underlines, ignores the tracking and reads the direction as an angle in that plane. RTEXT reads `%%` codes, hatch loops that cross fill even-odd, and proxy graphics draw more record types than acadrust does. Hidden lines and shading are computed for the plot itself, where acadrust leaves them to its GPU.
+A plot places a TEXT whose normal points along -Z in object coordinates, as the file stores it, where acadrust reads its point as a world point, and turns and stretches aligned and fit TEXT between their two points. MTEXT holding format codes keeps its attachment point, draws its underlines, follows `\T` tracking and lies in the plane its normal and world X direction give, where acadrust drops the attachment and the underlines, ignores the tracking and reads the direction as an angle in that plane. The width, oblique and mirror settings of a text style are not applied to TEXT a second time, since the entity carries its own. RTEXT reads `%%` codes, hatch loops that cross fill even-odd, and proxy graphics draw more record types than acadrust does. Hidden lines and shading are computed for the plot itself, where acadrust leaves them to its GPU.
 
 An R2000 drawing written by Vellum gives every viewport its record in the viewport entity table. acadrust does so only for R14 and older and writes a null reference for a viewport of a newer drawing.
 
@@ -67,6 +67,8 @@ Extended data distances are scaled by a correctly rounded cube root of the volum
 `model.geometry` gives an exact box for an ellipse and follows the bulges of a polyline, where acadrust takes a square of the longer axis and the vertices alone. A ray or construction line has no box there, where acadrust returns one 2e10 long. Text and shape boxes stay ordered for a negative height, and a zero normal reads as +Z.
 
 A Civil record that holds a number which is not finite is refused, where acadrust keeps the number. A point number setting above 2147483647 is refused, where acadrust stores it as a negative number.
+
+A widening or reversal transition and a reverse-curve group of a stored alignment are solved by a search from several starting values that keeps the shortest solution. The search follows the last bit of sine and cosine, which differs between math libraries, so where no plain solution turns up and only one winding many times round is left, Vellum and acadrust can settle on different ones.
 
 A move, turn or scale carries the stored pattern origin of a hatch along and gives a hatch without one none, where acadrust records one.
 
