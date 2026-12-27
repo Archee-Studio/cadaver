@@ -266,6 +266,10 @@ Plots use the stored offsets, element colors and line breaks. The style controls
 
 ## Annotation scales
 
+Each layout viewport can select its own TEXT and MTEXT positions, rotations and sizes. The extended DWG and DXF readers follow the context dictionary and match scale names and drawing units per paper unit. A sheet hides labels without that scale unless the layout requests all annotations. Labels marked to stay horizontal compensate for the viewport twist and enclosing insert rotations. A clipped insert can retain its stored label geometry.
+
+Use `ext.annotations.resolve(viewport, entity)` to inspect the selection. After editing scale records or contexts in an extended DXF document, call `doc.refresh_annotations()` once before plotting. This rebuilds the index without reopening the drawing.
+
 Some older drawings store a separate copy of a label for each scale. The drawing reader uses the recomposition dictionary and scale records to show one logical entity in source order. It keeps unrelated entities on the same layers. Use `dwg.reader.read_stored_bytes` or `dxf.reader.read_stored_bytes` for the physical records. Both namespaces expose `read_annotations` to list scale copies and column pieces.
 
 Use [checked DXF writes](dxf.md) to preserve the individual records behind each annotation. The full and delta writers update the stored copies of translated text, multiline text and inserts. The CLI checks an edit before writing to its destination.
@@ -456,3 +460,7 @@ For a raw record use `dwg.filer.decode` and `dwg.filer.encode` with the body aft
 Vellum uses Acadrust Stroke for built-in lettering. The cap height is 72 units and the descender is 20 units. The 202 glyphs include distinct lowercase letters, accented forms, fractions and engineering symbols. The digits have equal advances. Use `plot.shx.builtin_shx()` for a compiled shapes 1.0 font or `plot.shx.builtin_shp()` for its text source.
 
 The renderer stores 277 distinct paths. The glyph table gives each character its path range and advance. Printable ASCII has a direct index. Other code points use a presence mask and a population count within a 64-code block. Horizontal text scales the precomputed bounds. Rotated text computes bounds from transformed strokes. See the [Linux lettering benchmark](../bench/lettering/README.md).
+
+## Dimension associations
+
+R2018 output uses the dimension and entity handles in `ExtendedEntities.dimension_links` to rebuild extension dictionaries, DIMASSOC objects and reactors. Use `model.assoc.Dimension.empty`, `model.assoc.snap` and `retarget` to prepare links before writing. A dimension owns one association with up to four active slots. The writer remaps source handles and coalesces repeated references to the same geometry. Missing targets and invalid chains fail the write. The geometry reader also imports DIMASSOC records from DWG and DXF.
