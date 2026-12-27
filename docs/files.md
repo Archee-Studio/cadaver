@@ -256,6 +256,10 @@ A HELIX stores a spline followed by the axis, radius, pitch, turn count, handedn
 
 When a new helix has only parameters, Vellum generates a bounded linear spline around the normalized axis. The plotter draws the projected axis when its endpoints differ. An imported spline takes precedence over parameter-based sampling.
 
+## Primitive extrusion
+
+LINE, POINT, ARC and CIRCLE keep signed thickness in group 39 and the extrusion normal in groups 210, 220 and 230. Line endpoints and point locations are world coordinates. Arc and circle centers are object coordinates. A POINT also stores the orientation of its symbol as `x_axis_angle` in degrees. The DWG encoders convert angles to radians, preserving negative angles and full turns.
+
 ## Lightweight polylines
 
 Each `LwPolylineRow` stores an object plane. The vertices live in that plane at `elevation`. Groups 210, 220 and 230 carry the extrusion normal and group 39 carries the signed thickness. The default normal is positive Z. Bit 1 of group 70 closes the path and bit 128 continues its linetype across vertices.
