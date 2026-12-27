@@ -1,0 +1,109 @@
+namespace dwg.aec
+
+priv fn attribute_keys(mut r: bits.stream.MergedBitCursor, data: [u8], mut keys: Map<u32, str>) -> bool {
+    if r.read_bit_short(data) != 0x04BEi16 || r.text.read_variable_text(data) != "AeccDbCogoPoint" { return false }
+    let key = r.read_bit_long(data).to_u32()
+    if (key & 0x80000000u32) != 0u32 { let _ = r.text.read_variable_text(data) }
+    let n = r.read_bit_long(data)
+    if n < 0i32 || n > 1000000i32 || n.to_u64() > r.handle.remaining_bits() / 8u64 { return false }
+    let i = 0i32
+    while i < n {
+        let child = r.read_bit_long(data).to_u32()
+        if (child & 0x80000000u32) != 0u32 { let _ = r.text.read_variable_text(data) }
+        let _ = r.read_handle(data)
+        if r.handle.has_error || r.text.has_error || r.main.has_error { return false }
+        i = i + 1i32
+    }
+    if r.read_bit_long(data) != 0i32 || !r.main.read_bit(data) { return false }
+    let count = r.read_bit_long(data)
+    if count < 1i32 || count > 1000000i32 { return false }
+    i = 0i32
+    while i < count {
+        let code = r.read_bit_long(data).to_u32()
+        let text = r.text.read_variable_text(data)
+        let _ = attribute_value(mut r, data, (code >> 24u32) & 63u32) ?? return false
+        if r.main.has_error || r.text.has_error || keys.contains(code) { return false }
+        keys.insert(code, move text)
+        i = i + 1i32
+    }
+    !r.main.read_bit(data) && !r.main.has_error
+}
+
+priv fn held_properties(scan: DwgScan, db: model.cogo.Database, mut held: Map<u32, bool>) -> bool {
+    let by_key = Map.new<u32, u64>()
+    let i = 0u64
+    for column in db.columns {
+        if by_key.contains(column.key) || column.values.len() == 0u64 { return false }
+        by_key.insert(column.key, i)
+        i = i + 1u64
+    }
+    let count = 0u64
+    i = 0u64
+    while i < scan.records.len() {
+        if scan.records[i].dxf_name == "AECC_USER_DEFINED_ATTRIBUTE" {
+            if scan.point_property(i) is .Some(p) {
+                if by_key.lookup(p.key) is .Some(j) && db.columns[j].name == p.text {
+                    if held.contains(p.key) { return false }
+                    for value in db.columns[j].values { if !p.accepts(value.1) { return false } }
+                    held.insert(p.key, true)
+                    count = count + 1u64
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    count == db.columns.len()
+}
+
+fn property_users(scan: DwgScan, db: model.cogo.Database) -> Option<Vec<u8>> {
+    let index = record_index(scan, db.class_node) ?? return .None
+    let row = scan.records[index]
+    let data = scan.object_bytes.view_of()
+    let r = grading_record(scan, index, "AECC_CLASS_NODE") ?? return .None
+    let held = Map.new<u32, bool>()
+    if !held_properties(scan, db, mut held) { return .None }
+    let keys = Map.new<u32, str>()
+    let start = r.main.bit_position()
+    let text = r.text.text_stream_pos
+    let refs = r.handle.bit_position()
+    if text < 0i64 || !attribute_keys(mut r, data, mut keys) { return .None }
+    let raw = data[r.main.base..row.span_end.to_u64()]
+    let b = Body.new(row.dxf_name, row.handle)
+    dwg.delta.copy_bit_range(mut b.main, raw, start, r.main.bit_position())
+    dwg.delta.copy_bit_range(mut b.text, raw, text.to_u64(), r.text.text_stream_pos.to_u64())
+    dwg.delta.copy_bit_range(mut b.references, raw, refs, r.handle.bit_position())
+    let n = r.read_bit_long(data)
+    if n < 0i32 || n > 1000000i32 || n.to_u64() > r.handle.remaining_bits() / 8u64 { return .None }
+    let list = Vec.new<(u32, u64)>()
+    let i = 0i32
+    let inserted = 0u64
+    while i < n {
+        let key = r.read_bit_long(data).to_u32()
+        let name = r.text.read_variable_text(data)
+        let (code, target) = r.read_handle(data)
+        if r.main.has_error || r.text.has_error || r.handle.has_error || code != 4u8 || (keys.lookup(key) ?? return .None) != name { return .None }
+        if target != db.handle {
+            if held.remove(key) is .Some(_) {
+                list.push((key, db.handle))
+                inserted = inserted + 1u64
+            }
+            list.push((key, target))
+        }
+        i = i + 1i32
+    }
+    if inserted != db.columns.len() || r.main.bit_position() != r.text.bit_position() { return .None }
+    b.main.write_bit_long(list.len().to_i32())
+    for user in list {
+        b.main.write_bit_long(user.0.to_i32())
+        b.text.write_variable_text(keys.lookup(user.0) ?? return .None)
+        b.references.write_handle(4u8, user.1)
+    }
+    dwg.delta.copy_bit_range(mut b.text, raw, r.text.text_stream_pos.to_u64(), r.text.text_stream_end_pos.to_u64())
+    let tail = r.handle.bit_position()
+    while r.handle.remaining_bits() >= 8u64 {
+        let _ = r.handle.read_handle(data)
+        if r.handle.has_error { return .None }
+    }
+    dwg.delta.copy_bit_range(mut b.references, raw, tail, r.handle.bit_position())
+    native_body_record(data, row, b)
+}
