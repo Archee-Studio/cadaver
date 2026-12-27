@@ -4,16 +4,16 @@ One million network entities, eight fresh processes per reader and format. Each 
 
 | Input | acadrust (Rust) | Vellum (Blood) | Speedup | Vellum worker pool | Speedup vs Rust |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| R2018 DWG, 18,420,245 bytes | 1,299.14 ms | 347.68 ms | 3.74× | 216.73 ms | 5.99× |
-| Text DXF, 123,268,948 bytes | 2,764.07 ms | 256.99 ms | 10.76× | 332.68 ms | 8.31× |
-| DWG peak RSS | 1,020.04 MiB | 232.38 MiB | | 378.38 MiB | |
-| DXF peak RSS | 896.85 MiB | 282.42 MiB | | 391.57 MiB | |
+| R2018 DWG, 18,420,245 bytes | 1,265.17 ms | 337.22 ms | 3.75× | 213.56 ms | 5.92× |
+| Text DXF, 123,268,948 bytes | 2,634.16 ms | 241.82 ms | 10.89× | 325.16 ms | 8.10× |
+| DWG peak RSS | 1,019.79 MiB | 232.39 MiB | | 378.11 MiB | |
+| DXF peak RSS | 896.88 MiB | 282.57 MiB | | 390.68 MiB | |
 
 The pool helped on DWG. The single-thread SIMD reader was faster on this DXF and used less memory. Drawings with different mixes of objects, curves and text can behave differently.
 
 [All 48 measurements](linux.csv) include alternating forward and reverse order. Both speedups divide the Rust median by the Blood median. GNU time measured the entire process for RSS. The timer excludes disk I/O, checksum calculation and destruction of the result.
 
-The Rust reference was [acadrust 0.6.9](https://github.com/hakanaktt/acadrust/tree/198c1e27) with default features, rustc 1.100.1 and Cargo release settings. For each file start an Instant after reading into a byte vector, then time `DwgReader::from_stream(Cursor::new(bytes)).read()` or `DxfReader::from_reader(Cursor::new(bytes)).unwrap().read()` through the return of the document. Vellum used the readers from `bb734488` with Blood 0.0.24 in release mode. The two libraries materialize different document structures.
+The Rust reference was [acadrust 0.6.9](https://github.com/hakanaktt/acadrust/tree/198c1e27) with default features, rustc 1.100.1 and Cargo release settings. For each file start an Instant after reading into a byte vector, then time `DwgReader::from_stream(Cursor::new(bytes)).read()` or `DxfReader::from_reader(Cursor::new(bytes)).unwrap().read()` through the return of the document. Vellum used the readers from `6e8b93b7` with Blood 0.0.24 in release mode. The two libraries materialize different document structures.
 
 All runs returned 1,000,000 entities. In the Vellum runs the FNV-1a hash over ordered little-endian 64-bit handles was `950D6CCB57D7B98D`, and at six decimal places the line endpoint coordinates summed to 7576005600.000000 and the circle centers and radii summed to 757930559.999561. These are quick checks. See [field comparisons, edits, queries, rendering and earlier runs](../docs/benchmarks.md) for the scope of the deeper checks.
 
