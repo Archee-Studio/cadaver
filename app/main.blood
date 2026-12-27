@@ -778,6 +778,7 @@ fn run_convert(
     password: str,
     font_dirs: [str],
     image_dirs: [str],
+    sheet: str,
     held: [u8],
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, vellum.engine.Error } {
     let raw: Vec<u8> = source_bytes(in_path, held)?
@@ -848,12 +849,23 @@ fn run_convert(
     let named = if fmt == "dwg-ac32" || shared { drw.doc.named_dictionaries.clone() } else { Vec.new<(str, u64)>() }
     let unkept = vellum.engine.Inventory {}
     let objects = if fmt == "dxf" || fmt == "dxf-binary" { drw.dxf_objects() } else { model.attached.Attached {} }
-    let out_bytes: Vec<u8> = if ctb != "" || viewport is .Some(_) {
+    let window = viewport
+    let block = 0u64
+    if sheet != "" {
+        let source = vellum.engine.unlock(source_bytes(in_path, held)?, password)?
+        drw.read_layouts(source.view_of())
+        block = drw.layout_block(sheet)?
+        window = drw.layout_window(block)
+        if window is .None && block != 0u64 && ctb != "" { fail vellum.engine.Error { msg: "A pen table needs a layout with a viewport" } }
+    }
+    let out_bytes: Vec<u8> = if ctb != "" || window is .Some(_) || sheet != "" {
         let scene = if ctb != "" {
             let data = std.sys.Fs.read(ctb)?
-            drw.ctb_scene(viewport, data.view_of())?
+            drw.ctb_scene(window, data.view_of())?
+        } else if window is .Some(index) {
+            drw.layout_scene(index)?
         } else {
-            drw.layout_scene(viewport ?? 0u64)?
+            drw.sheet_picture(block, 1024u32, 768u32)
         }
         if fmt == "svg" {
             plot.render.write_svg(scene, 1024u64, 768u64)
@@ -1380,12 +1392,23 @@ priv fn run_render_png(
     password: str,
     font_dirs: [str],
     image_dirs: [str],
+    sheet: str,
 ) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, vellum.engine.Error } {
     let raw: Vec<u8> = vellum.engine.unlock(std.sys.Fs.read(in_path)?, password)?
     let drawing = open_for_plot(move raw)?
     let missing = if font_dirs.len() > 0u64 { load_fonts(mut drawing, font_dirs)? } else { Vec.new<str>() }
     let unseen = if image_dirs.len() > 0u64 { load_images(mut drawing, image_dirs)? } else { Vec.new<str>() }
-    let scene = drawing.picture(width, height, false)
+    let scene = if sheet == "" {
+        drawing.picture(width, height, false)
+    } else {
+        let source = vellum.engine.unlock(std.sys.Fs.read(in_path)?, password)?
+        drawing.read_layouts(source.view_of())
+        let block = drawing.layout_block(sheet)?
+        let named = if drawing.layout_window(block) is .Some(index) { drawing.layout_scene(index)? }
+            else { drawing.sheet_picture(block, width, height) }
+        named.sheet_name = sheet.clone()
+        named
+    }
     let segments: u64 = plot.render.Scene.segment_count(scene)
     let fb: plot.raster.Framebuffer = plot.raster.rasterize_scene(
         scene,
@@ -1412,7 +1435,7 @@ priv fn run_render_png(
     if scene.sheet_name != "" {
         out.push_str(",\"layout\":")
         model.json.push_string(mut out, scene.sheet_name)
-        std.sys.Stdio.eprintln("note: model space is empty, so the picture shows the layout ${scene.sheet_name}")
+        if sheet == "" { std.sys.Stdio.eprintln("note: model space is empty, so the picture shows the layout ${scene.sheet_name}") }
     }
     push_missing(mut out, "missing_fonts", missing.view_of())
     push_missing(mut out, "missing_images", unseen.view_of())
@@ -1496,11 +1519,19 @@ pub fn main() -> u8 {
         }
         let font_dirs = Vec.new<str>()
         let image_dirs = Vec.new<str>()
+        let sheet = ""
         if args[0u64] == "convert" || args[0u64] == "render-png" {
             let rest = Vec.new<str>()
             let i = 0u64
             while i < args.len() {
-                if args[i] == "--font-dir" || args[i] == "--image-dir" {
+                if args[i] == "--layout" {
+                    if i + 1u64 >= args.len() || args[i + 1u64] == "" || sheet != "" {
+                        std.sys.Stdio.eprintln("Use one --layout with a layout name.")
+                        return 2u8
+                    }
+                    sheet = args[i + 1u64].clone()
+                    i = i + 2u64
+                } else if args[i] == "--font-dir" || args[i] == "--image-dir" {
                     if i + 1u64 >= args.len() || args[i + 1u64] == "" {
                         std.sys.Stdio.eprintln("Use ${args[i]} with a folder.")
                         return 2u8
@@ -1609,7 +1640,11 @@ pub fn main() -> u8 {
                     }
                     k = k + 2u64
                 }
-                run_convert(path, args[2], args[3], viewport, fonts.view_of(), xrefs.view_of(), underlays.view_of(), selected.view_of(), ctb, password, font_dirs.view_of(), image_dirs.view_of(), Vec.new<u8>().view_of())?
+                if sheet != "" && (viewport is .Some(_) || (args[3] != "svg" && args[3] != "pdf" && args[3] != "png")) {
+                    std.sys.Stdio.eprintln("Use --layout without --viewport and with svg, pdf or png output.")
+                    return 2u8
+                }
+                run_convert(path, args[2], args[3], viewport, fonts.view_of(), xrefs.view_of(), underlays.view_of(), selected.view_of(), ctb, password, font_dirs.view_of(), image_dirs.view_of(), sheet, Vec.new<u8>().view_of())?
             } else if cmd == "recover" {
                 if args.len() != 3u64 && args.len() != 4u64 {
                     std.sys.Stdio.eprintln(vellum.help.usage("recover"))
@@ -1704,7 +1739,7 @@ pub fn main() -> u8 {
                 } else {
                     768u32
                 }
-                run_render_png(path, args[2], width, height, password, font_dirs.view_of(), image_dirs.view_of())?
+                run_render_png(path, args[2], width, height, password, font_dirs.view_of(), image_dirs.view_of(), sheet)?
             } else if cmd == "export-glb" {
                 if args.len() < 3u64 {
                     std.sys.Stdio.eprintln(vellum.help.usage("export-glb"))

@@ -21,8 +21,11 @@ A SPATIAL_FILTER linked through ACAD_FILTER clips every cell to its boundary: tw
 ## Layouts and viewports
 
 ```sh
+vellum render-png plan.dwg sheet.png --layout "Ground floor"
 vellum convert plan.dxf sheet.pdf pdf --viewport 0
 ```
+
+`--layout` takes a layout name in any case on `render-png` and `convert` to SVG, PDF or PNG, and draws the sheet with all its viewports. `Model` draws model space, and an unknown name fails and lists the layouts in tab order. R12 drawings store no layouts.
 
 `--viewport` takes a zero-based viewport index and selects its whole layout; it also works with SVG and PNG. The sheet clips each window and draws the paper geometry once. A missing clip boundary suppresses that window, and layouts without owner handles cannot be told apart. `plot.viewport.project` plots a single viewport.
 
