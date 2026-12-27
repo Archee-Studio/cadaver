@@ -14,9 +14,9 @@
 
 ## Password protected drawings
 
-`convert`, `render-png`, `query` and `audit` open a password protected R2004, R2010, R2013 or R2018 DWG when the password comes from `--password-file PATH`, or from standard input with `--password-file -`. The first line is the password. It is never read from the command line itself, never printed and never written to a file. A wrong password stops the command. There is no recovery and no other way in.
+`convert`, `render-png`, `query`, `audit` and `edit` open a password protected R2004, R2010, R2013 or R2018 DWG when the password comes from `--password-file PATH`, or from standard input with `--password-file -`. The first line is the password. It is never read from the command line itself, never printed and never written to a file. A wrong password stops the command. There is no recovery and no other way in.
 
-A converted drawing has no password, and `convert` says so. Password protected R2007 drawings, `patch-dwg` on protected drawings and saving with a password are not supported.
+A converted or edited drawing has no password, and `convert` and `edit` say so. `edit` writes such a drawing as DXF only. Password protected R2007 drawings, `patch-dwg` on protected drawings and saving with a password are not supported.
 
 The layout follows acadrust: RC4 on the data of each page marked as encrypted, with a key from the MD5 of the upper case password in UTF-16, checked against the `AcDb:Security` section. It has been tested with drawings that Vellum encrypts in its own tests, not yet with one encrypted by AutoCAD.
 
