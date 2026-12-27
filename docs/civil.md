@@ -400,3 +400,9 @@ In R2018 use `drag_label` once on an unmodified section mark, a vertical group w
 `dwg.aec.add_parcel_label` attaches a label to a lot line. Use state `0x64` for the segment form or `0x20` for the area form. `SegmentPlace` separates the zero-based segment number from the fraction along it and the drawing-space anchor. The fraction must be in [0, 1). `segment_label` reads the original nine references and `parcel_label_place` reads the attached position. `set_label_text` resolves the last collector's text style and stores one extra reference. Use `label_entity` for the full references and overrides after editing.
 
 `dwg.civil_network.segment_table` builds one side of a paired parcel table. Supply the table style on one side and zero on the other, and point each side to its sibling. The two native layouts have fixed contents. `segment_table` on a scan also reads member references on existing tables. `segment_table_anchors` needs both raw coordinate pairs at the recorded offsets and may return no position.
+
+### Feature line labels
+
+`general_segment` recognizes distance, figure, note and inserted layouts. `add_general_label` takes the carried fields from an existing label, a `SegmentLabel` with state `0x20` and a position expressed as a station or a segment index plus fraction. It reads the target geometry from the drawing under construction. Distance labels need a feature line. Figure labels follow a feature line, survey figure or extracted corridor line. Notes keep their recorded point and need a survey figure. Inserted layouts are read only.
+
+`move_general_label` moves a corridor feature line label along its stored traverse. It updates the ratio and drawing coordinates together after checking that the original record encodes exactly. Distances include circular arc lengths. `set_segment_overrides` replaces the blocks on a single parcel or general label. `set_label_collector` updates the line style in the original nine-reference form.
