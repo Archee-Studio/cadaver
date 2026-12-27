@@ -157,7 +157,7 @@ Write with `write_site`, `write_member`, `write_topology` and `write_parcel` (me
 
 R2018 edits: `dwg.aec.set_network_part_name`; `set_pipe_values` (refused for moving a connected pipe); `set_pipe_slope` `.Rise` or `.Fall` moves the end elevation (not vertical pipes); `set_structure_values` moves or rotates, dragging attached pipe ends in plan (two connectors by order, one by nearest end, equal distance fails).
 
-**Removing.** `dwg.aec.remove_pipe`, `remove_structure` and `remove_network` take a part or a whole gravity network out of a stored drawing with its connectors and profile graph parts, clear the paired connector and drop it from the network. They refuse when a profile view shows the part or another record still refers to it.
+**Removing.** `dwg.aec.remove_pipe`, `remove_structure` and `remove_network` take a part or a whole gravity network out of a stored R2018 drawing with its connectors and profile graph parts, clear the paired connector and drop it from the network. They refuse when a profile view shows the part or another record still refers to it.
 
 `dwg.delta.RecordPlan` is the step underneath: `add`, `change` and `remove` whole records, then `patch_record_plan` writes them into an R2004, R2010, R2013 or R2018 DWG and leaves every other record byte for byte. A new handle comes from `dwg.delta.free_handle`; a new entity joins the list of its block and `$HANDSEED` moves past it, while a new dictionary entry is your change to the dictionary. A removed record takes its extension dictionary along and leaves reactor lists, block lists and dictionaries. Any other reference in a record's handle stream refuses the plan and names the record that holds it. Header variables, handles stored as data and class counts are not checked.
 
