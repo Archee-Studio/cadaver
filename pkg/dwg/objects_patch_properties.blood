@@ -1,0 +1,102 @@
+namespace dwg.delta
+
+pub enum Property {
+    ViewportScale(u64)
+    MeshCoordinates(Vec<model.types.Vec3>)
+    LayerOverride(u64, model.objects.Override)
+}
+
+fn Property.key(change: Property) -> str {
+    dwg.objects_reader.property_name(match change {
+        .ViewportScale(_) => model.objects.RecordKind.AnnotationScale,
+        .MeshCoordinates(_) => model.objects.RecordKind.MeshTextureCoordinates,
+        .LayerOverride(_,value) => dwg.objects_reader.override_kind(value),
+    })
+}
+
+priv fn Property.apply(change: Property, obj: dwg.objects_reader.DwgObjectsResult, mut record: model.objects.XRecord) -> bool {
+    match change {
+        .ViewportScale(scale) => obj.store.get_scale(scale) is .Some(_) && record.set_annotation_scale(scale),
+        .MeshCoordinates(points) => record.set_texture_coordinates(points.view_of()),
+        .LayerOverride(viewport,value) => {
+            if !obj.has_type(viewport,34i16) { return false }
+            if value is .Linetype(h) { if !obj.has_type(h,57i16) { return false } }
+            let section = match value {
+                .Alpha(_) => "ADSK_LYR_ALPHA_OVERRIDE",
+                .Color(_) => "ADSK_LYR_COLOR_OVERRIDE",
+                .Lineweight(_) => "ADSK_LYR_LINEWT_OVERRIDE",
+                .Linetype(_) => "ADSK_LYR_LINETYPE_OVERRIDE",
+            }
+            record.set_viewport_override(section,viewport,value)
+        }
+    }
+}
+
+priv fn property_changed(old: model.objects.XRecordVal, value: model.objects.XRecordVal) -> bool {
+    if old is .Handle(a) { if value is .Handle(b) { return a != b } }
+    if old is .I32(a) { if value is .I32(b) { return a != b } }
+    false
+}
+
+priv fn property_payload(raw: [u8], old: model.objects.XRecord, record: model.objects.XRecord, mesh: bool) -> Vec<u8> fails { Error } {
+    let out = bits.stream.BitWriter.new(.AC1032)
+    let pos = 0u64
+    let i = 0u64
+    for entry in old.entries {
+        let end = dwg.objects_reader.record_entry_end(raw,pos,true)
+        if end <= pos { fail Error { msg: "Incomplete property record" } }
+        if !mesh || entry.0 < 43i32 || entry.0 > 45i32 {
+            if i >= record.entries.len() || record.entries[i].0 != entry.0 { fail Error { msg: "Changed property layout" } }
+            if !mesh && property_changed(entry.1,record.entries[i].1) {
+                dwg.writer_ac32.write_entry(mut out,entry.0,record.entries[i].1)
+            } else { out.write_bytes(raw[pos..end]) }
+            i = i + 1u64
+        }
+        pos = end
+    }
+    if pos != raw.len() { fail Error { msg: "Trailing property data" } }
+    while i < record.entries.len() {
+        dwg.writer_ac32.write_entry(mut out,record.entries[i].0,record.entries[i].1)
+        i = i + 1u64
+    }
+    out.into_bytes()
+}
+
+fn Property.encode(change: Property, obj: dwg.objects_reader.DwgObjectsResult, h: u64,
+    mut main: bits.stream.BitWriter, mut r: bits.stream.MergedBitCursor) -> Option<bits.stream.BitWriter> fails { Error } {
+    let old = obj.store.get_xrecord(h) ?? fail Error { msg: "Expected an XRecord" }
+    let source = dwg.objects_reader.catalog_cursor(obj,h) ?? fail Error { msg: "Missing property" }
+    let data = obj.object_bytes.view_of()
+    let record = dwg.objects_reader.read_xrecord_obj(mut source.0,data,obj.version,source.2)
+    if !record.entries_complete || !change.apply(obj,mut record) { fail Error { msg: "Invalid property or reference" } }
+    let raw = dwg.objects_reader.read_payload(mut r,data) ?? fail Error { msg: "Missing property payload" }
+    let bytes = property_payload(raw.view_of(),old,record,change is .MeshCoordinates(_))?
+    if bytes.len() > 2147483647u64 { fail Error { msg: "Property exceeds DWG byte limit" } }
+    main.write_bit_long(bytes.len().to_i32())
+    main.write_bytes(bytes.view_of())
+    if change is .MeshCoordinates(_) { return .None }
+    if source.0.handle.has_error || source.0.handle.remaining_bits() >= 8u64 || source.0.main.has_error {
+        fail Error { msg: "Invalid property stream" }
+    }
+    let refs = 0u64
+    for entry in old.entries { if entry.0 >= 330i32 && entry.0 <= 369i32 { refs = refs + 1u64 } }
+    if refs != old.references.len() && old.references.len() != 0u64 { fail Error { msg: "Ambiguous property references" } }
+    let links = bits.stream.BitWriter.new(r.version)
+    let cursor = r.handle
+    let payload = data[cursor.base..cursor.end_byte]
+    let i = 0u64
+    for reference in record.references {
+        if i < old.references.len() {
+            let start = cursor.bit_position()
+            let _ = cursor.read_handle(data)
+            if reference.handle == old.references[i].handle {
+                copy_bit_range(mut links,payload,start,cursor.bit_position())
+            } else {
+                links.write_handle(if reference.code <= 5u8 { reference.code } else { 5u8 },reference.handle)
+            }
+        } else { links.write_handle(reference.code,reference.handle) }
+        i = i + 1u64
+    }
+    if cursor.has_error || cursor.remaining_bits() >= 8u64 { fail Error { msg: "Unmatched property references" } }
+    .Some(move links)
+}
