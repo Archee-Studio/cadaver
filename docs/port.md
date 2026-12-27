@@ -76,7 +76,7 @@ A dictionary cloning flag outside 0 to 5 is kept as read, where acadrust writes 
 
 An empty assembly can be removed, where acadrust refuses an assembly with no subassembly. A subassembly package is read only when every local header agrees with the central directory (name, flags, method, sizes, checksum, disk numbers), where acadrust reads by the central directory alone. The writers of a package's content types and workflow order attributes differently, with the same XML.
 
-A move keeps the stored angles of arcs, text, points, underlays, shapes and hatches, where acadrust brings them into one turn. An image definition with no pixel height has no aspect ratio, where acadrust answers 1.
+A move keeps the stored angles of arcs, text, points, underlays, shapes, hatches, multileaders and view borders, where acadrust brings them into one turn. An image definition with no pixel height has no aspect ratio, where acadrust answers 1.
 
 An entity that claims an ordinary block which the block header does not list is left out of the document, where acadrust keeps it outside the block. The lazy reader does not apply the member lists.
 
@@ -101,3 +101,9 @@ In a DXF, `\U+` escapes in names are decoded in every version, a byte that is no
 A SAT counted string longer than the data is refused, where acadrust takes what is left. An OLE object is read through the one compound file reader, which requires the file signature, where acadrust reads past a damaged one, and a TIFF picture stored natively is plotted, where acadrust takes the cached preview.
 
 The bit writer writes a unicode string of a pre-2007 record as length, code page byte and code page bytes, which is what both readers read, where acadrust writes UTF-16. A record written again from an existing drawing is padded with one bits, as a new record is.
+
+Removing a sample line also lowers the line count its group keeps, as the CAD application does. acadrust leaves the count as it was.
+
+Setting the size of a pipe writes the chosen size's definition and moves the ends to keep the invert. acadrust writes the family's standard definition under the chosen size's name and leaves the ends.
+
+The identifier of a new pipe or structure comes from its handle, so the same edit writes the same bytes. acadrust draws it from the clock.
