@@ -1132,7 +1132,7 @@ priv fn picture_choice(
 
 priv fn project_ranges(
     d: model.doc.CadDocument, model_scene: plot.render.Scene, vp: Spec, frame: model.types.BBox3,
-    e: model.entities_ext.ExtendedEntities, window: u64, frozen: Map<u64, bool>, sources: LayoutSources, paper: bool, style: plot.sheet.VisualStyleConfig, pens: PlotStyleTable, mut out: ComposedSheet,
+    e: model.entities_ext.ExtendedEntities, window: u64, frozen: Map<u64, bool>, sources: LayoutSources, paper: bool, band: (u64, u64), style: plot.sheet.VisualStyleConfig, pens: PlotStyleTable, mut out: ComposedSheet,
 ) {
     let scale = viewport_scale(vp)
     let (sn, cs) = std.f64.sin_cos(vp.twist_deg * DEG_TO_RAD)
@@ -1146,10 +1146,12 @@ priv fn project_ranges(
         while i < ranges.len() {
             let src = ranges[i]
             i = i + 1u64
-            if (src.flags & 2u16) != 0u16 || sources.clips.lookup(src.handle) is .Some(_) { continue }
+            if (src.flags & 2u16) != 0u16 || (!paper && sources.clips.lookup(src.handle) is .Some(_)) { continue }
             let implicit_paper = src.owner == 0u64 && (src.flags & 1u16) != 0u16
             if paper {
                 if src.owner != sources.owner || (src.owner == 0u64 && !implicit_paper) { continue }
+                let rank = e.draw_order.lookup(src.handle) ?? src.handle
+                if rank < band.0 || rank >= band.1 && band.1 != 0xFFFFFFFFFFFFFFFFu64 { continue }
             } else if implicit_paper || sources.paper.lookup(src.owner) is .Some(_) { continue }
             if !model_scene.pictures.is_empty() && model_scene.pictures.lookup(i - 1u64) is .Some(rep) {
                 if !chosen.contains(rep.host) {
@@ -1347,14 +1349,67 @@ priv fn project_window(
                     vp.clip_y.push(y)
                     i = i + 1u64
                 }
-                project_ranges(d, model_scene, vp, frame, e, v.handle[index], frozen, sources, false, window_style(e, index), pens, mut out)
+                project_ranges(d, model_scene, vp, frame, e, v.handle[index], frozen, sources, false, (0u64, 0u64), window_style(e, index), pens, mut out)
             }
             out.settle(frame, lines, corners)
             return
         }
     }
-    project_ranges(d, model_scene, vp, frame, e, v.handle[index], frozen, sources, false, window_style(e, index), pens, mut out)
+    project_ranges(d, model_scene, vp, frame, e, v.handle[index], frozen, sources, false, (0u64, 0u64), window_style(e, index), pens, mut out)
     out.settle(frame, lines, corners)
+}
+
+priv fn viewport_frame(
+    d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities, index: u64,
+    paper: plot.render.Scene, above: Vec<u64>, pens: PlotStyleTable, mut out: ComposedSheet,
+) {
+    let v = e.viewports.view_of()
+    let flags = v.flags[index]
+    let invisible = if d.entities_section_start != 0u32 { (flags & 1u16) != 0u16 && v.owner[index] != 0u64 } else { (flags & 2u16) != 0u16 }
+    if invisible || v.clip_handle[index] != 0u64 { return }
+    let source = plot.render.SourceRange {
+        first_segment: 0u64, first_triangle: 0u64, handle: v.handle[index], layer: v.layer[index],
+        aci: v.color_aci[index], rgb: v.color_rgb[index], weight: v.line_weight[index],
+    }
+    let pen = source_pen(d, source, pens, Map.new<u64, bool>()) ?? return
+    let color = (pen.color_rgb << 8u32) | plot.render.layer_alpha(d, 0u32, source.layer)
+    let box = viewport_bounds(e, index)
+    if !box.valid { return }
+    let xs = [box.min_x, box.max_x, box.max_x, box.min_x, box.min_x]
+    let ys = [box.min_y, box.min_y, box.max_y, box.max_y, box.min_y]
+    for k in 0u64..4u64 {
+        let pieces = paper.uncovered_segment(above, xs[k], ys[k], xs[k + 1u64], ys[k + 1u64], color)
+        for n in 0u64..pieces.segment_count() {
+            let (x1, y1, x2, y2) = pieces.segment(n)
+            out.segments.push(PlotSeg { x1, y1, x2, y2, color_rgba: color, lineweight_mm: pen.lineweight_mm })
+            plot.render.Scene.push_seg(mut out.scene, x1, y1, x2, y2, color)
+        }
+    }
+}
+
+priv fn project_under(
+    d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities, index: u64,
+    scene: plot.render.Scene, paper: plot.render.Scene, above: Vec<u64>, sources: LayoutSources, pens: PlotStyleTable, mut out: ComposedSheet,
+) {
+    if above.is_empty() {
+        project_window(d, e, index, scene, sources, pens, mut out)
+        return
+    }
+    let part = ComposedSheet {
+        sheet_w: out.sheet_w, sheet_h: out.sheet_h,
+        segments: Vec.new<PlotSeg>(), scene: plot.render.Scene.new(),
+    }
+    part.scene.bounds = out.scene.bounds
+    project_window(d, e, index, scene, sources, pens, mut part)
+    for seg in part.segments.view_of() {
+        let pieces = paper.uncovered_segment(above, seg.x1, seg.y1, seg.x2, seg.y2, seg.color_rgba)
+        for k in 0u64..pieces.segment_count() {
+            let (x1, y1, x2, y2) = pieces.segment(k)
+            out.segments.push(PlotSeg { x1, y1, x2, y2, z: seg.z, color_rgba: seg.color_rgba, lineweight_mm: seg.lineweight_mm })
+            plot.render.Scene.push_seg(mut out.scene, x1, y1, x2, y2, seg.color_rgba)
+        }
+    }
+    out.scene.take_uncovered(part.scene, paper, above)
 }
 
 priv fn ComposedSheet.settle(mut out: ComposedSheet, frame: model.types.BBox3, lines: u64, corners: u64) {
@@ -1443,10 +1498,38 @@ priv fn project_sheet(
     let factors = Vec.new<f64>()
     let scaled = Vec.new<plot.render.Scene>()
     let fit = d.drafting.psltscale != 0i16 && plot.render.dashed(d, e)
+    let space = if owner != 0u64 { owner } else { model.blocks.paper_space(d.tables) }
+    let first_below = false
+    for l in d.layouts {
+        if l.block_record_handle == space && (l.settings.plot_flags & 512i16) != 0i16 { first_below = true }
+    }
+    let ranked = Vec.new<(u64, u64)>()
     for window in windows {
+        let key = e.draw_order.lookup(v.handle[window]) ?? v.handle[window]
+        let at = ranked.len()
+        while layout && at > 0u64 && ranked[at - 1u64].0 > key { at = at - 1u64 }
+        try { ranked.insert(at, (key, window))? }
+        catch { std.NotFound { .. } => return .None }
+    }
+    let x = (page.max_x + page.min_x) * 0.5
+    let y = (page.max_y + page.min_y) * 0.5
+    let sheet_view = Spec {
+        paper_cx: x, paper_cy: y, paper_w: out.sheet_w, paper_h: out.sheet_h,
+        view_cx: x, view_cy: y, view_h: out.sheet_h,
+        frozen_layers: Vec.new<u32>(), clip_x: Vec.new<f64>(), clip_y: Vec.new<f64>(),
+    }
+    let shown = Map.new<u64, bool>()
+    let drawn = 0u64
+    for (key, window) in ranked {
+        if layout && !first_below && key > drawn {
+            project_ranges(d, model_scene, sheet_view, page, e, 0u64, shown, sources, true, (drawn, key), plot.sheet.VisualStyleConfig.from_preset(.Wireframe2D), pens, mut out)
+            drawn = key
+        }
         let factor = if fit { dash_factor(e, window) } else { 1.0 }
+        let above = if layout { model_scene.sheet_hiders(space, key, first_below) } else { Vec.new<u64>() }
         if factor == 1.0 {
-            project_window(d, e, window, model_scene, sources, pens, mut out)
+            project_under(d, e, window, model_scene, model_scene, above, sources, pens, mut out)
+            if layout { viewport_frame(d, e, window, model_scene, above, pens, mut out) }
             continue
         }
         let at = 0u64
@@ -1465,19 +1548,12 @@ priv fn project_sheet(
             scaled.push(move scene)
             factors.push(factor)
         }
-        if at < factors.len() { project_window(d, e, window, scaled[at], sources, pens, mut out) }
-        else { project_window(d, e, window, model_scene, sources, pens, mut out) }
+        if at < factors.len() { project_under(d, e, window, scaled[at], model_scene, above, sources, pens, mut out) }
+        else { project_under(d, e, window, model_scene, model_scene, above, sources, pens, mut out) }
+        if layout { viewport_frame(d, e, window, model_scene, above, pens, mut out) }
     }
     if layout {
-        let x = (page.max_x + page.min_x) * 0.5
-        let y = (page.max_y + page.min_y) * 0.5
-        let vp = Spec {
-            paper_cx: x, paper_cy: y, paper_w: out.sheet_w, paper_h: out.sheet_h,
-            view_cx: x, view_cy: y, view_h: out.sheet_h,
-            frozen_layers: Vec.new<u32>(), clip_x: Vec.new<f64>(), clip_y: Vec.new<f64>(),
-        }
-        let frozen = Map.new<u64, bool>()
-        project_ranges(d, model_scene, vp, page, e, 0u64, frozen, sources, true, plot.sheet.VisualStyleConfig.from_preset(.Wireframe2D), pens, mut out)
+        project_ranges(d, model_scene, sheet_view, page, e, 0u64, shown, sources, true, (drawn, 0xFFFFFFFFFFFFFFFFu64), plot.sheet.VisualStyleConfig.from_preset(.Wireframe2D), pens, mut out)
     }
     out.scene.images = move model_scene.images
     .Some(move out)
