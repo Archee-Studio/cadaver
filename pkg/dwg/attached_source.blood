@@ -1,0 +1,239 @@
+namespace dwg.objects_reader
+
+priv fn attached_apps(o: DwgObjectsResult, h: u64) -> Vec<model.xdata.AppXData> {
+    match o.xdata(h) {
+        .Some(found) => found.apps.clone(),
+        .None => Vec.new<model.xdata.AppXData>(),
+    }
+}
+
+priv fn class_label(o: DwgObjectsResult, tc: i16) -> str {
+    if o.class_positions.lookup(tc) is .Some(at) { return ascii_upper(o.classes[at].dxf_name) }
+    let fixed = match tc {
+        42i16 => "DICTIONARY", 72i16 => "GROUP", 73i16 => "MLINESTYLE", 79i16 => "XRECORD",
+        80i16 => "ACDBPLACEHOLDER", 82i16 => "LAYOUT", 499i16 => "ACAD_PROXY_OBJECT", _ => fixed_class(tc),
+    }
+    if fixed == "" { "OBJECT" } else { fixed }
+}
+
+priv fn links(mut item: model.attached.Item, o: DwgObjectsResult, mut r: bits.stream.MergedBitCursor, count: u64) {
+    let data = o.object_bytes.view_of()
+    let i = 0u64
+    while i < count && !r.handle.has_error {
+        let target = r.read_handle_resolved(data)
+        if target != 0u64 { item.reactors.push(target) }
+        i = i + 1u64
+    }
+    if o.version < .AC1018 || !r.read_bit(data) { item.extension = r.read_handle_resolved(data) }
+}
+
+priv fn entity_item(o: DwgObjectsResult, h: u64) -> Option<model.attached.Item> {
+    let offset = entity_offset(o.handles, o.order.view_of(), h) ?? return .None
+    let data = o.object_bytes.view_of()
+    let rec = dwg.reader.read_object_record_at(data, offset, o.version)
+    if !rec.ok { return .None }
+    let prefix = dwg.reader.entity_prefix(mut rec.mr, data, o.version)
+    let count = rec.mr.read_bit_long(data)
+    if prefix.0 != h || count < 0i32 || count.to_u64() > rec.mr.handle.remaining_bits() / 8u64 { return .None }
+    let item = model.attached.Item { handle: h, entity: true, apps: attached_apps(o, h) }
+    links(mut item, o, mut rec.mr, count.to_u64())
+    .Some(move item)
+}
+
+priv fn object_item(o: DwgObjectsResult, h: u64) -> Option<model.attached.Item> {
+    let offset = entity_offset(o.handles, o.order.view_of(), h) ?? return .None
+    let data = o.object_bytes.view_of()
+    let rec = dwg.reader.read_object_record_at(data, offset, o.version)
+    if !rec.ok { return .None }
+    let tc = rec.type_code
+    let common = read_common_non_entity_data(mut rec.mr, data, o.version)
+    if common.handle != h || truncated(rec.mr) { return .None }
+    let item = model.attached.Item { handle: h, class: class_label(o, tc), extension: common.extension, apps: attached_apps(o, h) }
+    if common.reactor_count != 0u64 {
+        rec.mr.handle.set_bit_position(data, common.reactor_start)
+        let i = 0u64
+        while i < common.reactor_count && !rec.mr.handle.has_error {
+            let target = rec.mr.read_handle_resolved(data)
+            if target != 0u64 { item.reactors.push(target) }
+            i = i + 1u64
+        }
+    }
+    item.owner = common.owner_handle
+    item.body = .Other
+    let plain = plain_name(o, tc)
+    if plain == "SCALE" {
+        let scale = read_scale_obj(mut rec.mr, data, common)
+        if !truncated(rec.mr) { item.body = .Scale(move scale) }
+    } else if plain == "DICTIONARYVAR" {
+        let schema = rec.mr.read_byte(data)
+        let value = rec.mr.read_variable_text(data)
+        if !truncated(rec.mr) { item.body = .Variable(schema, move value) }
+    } else if tc != OBJ_DICTIONARY && tc != OBJ_XRECORD && tc != OBJ_LAYOUT && o.version >= .AC1018 {
+        if stored_object(o, h, tc) is .Some(found) { item.body = .Stored(move found) }
+    } else if tc == OBJ_DICTIONARY {
+        if o.store.get_dictionary(h) is .Some(d) {
+            let entries = Vec.with_capacity<(str, u64)>(d.entries.len())
+            for e in d.entries { entries.push((e.0.clone(), e.1)) }
+            item.body = .Dictionary(model.objects.Dictionary {
+                handle: d.handle, owner: d.owner, hard_owner: d.hard_owner, extension: d.extension,
+                reactors: Vec.new<u64>(), duplicate_cloning: d.duplicate_cloning, entries,
+            })
+        }
+    } else if tc == OBJ_XRECORD {
+        if stored_record(o, h) is .Some(record) { item.body = .Record(move record) }
+    }
+    .Some(move item)
+}
+
+priv fn record_text(raw: [u8], at: u64, unicode: bool) -> str {
+    let size = raw_u16_le(raw, at).to_u64()
+    if unicode { return decode_utf16le_slice(raw, at + 2u64, size) }
+    let page = raw[at + 2u64].to_u16()
+    let bytes = raw[at + 3u64..at + 3u64 + size]
+    if page > 44u16 { return decode_latin1_slice(raw, at + 3u64, size) }
+    bits.cjk.decoded(bits.legacy.decode(bytes, bits.legacy.dwg_page(page)))
+}
+
+priv fn stored_record(o: DwgObjectsResult, h: u64) -> Option<model.objects.XRecord> {
+    let found = o.store.get_xrecord(h) ?? return .None
+    let raw = o.xrecord_bytes(h) ?? return .None
+    let out = model.objects.XRecord.new(h, found.owner)
+    out.cloning_flags = found.cloning_flags
+    out.references = found.references.clone()
+    let unicode = o.version >= .AC1021
+    let bytes = raw.view_of()
+    let at = 0u64
+    let next = 0u64
+    while at < bytes.len() {
+        let end = record_entry_end(bytes, at, unicode)
+        if end == 0u64 { out.entries_complete = false; break }
+        let code = raw_u16_le(bytes, at).to_i16().to_i32()
+        let kind = model.objects.xrecord_value_type(code)
+        let decoded = decode_xrecord_entries(bytes[at..end], unicode)
+        if decoded.0.len() != 1u64 { out.entries_complete = false; break }
+        let value = decoded.0[0u64].1.clone()
+        if kind == .Text { value = .Str(record_text(bytes, at + 2u64, unicode)) }
+        else if kind == .ObjectId || kind == .Handle {
+            let id = raw_u64_le(bytes, at + 2u64)
+            if code >= 330i32 && code <= 369i32 && next < out.references.len() {
+                id = out.references[next].handle
+                next = next + 1u64
+            }
+            value = .Handle(id)
+        }
+        out.entries.push((code, move value))
+        at = end
+    }
+    .Some(move out)
+}
+
+priv fn plain_name(o: DwgObjectsResult, tc: i16) -> str {
+    if tc == 121i16 { return "DICTIONARYVAR" }
+    if tc == 126i16 { return "SCALE" }
+    if tc < 500i16 { return "" }
+    let at = o.class_positions.lookup(tc) ?? return ""
+    let name = std.text.upper(o.classes[at].dxf_name)
+    if name == "SCALE" || name == "DICTIONARYVAR" { name } else { "" }
+}
+
+priv fn stored_object(o: DwgObjectsResult, h: u64, tc: i16) -> Option<model.attached.Stored> {
+    let offset = entity_offset(o.handles, o.order.view_of(), h) ?? return .None
+    let data = o.object_bytes.view_of()
+    let version = dwg.convert.to_bits_ver(o.version)
+    let bounds = dwg.writer_ac32.record_bounds(data, offset, version >= .AC1024)
+    if bounds.0 > data.len() || bounds.1 > data.len() - bounds.0 || bounds.1 == 0u64 { return .None }
+    let body = data[bounds.0..bounds.0 + bounds.1]
+    let r = bits.stream.BitCursor.slice(0u64, body.len(), version)
+    let _ = r.read_object_type(body)
+    let total = body.len() * 8u64
+    let split = if version < .AC1024 { r.read_raw_long(body).to_u64() }
+        else if bounds.2 <= total { total - bounds.2 } else { return .None }
+    let own = r.read_handle(body).1
+    if r.has_error || own != h || split > total { return .None }
+    r.set_bit_position(body, split)
+    let refs = Vec.new<u64>()
+    while r.remaining_bits() >= 8u64 {
+        let pair = r.read_handle(body)
+        if r.has_error { break }
+        let target = bits.stream.resolve_handle(pair.0, pair.1, own)
+        if target != 0u64 { refs.push(target) }
+    }
+    if o.eed(h) is .Some(found) {
+        for record in found.records {
+            refs.push(record.app)
+            if dwg.eed.decode(record.bytes.view_of(), is_r2007_plus(o.version), o.names) is .Some(values) {
+                for value in values {
+                    if value is .DatabaseHandle(target) && target != 0u64 { refs.push(target) }
+                }
+            } else { return .None }
+        }
+    } else { return .None }
+    let out = model.attached.Stored { class: tc, bytes: body.to_vec(), handle_bits: bounds.2, refs: move refs }
+    if tc >= 500i16 {
+        let at = o.class_positions.lookup(tc) ?? return .None
+        out.proxy_flags = o.classes[at].proxy_flags
+        out.app_name = o.classes[at].app_name.clone()
+        out.cpp_name = o.classes[at].cpp_name.clone()
+        out.dxf_name = o.classes[at].dxf_name.clone()
+        out.item_class = o.classes[at].item_class_id
+    }
+    .Some(move out)
+}
+
+priv fn object_record(o: DwgObjectsResult, h: u64) -> bool {
+    let offset = entity_offset(o.handles, o.order.view_of(), h) ?? return false
+    let kind = read_object_type_at(o.object_bytes.view_of(), offset, o.version)
+    if !kind.1 { return false }
+    let tc = kind.0
+    if tc >= 500i16 { return o.class_positions.contains(tc) && !o.entity_classes.contains(tc) }
+    symbol(tc) == "" && !dwg.reader.is_table_type(tc) && !dwg.reader.is_standalone_entity_type(tc) && !(tc >= 1i16 && tc <= 14i16)
+}
+
+priv fn follow(mut out: model.attached.Attached, o: DwgObjectsResult, mut queue: Vec<u64>) {
+    let i = 0u64
+    while i < queue.len() {
+        let h = queue[i]
+        i = i + 1u64
+        if h == 0u64 || out.find(h) is .Some(_) || !object_record(o, h) { continue }
+        let item = object_item(o, h) ?? continue
+        if item.extension != 0u64 { queue.push(item.extension) }
+        if item.body is .Dictionary(d) {
+            for entry in d.entries { queue.push(entry.1) }
+        }
+        if item.body is .Stored(found) {
+            for target in found.refs { queue.push(target) }
+        }
+        out.add(move item)
+    }
+}
+
+pub fn read_attached(data: [u8], mut out: model.attached.Attached) fails { Error } {
+    let o = read_dwg_objects(data)?
+    let queue = Vec.new<u64>()
+    let i = 0u64
+    while i < o.handles.len() {
+        let offset = o.handles.offset[i]
+        let h = o.handles.handle[i]
+        i = i + 1u64
+        let kind = read_object_type_at(o.object_bytes.view_of(), offset, o.version)
+        if !kind.1 || symbol(kind.0) == "" { continue }
+        let item = object_item(o, h) ?? continue
+        item.body = .Host
+        if item.extension == 0u64 && item.apps.is_empty() && item.reactors.is_empty() { continue }
+        queue.push(item.extension)
+        out.add(move item)
+    }
+    i = 0u64
+    while i < out.hosts.len() {
+        let h = out.hosts[i]
+        i = i + 1u64
+        let offset = entity_offset(o.handles, o.order.view_of(), h) ?? continue
+        if symbol(read_object_type_at(o.object_bytes.view_of(), offset, o.version).0) != "" { continue }
+        let item = entity_item(o, h) ?? continue
+        queue.push(item.extension)
+        out.add(move item)
+    }
+    out.root = o.named_objects_dict_handle
+    queue.push(out.root)
+    follow(mut out, o, mut queue)
+}
