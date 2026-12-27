@@ -125,6 +125,22 @@ pub fn Drawing.translate(mut drw: Drawing, ord: u64, dx: f64, dy: f64, dz: f64) 
     model.doc.CadDocument.translate_entity(mut drw.doc, ord, dx, dy, dz)
 }
 
+pub fn Drawing.keep_layouts(mut drw: Drawing, data: [u8]) {
+    let viewports = match drw.extended { .Some(e) => e.viewports.len(), .None => 0u64 }
+    if viewports == 0u64 && !model.blocks.has_extra_layouts(drw.doc.tables) && !model.blocks.has_paper_entities(drw.doc) { return }
+    if dwg_signature(data) {
+        let found = dwg.objects_reader.read_dwg_objects(data) ?? return
+        for l in found.store.layouts.values_view() { drw.doc.layouts.push(l.clone()) }
+        return
+    }
+    let ext = dxf.ext.read_dxf_extended(data)
+    for l in ext.objects.layouts.values_view() { drw.doc.layouts.push(l.clone()) }
+}
+
+pub fn dxf_attributes(data: [u8]) -> u64 {
+    dxf.ext.read_dxf_extended(data).ext_entities.attribs.len()
+}
+
 pub struct Inventory {
     pub total: u64 = 0u64
     pub names: Vec<str> = Vec.new<str>()
@@ -153,6 +169,54 @@ pub fn Drawing.inventory(drw: Drawing) -> Inventory {
         }
     }
     v
+}
+
+pub fn Drawing.unheld(drw: Drawing, fmt: str) -> Inventory {
+    let v = Inventory {}
+    let plan = model.blocks.Plan.build(drw.doc)
+    let sheet = model.blocks.paper_space(drw.doc.tables)
+    let i = 0u64
+    while i < drw.doc.order_kind.len() {
+        let k = drw.doc.order_kind[i]
+        let owner = model.blocks.entity_owner(drw.doc, k, drw.doc.order_index[i].to_u64())
+        let lost = if fmt == "dxf-r12" {
+            plan.by_handle.lookup(owner) is .Some(slot) && model.blocks.is_paper_name(plan.records[slot].name)
+        } else if fmt == "dwg-r12" {
+            plan.by_handle.lookup(owner) is .Some(_) || k == model.entities.KIND_ELLIPSE || k == model.entities.KIND_RAY || k == model.entities.KIND_XLINE
+        } else {
+            model.blocks.outside_model(plan, sheet, owner)
+        }
+        let copy = fmt != "dxf-r12" && drw.doc.annotation_copies.contains(drw.doc.entity_handle_at(i))
+        if k != model.entities.KIND_RAW && lost && !copy { v.add(model.entities.kind_name(k), 1u64) }
+        i = i + 1u64
+    }
+    v
+}
+
+pub fn Inventory.add(mut v: Inventory, name: str, count: u64) {
+    let i = 0u64
+    while i < v.names.len() && v.names[i] != name { i = i + 1u64 }
+    if i == v.names.len() {
+        v.names.push(name.clone())
+        v.counts.push(count)
+    } else {
+        v.counts[i] = v.counts[i] + count
+    }
+    v.total = v.total + count
+}
+
+pub fn Inventory.join(mut v: Inventory, other: Inventory) {
+    if other.names.is_empty() { return }
+    if v.names.len() == 1u64 && v.names[0u64] == "ENTITY" {
+        v.names.clear()
+        v.counts.clear()
+        v.total = 0u64
+    }
+    let i = 0u64
+    while i < other.names.len() {
+        v.add(other.names[i].clone(), other.counts[i])
+        i = i + 1u64
+    }
 }
 
 pub fn Drawing.annotation_copies(drw: Drawing) -> Inventory {
@@ -258,21 +322,21 @@ pub fn Drawing.save_dwg_r12(drw: Drawing) -> Vec<u8> {
 }
 
 priv fn default_chord_tol(d: model.doc.CadDocument) -> f64 {
+    pixel_tolerance(d, 2048.0, 2048.0)
+}
+
+priv fn pixel_tolerance(d: model.doc.CadDocument, width: f64, height: f64) -> f64 {
     let bb: model.types.BBox3 = model.doc.CadDocument.drawing_bbox(d)
-    if !bb.valid {
-        return 0.25
-    }
-    let sx: f64 = bb.max_x - bb.min_x
-    let sy: f64 = bb.max_y - bb.min_y
-    let span: f64 = if sx > sy { sx } else { sy }
-    let tol: f64 = span * 0.0005
-    if tol < 0.005 {
-        0.005
-    } else if tol > 1.0 {
-        1.0
-    } else {
-        tol
-    }
+    if !bb.valid { return 0.01 }
+    let across = (bb.max_x - bb.min_x) / width
+    let down = (bb.max_y - bb.min_y) / height
+    let pixel = if across > down { across } else { down }
+    if std.f64.is_finite(pixel) && pixel > 0.0 { pixel * 0.2 } else { 0.01 }
+}
+
+pub fn Drawing.output_tolerance(drw: Drawing, width: u32, height: u32) -> f64 {
+    if width == 0u32 || height == 0u32 { return default_chord_tol(drw.doc) }
+    pixel_tolerance(drw.doc, width.to_f64(), height.to_f64())
 }
 
 pub fn Drawing.open_plot(move raw: Vec<u8>) -> Drawing fails { Error } {
@@ -331,8 +395,7 @@ priv fn compile_local(drw: Drawing, tol: f64, mut scene: plot.render.Scene) {
     }
 }
 
-priv fn plot_scene(drw: Drawing) -> plot.render.Scene {
-    let tol = default_chord_tol(drw.doc)
+priv fn plot_scene(drw: Drawing, tol: f64) -> plot.render.Scene {
     if drw.selection.is_empty() && drw.xref_files.is_empty() && drw.extended is .None { return plot.render.compile(drw.doc, tol) }
     let scene = plot.render.Scene.new()
     scene.use_active_style = true
@@ -385,17 +448,17 @@ pub fn Drawing.ctb_scene(drw: Drawing, index: Option<u64>, data: [u8]) -> plot.r
 }
 
 pub fn Drawing.render_svg(drw: Drawing, w: u64, h: u64) -> Vec<u8> {
-    let scene: plot.render.Scene = plot_scene(drw)
+    let scene: plot.render.Scene = plot_scene(drw, default_chord_tol(drw.doc))
     plot.render.write_svg(scene, w, h)
 }
 
 pub fn Drawing.render_pdf(drw: Drawing, w: f64, h: f64) -> Vec<u8> {
-    let scene: plot.render.Scene = plot_scene(drw)
+    let scene: plot.render.Scene = plot_scene(drw, default_chord_tol(drw.doc))
     plot.render.write_pdf_page(scene, w, h)
 }
 
 pub fn Drawing.render_png(drw: Drawing, w: u32, h: u32, bg_rgba: u32) -> Vec<u8> {
-    let scene: plot.render.Scene = plot_scene(drw)
+    let scene: plot.render.Scene = plot_scene(drw, drw.output_tolerance(w, h))
     let fb: plot.raster.Framebuffer = plot.raster.rasterize_scene(scene, w, h, bg_rgba, 16.0)
     plot.raster.encode_png(fb)
 }

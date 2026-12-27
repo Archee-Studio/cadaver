@@ -1,0 +1,622 @@
+namespace vellum.command
+
+@derive(Copy, Eq, Show)
+pub enum Operation {
+    Move,
+    Copy,
+    Rotate,
+    Rotate3d,
+    Mirror,
+    Scale,
+    Explode,
+    Delete,
+}
+
+pub struct Request {
+    pub operation: Operation
+    pub numbers: Vec<f64> = Vec.new<f64>()
+    pub handles: Vec<u64> = Vec.new<u64>()
+    pub layers: Vec<str> = Vec.new<str>()
+    pub kinds: Vec<str> = Vec.new<str>()
+}
+
+pub struct Target {
+    pub path: str
+    pub dwg: bool
+}
+
+pub struct Outcome {
+    pub data: Vec<u8>
+    pub report: Vec<u8>
+}
+
+pub const USAGE: str = "usage: vellum edit <input.dwg|input.dxf> <output.dxf|output.dwg> <operation> <selection>\noperations: move dx dy [dz] | copy dx dy [dz] | rotate cx cy degrees | rotate3d x1 y1 z1 x2 y2 z2 degrees | mirror x1 y1 x2 y2 | scale cx cy [cz] factor | explode | delete\nselection: --handle hex (repeatable), or --layer name and/or --kind DXF_TYPE (repeatable)\nA DWG output takes only a move of simple entities in an R2004 or newer DWG input, everything else needs a .dxf output."
+
+priv fn upper(s: str) -> str { std.text.ascii_upper_str(s) }
+
+priv fn operation_of(word: str) -> Option<Operation> {
+    if word == "move" { return .Some(.Move) }
+    if word == "copy" { return .Some(.Copy) }
+    if word == "rotate" { return .Some(.Rotate) }
+    if word == "rotate3d" { return .Some(.Rotate3d) }
+    if word == "mirror" { return .Some(.Mirror) }
+    if word == "scale" { return .Some(.Scale) }
+    if word == "explode" { return .Some(.Explode) }
+    if word == "delete" { return .Some(.Delete) }
+    .None
+}
+
+priv fn takes(operation: Operation, n: u64) -> bool {
+    match operation {
+        .Move => n == 2u64 || n == 3u64
+        .Copy => n == 2u64 || n == 3u64
+        .Rotate => n == 3u64
+        .Rotate3d => n == 7u64
+        .Mirror => n == 4u64
+        .Scale => n == 3u64 || n == 4u64
+        .Explode => n == 0u64
+        .Delete => n == 0u64
+    }
+}
+
+priv fn handle_of(s: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(s)
+    let i = if bytes.len() > 2u64 && bytes[0u64] == 48u8 && (bytes[1u64] == 120u8 || bytes[1u64] == 88u8) { 2u64 } else { 0u64 }
+    if i >= bytes.len() || bytes.len() - i > 16u64 { return .None }
+    let v = 0u64
+    while i < bytes.len() {
+        let c = bytes[i]
+        let d = if c >= 48u8 && c <= 57u8 { c - 48u8 }
+            else if c >= 65u8 && c <= 70u8 { c - 55u8 }
+            else if c >= 97u8 && c <= 102u8 { c - 87u8 }
+            else { return .None }
+        v = (v << 4u64) | d.to_u64()
+        i = i + 1u64
+    }
+    if v == 0u64 { return .None }
+    .Some(v)
+}
+
+pub fn parse(args: [str]) -> Request fails { vellum.engine.Error } {
+    if args.len() == 0u64 { fail vellum.engine.Error { msg: "missing operation" } }
+    let operation = operation_of(args[0u64]) ?? fail vellum.engine.Error { msg: "unknown operation ${args[0u64]}" }
+    let out = Request { operation }
+    let i = 1u64
+    while i < args.len() {
+        let word = args[i].clone()
+        if word == "--handle" || word == "--layer" || word == "--kind" {
+            if i + 1u64 >= args.len() { fail vellum.engine.Error { msg: "$word needs a value" } }
+            let value = args[i + 1u64].clone()
+            if word == "--handle" {
+                let h = handle_of(value) ?? fail vellum.engine.Error { msg: "invalid handle $value" }
+                out.handles.push(h)
+            } else if word == "--layer" { out.layers.push(value) }
+            else { out.kinds.push(upper(value)) }
+            i = i + 2u64
+            continue
+        }
+        let n = std.num.parse_f64(word) ?? fail vellum.engine.Error { msg: "expected a number, got $word" }
+        if !std.f64.is_finite(n) { fail vellum.engine.Error { msg: "$word is not a finite number" } }
+        out.numbers.push(n)
+        i = i + 1u64
+    }
+    if !takes(operation, out.numbers.len()) { fail vellum.engine.Error { msg: "wrong number of values for ${args[0u64]}" } }
+    let filtered = !out.layers.is_empty() || !out.kinds.is_empty()
+    if out.handles.is_empty() && !filtered { fail vellum.engine.Error { msg: "nothing selected: give --handle, --layer or --kind" } }
+    if !out.handles.is_empty() && filtered { fail vellum.engine.Error { msg: "use either --handle or --layer/--kind" } }
+    if operation == .Scale && out.numbers[out.numbers.len() - 1u64] == 0.0 { fail vellum.engine.Error { msg: "scale factor cannot be zero" } }
+    move out
+}
+
+priv fn duplicate(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    out.push_bytes(data)
+    out.into_vec()
+}
+
+priv struct Model {
+    doc: model.doc.CadDocument
+    ext: model.entities_ext.ExtendedEntities
+}
+
+priv fn load(raw: [u8]) -> Model fails { vellum.engine.Error } {
+    let drawing = vellum.engine.Drawing.open_plot(duplicate(raw))?
+    let dwg = vellum.engine.dwg_signature(raw)
+    if drawing.doc.version.is_pre_r13() {
+        if !dwg { fail vellum.engine.Error { msg: "editing needs a DXF of R13 or newer" } }
+        drawing.doc.version = .AC1015
+    }
+    drawing.doc.raw_source = Vec.new<u8>()
+    let doc = move drawing.doc
+    let ext = match move drawing.extended {
+        .Some(e) => move e
+        .None => model.entities_ext.ExtendedEntities.new()
+    }
+    Model { doc: move doc, ext: move ext }
+}
+
+priv fn serialize(move m: Model) -> Vec<u8> fails { vellum.engine.Error } {
+    try { dxf.writer.write_dwg_geometry(m.doc, move m.ext)? }
+    catch { dxf.writer.DeltaError { msg } => fail vellum.engine.Error { msg } }
+}
+
+priv fn scan(data: [u8]) -> edit.splice.Sheet fails { vellum.engine.Error } {
+    edit.splice.scan(data) ?? fail vellum.engine.Error { msg: "the DXF groups cannot be read" }
+}
+
+priv fn hex_text(v: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(v, 1u64, std.enc.Case.Upper)
+    let bytes = out.into_vec()
+    let text = bytes.view_of().to_str() ?? ""
+    text.clone()
+}
+
+priv fn kind_text(data: [u8], sheet: edit.splice.Sheet, record: u64) -> str {
+    let text = edit.splice.kind_of(data, sheet, record).to_str() ?? "UNKNOWN"
+    text.clone()
+}
+
+priv fn layer_of(data: [u8], sheet: edit.splice.Sheet, record: u64, page: str) -> str {
+    let raw = edit.splice.value(data, sheet, record, 8i64) ?? return "0"
+    try {
+        let text = raw.to_str()?
+        model.blocks.block_key(text)
+    } catch {
+        std.Malformed { .. } => model.blocks.block_key(dxf.codepage.decode_bytes_cp(raw, dxf.codepage.parse_dxf_codepage(page)))
+    }
+}
+
+priv fn select(data: [u8], sheet: edit.splice.Sheet, request: Request, page: str) -> Vec<u64> fails { vellum.engine.Error } {
+    let out = Vec.new<u64>()
+    let taken = Map.new<u64, u8>()
+    for h in request.handles {
+        let name = hex_text(h)
+        let record = sheet.handles.lookup(h) ?? fail vellum.engine.Error { msg: "no entity has handle $name" }
+        let head = sheet.records[record].head
+        if head != record {
+            let owner = hex_text(sheet.records[head].handle)
+            fail vellum.engine.Error { msg: "handle $name is part of the entity $owner, select that one" }
+        }
+        let kind = kind_text(data, sheet, record)
+        if kind == "BLOCK" || kind == "ENDBLK" { fail vellum.engine.Error { msg: "handle $name is a $kind, not an entity" } }
+        if !taken.contains(record) { taken.insert(record, 1u8); out.push(record) }
+    }
+    if request.handles.is_empty() {
+        let kinds = Map.new<str, u8>()
+        for k in request.kinds { kinds.insert(k.clone(), 1u8) }
+        let layers = Map.new<str, u8>()
+        for l in request.layers { layers.insert(model.blocks.block_key(l), 1u8) }
+        let i = 0u64
+        while i < sheet.records.len() {
+            let record = sheet.records[i]
+            if record.listed && record.head == i
+                && (request.kinds.is_empty() || kinds.contains(upper(kind_text(data, sheet, i))))
+                && (request.layers.is_empty() || layers.contains(layer_of(data, sheet, i, page))) {
+                if record.handle == 0u64 { fail vellum.engine.Error { msg: "a selected entity has no handle" } }
+                out.push(i)
+            }
+            i = i + 1u64
+        }
+    }
+    if out.is_empty() { fail vellum.engine.Error { msg: "nothing matches the selection" } }
+    move out
+}
+
+priv fn point(numbers: [f64], at: u64) -> model.types.Vec3 {
+    model.types.Vec3 { x: numbers[at], y: numbers[at + 1u64], z: numbers[at + 2u64] }
+}
+
+priv fn offset(numbers: [f64]) -> model.transform.Mat4 {
+    model.transform.Mat4.translation(numbers[0u64], numbers[1u64], if numbers.len() > 2u64 { numbers[2u64] } else { 0.0 })
+}
+
+priv fn transform(mut m: Model, request: Request, handles: [u64]) -> edit.spatial.Outcome fails { vellum.engine.Error } {
+    let n = request.numbers.view_of()
+    match request.operation {
+        .Rotate => edit.spatial.rotate_drawing(mut m.doc, mut m.ext, handles,
+            model.types.Vec3 { x: n[0u64], y: n[1u64] }, .Z, n[2u64] * 0.017453292519943295)
+        .Rotate3d => {
+            if n[0u64] == n[3u64] && n[1u64] == n[4u64] && n[2u64] == n[5u64] { fail vellum.engine.Error { msg: "the rotation axis needs two different points" } }
+            edit.spatial.rotate_drawing(mut m.doc, mut m.ext, handles, point(n, 0u64), .Through(point(n, 3u64)), n[6u64] * 0.017453292519943295)
+        }
+        .Mirror => {
+            let dx = n[2u64] - n[0u64]
+            let dy = n[3u64] - n[1u64]
+            if dx == 0.0 && dy == 0.0 { fail vellum.engine.Error { msg: "the mirror line needs two different points" } }
+            edit.spatial.mirror_drawing(mut m.doc, mut m.ext, handles,
+                model.types.Vec3 { x: n[0u64], y: n[1u64] }, .Normal(model.types.Vec3 { x: -dy, y: dx }), model.entities.MirrorOptions {})
+        }
+        .Scale => {
+            let center = model.types.Vec3 { x: n[0u64], y: n[1u64], z: if n.len() > 3u64 { n[2u64] } else { 0.0 } }
+            let f = n[n.len() - 1u64]
+            edit.spatial.transform_drawing(mut m.doc, mut m.ext, handles, model.transform.Mat4.scaling_with_origin(f, f, f, center))
+        }
+        _ => edit.spatial.transform_drawing(mut m.doc, mut m.ext, handles, offset(n))
+    }
+}
+
+priv fn past(operation: Operation) -> str {
+    match operation {
+        .Move => "move"
+        .Copy => "copy"
+        .Rotate => "rotate"
+        .Rotate3d => "rotate3d"
+        .Mirror => "mirror"
+        .Scale => "scale"
+        .Explode => "explode"
+        .Delete => "delete"
+    }
+}
+
+priv struct Change {
+    handle: u64
+    kind: str
+    fresh: Vec<u64> = Vec.new<u64>()
+}
+
+priv struct Work {
+    plan: edit.splice.Plan = edit.splice.Plan {}
+    changes: Vec<Change> = Vec.new<Change>()
+    next: u64
+}
+
+priv fn refuse(operation: Operation, data: [u8], sheet: edit.splice.Sheet, record: u64, why: str) -> vellum.engine.Error {
+    let name = hex_text(sheet.records[record].handle)
+    let kind = kind_text(data, sheet, record)
+    let verb = past(operation)
+    vellum.engine.Error { msg: "cannot $verb handle $name ($kind): $why; nothing was written" }
+}
+
+priv fn counterpart(data: [u8], sheet: edit.splice.Sheet, record: u64, other: [u8], others: edit.splice.Sheet) -> Option<Vec<u64>> {
+    let found = others.handles.lookup(sheet.records[record].handle) ?? return .None
+    let mine = edit.splice.unit(sheet, record)
+    let theirs = edit.splice.unit(others, found)
+    if mine.len() != theirs.len() { return .None }
+    let i = 0u64
+    while i < mine.len() {
+        if !edit.splice.same(edit.splice.kind_of(data, sheet, mine[i]), edit.splice.kind_of(other, others, theirs[i])) { return .None }
+        i = i + 1u64
+    }
+    .Some(move theirs)
+}
+
+priv fn geometry(mut work: Work, data: [u8], sheet: edit.splice.Sheet, selected: [u64], raw: [u8], old: [u8], request: Request) -> Vec<u8> fails { vellum.engine.Error } {
+    let operation = request.operation
+    let old_sheet = scan(old)?
+    let handles = Vec.new<u64>()
+    for record in selected {
+        let kind = kind_text(data, sheet, record)
+        if (std.text.find(kind, "DIMENSION") ?? 18446744073709551615u64) != 18446744073709551615u64 || kind == "ACAD_TABLE" {
+            fail refuse(operation, data, sheet, record, "its drawn picture would not follow")
+        }
+        if kind == "VIEWPORT" && operation != .Move {
+            fail refuse(operation, data, sheet, record, "a layout viewport can only be moved or deleted")
+        }
+        handles.push(sheet.records[record].handle)
+    }
+    let after = load(raw)?
+    let outcome = transform(mut after, request, handles.view_of())?
+    if !outcome.refused.is_empty() {
+        let verb = past(operation)
+        let names = ""
+        for h in outcome.refused {
+            let name = hex_text(h)
+            let kind = if sheet.handles.lookup(h) is .Some(r) { kind_text(data, sheet, r) } else { "UNKNOWN" }
+            names = "$names handle $name ($kind)"
+        }
+        fail vellum.engine.Error { msg: "cannot $verb an unsupported entity:$names; nothing was written" }
+    }
+    let new = serialize(move after)?
+    let new_sheet = scan(new.view_of())?
+    let copying = operation == .Copy
+    for record in selected {
+        let before = counterpart(data, sheet, record, old, old_sheet) ?? fail refuse(operation, data, sheet, record, "it cannot be rewritten faithfully")
+        let next = counterpart(data, sheet, record, new.view_of(), new_sheet) ?? fail refuse(operation, data, sheet, record, "it cannot be rewritten faithfully")
+        let unit = edit.splice.unit(sheet, record)
+        let names = edit.splice.Renaming { detach: copying }
+        if copying {
+            for r in unit {
+                let held = sheet.records[r].handle
+                if held != 0u64 { names.handles.insert(held, work.next); work.next = work.next + 1u64 }
+            }
+        }
+        let text = std.bytes.Bytes.new()
+        let i = 0u64
+        while i < unit.len() {
+            if edit.splice.unmoved(data, sheet, unit[i], old, old_sheet, before[i]) is .Some(code) {
+                fail refuse(operation, data, sheet, record, "group $code holds geometry that would stay behind")
+            }
+            let change = edit.splice.changes(data, sheet, unit[i], old, old_sheet, before[i], new.view_of(), new_sheet, next[i])
+            if copying || change.touched {
+                let one = std.bytes.Bytes.new()
+                edit.splice.emit(data, sheet, unit[i], change, names, mut one)
+                if copying { text.push_bytes(one.into_vec().view_of()) }
+                else { work.plan.swap(unit[i], one.into_vec()) }
+            }
+            i = i + 1u64
+        }
+        let done = Change { handle: sheet.records[record].handle, kind: kind_text(data, sheet, record) }
+        if copying {
+            work.plan.add_after(unit[unit.len() - 1u64], text.into_vec())
+            done.fresh.push(names.handles.lookup(done.handle) ?? 0u64)
+        } else {
+            done.fresh.push(done.handle)
+        }
+        work.changes.push(move done)
+    }
+    move new
+}
+
+priv struct Parts {
+    doc: model.doc.CadDocument
+    painted: bool = false
+    members: Vec<u64> = Vec.new<u64>()
+}
+
+priv fn members(data: [u8], sheet: edit.splice.Sheet, name: [u8]) -> Option<Vec<u64>> {
+    let i = 0u64
+    while i < sheet.records.len() {
+        if edit.splice.is_word(edit.splice.kind_of(data, sheet, i), "BLOCK")
+            && edit.splice.value(data, sheet, i, 2i64) is .Some(held) && edit.splice.same(held, name) {
+            let out = Vec.new<u64>()
+            let k = i + 1u64
+            while k < sheet.records.len() && !edit.splice.is_word(edit.splice.kind_of(data, sheet, k), "ENDBLK") {
+                out.push(k)
+                k = k + 1u64
+            }
+            return .Some(move out)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn plain(kind: str) -> bool {
+    kind == "LINE" || kind == "CIRCLE" || kind == "ARC" || kind == "POINT" || kind == "LWPOLYLINE" || kind == "ELLIPSE"
+        || kind == "TEXT" || kind == "MTEXT" || kind == "SOLID" || kind == "3DFACE" || kind == "RAY" || kind == "XLINE" || kind == "INSERT"
+}
+
+priv fn ordinal(d: model.doc.CadDocument, handle: u64) -> Option<u64> {
+    let i = 0u64
+    while i < d.order_kind.len() {
+        if d.entity_handle_at(i) == handle { return .Some(i) }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn parts(mut m: Model, data: [u8], sheet: edit.splice.Sheet, record: u64) -> Parts fails { vellum.engine.Error } {
+    let handle = sheet.records[record].handle
+    let kind = kind_text(data, sheet, record)
+    let limit = 1000000u64
+    let out = model.doc.CadDocument.new()
+    let painted = false
+    let inside = Vec.new<u64>()
+    let wanted = Map.new<u64, u8>()
+    wanted.insert(handle, 1u8)
+    let extended = m.ext.targets(wanted)
+    if kind == "LWPOLYLINE" || kind == "SOLID" || kind == "3DFACE" || kind == "MTEXT" || kind == "INSERT" {
+        let ord = ordinal(m.doc, handle) ?? fail refuse(.Explode, data, sheet, record, "it was not read")
+        let row = m.doc.order_index[ord].to_u64()
+        if kind == "LWPOLYLINE" { let _ = edit.geom.explode_lwpolyline(m.doc, row, mut out) }
+        else if kind == "SOLID" || kind == "3DFACE" { let _ = edit.geom.explode_solid(m.doc, row, mut out) }
+        else if kind == "MTEXT" {
+            painted = true
+            out = plot.mtext_explode.explode(m.doc, row, limit) ?? fail refuse(.Explode, data, sheet, record, "its formatting is not supported")
+        } else {
+            if edit.splice.unit(sheet, record).len() > 1u64 { fail refuse(.Explode, data, sheet, record, "it carries attributes") }
+            let name = edit.splice.value(data, sheet, record, 2i64) ?? fail refuse(.Explode, data, sheet, record, "it names no block")
+            inside = members(data, sheet, name) ?? fail refuse(.Explode, data, sheet, record, "its block definition is missing")
+            for member in inside {
+                let held = kind_text(data, sheet, member)
+                if !plain(held) || edit.splice.unit(sheet, sheet.records[member].head).len() > 1u64 {
+                    fail vellum.engine.Error { msg: "cannot explode handle ${hex_text(handle)} (INSERT): its block holds a $held; nothing was written" }
+                }
+            }
+            let x = edit.doc_ops.Explosion.build(m.doc)
+            out = x.insert(m.doc, row) ?? fail refuse(.Explode, data, sheet, record, "arrays and non-explodable or unevenly scaled blocks are not supported")
+            if out.order_kind.len() != inside.len() || out.tables.block_records.len() != 0u64 {
+                fail refuse(.Explode, data, sheet, record, "its block content cannot be rebuilt one to one")
+            }
+        }
+    } else if extended.lookup(handle) is .Some(target) {
+        if target.kind == model.entities_ext.KIND_POLYLINE { let _ = edit.geom.explode_polyline(m.ext, target.row, mut out) }
+        else if target.kind == model.entities_ext.KIND_MLINE {
+            painted = true
+            out = edit.explode_path.mline(m.ext, target.row, limit) ?? fail refuse(.Explode, data, sheet, record, "it is too large or damaged")
+        } else if target.kind == model.entities_ext.KIND_WIPEOUT {
+            out = edit.explode_path.wipeout(m.ext, target.row, limit) ?? fail refuse(.Explode, data, sheet, record, "it is too large or damaged")
+        } else { fail refuse(.Explode, data, sheet, record, "exploding this kind is not supported") }
+    } else { fail refuse(.Explode, data, sheet, record, "exploding this kind is not supported") }
+    if out.order_kind.is_empty() { fail refuse(.Explode, data, sheet, record, "it has nothing to explode into") }
+    Parts { doc: move out, painted, members: move inside }
+}
+
+priv fn helix_spline(data: [u8], sheet: edit.splice.Sheet, record: u64) -> Option<Vec<u8>> {
+    let held = sheet.records[record]
+    let out = std.bytes.Bytes.new()
+    out.push_str("0\nSECTION\n2\nENTITIES\n0\nSPLINE\n5\n1\n100\nAcDbEntity\n8\n0\n")
+    let inside = false
+    let points = 0u64
+    let i = 1u64
+    while i < held.count {
+        let p = sheet.pairs[held.first + i]
+        if p.code == 100i64 {
+            inside = edit.splice.is_word(data[p.from..p.to], "AcDbSpline")
+        }
+        if inside {
+            if p.code == 10i64 || p.code == 11i64 { points = points + 1u64 }
+            out.push_u64(p.code.to_u64())
+            out.push_byte(10u8)
+            out.push_str(data[p.from..p.to].to_str() ?? "")
+            out.push_byte(10u8)
+        }
+        i = i + 1u64
+    }
+    if points == 0u64 { return .None }
+    out.push_str("0\nENDSEC\n0\nEOF\n")
+    .Some(out.into_vec())
+}
+
+priv fn explode(mut work: Work, data: [u8], sheet: edit.splice.Sheet, selected: [u64], raw: [u8]) fails { vellum.engine.Error } {
+    let m = load(raw)?
+    for record in selected {
+        if kind_text(data, sheet, record) == "HELIX" {
+            let pieces = helix_spline(data, sheet, record) ?? fail refuse(.Explode, data, sheet, record, "it holds no spline")
+            let piece_sheet = scan(pieces.view_of())?
+            let done = Change { handle: sheet.records[record].handle, kind: "HELIX" }
+            let added = std.bytes.Bytes.new()
+            edit.splice.compose(pieces.view_of(), piece_sheet, 0u64, data, sheet, record, record, work.next, false, mut added)
+            done.fresh.push(work.next)
+            work.next = work.next + 1u64
+            work.plan.drop.insert(record, 1u8)
+            work.plan.add_after(record, added.into_vec())
+            work.changes.push(move done)
+            continue
+        }
+        let built = parts(mut m, data, sheet, record)?
+        let text = std.bytes.Bytes.new()
+        text.push_str("0\nSECTION\n2\nENTITIES\n")
+        built.doc.tables = move m.doc.tables
+        let i = 0u64
+        while i < built.doc.order_kind.len() {
+            dxf.writer.write_entity_dxf(built.doc, i, mut text)
+            i = i + 1u64
+        }
+        m.doc.tables = move built.doc.tables
+        built.doc.tables = model.tables.Tables.empty()
+        text.push_str("0\nENDSEC\n0\nEOF\n")
+        let pieces = text.into_vec()
+        let piece_sheet = scan(pieces.view_of())?
+        if piece_sheet.records.len() != built.doc.order_kind.len() { fail refuse(.Explode, data, sheet, record, "its parts cannot be written") }
+        let done = Change { handle: sheet.records[record].handle, kind: kind_text(data, sheet, record) }
+        let added = std.bytes.Bytes.new()
+        let k = 0u64
+        while k < piece_sheet.records.len() {
+            let template = if built.members.is_empty() { record } else { built.members[k] }
+            edit.splice.compose(pieces.view_of(), piece_sheet, k, data, sheet, template, record, work.next, built.painted, mut added)
+            done.fresh.push(work.next)
+            work.next = work.next + 1u64
+            k = k + 1u64
+        }
+        let unit = edit.splice.unit(sheet, record)
+        for r in unit { work.plan.drop.insert(r, 1u8) }
+        work.plan.add_after(unit[unit.len() - 1u64], added.into_vec())
+        work.changes.push(move done)
+    }
+}
+
+priv fn report(target: Target, format: str, operation: Operation, converted: bool, changes: [Change]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64 + changes.len() * 80u64)
+    out.push_str("{\"out_path\":")
+    model.json.push_string(mut out, target.path)
+    out.push_str(",\"format\":\"")
+    out.push_str(format)
+    out.push_str("\",\"operation\":\"")
+    out.push_str(past(operation))
+    out.push_str("\"")
+    if converted { out.push_str(",\"converted_from\":\"dwg\"") }
+    out.push_str(",\"selected\":")
+    out.push_u64(changes.len())
+    out.push_str(",\"changes\":[")
+    let i = 0u64
+    while i < changes.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str("{\"handle\":\"")
+        out.push_str(hex_text(changes[i].handle))
+        out.push_str("\",\"kind\":")
+        model.json.push_string(mut out, changes[i].kind)
+        out.push_str(",\"new_handles\":[")
+        let k = 0u64
+        while k < changes[i].fresh.len() {
+            if k > 0u64 { out.push_byte(44u8) }
+            out.push_byte(34u8)
+            out.push_str(hex_text(changes[i].fresh[k]))
+            out.push_byte(34u8)
+            k = k + 1u64
+        }
+        out.push_str("]}")
+        i = i + 1u64
+    }
+    out.push_str("]}\n")
+    out.into_vec()
+}
+
+priv fn patchable(data: [u8], sheet: edit.splice.Sheet, record: u64) -> bool {
+    let kind = kind_text(data, sheet, record)
+    if !(kind == "LINE" || kind == "CIRCLE" || kind == "ARC" || kind == "POINT" || kind == "TEXT" || kind == "MTEXT" || kind == "INSERT"
+        || kind == "ELLIPSE" || kind == "LWPOLYLINE" || kind == "SOLID" || kind == "3DFACE" || kind == "RAY" || kind == "XLINE") { return false }
+    edit.splice.value(data, sheet, record, 210i64) is .None && edit.splice.unit(sheet, record).len() == 1u64
+}
+
+priv fn patch(raw: [u8], data: [u8], sheet: edit.splice.Sheet, selected: [u64], request: Request, expected: [u8]) -> Vec<u8> fails { vellum.engine.Error } {
+    let ops = Vec.new<dwg.delta.PatchOp>()
+    let n = request.numbers.view_of()
+    for record in selected {
+        if !patchable(data, sheet, record) { fail refuse(.Move, data, sheet, record, "it cannot be moved inside the DWG, write a .dxf instead") }
+        ops.push(dwg.delta.PatchOp { handle: sheet.records[record].handle, dx: n[0u64], dy: n[1u64], dz: if n.len() > 2u64 { n[2u64] } else { 0.0 } })
+    }
+    let patched = try { dwg.delta.patch_dwg_translate(raw, ops.view_of())? }
+    catch { dwg.delta.Error { msg } => fail vellum.engine.Error { msg: "$msg; write a .dxf instead" } }
+    let check = serialize(load(patched.view_of())?)?
+    if !edit.splice.same(check.view_of(), expected) {
+        fail vellum.engine.Error { msg: "the DWG cannot be changed in place without other differences; write a .dxf instead" }
+    }
+    move patched
+}
+
+pub fn run(raw: [u8], request: Request, target: Target) -> Outcome fails { vellum.engine.Error } {
+    let dwg = vellum.engine.dwg_signature(raw)
+    let binary = dxf.binary.is_binary_dxf(raw)
+    if target.dwg && !(dwg && request.operation == .Move) {
+        fail vellum.engine.Error { msg: "writing this edit as DWG would rewrite the whole drawing and renumber it; give the output a .dxf name; nothing was written" }
+    }
+    let original = load(raw)?
+    let page = original.doc.code_page.clone()
+    let old = serialize(move original)?
+    let data = if dwg {
+        duplicate(old.view_of())
+    } else if binary {
+        try { dxf.binary.binary_to_ascii_dxf(raw)? }
+        catch { dxf.binary.BinaryDxfError { msg } => fail vellum.engine.Error { msg } }
+    } else {
+        duplicate(raw)
+    }
+    if dwg && !target.dwg {
+        let before = vellum.engine.Drawing.open_bytes(raw)?.inventory()
+        let lost = before.missing_from(vellum.engine.Drawing.open_bytes(old.view_of())?.inventory())
+        if !lost.names.is_empty() {
+            let names = lost.names[0u64].clone()
+            fail vellum.engine.Error { msg: "converting this DWG would drop $names records; nothing was written" }
+        }
+    }
+    let sheet = scan(data.view_of())?
+    let selected = select(data.view_of(), sheet, request, page)?
+    let top = if sheet.highest >= sheet.seed { sheet.highest + 1u64 } else { sheet.seed }
+    let work = Work { next: top }
+    let operation = request.operation
+    let moved = Vec.new<u8>()
+    if operation == .Delete {
+        for record in selected {
+            let done = Change { handle: sheet.records[record].handle, kind: kind_text(data.view_of(), sheet, record) }
+            for r in edit.splice.unit(sheet, record) { work.plan.drop.insert(r, 1u8) }
+            work.changes.push(move done)
+        }
+    } else if operation == .Explode {
+        explode(mut work, data.view_of(), sheet, selected.view_of(), raw)?
+    } else {
+        moved = geometry(mut work, data.view_of(), sheet, selected.view_of(), raw, old.view_of(), request)?
+    }
+    let out = edit.splice.apply(data.view_of(), sheet, work.plan, work.next)
+    let converted = dwg && !target.dwg
+    let format = if target.dwg { "dwg" } else if binary { "dxf-binary" } else { "dxf" }
+    if target.dwg {
+        out = patch(raw, data.view_of(), sheet, selected.view_of(), request, moved.view_of())?
+    } else if binary {
+        out = try { dxf.binary.ascii_to_binary_dxf(out.view_of())? }
+        catch { dxf.binary.BinaryDxfError { msg } => fail vellum.engine.Error { msg } }
+    }
+    let _ = vellum.engine.Drawing.open_bytes(out.view_of())?
+    Outcome { data: move out, report: report(target, format, operation, converted, work.changes.view_of()) }
+}
