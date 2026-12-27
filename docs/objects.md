@@ -54,7 +54,11 @@ Use `dwg.ext_entities.read_dwg_extended_entities` to read ACAD_TABLE geometry fr
 
 `decode` reads the same column, row and cell tree for `TABLECONTENT` and `TABLETEMPLATE`. A row carries its own cell count. Each cell can hold multiple values, fields or blocks. The result keeps link dimensions, block attributes, custom data, geometry, field handles and merged ranges. `StyleRef.Inherited` keeps the source type code. An explicit style indexes `styles`, and each optional content format index refers to `formats`.
 
-To create a rectangular table, use `dwg.writer_ac32.Content.typed` with column names and a flat list of `dwg.objects_reader.CellValue` in row order. Select the zero-based table style in `style_index`. A text-only table can still use `cells` directly. The two input sources are exclusive. Ranges use zero-based inclusive bounds and must be disjoint. Tables can have up to one million cells and 65,536 columns.
+A starting table belongs to its style. For a new R2018 DWG, append a `Content` to `NamedObjects.table_templates`. Its `style_index` selects the owning style, counting `table_styles` before `native_table_styles`. A style can own one template. Follow `TableStyle.cell_style_handle` to read it.
+
+DXF stores that relationship in the style's extension dictionary. `ExtendedDxfDoc.table_objects` holds templates and independent content objects. Edit their `content` in place. For an existing style without a template, `attach_table_template` accepts the style handle and a rectangular `model.cells.TableContent`. The writer assigns a handle and copies foreign fields into the new template. Linked content belonging to an ACAD_TABLE stays on that entity's grid.
+
+To create a rectangular table, use `dwg.writer_ac32.Content.typed` with column names and a flat list of `model.objects.CellValue` in row order. Select the zero-based table style in `style_index`. A text-only table can still use `cells` directly. The two input sources are exclusive. Ranges use zero-based inclusive bounds and must be disjoint. Tables can have up to one million cells and 65,536 columns.
 
 | Type code | Value body |
 | --- | --- |

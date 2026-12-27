@@ -121,13 +121,13 @@ For ezdxf 1.4.5, use ASCII DXF for R2000 through R2010 solids. Its binary reader
 
 Read `ExtendedDxfDoc.associations` by object handle. Each record stores its owner, reactors, extension dictionary and a typed payload. Actions, networks, variables, 2D constraint groups and dependencies share the `model.assoc` types with DWG. Dependency targets can refer to an object, a named value or a persistent geometry identifier.
 
-Use `write_dxf_extended` to save changes. Keep the action version consistent with the drawing. Version 1 omits the action parameter and value lists. Version 2 carries them on the action. Editing the expression of a variable does not recalculate its cached value.
+Use `write_dxf_extended` to save changes. When crossing R2013, the writer moves parameter handles and values between the action body in older files and the action in newer files. Link both records before converting. Only listed parameters whose owner matches the source move with them. Editing the expression of a variable does not recalculate its cached value.
 
 In a value parameter, group 330 can mean either a handle value or the reference that follows a value. Empty values have no tag. When several interpretations fit, the reader assigns extra handles to the earliest eligible arguments, as acadrust does. The order on disk stays intact.
 
 Records with unsupported subclasses, unexpected trailing groups or impossible counts remain in `stored_objects`. A failed parse leaves the following record available to the reader.
 
-Constraint groups use inline nodes through R2010 and a root plus a registry from R2013. The writer keeps sparse node IDs, raises the next node ID past the largest live ID and keeps higher saved counters. Links, dimensional dependencies, work planes and spline storage lengths travel with the group. These records describe the constraints. They do not solve them.
+Constraint groups use inline nodes through R2010 and a root plus a registry in node ID order from R2013. The writer keeps sparse node IDs, raises the next node ID past the largest live ID and keeps higher saved counters. Links, dimensional dependencies, work planes and spline storage lengths travel with the group. These records describe the constraints. They do not solve them.
 
 Dimension associations use four snap slots. The writer groups references by slot and derives continuation bits from the current list. Snap kinds 6 and 11 can name a second object path. A nonzero dimension handle must still exist in the extended drawing for the link to be written. A zero handle preserves an unbound association.
 

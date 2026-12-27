@@ -110,6 +110,8 @@ R2018 DWG remaps references to known drawing handles. Missing targets become nul
 
 For `LAYOUTPRINTCONFIG` and SPDS `Format`, inspect `proxy_entities[i].native`. The layout configuration stores its class version and print flag in DWG. DXF carries only the flag. SPDS data stays opaque. DXF subclass groups survive DXF saves. The R2018 writer needs matching R2018 binary streams to save a `Format` record. It returns an empty buffer for incompatible input and the CLI leaves the destination untouched.
 
+For `ACAD_PROXY_ENTITY_WRAPPER`, `Wall`, `mcsDbObject`, `NOTEPOSITION`, `spdsLevelMark` and `spdsRelationMark`, call `proxy.registered()`. The result exposes ordered subclass properties with typed values and a separate binary payload with its bit count. Use `proxy.set_registered(data)` after changing properties. It returns false for invalid payload widths or unsupported value types and leaves the entity intact. Native class records carry opaque data. Records with properties use a proxy envelope on DWG save.
+
 The plotter reads cached polylines, filled polygons, center-defined circles and arcs, UTF-8 and Unicode labels, indexed colors and nested matrix transforms. Unrecognized graphics remain in the drawing. Use `model.preview.Cursor.new(bytes)` and `cursor.next(bytes)` to inspect one record at a time. The DXF chunk and list functions remain available in `dxf.cjk`.
 
 ## Embedded OLE objects
