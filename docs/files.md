@@ -272,6 +272,10 @@ Use `solid3ds.acis_kind` to distinguish 3DSOLID, REGION, BODY and SURFACE. For a
 
 `model.surfaces.Data` keeps the transforms in row-major order. The readers transpose them on input and the writers reverse that step. A loft has ordered `profiles`, `guides` and an optional `path` with type code zero when absent. An extrusion, sweep or revolution takes its input from the first profile. A profile keeps the native type, bit count and encoded bytes. For a body profile, `binary` selects SAB or SAT. DWG writes whole bytes for embedded curves. DXF lofts retain the exact bit count.
 
+Call `dwg.dynamic.surface_curve(profile)` to decode a point, line, arc, circle, ellipse, spline, lightweight polyline, ray or construction line. A curve uses world coordinates. `curve.encode_surface(version)` creates a replacement profile. Use `curve.encode_profile(version)` for solid history. An unknown or truncated profile has no decoded curve. Its byte representation remains available on the input. `dwg.dynamic.surface_modeler(profile)` reads a modeler body or a region with inline SAB.
+
+Older drawings can store the actual loft or NURBS construction data behind a generic surface. Pass the result of `doc.surface_record(handle)` for DXF or `objects.xrecord(handle, "ACAD_XREC_ROUNDTRIP")` for DWG to `dwg.ext_entities.surface_round_trip`. It returns the stored kind, isoline counts and construction fields after checking the chunk lengths and trailing bits.
+
 The surface options describe how the shape was built. Editing them leaves the ACIS body unchanged. A save writes the body supplied by the caller.
 
 ### Creating a solid
