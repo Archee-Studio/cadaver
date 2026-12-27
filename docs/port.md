@@ -68,13 +68,15 @@ Extended data distances are scaled by a correctly rounded cube root of the volum
 
 A Civil record that holds a number which is not finite is refused, where acadrust keeps the number. A point number setting above 2147483647 is refused, where acadrust stores it as a negative number.
 
+A widening or reversal transition and a reverse-curve group of a stored alignment are solved by a search from several starting values that keeps the shortest solution. The search follows the last bit of sine and cosine, which differs between math libraries, so where no plain solution turns up and only one winding many times round is left, Vellum and acadrust can settle on different ones.
+
 A move, turn or scale carries the stored pattern origin of a hatch along and gives a hatch without one none, where acadrust records one.
 
 A dictionary cloning flag outside 0 to 5 is kept as read, where acadrust writes 0.
 
 An empty assembly can be removed, where acadrust refuses an assembly with no subassembly. A subassembly package is read only when every local header agrees with the central directory (name, flags, method, sizes, checksum, disk numbers), where acadrust reads by the central directory alone. The writers of a package's content types and workflow order attributes differently, with the same XML.
 
-A move keeps the stored angles of an arc, where acadrust brings them into one turn. An image definition with no pixel height has no aspect ratio, where acadrust answers 1.
+A move keeps the stored angles of arcs, text, points, underlays, shapes and hatches, where acadrust brings them into one turn. An image definition with no pixel height has no aspect ratio, where acadrust answers 1.
 
 An entity that claims an ordinary block which the block header does not list is left out of the document, where acadrust keeps it outside the block. The lazy reader does not apply the member lists.
 
