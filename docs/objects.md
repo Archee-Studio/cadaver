@@ -197,3 +197,15 @@ A DGN line style imported into a DWG can store its pattern in a graph of objects
 `ObjectEdit.Dgn` writes the edited record and retains its existing references and version. For opaque definitions it can change the description and style number while copying the unknown bits from the source.
 
 Add a dictionary key and a `bits.stream.CmColor` to `NamedObjects.book_colors` to create a `DBCOLOR` entry under `ACAD_COLOR`. The key is independent of the color and book names. Use `ObjectEdit.BookColor` to change the color or either name while keeping the key.
+
+## Proxy objects
+
+`DwgObjectsResult.decode(handle)` returns `.Proxy` for native object type 499. The record exposes the class ID, subclass, file and maintenance versions, DXF flag and handle references. Each opaque stream carries its byte buffer and exact bit length. Older files combine main and text data in one stream.
+
+`Record.registered()` recognizes the acadrust registered-class envelope. It returns the original class names, embedded payload and ordered properties. For R2010 and later, `ObjectEdit.ProxyProperties` accepts pairs of property index and replacement value. Replacements must preserve the value type and handle targets. The editor rejects unrecognized payloads and preserves unrelated vendor records byte for byte.
+
+## Annotation scale contexts
+
+`DwgObjectsResult.decode(handle)` returns `.Context` for native annotation scale records. Each leaf identifies its class, default flag, scale handle and placement. `ObjectEdit.Context` edits an existing R2010 or later placement while keeping its class, version, scale and object links. It supports block references, text, multiline text and its columns, embedded multiline attributes, dimension points and overrides, leaders and feature control frames.
+
+For hatches the editable fields are pattern lines, pattern scale and base point. Boundary loops and view projection data stay in the source. For multileaders the editable fields are scale factor, content base, text height, arrow size and landing gap. The reader checks both base layouts against the record boundary. Edits preserve the original root encoding, content and references.
