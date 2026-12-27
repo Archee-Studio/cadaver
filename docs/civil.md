@@ -406,3 +406,9 @@ In R2018 use `drag_label` once on an unmodified section mark, a vertical group w
 `general_segment` recognizes distance, figure, note and inserted layouts. `add_general_label` takes the carried fields from an existing label, a `SegmentLabel` with state `0x20` and a position expressed as a station or a segment index plus fraction. It reads the target geometry from the drawing under construction. Distance labels need a feature line. Figure labels follow a feature line, survey figure or extracted corridor line. Notes keep their recorded point and need a survey figure. Inserted layouts are read only.
 
 `move_general_label` moves a corridor feature line label along its stored traverse. It updates the ratio and drawing coordinates together after checking that the original record encodes exactly. Distances include circular arc lengths. `set_segment_overrides` replaces the blocks on a single parcel or general label. `set_label_collector` updates the line style in the original nine-reference form.
+
+### Individual alignment labels
+
+`dwg.aec.add_alignment_label` creates station offsets, spiral labels and ordinary or indexed points of intersection. A fixed station label takes an XY point. A relative one takes the station and signed offset. Both need a marker. The drawing anchor is explicit for each label. For a spiral, supply the element ID, fractional position and stored anchor code. The writer checks the element kind against the alignment.
+
+`drag_label` stores the offset on the station label's existing override block. On an unmodified element label it adds a pair of null references. `set_label_collector` supports station, tangent, curve, spiral and ordinary intersection labels in their original reference layouts.
