@@ -45,7 +45,7 @@ For `bits.stream.MergedBitCursor`, replace `from_cursors` and the two flags with
 
 ## Linked table data
 
-Table content types moved from `dwg.objects_reader` to `model.cells` so that DWG and DXF can use the same data. Change the namespace on `TableContent`, `TableRow`, `TableColumn`, `TableCell`, `CellRange`, `CellGeometry`, `ContentGeometry`, `Attribute`, `CellCustomData`, `CellLink`, `ContentItem`, `CellItem`, `ContentFormat`, `CellStyle`, `Border` and `StyleRef`. The DWG object variants and field names are unchanged.
+Table content types moved from `dwg.objects_reader` to `model.cells` so that DWG and DXF can use the same data. Change the namespace on `TableStyle`, `NamedCellStyle`, `TableContent`, `TableRow`, `TableColumn`, `TableCell`, `CellRange`, `CellGeometry`, `ContentGeometry`, `Attribute`, `CellCustomData`, `CellLink`, `ContentItem`, `CellItem`, `ContentFormat`, `CellStyle`, `Border` and `StyleRef`. The DWG object variants and field names are unchanged.
 
 ## Embedded attribute text
 
@@ -54,5 +54,7 @@ Replace `doc.attribute_text` on an extended DXF document with `doc.ext_entities.
 DWG and DXF share associative data types. Change the namespace from `dwg.dynamic` to `model.assoc` for `Value`, `Argument`, `ValueParameter`, `Cell`, `Dependency`, `Action`, `PersistentId`, `Target`, `Link`, `Variable`.
 
 Dimension links use `model.assoc.Dimension` in place of `dwg.dynamic.Association`. The `Snap`, `ObjectPath`, `Subentities` and `SubentityStep` types also moved to `model.assoc`.
+
+Action parameters can embed ACIS bodies. Replace `dwg.dynamic.ActionParameter` with `solid.assoc.ActionParameter`. Use `model.assoc` for `Child`, `CurveValue`, `ParameterTarget` and `ParameterValue`.
 
 Constraint groups also use `model.assoc`. The moved types are `Relation`, `Spline`, `Geometry`, `Circular`, `Constraint`, `ConstraintNode`, `ConstraintGroup`.
