@@ -1,0 +1,246 @@
+namespace dwg.aec
+
+struct Stored {
+    data: Vec<u8>
+    scan: DwgScan
+    rows: Map<u64, u64>
+    section: Vec<u8>
+    classes: Vec<dwg.sections.DwgClass>
+    fresh: Vec<dwg.sections.DwgClass> = Vec.new<dwg.sections.DwgClass>()
+    slots: Map<u64, u64> = Map.new<u64, u64>()
+    pending: Vec<Body> = Vec.new<Body>()
+    reactors: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    layers: Map<u64, u64> = Map.new<u64, u64>()
+    next: u64
+}
+
+fn open_stored(data: [u8]) -> Stored fails { Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail Error { msg: "Civil editing requires R2018" } }
+    let sections = try { dwg.headers.extract_sections(data)? }
+    catch { dwg.headers.DwgHeaderError { msg } => fail Error { msg } }
+    let classes = dwg.sections.read_classes_section(sections.classes.view_of(), .AC1032, sections.maintenance_version)
+    let header = dwg.sections.read_header_section(sections.header.view_of(), .AC1032, sections.maintenance_version)
+    let free = try { dwg.delta.free_handle(data)? } catch { dwg.delta.Error { msg } => fail Error { msg } }
+    let scan = scan_dwg_aec(data)?
+    let rows = Map.new<u64, u64>()
+    let i = 0u64
+    while i < scan.records.len() {
+        rows.insert(scan.records[i].handle, i)
+        i = i + 1u64
+    }
+    let held = Vec.with_capacity<u8>(data.len())
+    for byte in data { held.push(byte) }
+    Stored {
+        data: move held, scan: move scan, rows: move rows, section: sections.classes.clone(), classes: move classes,
+        next: std.num.max(free, header.handseed),
+    }
+}
+
+fn Stored.has(s: Stored, handle: u64) -> bool { s.slots.contains(handle) || s.rows.contains(handle) }
+
+fn Stored.class_of(s: Stored, handle: u64) -> str {
+    if s.slots.lookup(handle) is .Some(at) { return s.pending[at].dxf_name.clone() }
+    let row = s.rows.lookup(handle) ?? return ""
+    s.scan.records[row].dxf_name.clone()
+}
+
+fn Stored.body(s: Stored, handle: u64) -> Option<Body> {
+    if s.slots.lookup(handle) is .Some(at) { return .Some(s.pending[at].clone()) }
+    let row = s.scan.records[s.rows.lookup(handle) ?? return .None]
+    let data = s.scan.object_bytes.view_of()
+    let rec = read_object_record_at(data, row.span_start.to_u64(), .AC1032)
+    if !rec.ok { return .None }
+    let start = rec.mr.handle.bit_position()
+    let owner = 0u64
+    if row.is_object {
+        let probe = read_object_record_at(data, row.span_start.to_u64(), .AC1032)
+        let common = dwg.objects_reader.read_common_non_entity_data(mut probe.mr, data, .AC1032)
+        owner = common.owner_handle
+    }
+    if !native_start(mut rec.mr, data, row, .AC1032) { return .None }
+    let raw = data[rec.mr.main.base..row.span_end.to_u64()]
+    let out = Body.new(row.dxf_name, handle)
+    out.owner = owner
+    out.label_template = 255u64
+    dwg.delta.copy_bit_range(mut out.main, raw, rec.mr.main.bit_position(), rec.mr.main.end_bit)
+    if rec.mr.text.text_stream_pos >= 0i64 {
+        dwg.delta.copy_bit_range(mut out.text, raw, rec.mr.text.text_stream_pos.to_u64(), rec.mr.text.text_stream_end_pos.to_u64())
+    }
+    let total = raw.len() * 8u64
+    dwg.delta.copy_bit_range(mut out.references, raw, rec.mr.handle.bit_position(), total - (total - start) % 8u64)
+    .Some(move out)
+}
+
+fn Stored.reactors_of(s: Stored, handle: u64) -> Vec<u64> {
+    if s.slots.lookup(handle) is .Some(at) { return s.reactors[at].clone() }
+    let empty = Vec.new<u64>()
+    let row = s.scan.records[s.rows.lookup(handle) ?? return move empty]
+    let record = s.scan.object_bytes[row.span_start.to_u64()..row.span_end.to_u64() + 2u64]
+    try { dwg.delta.record_links(record, .AC1032, handle, !row.is_object)?.1 }
+    catch { dwg.delta.Error { .. } => move empty }
+}
+
+fn Stored.node(s: Stored, handle: u64) -> Option<Collection> { collection(s.body(handle) ?? return .None) }
+
+fn Stored.node_add(mut s: Stored, node: u64, key: u32, child: u64, name: str) -> bool {
+    let b = s.body(node) ?? return false
+    let c = collection(b) ?? return false
+    if !c.add(move Member { key: key.to_i32(), handle: child, name: if key >= 0x80000000u32 { name.clone() } else { "" } }) || !c.store(mut b, false) { return false }
+    s.put(move b)
+}
+
+fn Stored.name_of(s: Stored, child: Member) -> str {
+    if child.key < 0i32 { return child.name.clone() }
+    let b = s.body(child.handle) ?? return ""
+    let strings = style_strings(b) ?? return ""
+    if strings.is_empty() { "" } else { strings[0u64].clone() }
+}
+
+fn Stored.named(s: Stored, c: Collection, name: str, other: u64) -> bool {
+    for child in c.children {
+        if child.handle != 0u64 && child.handle != other && model.objects.eq_ignore_ascii_case(s.name_of(child), name) { return true }
+    }
+    false
+}
+
+fn Stored.put(mut s: Stored, move body: Body) -> bool {
+    if s.slots.lookup(body.handle) is .Some(at) {
+        s.pending[at] = move body
+        return true
+    }
+    if !s.rows.contains(body.handle) { return false }
+    s.slots.insert(body.handle, s.pending.len())
+    s.pending.push(move body)
+    s.reactors.push(Vec.new<u64>())
+    true
+}
+
+fn Stored.allocate(mut s: Stored) -> u64 {
+    let out = s.next
+    s.next = out + 1u64
+    out
+}
+
+fn Stored.register(mut s: Stored, name: str) -> Option<i16> {
+    for c in s.classes { if c.dxf_name == name { return .Some(c.class_number) } }
+    let number = 499i16
+    for c in s.classes { if c.class_number > number { number = c.class_number } }
+    if number == 32767i16 { return .None }
+    let class = dwg.writer_ac32.aec_class(dwg.writer_ac32.aec_index(name) ?? return .None, number + 1i16, 0i32)
+    s.classes.push(class.clone())
+    s.fresh.push(move class)
+    .Some(number + 1i16)
+}
+
+fn Stored.add(mut s: Stored, move body: Body, move reactors: Vec<u64>) -> bool {
+    if body.handle == 0u64 || s.has(body.handle) || s.register(body.dxf_name) is .None { return false }
+    s.slots.insert(body.handle, s.pending.len())
+    s.pending.push(move body)
+    s.reactors.push(move reactors)
+    true
+}
+
+fn Stored.layer_zero(s: Stored) -> u64 fails { Error } {
+    let layer = drawing_tables(s.data.view_of())?.layer
+    if layer == 0u64 { fail Error { msg: "The drawing has no layer 0" } }
+    layer
+}
+
+fn Stored.add_entity(mut s: Stored, move body: Body, layer: u64) -> bool {
+    let handle = body.handle
+    if !s.add(move body, Vec.new<u64>()) { return false }
+    s.layers.insert(handle, layer)
+    true
+}
+
+fn Stored.borrow(s: Stored, handles: [u64]) -> Option<dwg.writer_ac32.NamedObjects> {
+    let objects = dwg.writer_ac32.NamedObjects.new()
+    for h in handles { objects.aec.push(s.body(h) ?? return .None) }
+    .Some(move objects)
+}
+
+fn Stored.adopt(mut s: Stored, objects: dwg.writer_ac32.NamedObjects, layer: u64) -> bool {
+    for body in objects.aec {
+        if s.has(body.handle) { continue }
+        if !s.add_entity(body.clone(), layer) { return false }
+    }
+    true
+}
+
+priv fn stored_record(move made: dwg.writer_ac32.ObjBuilder32, body: Body) -> Vec<u8> {
+    let b = move made
+    dwg.writer_ac32.append_stream(mut b.main, body.main)
+    dwg.writer_ac32.append_stream(mut b.text, body.text)
+    dwg.writer_ac32.append_stream(mut b.handle, body.references)
+    let (payload, tail) = b.finish_three_stream()
+    let at = payload.len() * 8u64 - tail
+    dwg.delta.wrap_body(move payload, at)
+}
+
+fn Stored.rewritten(s: Stored, body: Body) -> Option<Vec<u8>> {
+    let row = s.scan.records[s.rows.lookup(body.handle) ?? return .None]
+    let data = s.scan.object_bytes.view_of()
+    let rec = read_object_record_at(data, row.span_start.to_u64(), .AC1032)
+    let refs = rec.mr.handle.bit_position()
+    let text = rec.mr.text.bit_position()
+    if !rec.ok || !native_start(mut rec.mr, data, row, .AC1032) { return .None }
+    let raw = data[rec.mr.main.base..row.span_end.to_u64()]
+    let b = dwg.writer_ac32.ObjBuilder32.new()
+    dwg.delta.copy_bit_range(mut b.main, raw, 0u64, rec.mr.main.bit_position())
+    if rec.mr.text.text_stream_pos >= 0i64 { dwg.delta.copy_bit_range(mut b.text, raw, text, rec.mr.text.text_stream_pos.to_u64()) }
+    dwg.delta.copy_bit_range(mut b.handle, raw, refs, rec.mr.handle.bit_position())
+    .Some(stored_record(move b, body))
+}
+
+priv fn grown_classes(section: [u8], fresh: [dwg.sections.DwgClass]) -> Option<Vec<u8>> {
+    if section.len() < 24u64 { return .None }
+    let size = 0u64
+    for i in 0u64..4u64 { size = size | (section[16u64 + i].to_u64() << (8u64 * i)) }
+    if size == 0u64 || size > section.len() - 24u64 { return .None }
+    let data = section[24u64..24u64 + size]
+    let r = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+    let total = r.read_raw_long(data)
+    if total <= 0i32 || total.to_u64() > size * 8u64 { return .None }
+    let last = r.read_bit_short(data)
+    let after = r.bit_position()
+    let t = bits.stream.BitCursor.slice(0u64, data.len(), .AC1032)
+    let split = bits.stream.BitCursor.set_position_by_flag(mut t, data, total.to_u64() - 1u64)
+    if r.has_error || t.has_error || t.text_stream_pos < 0i64 || split < after { return .None }
+    let b = dwg.writer_ac32.ObjBuilder32.new()
+    b.has_saved_size = true
+    b.saved_size_bit = 0u64
+    b.main.write_raw_long(0i32)
+    let top = last
+    for c in fresh { if c.class_number > top { top = c.class_number } }
+    b.main.write_bit_short(top)
+    dwg.delta.copy_bit_range(mut b.main, data, after, split)
+    dwg.delta.copy_bit_range(mut b.text, data, split, t.text_stream_end_pos.to_u64())
+    for c in fresh { dwg.writer_ac32.emit_class(mut b.main, mut b.text, c) }
+    let pair = b.finish_three_stream()
+    .Some(dwg.writer_ac32.wrap_sentinel_section_ac32(dwg.sections.CLASSES_START_SENTINEL, dwg.sections.CLASSES_END_SENTINEL, pair.0))
+}
+
+fn Stored.finish(mut s: Stored) -> Vec<u8> fails { Error } {
+    if s.pending.is_empty() { return s.data.clone() }
+    let plan = dwg.delta.RecordPlan.new()
+    let i = 0u64
+    while i < s.pending.len() {
+        let h = s.pending[i].handle
+        if s.rows.contains(h) {
+            let record = s.rewritten(s.pending[i]) ?? fail Error { msg: "A Civil record cannot be written again" }
+            let _ = plan.change(h, move record)
+        } else {
+            let number = s.register(s.pending[i].dxf_name) ?? fail Error { msg: "Unsupported AEC class" }
+            let b = dwg.writer_ac32.ObjBuilder32.new()
+            if s.layers.lookup(h) is .Some(layer) {
+                dwg.writer_ac32.ob_entity_preview(mut b, number, h, 2u8, 0u64, layer, 256i16, -1i32, -1i16, 0u64, s.pending[i].preview.view_of(), s.reactors[i].view_of())
+            } else { dwg.writer_ac32.ob_common_reactors(mut b, number, h, s.pending[i].owner, 0u64, s.reactors[i].view_of()) }
+            let _ = plan.add(h, stored_record(move b, s.pending[i]))
+        }
+        i = i + 1u64
+    }
+    if !s.fresh.is_empty() {
+        plan.replace_classes(grown_classes(s.section.view_of(), s.fresh.view_of()) ?? fail Error { msg: "The class section cannot be extended" })
+    }
+    try { dwg.delta.patch_record_plan(s.data.view_of(), plan)? } catch { dwg.delta.Error { msg } => fail Error { msg } }
+}
