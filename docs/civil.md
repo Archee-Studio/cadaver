@@ -480,3 +480,9 @@ Call `dwg.cogo.add_points` before `dwg.aec.install_point_schema` on the same nam
 `dwg.aec.add_pipe_section_label` takes a staged section network, section view, gravity pipe and collector style. Supply the native `AECC_SECTION_PIPE_NETWORK` record separately. A plan network cannot replace that section record. Use `remove_pipe_section_label` to discard a staged label.
 
 On a saved R2018 drawing, `set_pipe_section_label` sets the collector and text style, text, position, vector and scalar together. It checks that the original label body can be re-encoded exactly and accepts the original eleven references. A second text override is unsupported.
+
+### Stormwater controls
+
+`dwg.aec.stormwater_body` creates a pond, underground storage or channel with its native 3D preview. Supply at least three finite points. An open outline gains one closing point. Push the returned body into `objects.aec` and read the result through `scan.network.controls`. Each control includes the origin, description, outlines and resolved style.
+
+Use `install_pond_style` with handles for the root, collection and leaf. It joins an existing Civil styles node when present. Pass the leaf handle to the pond constructor. On a saved R2018 file, `set_pond_style` accepts a resolved pond style or zero to clear it. The edit preserves the original preview and body. New style records leave author metadata empty.
