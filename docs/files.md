@@ -613,3 +613,17 @@ A B-spline edge in a REGION becomes a SPLINE in `parts.extended`. A complete spa
 Call `edit.leaders.explode(geometry, .Leader(row), .Native, limit)` or select `.MultiLeader(row)`. A bad row, a broken vertex reference or an output above the entity limit returns `.None`. The returned `Parts.doc` holds ordinary entities. `Parts.geometry` holds splines, with their zero-based positions in the combined sequence in `spline_positions`. Assign handles before inserting parts into a drawing.
 
 Native mode makes a LEADER into a hook-aware polyline or spline with a separate solid arrow. It outlines MULTILEADER arrows as closed polylines and omits the landings. Use `.Flatten` for individual LEADER segments or a MULTILEADER with solid arrows and one landing per root. Both modes respect branch breaks and preserve the text as MTEXT. A referenced custom arrowhead or annotation block needs the drawing's block table and is omitted.
+
+## Editing from the command line
+
+`vellum edit in.dwg out.dxf move 10 0 --layer WALL` changes a selection and leaves the rest alone. Operations are `move`, `copy`, `rotate`, `rotate3d`, `mirror`, `scale`, `explode` and `delete`. The selection is a list of `--handle` values, or everything matching `--layer` and `--kind`. The answer is JSON with each old handle and the handles that now hold its geometry. `explode` takes lightweight and 2D or 3D polylines, solids, 3D faces, MTEXT, inserts without attributes or arrays, multilines, wipeouts and helixes, which become their spline.
+
+A DXF is edited as text. Only the groups an operation changes are rewritten, so linetypes, extended data and records Vellum does not model stay byte for byte, and new handles move `$HANDSEED` forward. Changed numbers are written with every digit they need. A DWG input is first converted to DXF exactly as `convert` does, and is refused when that conversion would lose a record.
+
+DWG output is limited on purpose. The full DWG writers renumber handles and leave out records, so only `move` writes DWG, by patching the original records of simple entities with a `+Z` normal in R2004, R2010, R2013 and R2018 files. The result is read back and has to match the DXF result, or nothing is written.
+
+Anything that cannot be changed faithfully is refused with its handle and kind before a file is touched. That includes dimensions and tables, whose drawn pictures would not follow, a layout viewport for anything but `move` and `delete`, and records holding points the writer does not know, such as the fit points of a spline.
+
+## Linetypes in plots
+
+Plots cut lines, circles, arcs, ellipses, splines, helixes and 2D and 3D polylines to their linetype. The pattern runs across polyline vertices and is scaled by `$LTSCALE`. A block member on layer `0` or with a ByBlock linetype takes the linetype of its insert. A linetype or linetype scale set on one entity applies to ASCII DXF input only. DWG and binary DXF input use the layer linetype. Text and shapes inside a linetype are drawn on straight lines only. `PSLTSCALE` is not applied in layouts.
