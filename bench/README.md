@@ -55,5 +55,7 @@ For CPU profiling, build the benchmark with `--symbols` and run `perf record -e 
 | [Mirror a selection](batch/README.md) | 65,536 lines | 23.49 ms | 5.57 ms | 4.22× |
 | [Convert SAT to SAB](sab/README.md) | 131,072 records | 96.90 ms | 33.15 ms | 2.92× |
 | [Split interleaved 3D bodies](bodies/README.md) | 1,024 boxes | 184.76 ms | 26.89 ms | 6.87× |
+| [Decode a DIB with zero alpha](bitmap/README.md) | 4,096 × 64 | 246.73 ms | 0.337 ms | 733.07× |
+| [Decode a DIB with alpha 255](bitmap/README.md) | 4,096 × 64 | 0.417 ms | 0.206 ms | 2.02× |
 
 Each benchmark includes the small cases and the full set of measured sizes. Rust was faster on the two smallest wall chains.
