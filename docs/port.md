@@ -76,6 +76,8 @@ A dictionary cloning flag outside 0 to 5 is kept as read, where acadrust writes 
 
 An empty assembly can be removed, where acadrust refuses an assembly with no subassembly. A subassembly package is read only when every local header agrees with the central directory (name, flags, method, sizes, checksum, disk numbers), where acadrust reads by the central directory alone. The writers of a package's content types and workflow order attributes differently, with the same XML.
 
+- Moving a paper space viewport moves the viewport and leaves its view target and UCS origin, where acadrust's matrix form of a move carries them along and its translate does not.
+- A DXF write splits a long SAT record into group 1 and group 3 pieces of one line, where acadrust wraps it into two lines.
 A move keeps the stored angles of arcs, text, points, underlays, shapes, hatches, multileaders and view borders, where acadrust brings them into one turn. An image definition with no pixel height has no aspect ratio, where acadrust answers 1.
 
 An entity that claims an ordinary block which the block header does not list is left out of the document, where acadrust keeps it outside the block. The lazy reader does not apply the member lists.
@@ -107,3 +109,5 @@ Removing a sample line also lowers the line count its group keeps, as the CAD ap
 Setting the size of a pipe writes the chosen size's definition and moves the ends to keep the invert. acadrust writes the family's standard definition under the chosen size's name and leaves the ends.
 
 The identifier of a new pipe or structure comes from its handle, so the same edit writes the same bytes. acadrust draws it from the clock.
+
+The default Civil style trees an edit writes into a drawing without them carry zero time stamps, where acadrust writes the clock.
