@@ -185,3 +185,117 @@ pub fn ExtendedDxfDoc.replace_object_context(mut d: ExtendedDxfDoc, h: u64, v: m
     d.app_objects.records[i].replace_body(out.into_vec())
     true
 }
+
+priv fn context_fits(name: str, v: model.context.Placement) -> bool {
+    match v {
+        .AnnotScale => name == "ACDB_ANNOTSCALEOBJECTCONTEXTDATA_CLASS",
+        .Block(_,_,_) => name == "ACDB_BLKREFOBJECTCONTEXTDATA_CLASS",
+        .Text(_) => name == "ACDB_TEXTOBJECTCONTEXTDATA_CLASS",
+        .MText(_) => name == "ACDB_MTEXTOBJECTCONTEXTDATA_CLASS",
+        .Attribute(_,_) => name == "ACDB_MTEXTATTRIBUTEOBJECTCONTEXTDATA_CLASS",
+        .Dimension(d) => d.points.len() > 0u64 && model.context.dimension_points(name) == d.points.len(),
+        .Leader(_) => name == "ACDB_LEADEROBJECTCONTEXTDATA_CLASS",
+        .FeatureControlFrame(_,_) => name == "ACDB_FCFOBJECTCONTEXTDATA_CLASS",
+        .Hatch(_) => false,
+        .MultiLeader(_) => false,
+    }
+}
+
+priv fn context_record(d: ExtendedDxfDoc, h: u64, owner: u64, reactors: [u64], name: str, version: i16, def: bool, scale: u64) -> Option<std.bytes.Bytes> {
+    if h == 0u64 || d.app_objects.handles.lookup(h) is .Some(_) { return .None }
+    let out = std.bytes.Bytes.new()
+    w_str(mut out,0i64,name)
+    w_hex(mut out,5i64,h)
+    if reactors.len() > 0u64 {
+        w_str(mut out,102i64,"{ACAD_REACTORS")
+        for r in reactors { w_hex(mut out,330i64,r) }
+        w_str(mut out,102i64,"}")
+    }
+    w_hex(mut out,330i64,owner)
+    w_str(mut out,100i64,"AcDbObjectContextData")
+    write_context_base(mut out,version,def,scale)
+    .Some(move out)
+}
+
+priv fn keep_context(mut d: ExtendedDxfDoc, h: u64, name: str, move out: std.bytes.Bytes) -> bool {
+    let raw = out.into_vec()
+    d.app_objects.keep(h,std.bytes.of_str(name).view_of(),raw.view_of())
+}
+
+priv fn write_context_block(d: ExtendedDxfDoc, mut out: std.bytes.Bytes, block: u64) {
+    for i in 0u64..d.tables.block_records.len() {
+        if d.tables.block_records.get_view(model.tables.BlockId { id:i.to_u32() }) is .Some(b) && b.handle == block {
+            w_str(mut out,2i64,b.name)
+            return
+        }
+    }
+    w_hex(mut out,2i64,block)
+}
+
+pub fn ExtendedDxfDoc.add_object_context(mut d: ExtendedDxfDoc, h: u64, owner: u64, reactors: [u64], v: model.context.Leaf) -> bool {
+    if !context_fits(v.class_name,v.placement) { return false }
+    let class = context_class(std.bytes.of_str(v.class_name).view_of()) ?? return false
+    let out = context_record(d,h,owner,reactors,v.class_name,v.class_version,v.is_default,v.scale) ?? return false
+    if v.placement is .Dimension(dim) {
+        w_str(mut out,100i64,"AcDbDimensionObjectContextData")
+        write_context_block(d,mut out,dim.block)
+    }
+    try { write_context_placement(mut out,v.placement,v.placement,class.cpp,false)? } catch { InvalidTable { .. } => return false }
+    keep_context(mut d,h,v.class_name,move out)
+}
+
+pub fn ExtendedDxfDoc.add_hatch_context(mut d: ExtendedDxfDoc, h: u64, owner: u64, reactors: [u64], v: model.context.Leaf, loops: [i32], view: Option<model.context.Viewpoint>) -> bool {
+    let out = context_record(d,h,owner,reactors,v.class_name,v.class_version,v.is_default,v.scale) ?? return false
+    if v.placement is .Hatch(hatch) {
+        if (hatch.view is .Some(_)) != (view is .Some(_)) { return false }
+        let expected = if view is .Some(_) { "ACDB_HATCHVIEWCONTEXTDATA_CLASS" } else { "ACDB_HATCHSCALECONTEXTDATA_CLASS" }
+        if v.class_name != expected { return false }
+        try {
+            write_context_hatch(mut out,hatch)?
+            w_i64(mut out,90i64,loops.len().to_i64())
+            for kind in loops {
+                w_i64(mut out,90i64,kind.to_i64())
+                leader_bool(mut out,290i64,true)
+            }
+            if view is .Some(p) && hatch.view is .Some(target) {
+                w_str(mut out,100i64,"AcDbHatchViewContextData")
+                w_hex(mut out,330i64,target)
+                context_point(mut out,10i64,p.normal)?
+                context_number(mut out,51i64,p.rotation * RAD_TO_DEG)?
+                leader_bool(mut out,290i64,p.evaluate)
+            }
+        } catch { InvalidTable { .. } => return false }
+    } else { return false }
+    keep_context(mut d,h,v.class_name,move out)
+}
+
+pub fn ExtendedDxfDoc.add_leader_context(mut d: ExtendedDxfDoc, h: u64, owner: u64, reactors: [u64], class_version: i16, is_default: bool, scale: u64, leader: u64) -> bool {
+    let name = "ACDB_MLEADEROBJECTCONTEXTDATA_CLASS"
+    let out = context_record(d,h,owner,reactors,name,class_version,is_default,scale) ?? return false
+    let found: Option<u64> = .None
+    for i in 0u64..d.ext_entities.multileaders.len() {
+        if d.ext_entities.multileaders.view_of().handle[i] == leader { found = .Some(i); break }
+    }
+    let row = found ?? return false
+    let index = d.ext_entities.multileaders.view_of().context_index[row].to_u64()
+    let whole = std.bytes.Bytes.new()
+    if index > 0u64 && index <= d.ext_entities.leader_contexts.len() {
+        write_leader_data(mut whole,d,row,d.ext_entities.leader_contexts[index - 1u64])
+    } else {
+        let context = d.ext_entities.default_leader_context(row)
+        write_leader_data(mut whole,d,row,context)
+    }
+    let raw = whole.view_of()
+    let cursor = ExtCursor { len:raw.len() }
+    let start = 0u64
+    while true {
+        let p = next_pair(raw,mut cursor)
+        if !p.valid { return false }
+        if p.code == 300i64 && start == 0u64 { start = cursor.at }
+        else if p.code == 301i64 && start > 0u64 {
+            out.push_bytes(raw[start..p.pair_start])
+            break
+        }
+    }
+    keep_context(mut d,h,name,move out)
+}
