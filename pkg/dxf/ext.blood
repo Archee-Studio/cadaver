@@ -22,6 +22,7 @@ pub struct ExtendedDxfDoc {
     table_lengths: Map<u64,u64> = Map.new<u64,u64>()
     pub table_issues: Vec<(u64,str)> = Vec.new<(u64,str)>()
     pub associations: Map<u64, AssocRecord> = Map.new<u64, AssocRecord>()
+    app_objects: AppObjects = AppObjects {}
     pub stored_objects: std.bytes.Bytes
 }
 
@@ -2187,7 +2188,7 @@ fn dispatch_ext_entity(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, k
     else if eq_kw(kw, "CAMERA") { parse_camera(src, mut cur, mut doc, start_off) }
     else if eq_kw(kw, "POINTCLOUD") || eq_kw(kw, "ACDBPOINTCLOUD") { parse_cloud(src, mut cur, mut doc, start_off, false) }
     else if eq_kw(kw, "POINTCLOUDEX") || eq_kw(kw, "ACDBPOINTCLOUDEX") { parse_cloud(src, mut cur, mut doc, start_off, true) }
-    else if eq_kw(kw, "ACAD_PROXY_ENTITY") || eq_kw(kw, "LAYOUTPRINTCONFIG") || eq_kw(kw, "FORMAT") || registered_index(kw) < 6u64 {
+    else if eq_kw(kw, "ACAD_PROXY_ENTITY") || eq_kw(kw, "LAYOUTPRINTCONFIG") || eq_kw(kw, "FORMAT") || registered_index(kw) < 6u64 || marker_index(kw) is .Some(_) {
         parse_proxy(src, mut cur, mut doc, start_off, kw)
     }
     else if eq_kw(kw, "SECTIONLINE") { parse_section_symbol(src, mut cur, mut doc, start_off) }
@@ -2585,13 +2586,14 @@ fn parse_tablestyle(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc) {
     flush_xdata(mut doc, h, has_xd, move xd)
 }
 
-fn parse_unknown_object(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, type_kw: [u8], start_off: u64) {
+fn parse_unknown_object(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, type_kw: [u8], start_off: u64) -> bool {
     let type_name: str = std.text.from_utf8_slice(type_kw) ?? "UNKNOWN"
     let handle: u64 = 0u64
     let owner: u64 = 0u64
     let xd: model.xdata.ExtendedData = model.xdata.ExtendedData.new()
     let has_xd: bool = false
-    let in_brace: bool = false
+    let owner_seen = false
+    let link = ExtensionLink {}
     let end_off: u64 = start_off
 
     while true {
@@ -2604,15 +2606,9 @@ fn parse_unknown_object(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, 
         }
         let raw: [u8] = src[p.val_start..p.val_end]
         if record_xdata_pair(mut xd, mut has_xd, p.code, raw) { continue }
-        if p.code == 102i64 {
-            let t: [u8] = model.types.trim_ascii(raw)
-            if is_brace_open(t) { in_brace = true }
-            else if is_brace_close(t) { in_brace = false }
-            continue
-        }
-        if in_brace { continue }
+        if extension_pair(mut link,src,p) { continue }
         if p.code == 5i64 && handle == 0u64 { handle = pair_handle(src, p) }
-        else if p.code == 330i64 && owner == 0u64 { owner = pair_handle(src, p) }
+        else if p.code == 330i64 && !owner_seen { owner = pair_handle(src, p); owner_seen = true }
     }
 
     let obj: model.objects.UnknownObject = model.objects.UnknownObject {
@@ -2623,6 +2619,8 @@ fn parse_unknown_object(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc, 
     }
     let _ = model.objects.Store.insert_unknown(mut doc.objects, move obj)
     flush_xdata(mut doc, handle, has_xd, move xd)
+    if link.handle != 0u64 { doc.extensions.insert(handle,link.handle) }
+    !doc.app_objects.keep(handle,type_kw,src[start_off..end_off])
 }
 
 fn parse_objects_section(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc) {
@@ -2659,7 +2657,7 @@ fn parse_objects_section(src: [u8], mut cur: ExtCursor, mut doc: ExtendedDxfDoc)
             else if eq_kw(tv, "GEODATA") { parse_geo(src, mut cur, mut doc) }
             else if eq_kw(tv, "FIELD") { parse_field(src, mut cur, mut doc, false) }
             else if eq_kw(tv, "FIELDLIST") { parse_field(src, mut cur, mut doc, true) }
-            else if !parse_assoc(src, mut cur, mut doc, tv) { store = true; parse_unknown_object(src, mut cur, mut doc, tv, p.pair_start) }
+            else if !parse_assoc(src, mut cur, mut doc, tv) { store = parse_unknown_object(src, mut cur, mut doc, tv, p.pair_start) }
             if store && !eq_kw(tv, "IMAGEDEF_REACTOR") {
                 let end = if cur.peek.valid { cur.peek.pair_start } else { cur.at }
                 doc.stored_objects.push_bytes(src[p.pair_start..end])
@@ -2724,6 +2722,7 @@ priv fn read_ascii_extended(src: [u8]) -> ExtendedDxfDoc {
             }
         }
     }
+    doc.app_objects.bind(classes)
     if !doc.ext_entities.proxy_entities.is_empty() { bind_classes(mut doc.ext_entities, mut classes) }
     if !doc.ext_entities.view_borders.is_empty() {
         let seen = Map.new<u64, bool>()
@@ -3504,6 +3503,7 @@ pub fn write_dxf_extended(ext: ExtendedDxfDoc, mut out: std.bytes.Bytes) {
     write_fields(ext, mut out)
     for g in ext.geodata { write_geo(ext, g, mut out) }
     write_associations(ext, mut out)
+    write_app_objects(ext,mut out)
     stored_tables(ext.stored_objects.view_of(),ext.table_lengths,sets.tables,mut out)
     w_str(mut out, 0i64, "ENDSEC")
     write_acds(ext, bodies, mut out)
@@ -3687,6 +3687,7 @@ pub fn recompose_annotative_layers(mut ext: ExtendedDxfDoc) -> u64 {
         cloud_directories: move old.cloud_directories,
         section_styles: move old.section_styles,
         proxy_classes: move old.proxy_classes,
+        angular_parameters: move old.angular_parameters,
         proxy_entities: move old.proxy_entities,
         section_symbols: move old.section_symbols,
         view_scales: move old.view_scales,

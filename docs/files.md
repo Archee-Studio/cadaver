@@ -102,6 +102,12 @@ A VPORT table entry describes one model-space pane. The entries in `tables.vport
 
 `SECTIONOBJECT` keeps the front and back vertex lists, vertical direction, heights, indicator and settings handle in `ext_entities.sections`. The plotter draws the two plan traces independently. The settings handle remains a reference. A fresh geometry write does not copy the separate section settings object or compute a solid cut.
 
+## Dynamic block parameter and grip entities
+
+Read `proxy_entities[i].native` and match `.Marker { index, angular }`. The function `model.entities_ext.marker_class(index)` returns the DXF and C++ class names for the eight parameter and six grip markers and the angular constraint.
+
+When `index == model.entities_ext.ANGULAR_MARKER`, edit `angular_parameters[angular]` to change the expression, property states, ordered connections, dependency, control points, angle or allowed values. DWG stores the range and discrete choices. The value set description in DXF group 307 survives DXF saves only.
+
 ## Legacy DXF commands
 
 Use `doc.legacy_at(ordinal)` to inspect `REPEAT`, `ENDREP`, `LOAD` or `JUMP` in drawing order. `doc.set_legacy(ordinal, move value)` accepts an edit of the same kind and marks the original span for delta saving. A filename is stored as text. Vellum never opens it. ASCII, binary and R12 DXF saves keep the commands in sequence with the geometry they surround.
