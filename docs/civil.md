@@ -524,3 +524,9 @@ With band styles installed, `add_profile_views` uses a handle for each visible b
 Data bands show 25-unit ticks and 100-unit major intervals, replacing coincident ticks with geometry points on line and arc alignments. The view can span up to one million intervals. Horizontal geometry supports alternating tangents and curves, including spiral–curve–spiral transitions. Vertical geometry labels follow profile entity IDs. Sectional data reads the supplied sample group in station order. Pipe bands project gravity parts onto the alignment. Superelevation uses automatic critical stations and all eight lane and shoulder slopes. Manual station sets leave the superelevation group empty.
 
 Use `model.aec.civil.station_of_point(segments, start, point)` for the nearest station. It projects onto finite lines and circular arcs and scales chord distances on sampled spirals to the stored length. The earliest segment wins equal distances.
+
+## Subassembly packages
+
+Call `model.pkt.read_parts(bytes, limit)` with the total number of uncompressed bytes you are willing to read. Each part is also capped at 64 MiB. Stored and deflated entries keep their archive order. The reader checks CRCs and rejects duplicate names. It never loads executable content.
+
+Use `model.pkt.metadata(parts)` for catalog and tool IDs, help and preview settings, workflow references, enumerations, variables and slope settings. Workflow contents and compiled libraries remain opaque. `set_description(mut parts, text)` updates the matching tooltip while preserving a customized one. `write_parts(parts)` repacks the result with DEFLATE. Use `same_parts` for comparison when XML formatting or archive timestamps may differ.
