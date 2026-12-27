@@ -174,7 +174,9 @@ For a standalone payload, `table.descriptor()` encodes the schema and `table.rec
 
 ## Writing Map 3D attributes
 
-Add each `model.map_data.Table` to `NamedObjects.map_tables`. Add one `model.map_data.Row` to `map_records` for each attachment. Set `entity` to the source entity handle and `table` to the zero-based index in `map_tables`. Supply `values` in field order. Use `write_dwg_ac32_objects` to assign the final handles.
+For a fresh DXF, call `dxf.writer.write_dxf_map_data(document, tables, rows)`. Supply a list of `model.map_data.Table` definitions and a list of `model.map_data.Row` attachments. Set each row's `entity` to a nonzero handle of a typed entity in the document and `table` to the zero-based table index. The writer shares the host dictionary with insert clipping and legacy polyline vertex IDs. Use `patch_map_data` to edit rows in an existing drawing.
+
+For DWG, add each `model.map_data.Table` to `NamedObjects.map_tables`. Add one `model.map_data.Row` to `map_records` for each attachment. Set `entity` to the source entity handle and `table` to the zero-based index in `map_tables`. Supply `values` in field order. Use `write_dwg_ac32_objects` to assign the final handles.
 
 ```blood
 let a = dwg.writer_ac32.NamedObjects.new()
