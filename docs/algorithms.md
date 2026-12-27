@@ -132,3 +132,9 @@ Use `dxf.ext.associate_dimension(bytes, dimension, slot, entity, target)` on a D
 The edit reuses the dimension’s extension dictionary and DIMASSOC handle. It adds a reactor to the new target and removes it from a previous target only after the last reference is gone. New handles account for the seed and explicit reference codes. Text DXF keeps unrelated source ranges. Binary DXF is decoded and re-encoded. The edit changes the association only. Recomputing the dimension graphics is a separate operation.
 
 Use `dwg.delta.associate_dimension` with the same arguments to edit an existing ACAD_DIMASSOC link in an R2010, R2013 or R2018 DWG. It replaces the association record and updates entity reactors in one patch. A missing extension dictionary or link returns an error before any change.
+
+## Plot coordinates
+
+A plot keeps millions of points, so each one is stored as two `f32` values (`pkg/plot/points.blood`). A map drawing sits hundreds of thousands of units from the origin, or billions in millimetres, where `f32` cannot tell neighbouring points apart. A point beyond 65,536 units is therefore stored from a base: its coordinate rounded down to a multiple of 4,096. Nearer points have a base of zero. `Scene.segment` and `Scene.vertex` add the base back, and the stored values cannot be read any other way. The base depends only on the point, so the order in which a file lists its entities never changes a plot. SVG output subtracts one base from every coordinate of a far drawing, because viewers also work in `f32`.
+
+The model plot leaves paper layouts out. A layout plot keeps them.
