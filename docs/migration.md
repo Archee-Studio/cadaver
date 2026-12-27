@@ -64,3 +64,7 @@ Constraint groups also use `model.assoc`. The moved types are `Relation`, `Splin
 ## Data tables and links
 
 Use `model.objects.DataTable` and `model.objects.Column` in place of the types in `dwg.writer_ac32`. Use `model.objects.DataLink` in place of `dwg.objects_reader.DataLink`. DWG and DXF now share the same fields and column variants.
+
+## Material records
+
+Use `model.objects.Material`, `MaterialColor`, `MaterialMap`, `Texture` and `TextureValue` in place of the corresponding types in `dwg.objects_reader`. The smaller `dwg.writer_ac32.Material` constructor stays available for new drawings.
