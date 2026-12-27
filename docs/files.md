@@ -199,3 +199,5 @@ Use `vellum convert plan.dwg sheet.pdf pdf --ctb office.ctb` for a white sheet. 
 ## Solid history
 
 Use `DwgObjectsResult.history` with the history handle of a 3D solid. It follows evaluation edges or legacy parent links. `active`, `order`, `leaves` and `operands` index `steps`. The order visits inputs before their consumer and visits a shared input once. The operand list keeps repeated uses and places a Boolean’s named first operand first. `find` looks up a reachable node ID. Missing inputs, duplicate identifiers and active cycles fail the read. This reads construction history without recomputing the solid.
+
+For R2018 output, create one `dwg.dynamic.History` per solid using its zero-based index in `solid3ds`. Call `add` with parent zero for a primitive or Boolean and a previous step ID for a unary operation. A Boolean takes two earlier IDs in operand order. Pass the histories to `dwg.writer_ac32.write_solid_histories`. Each history must form a single tree. The writer binds solid, history root, graph and operation handles. It does not regenerate SAB geometry or import external material references.
