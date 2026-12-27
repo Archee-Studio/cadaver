@@ -272,6 +272,10 @@ Each layout viewport can select its own TEXT and MTEXT positions, rotations and 
 
 A scaled LEADER uses its selected vertices and the style’s paper arrow size, including a DIMASZ override. The annotation scale replaces DIMSCALE. Short first segments omit the arrow if less than two arrow lengths fit. A scaled HATCH uses the selected pattern lines directly, even at the default scale. A geometric tolerance uses the selected position and direction.
 
+A dimension selects the anonymous block saved for the current scale. If that block is missing or empty, the sheet keeps the stored picture or measured lines. A MULTILEADER can switch text, branches, landing points and block placement together. Source edits to the context update the scale, base, height, arrow size and gap. The remaining leader geometry stays in the source record.
+
+For a precompiled layout, enable both `scene.collect_sources` and `scene.collect_representations` before compiling. A normal model plot draws only the stored picture.
+
 Use `ext.annotations.resolve(viewport, entity)` to inspect the selection. After editing scale records or contexts in an extended DXF document, call `doc.refresh_annotations()` once before plotting. This rebuilds the index without reopening the drawing.
 
 Some older drawings store a separate copy of a label for each scale. The drawing reader uses the recomposition dictionary and scale records to show one logical entity in source order. It keeps unrelated entities on the same layers. Use `dwg.reader.read_stored_bytes` or `dxf.reader.read_stored_bytes` for the physical records. Both namespaces expose `read_annotations` to list scale copies and column pieces.
