@@ -390,6 +390,8 @@ Use `dwg.writer_ac32.NamedObjects.geo` for DWG. The geographic payload, mesh and
 
 Line and plane mirrors keep TEXT and MTEXT readable by default. Pass `model.entities.MirrorOptions` to `edit.cad_ops.mirror_with_options` or `edit.spatial.mirror3d_with_options` to mirror glyphs as well. Set `mirror_text` from the drawing’s MIRRTEXT variable. For a measured single-line label, supply its width in drawing units as `text_width`. Otherwise the estimate uses character widths, height and width factor.
 
+`plot.mtext_explode.explode(document, row, limit)` returns a document of TEXT entities for one MTEXT, one per wrapped line. Formatted text gives one entity per run, with its height, width factor, color and font. It returns `.None` for paragraph indents, margins and tabs, a bad row or more entities than the limit. Font names are written as text style names, so add missing styles before saving.
+
 ## Custom line types
 
 The DWG readers resolve each layer’s line type after loading the tables. R2000, R2004, R2007 and R2018 output remap text styles and link definitions to the LTYPE control. R2000 and R2004 store offsets in bytes and use Unicode escapes for characters outside Windows-1252. Later versions use UTF-16 units. The limit is 255 elements and a shared text area of 256 units including terminators.
