@@ -406,6 +406,10 @@ The extended DWG reader loads the R2013 and R2018 AcDs datastore. It binds inlin
 
 When an R2018 solid has SAT text, the writer converts its records to SAB before storing them in AcDs. Binary input stays binary. Use `solid.acis_brep.sat_to_sab` to convert UTF-8 SAT bytes directly. It keeps one decoded record at a time. `solid.acis_brep.write_sab` accepts a parsed model and a flag for ASM BinaryFile4. The tests cover analytic surfaces, coordinates, topology and stream termination. Some spline and procedural subtype conventions remain unverified.
 
+For embedded `ASM BinaryFile4` streams use `solid.acis_brep.parse_asm4(bytes)`. It returns the model and the byte count through the final marker. It checks the reference width, header tolerances, reserved record words, class layouts, nested subtypes and end word. Unsupported classes fail the checked read. Use the general SAB reader to inspect other class layouts.
+
+Start a new stream with `AcisModel.asm4()`. Build records with `AsmClass.record(attribute, move tokens)` and append them with `model.push_asm(move row)`. The result is a zero-based reference. Keep the record order stable. The header record-count word is preserved separately from `model.records.len()`. The checked writer `write_asm4(model)` uses the token sequence, including physical widths in `row.asm_tags`. Leave that array empty to use default widths. A boolean true writes the ASM tag 0x0A and false writes 0x0B.
+
 ### Wireframes, materials and revisions
 
 Look up a DWG modeler record by its zero-based `solid3ds` row with `ext.modeler.get_view(i)`. The record includes the display cache, reference point, viewport silhouettes, secondary modeler data, material references and revision fields. A wire keeps its local points and transform separately. Call `wire.position(point)` to apply its scale, basis and translation. The plan plot uses visible cached edges when it cannot draw the body.
