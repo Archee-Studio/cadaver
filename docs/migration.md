@@ -90,3 +90,7 @@ Use `model.dgn` for `Style`, `Body`, `Definition`, `Symbol`, `Pattern`, `Stroke`
 ## Dimension breaks and indexes
 
 Use `model.objects` for the shared `BreakPoint`, `IndexItem` and `LayerIndexEntry` types from `dwg.objects_reader`.
+
+## Section generation and detail styles
+
+Use `model.objects` for `SectionType`, `SectionGeometry` and `DetailViewStyle` from `dwg.objects_reader`.

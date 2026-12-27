@@ -96,6 +96,12 @@ External references are data only. The reader never opens a linked file, connect
 
 Use `replace_data_object` to change an `INDEX` timestamp, the names in a `LAYERFILTER`, bounds in a `PARTIAL_VIEWING_INDEX` or points in a `BREAKDATA` record. Keep the original object references and version. Layer and spatial caches are read-only. Saving preserves their source records without rebuilding the caches.
 
+## DXF section settings and detail views
+
+`ExtendedDxfDoc.section_object(handle)` returns the live section manager, generation settings or detail view style. A generation type selects source objects and a destination block or file. Its geometry settings include layer, linetype, plot style, transparency and hatch options.
+
+Use `replace_section_object` to edit the existing record. Keep section handles, style references and the type order. R2018 detail styles also carry a display name and base flags. Setting these on an older record fails without changing the drawing.
+
 ## Editing dictionaries and XRecords
 
 `dwg.delta.patch_objects(data, edits)` updates existing R2010, R2013 and R2018 records. Group changes by object handle. Each `dwg.delta.ObjectEdit.Keys` takes a dictionary handle and a vector of old and new key pairs. Keys match without ASCII case distinctions. A rename preserves the target and position of the key. The dictionary's `default_handle` distinguishes a plain dictionary from one with a default. `get_or_default(key)` checks the key first.

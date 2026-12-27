@@ -424,3 +424,9 @@ Supply a collector and a drawing point to `add_catchment_label`. Choose `Area` o
 `dwg.aec.add_mass_haul` links a line to a sample group and an existing mass haul line style. Supply a style body with its owner in the drawing. The writer does not generate a style. Curve points are station and volume in increasing station order. `set_haul_balance` inserts or replaces one adjustment strictly between two stations in an unstamped R2018 record. It checks that the original record encodes exactly before writing the new balance, display curve, indices and volume limits.
 
 `MassHaul.display` keeps the original sampled volumes intact and returns the display curve, including the vertical step at the balance station. `haul_crossing` with no datum uses the native zero crossing correction of 2⁻⁴⁰. Pass a datum explicitly for an ordinary level crossing.
+
+### Plan production
+
+Use `plan_link` for the sheet or frame name, the owning group and neighboring handles. `plan_geometry` checks the stored land schema and the preview's point chains. View frames may be rotated. Match lines must close. A section sheet can carry one closed rectangle or an inner and outer rectangle. `contains` tests sheet membership in drawing coordinates and includes its edges.
+
+For an existing frame or match line label group, `LabelEntity.plan_members` returns the member handles in label order, skipping saved drag references. `replace_plan_labels` rewrites the group in place from one unmodified label per member while keeping the group, style and text. `drag_label` stores an offset and inserts the two required references after the chosen member. Creating a new plan production run is outside this API.
