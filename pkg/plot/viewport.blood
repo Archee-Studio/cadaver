@@ -19,6 +19,7 @@ pub struct PlotSeg {
 }
 
 pub struct Spec {
+    plane: Option<(model.types.Vec3,model.types.Vec3)> = .None
     pub paper_cx: f64 = 0.0
     pub paper_cy: f64 = 0.0
     pub paper_w: f64 = 0.0
@@ -1023,7 +1024,7 @@ priv fn project_triangles(
         let j = 0u64
         while j < 3u64 {
             let id = src.tri_idx[i + j].to_u64()
-            let (x, y) = model_to_paper(vp, src.tri_x[id].to_f64(), src.tri_y[id].to_f64())
+            let (x, y) = paper_point(vp, src.tri_x[id].to_f64(), src.tri_y[id].to_f64(), src.face_height(id))
             xs.push(x)
             ys.push(y)
             j = j + 1u64
@@ -1066,9 +1067,9 @@ priv fn project_image(p: plot.render.Stamp, vp: Spec, frame: model.types.BBox3, 
     let clipped = plot.render.Scene.new()
     project_triangles(mask, 0u64, mask.tri_idx.len(), vp, frame, 0u32, mut clipped)
     if clipped.triangle_count() == 0u64 { return }
-    let (x, y) = model_to_paper(vp, p.x, p.y)
-    let (ax, ay) = model_to_paper(vp, p.x + p.ux, p.y + p.uy)
-    let (bx, by) = model_to_paper(vp, p.x + p.vx, p.y + p.vy)
+    let (x, y) = paper_point(vp, p.x, p.y, 0.0)
+    let (ax, ay) = paper_point(vp, p.x + p.ux, p.y + p.uy, 0.0)
+    let (bx, by) = paper_point(vp, p.x + p.vx, p.y + p.vy, 0.0)
     let stamp = plot.render.Stamp { image: p.image, x, y, ux: ax - x, uy: ay - y, vx: bx - x, vy: by - y }
     stamp.restrict(clipped)
     out.stamps.push(move stamp)
@@ -1080,11 +1081,12 @@ priv fn project_strokes(
 ) {
     let j = first
     while j < end {
+        let (z0,z1) = model_scene.segment_height(j)
+        let (x0,y0) = in_view(vp, model_scene.seg_x0[j].to_f64(), model_scene.seg_y0[j].to_f64(), z0)
+        let (x1,y1) = in_view(vp, model_scene.seg_x1[j].to_f64(), model_scene.seg_y1[j].to_f64(), z1)
         emit_vp_seg(vp, scale, sn, cs,
             frame.min_x, frame.min_y, frame.max_x, frame.max_y, vp.clip_x.len() >= 3u64,
-            model_scene.seg_x0[j].to_f64(), model_scene.seg_y0[j].to_f64(),
-            model_scene.seg_x1[j].to_f64(), model_scene.seg_y1[j].to_f64(),
-            0.0, color, weight, mut out)
+            x0, y0, x1, y1, 0.0, color, weight, mut out)
         j = j + 1u64
     }
 }
@@ -1111,6 +1113,7 @@ priv fn project_ranges(
     let active = !paper && e.annotations.windows.contains(window) && !e.annotations.hosts.is_empty()
     let chosen = Map.new<u64,plot.render.PictureKey>()
     let label = plot.render.Scene.new()
+    label.collect_representations = model_scene.collect_representations
     if model_scene.sources.len() > 0u64 {
         let ranges = model_scene.sources.view_of()
         let i = 0u64
@@ -1224,6 +1227,57 @@ priv fn convex(vp: Spec) -> bool {
     sign != 0.0
 }
 
+@inline
+priv fn dot_axis(axis: model.types.Vec3, x: f64, y: f64, z: f64) -> f64 {
+    axis.x * x + axis.y * y + axis.z * z
+}
+
+@inline
+priv fn in_view(vp: Spec, x: f64, y: f64, z: f64) -> (f64,f64) {
+    if vp.plane is .Some(basis) {
+        return (dot_axis(basis.0,x,y,z),dot_axis(basis.1,x,y,z))
+    }
+    (x,y)
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn paper_point(vp: Spec, x: f64, y: f64, z: f64) -> (f64,f64) {
+    let (u,v) = in_view(vp,x,y,z)
+    model_to_paper(vp,u,v)
+}
+
+priv fn window_spec(e: model.entities_ext.ExtendedEntities, index: u64) -> Option<Spec> {
+    if index >= e.viewports.len() { return .None }
+    let v = e.viewports.view_of()
+    let h = std.f64.abs(v.height[index])
+    let vh = if std.f64.abs(v.view_height[index]) > 1e-10 { std.f64.abs(v.view_height[index]) }
+        else if std.f64.abs(v.custom_scale[index]) > 1e-12 { h / std.f64.abs(v.custom_scale[index]) } else { h }
+    let twist = v.twist_angle[index]
+    if !std.f64.is_finite(vh + twist + v.view_cx[index] + v.view_cy[index] + v.target_x[index] + v.target_y[index] + v.target_z[index]) { return .None }
+    let (sn, cs) = std.f64.sin_cos(twist * DEG_TO_RAD)
+    let axis = model.types.Vec3 { x:v.dir_x[index], y:v.dir_y[index], z:v.dir_z[index] }
+    let length = axis.x*axis.x + axis.y*axis.y + axis.z*axis.z
+    if !std.f64.is_finite(length) { return .None }
+    let plane: Option<(model.types.Vec3,model.types.Vec3)> = .None
+    let tx = v.target_x[index]
+    let ty = v.target_y[index]
+    if length > 1e-18 && (axis.x != 0.0 || axis.y != 0.0 || axis.z < 0.0) {
+        let (u, w, _) = model.transform.ocs_axes(axis)
+        plane = .Some((u,w))
+        tx = dot_axis(u, v.target_x[index], v.target_y[index], v.target_z[index])
+        ty = dot_axis(w, v.target_x[index], v.target_y[index], v.target_z[index])
+    }
+    .Some(Spec {
+        plane,
+        paper_cx: v.cx[index], paper_cy: v.cy[index],
+        paper_w: std.f64.abs(v.width[index]), paper_h: h,
+        view_cx: tx + v.view_cx[index] * cs + v.view_cy[index] * sn,
+        view_cy: ty - v.view_cx[index] * sn + v.view_cy[index] * cs,
+        view_h: vh, twist_deg: twist,
+        frozen_layers: Vec.new<u32>(), clip_x: Vec.new<f64>(), clip_y: Vec.new<f64>(),
+    })
+}
+
 priv fn project_window(
     d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities, index: u64,
     model_scene: plot.render.Scene, sources: LayoutSources, pens: PlotStyleTable, mut out: ComposedSheet,
@@ -1235,20 +1289,7 @@ priv fn project_window(
     if frame.min_y < out.scene.bounds.min_y { frame.min_y = out.scene.bounds.min_y }
     if frame.max_x > out.scene.bounds.max_x { frame.max_x = out.scene.bounds.max_x }
     if frame.max_y > out.scene.bounds.max_y { frame.max_y = out.scene.bounds.max_y }
-    let h = std.f64.abs(v.height[index])
-    let vh = if std.f64.abs(v.view_height[index]) > 1e-10 { std.f64.abs(v.view_height[index]) }
-        else if std.f64.abs(v.custom_scale[index]) > 1e-12 { h / std.f64.abs(v.custom_scale[index]) } else { h }
-    let twist = v.twist_angle[index]
-    if !std.f64.is_finite(vh + twist + v.view_cx[index] + v.view_cy[index] + v.target_x[index] + v.target_y[index]) { return }
-    let (sn, cs) = std.f64.sin_cos(twist * DEG_TO_RAD)
-    let vp = Spec {
-        paper_cx: v.cx[index], paper_cy: v.cy[index],
-        paper_w: std.f64.abs(v.width[index]), paper_h: h,
-        view_cx: v.target_x[index] + v.view_cx[index] * cs + v.view_cy[index] * sn,
-        view_cy: v.target_y[index] - v.view_cx[index] * sn + v.view_cy[index] * cs,
-        view_h: vh, twist_deg: twist,
-        frozen_layers: Vec.new<u32>(), clip_x: Vec.new<f64>(), clip_y: Vec.new<f64>(),
-    }
+    let vp = window_spec(e, index) ?? return
     let frozen = Map.new<u64, bool>()
     let k = v.frozen_start[index].to_u64()
     let stop = k + v.frozen_len[index].to_u64()
