@@ -68,6 +68,8 @@ Extended data distances are scaled by a correctly rounded cube root of the volum
 
 A Civil record that holds a number which is not finite is refused, where acadrust keeps the number. A point number setting above 2147483647 is refused, where acadrust stores it as a negative number.
 
+A widening or reversal transition and a reverse-curve group of a stored alignment are solved by a search from several starting values that keeps the shortest solution. The search follows the last bit of sine and cosine, which differs between math libraries, so where no plain solution turns up and only one winding many times round is left, Vellum and acadrust can settle on different ones.
+
 A move, turn or scale carries the stored pattern origin of a hatch along and gives a hatch without one none, where acadrust records one.
 
 A dictionary cloning flag outside 0 to 5 is kept as read, where acadrust writes 0.
