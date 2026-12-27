@@ -102,6 +102,12 @@ A VPORT table entry describes one model-space pane. The entries in `tables.vport
 
 `SECTIONOBJECT` keeps the front and back vertex lists, vertical direction, heights, indicator and settings handle in `ext_entities.sections`. The plotter draws the two plan traces independently. The settings handle remains a reference. A fresh geometry write does not copy the separate section settings object or compute a solid cut.
 
+## Proxy entities
+
+ASCII DXF, binary DXF and native DWG type 498 expose `proxy_entities` on `model.entities_ext.ExtendedEntities`. Each entry carries cached graphics, opaque object and text streams with independent bit counts, and typed references. Class numbers from 500 index `proxy_classes` in first-use order. Compare class names across files because each save can renumber classes. An unresolved class becomes zero.
+
+R2018 DWG remaps references to known drawing handles. Missing targets become null. Original DXF groups following `70 1` survive DXF saves. Converting these vendor-specific groups to DWG requires the originating application's binary format, so the native writer keeps only the available binary streams. DXF has no slot for the separate DWG subclass string.
+
 ## Embedded OLE objects
 
 `OLEFRAME` shares the payload store with `OLE2FRAME`. The `legacy` flag selects the older wire format. Group 70 carries its flag and 71 its mode. Its raw compound file omits the placement header and trailing quality byte. `solid.acis.extract_presentation` accepts both storage layouts.
