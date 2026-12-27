@@ -353,6 +353,8 @@ For older files, call `solid.acis_brep.for_version(mut body, target)` before wri
 
 SAT and SAB store the placement matrix for row vectors. The reader transposes it into the column-vector `BrepTransform` convention and accepts both numeric fields and a packed ShapeManager string. Tessellation transforms analytic points and applies the inverse transpose to normals. This keeps mirrored and sheared spheres, tori and elliptical cylinders aligned with their outlines.
 
+A cylinder or cone can have openings across its angular seam. The tessellator sweeps sampled loops in angle and height, then evaluates the analytic radius and normal for each strip. A collapsed loop, an inconsistent sweep or a face with over 524,288 strips falls back to the angular and height bounds. Curves without a sampler use endpoint chords.
+
 For a 2D polygon, call `model.tin.triangulate_xy(points, starts)` with unclosed rings of XY points and their first indices beginning at zero. Use simple, nonintersecting rings. The result indexes the original points in counterclockwise order.
 
 Set `scene.visual_style` before `Drawing.compile_into` to request fills. The shaded view uses front-facing mesh triangles and falls back to outlines when no triangle projects. Block instances use the same placement and color rules as linework. These are planar projections. They do not resolve occlusion between bodies, and views of tilted tori use approximate rings.
