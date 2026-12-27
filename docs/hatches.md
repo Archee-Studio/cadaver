@@ -41,3 +41,22 @@ ownership, extended-data edits and a full object graph round trip remain open.
 ## Curved edges
 
 Use radians for circular arc angles and ellipse parameters in `HatchEdgeRow`. For a clockwise edge, the stored start and end are measured clockwise from the local major axis. DXF groups 50 and 51 give the radial direction in degrees. For ellipses Vellum converts between this direction and the ellipse parameter using the axis ratio, keeping whole turns. DWG stores the parameters directly.
+
+## Exploding a pattern
+
+Call `edit.hatch.explode(geometry, row, limit)` for a zero-based hatch row.
+Walk the resulting document in drawing order. Each dash becomes a LINE and
+each dot becomes a POINT, in world coordinates. Parts keep the source owner,
+layer index, color, line weight and flags. They have no assigned handles.
+Resolve layer indices against the source drawing.
+
+Solid fills and empty definitions return an empty document. An invalid
+range or an exceeded limit returns `None` without partial output. The limit
+bounds the number of parts and the span of parallel line indices per family,
+including two guard rows on each side. Use 1,000,000 for a large pattern.
+
+Circular arcs, bulges and ellipse edges use analytic intersections.
+Island membership uses a sampled boundary. Weighted splines use 32 segments
+per nonempty knot span with a maximum degree of 63. Missing or disordered
+knots use a clamped uniform vector. A spline with fewer than two controls
+uses its fit points.
