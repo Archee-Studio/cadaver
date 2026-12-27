@@ -1,0 +1,326 @@
+namespace dwg.r12
+
+const LARGEST_RECORD: u64 = 8192u64
+const FILLER_STEP: u64 = 65000u64
+
+pub struct Salvaged {
+    pub bytes: Vec<u8> = Vec.new<u8>()
+    pub damage: model.damage.Damage = model.damage.Damage {}
+    pub intact: bool = false
+}
+
+@derive(Copy)
+priv struct Piece {
+    at: u64
+    size: u64
+    hole: bool
+}
+
+priv fn record_size(data: [u8], at: u64, end: u64, checked: bool) -> u64 {
+    if end - at < 6u64 { return 0u64 }
+    let size = read_u16_le(data, at + 2u64).to_u64()
+    if size < 6u64 || size > end - at { return 0u64 }
+    let kind = data[at] & 127u8
+    if checked {
+        let stop = if kind == 18u8 { at + 8u64 } else { at + size - 2u64 }
+        if stop + 2u64 > end { return 0u64 }
+        if read_u16_le(data, stop) != bits.crc.crc16(bits.crc.CRC16_SEED, data[at..stop]) { return 0u64 }
+    }
+    size
+}
+
+priv fn pieces(data: [u8], from: u64, end: u64, checked: bool, mut out: Vec<Piece>) {
+    let at = from
+    let budget = (end - from) * 64u64 + 67108864u64
+    while at < end {
+        let size = record_size(data, at, end, checked)
+        if size != 0u64 {
+            out.push(Piece { at, size, hole: false })
+            at = at + size
+            continue
+        }
+        let next = at + 1u64
+        while checked && next + 6u64 <= end {
+            let kind = data[next] & 127u8
+            let claimed = read_u16_le(data, next + 2u64).to_u64()
+            if kind >= 1u8 && kind <= 24u8 && claimed <= LARGEST_RECORD {
+                if budget < claimed {
+                    next = end
+                    break
+                }
+                budget = budget - claimed
+                if record_size(data, next, end, true) != 0u64 { break }
+            }
+            next = next + 1u64
+        }
+        if !checked || next + 6u64 > end { next = end }
+        if next - at < 6u64 && !out.is_empty() {
+            let last = out[out.len() - 1u64]
+            out.truncate(out.len() - 1u64)
+            out.push(Piece { at: last.at, size: next - last.at, hole: true })
+        } else {
+            out.push(Piece { at, size: next - at, hole: true })
+        }
+        at = next
+    }
+}
+
+priv fn put_u16(mut data: Vec<u8>, at: u64, value: u16) {
+    data[at] = (value & 255u16).to_u8()
+    data[at + 1u64] = (value >> 8u16).to_u8()
+}
+
+priv fn seal(mut data: Vec<u8>, from: u64, stop: u64) {
+    let crc = bits.crc.crc16(bits.crc.CRC16_SEED, data[from..stop])
+    put_u16(mut data, stop, crc)
+}
+
+priv fn mark(mut data: Vec<u8>, at: u64, sentinel: [u8; 16], mut damage: model.damage.Damage) {
+    let same = true
+    for i in 0u64..16u64 {
+        if data[at + i] != sentinel[i] { same = false }
+        data[at + i] = sentinel[i]
+    }
+    if !same { damage.problem("a section boundary mark") }
+}
+
+priv fn blank(mut data: Vec<u8>, at: u64, size: u64) {
+    let left = size
+    let pos = at
+    while left >= 6u64 {
+        let step = if left > FILLER_STEP { FILLER_STEP } else { left }
+        if left - step > 0u64 && left - step < 6u64 { step = step - 8u64 }
+        for i in 0u64..step { data[pos + i] = 0u8 }
+        data[pos] = 0x81u8
+        put_u16(mut data, pos + 2u64, step.to_u16())
+        seal(mut data, pos, pos + step - 2u64)
+        pos = pos + step
+        left = left - step
+    }
+}
+
+priv fn delete_record(mut data: Vec<u8>, piece: Piece, checked: bool) {
+    data[piece.at] = data[piece.at] | 128u8
+    if checked { seal(mut data, piece.at, piece.at + piece.size - 2u64) }
+}
+
+priv fn block_index(data: [u8], p: Piece, checked: bool) -> u64 {
+    let kind = data[p.at] & 127u8
+    if (kind != 14u8 && kind != 23u8) || p.size < 12u64 { return 0xFFFFFFFFu64 }
+    let end = p.at + p.size
+    let flag = data[p.at + 1u64]
+    let at = p.at + 8u64
+    let extra = 0u8
+    if (flag & 64u8) != 0u8 {
+        extra = data[at]
+        at = at + 1u64
+    }
+    if (extra & 2u8) != 0u8 && at + 2u64 <= end { at = at + 2u64 + read_u16_le(data, at).to_u64() }
+    if (flag & 1u8) != 0u8 { at = at + 1u64 }
+    if (flag & 2u8) != 0u8 { at = at + (if checked { 2u64 } else { 1u64 }) }
+    if (flag & 4u8) != 0u8 { at = at + 8u64 }
+    if (flag & 8u8) != 0u8 { at = at + 8u64 }
+    if (flag & 32u8) != 0u8 && at < end { at = at + 1u64 + data[at].to_u64() }
+    if (extra & 4u8) != 0u8 { at = at + 2u64 }
+    if at + 2u64 > end { return 0xFFFFFFFFu64 }
+    read_u16_le(data, at).to_u64()
+}
+
+priv struct Groups {
+    open: Vec<u64> = Vec.new<u64>()
+    head: u8 = 0u8
+    block: Vec<u64> = Vec.new<u64>()
+    in_block: bool = false
+    spoiled: bool = false
+}
+
+priv fn drop_open(mut g: Groups, mut dead: Vec<bool>) {
+    for i in g.open { dead[i] = true }
+    g.open.clear()
+    g.head = 0u8
+}
+
+priv fn drop_block(mut g: Groups, mut dead: Vec<bool>, ends: bool) {
+    let i = 0u64
+    while i < g.block.len() {
+        let edge = i == 0u64 || (ends && i + 1u64 == g.block.len())
+        if !edge || !ends { dead[g.block[i]] = true }
+        i = i + 1u64
+    }
+    g.block.clear()
+    g.in_block = false
+    g.spoiled = false
+}
+
+priv fn settle(data: [u8], list: [Piece], blocks: bool, from: u64, owners: Map<u64, bool>, mut dead: Vec<bool>) {
+    let g = Groups {}
+    let i = 0u64
+    while i < list.len() {
+        let p = list[i]
+        if p.hole {
+            drop_open(mut g, mut dead)
+            if g.in_block { g.spoiled = true }
+            i = i + 1u64
+            continue
+        }
+        if (data[p.at] & 128u8) != 0u8 {
+            i = i + 1u64
+            continue
+        }
+        let kind = data[p.at] & 127u8
+        let follows = (data[p.at + 1u64] & 128u8) != 0u8
+        let member = (g.head == 19u8 && (kind == 20u8 || kind == 17u8)) || (g.head == 14u8 && (kind == 16u8 || kind == 17u8))
+        if g.head != 0u8 && !member { drop_open(mut g, mut dead) }
+        if blocks && kind == 12u8 {
+            if g.in_block { drop_block(mut g, mut dead, false) }
+            g.in_block = true
+            g.spoiled = !owners.contains(p.at - from)
+            g.block.push(i)
+        } else if blocks && !g.in_block {
+            dead[i] = true
+        } else {
+            if g.in_block { g.block.push(i) }
+            if member {
+                g.open.push(i)
+                if kind == 17u8 {
+                    g.open.clear()
+                    g.head = 0u8
+                }
+            } else if kind == 20u8 || kind == 16u8 || kind == 17u8 {
+                dead[i] = true
+            } else if (kind == 19u8 || kind == 14u8) && follows {
+                g.head = kind
+                g.open.push(i)
+            }
+            if blocks && kind == 13u8 && g.in_block {
+                if g.spoiled { drop_block(mut g, mut dead, true) }
+                else {
+                    g.block.clear()
+                    g.in_block = false
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    drop_open(mut g, mut dead)
+    if g.in_block { drop_block(mut g, mut dead, false) }
+}
+
+pub fn repair_r12(source: [u8]) -> Salvaged fails { Error } {
+    let strict = try { let _ = read_r12_bytes(source)?; true } catch { Error { .. } => false }
+    if strict { return Salvaged { intact: true } }
+    let len = source.len()
+    let checked = !match_sig6(source, SIG_AC1006)
+    if len < 0x6CDu64 { fail Error { msg: "The header of this drawing is cut off, so nothing in it can be read" } }
+    let count = read_u16_le(source, 0x11u64)
+    let vars_end = if !checked {
+        if count == R10_APPID_VARS_COUNT { R10_APPID_HEADER_VARS_END } else { R10_HEADER_VARS_END }
+    } else if count == R11_VARS_COUNT { R11_HEADER_VARS_END } else { R12_HEADER_VARS_END }
+    let ent_start = read_u32_le(source, 0x14u64).to_u64()
+    let ent_end = read_u32_le(source, 0x18u64).to_u64()
+    let blk_start = read_u32_le(source, 0x1Cu64).to_u64()
+    let blk_size = (read_u32_le(source, 0x20u64) & 0x3FFFFFFFu32).to_u64()
+    let ext_start = read_u32_le(source, 0x24u64).to_u64()
+    let ext_size = (read_u32_le(source, 0x28u64) & 0x3FFFFFFFu32).to_u64()
+    let most = len * 8u64 + 1048576u64
+    if ent_start < vars_end || ent_end < ent_start || ent_end > most || blk_start + blk_size > most || ext_start + ext_size > most
+        || (blk_size > 0u64 && blk_start < 16u64) || (ext_size > 0u64 && ext_start < 16u64) {
+        fail Error { msg: "The section addresses of this drawing are damaged, so nothing in it can be found" }
+    }
+    let room = len
+    for end in [ent_end + 16u64, blk_start + blk_size + 16u64, ext_start + ext_size + 16u64] { if end > room { room = end } }
+    let data = Vec.filled<u8>(room, 0u8)
+    std.Vec.copy_from_slice(mut data, 0u64, source, 0u64, len)
+    let found = Salvaged {}
+    if room > len { found.damage.problem("the file is cut short") }
+
+    if checked {
+        if read_u16_le(data.view_of(), vars_end) != bits.crc.crc16(bits.crc.CRC16_SEED, data[0u64..vars_end]) {
+            found.damage.problem("header variables")
+        }
+        mark(mut data, vars_end + 2u64, ENTITIES_BEGIN, mut found.damage)
+        if ent_end > ent_start { mark(mut data, ent_end, ENTITIES_END, mut found.damage) }
+        if blk_size > 0u64 { mark(mut data, blk_start + blk_size, BLOCK_ENTITIES_END, mut found.damage) }
+        if ext_size > 0u64 {
+            mark(mut data, ext_start - 16u64, EXTRA_ENTITIES_BEGIN, mut found.damage)
+            mark(mut data, ext_start + ext_size, EXTRA_ENTITIES_END, mut found.damage)
+        }
+    }
+
+    let owners = Map.new<u64, bool>()
+    let unnamed = Map.new<u64, bool>()
+    let tables = if checked { 10u64 } else if count == R10_APPID_VARS_COUNT { 8u64 } else { 7u64 }
+    for ti in 0u64..tables {
+        let off = TABLE_OFFSETS[ti]
+        let size = read_u16_le(data.view_of(), off).to_u64()
+        let rows = read_u16_le(data.view_of(), off + 2u64).to_u64()
+        if rows == 0u64 { continue }
+        let want = if checked { R12_RECORD_SIZES[ti].to_u64() } else if ti < 8u64 { R10_RECORD_SIZES[ti].to_u64() } else { 0u64 }
+        let start = read_u32_le(data.view_of(), off + 6u64).to_u64()
+        if size != want || start > len || size * rows > data.len() - start {
+            found.damage.problem("a standard table")
+            found.damage.rebuild("a standard table is empty")
+            found.damage.loss_is_exact = false
+            put_u16(mut data, off + 2u64, 0u16)
+            continue
+        }
+        for ri in 0u64..rows {
+            let row = start + ri * size
+            if checked && read_u16_le(data.view_of(), row + size - 2u64) != bits.crc.crc16(bits.crc.CRC16_SEED, data[row..row + size - 2u64]) {
+                for i in 0u64..size { data[row + i] = 0u8 }
+                let title = "RECOVERED_$ri"
+                for i in 0u64..title.len() { data[row + 1u64 + i] = title.byte(i) }
+                if ti == TBL_LAYER { data[row + 35u64] = 7u8 }
+                if ti == TBL_BLOCK {
+                    data[row] = 128u8
+                    unnamed.insert(ri, true)
+                }
+                seal(mut data, row, row + size - 2u64)
+                found.damage.problem("standard table records")
+                found.damage.lose("TABLE_RECORD", 1u64)
+            }
+            if ti == TBL_BLOCK && (data[row] & 128u8) == 0u8 {
+                let field = if checked { 35u64 } else { 33u64 }
+                if field + 4u64 <= size { owners.insert((read_u32_le(data.view_of(), row + field) & 0x3FFFFFFFu32).to_u64(), true) }
+            }
+        }
+    }
+
+    if checked { seal(mut data, 0u64, vars_end) }
+    let kept = 0u64
+    for si in [0u64, 1u64, 2u64] {
+        let from = if si == 0u64 { blk_start } else if si == 1u64 { ent_start } else { ext_start }
+        let end = if si == 0u64 { blk_start + blk_size } else if si == 1u64 { ent_end } else { ext_start + ext_size }
+        if end <= from { continue }
+        let list = Vec.new<Piece>()
+        pieces(data.view_of(), from, end, checked, mut list)
+        for p in list {
+            if p.hole || (data[p.at] & 128u8) != 0u8 || !unnamed.contains(block_index(data.view_of(), p, checked)) { continue }
+            found.damage.problem("block references and dimensions whose block was lost were left out")
+            found.damage.lose("INSERT", 1u64)
+            delete_record(mut data, p, checked)
+        }
+        let dead = Vec.filled<bool>(list.len(), false)
+        settle(data.view_of(), list.view_of(), si == 0u64, from, owners, mut dead)
+        for i in 0u64..list.len() {
+            let p = list[i]
+            if p.hole {
+                found.damage.problem("damaged entity records")
+                found.damage.loss_is_exact = false
+                found.damage.lose("UNKNOWN", 1u64)
+                blank(mut data, p.at, p.size)
+            } else if dead[i] && (data[p.at] & 128u8) == 0u8 {
+                found.damage.problem("blocks and polylines that were not whole were left out")
+                found.damage.lose("ENTITY", 1u64)
+                delete_record(mut data, p, checked)
+            } else if (data[p.at] & 128u8) == 0u8 {
+                kept = kept + 1u64
+            }
+        }
+    }
+    if kept == 0u64 { fail Error { msg: "Nothing in this drawing can be recovered: no entity is left whole" } }
+    let _ = read_r12_bytes(data.view_of())?
+    found.damage.objects_read = kept
+    found.bytes = move data
+    found
+}
