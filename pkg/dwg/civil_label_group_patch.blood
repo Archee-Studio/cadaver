@@ -34,7 +34,7 @@ priv fn same_overrides(a: [Vec<LabelBlock>], b: [Vec<LabelBlock>]) -> bool {
     true
 }
 
-priv fn same_group_layout(a: LabelGroup, b: LabelGroup) -> bool {
+priv fn same_group_layout(a: LabelGroup, b: LabelGroup, blocks: bool) -> bool {
     if a.class_word != b.class_word || a.extra != b.extra || a.guid != b.guid || a.word != b.word || a.bits != b.bits ||
         a.form != b.form || a.residual_bits != b.residual_bits || a.close != b.close ||
         a.labels.len() != b.labels.len() || !same_label_keys(a.settings.keys.view_of(), b.settings.keys.view_of()) { return false }
@@ -42,7 +42,7 @@ priv fn same_group_layout(a: LabelGroup, b: LabelGroup) -> bool {
     while i < a.labels.len() {
         let x = a.labels[i]
         let y = b.labels[i]
-        if x.nodes.len() != y.nodes.len() || !same_overrides(x.overrides.view_of(), y.overrides.view_of()) { return false }
+        if x.nodes.len() != y.nodes.len() || (!blocks && !same_overrides(x.overrides.view_of(), y.overrides.view_of())) { return false }
         let j = 0u64
         while j < x.nodes.len() {
             let u = x.nodes[j]
@@ -56,9 +56,19 @@ priv fn same_group_layout(a: LabelGroup, b: LabelGroup) -> bool {
     true
 }
 
-priv fn revised_labels(scan: DwgScan, index: u64, labels: LabelGroup, tail: bool, style: u64) -> Option<Vec<u8>> {
+@derive(Copy)
+priv enum LabelRevision {
+    Values,
+    Position,
+    Collector(u64),
+    Text,
+    Insert(u64, bool, u64),
+}
+
+priv fn revised_labels(scan: DwgScan, index: u64, labels: LabelGroup, edit: LabelRevision) -> Option<Vec<u8>> {
     let before = scan.label_group(index) ?? return .None
-    if !same_group_layout(before, labels) || (!tail && before.residual != labels.residual) { return .None }
+    let blocks = edit is .Text || edit is .Insert(_, _, _)
+    if !same_group_layout(before, labels, blocks) || (!(edit is .Position) && before.residual != labels.residual) { return .None }
     let row = scan.records[index]
     let data = scan.object_bytes.view_of()
     let rec = read_object_record_at(data, row.span_start.to_u64(), scan.version)
@@ -79,8 +89,7 @@ priv fn revised_labels(scan: DwgScan, index: u64, labels: LabelGroup, tail: bool
     dwg.delta.copy_bit_range(mut w, raw, end, refs)
     let at = w.bit_position()
     let limit = raw.len() * 8u64 - (raw.len() * 8u64 - refs) % 8u64
-    if style == 0u64 { dwg.delta.copy_bit_range(mut w, raw, refs, limit) }
-    else {
+    if edit is .Collector(style) {
         for _ in [0u8; 3] { let _ = rec.mr.handle.read_handle(data) }
         let slot = rec.mr.handle.bit_position()
         let (code, _) = rec.mr.handle.read_handle(data)
@@ -88,7 +97,20 @@ priv fn revised_labels(scan: DwgScan, index: u64, labels: LabelGroup, tail: bool
         dwg.delta.copy_bit_range(mut w, raw, refs, slot)
         w.write_handle(5u8, style)
         dwg.delta.copy_bit_range(mut w, raw, rec.mr.handle.bit_position(), limit)
-    }
+    } else if edit is .Insert(boundary, pair, target) {
+        let slot = 0u64
+        while slot < boundary {
+            let _ = rec.mr.handle.read_handle(data)
+            if rec.mr.handle.has_error { return .None }
+            slot = slot + 1u64
+        }
+        let pos = rec.mr.handle.bit_position()
+        if pos > limit { return .None }
+        dwg.delta.copy_bit_range(mut w, raw, refs, pos)
+        if pair { w.write_handle(4u8, 0u64) }
+        w.write_handle(5u8, target)
+        dwg.delta.copy_bit_range(mut w, raw, pos, limit)
+    } else { dwg.delta.copy_bit_range(mut w, raw, refs, limit) }
     let out = dwg.delta.wrap_body(move w.into_bytes(), at)
     let check = read_object_record_at(out.view_of(), 0u64, scan.version)
     if !check.ok || !native_start(mut check.mr, out.view_of(), row, scan.version) { return .None }
@@ -102,6 +124,6 @@ pub fn patch_label_group(data: [u8], handle: u64, group: LabelGroup) -> Vec<u8> 
     if dwg.headers.detect_version(data) != .AC1032 { fail Error { msg: "Label group edits require R2018" } }
     let scan = scan_dwg_aec(data)?
     let index = record_index(scan, handle) ?? fail Error { msg: "Missing label group" }
-    let record = revised_labels(scan, index, group, false, 0u64) ?? fail Error { msg: "Unsupported label record or layout change" }
+    let record = revised_labels(scan, index, group, .Values) ?? fail Error { msg: "Unsupported label record or layout change" }
     write_grade(data, handle, move record)?
 }
