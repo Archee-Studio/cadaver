@@ -1,0 +1,496 @@
+namespace dwg.delta
+
+@derive(Copy)
+priv struct Found {
+    kind: u8
+    row: u64
+}
+
+priv fn locate(d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities, records: [Rewrite]) -> Map<u64, Found> {
+    let wanted = Map.new<u64, u8>()
+    for op in records { if op.reshape { wanted.insert(op.source, 1u8) } }
+    let out = Map.new<u64, Found>()
+    if wanted.len() == 0u64 { return move out }
+    let i = 0u64
+    while i < d.order_kind.len() {
+        let h = d.entity_handle_at(i)
+        if wanted.contains(h) && d.order_kind[i] != model.entities.KIND_RAW {
+            out.insert(h, Found { kind: d.order_kind[i], row: d.order_index[i].to_u64() })
+        }
+        i = i + 1u64
+    }
+    let extended = e.targets(wanted)
+    for op in records {
+        if extended.lookup(op.source) is .Some(target) { out.insert(op.source, Found { kind: target.kind, row: target.row }) }
+    }
+    move out
+}
+
+priv const DEGREES: f64 = 57.2957795130823208768
+
+priv fn same(a: f64, b: f64) -> bool { std.f64.to_bits(a) == std.f64.to_bits(b) }
+
+priv fn radians(degrees: f64) -> f64 {
+    let base = degrees / DEGREES
+    let raw = std.f64.to_bits(base)
+    let step = 0u64
+    while step <= 4u64 {
+        let up = std.f64.from_bits(raw.wrapping_add(step))
+        if same(up * DEGREES, degrees) { return up }
+        let down = std.f64.from_bits(raw.wrapping_sub(step))
+        if same(down * DEGREES, degrees) { return down }
+        step = step + 1u64
+    }
+    base
+}
+
+priv fn number(mut mr: bits.stream.MergedBitCursor, data: [u8], mut w: bits.stream.BitWriter, value: f64) {
+    let from = mr.main.bit_position()
+    let old = mr.read_bit_double(data)
+    if same(old, value) { copy_bit_range(mut w, data, from, mr.main.bit_position()) }
+    else { w.write_bit_double(value) }
+}
+
+priv fn angle(mut mr: bits.stream.MergedBitCursor, data: [u8], mut w: bits.stream.BitWriter, degrees: f64) {
+    let from = mr.main.bit_position()
+    let old = mr.read_bit_double(data)
+    if same(old * DEGREES, degrees) { copy_bit_range(mut w, data, from, mr.main.bit_position()) }
+    else { w.write_bit_double(radians(degrees)) }
+}
+
+priv fn triple(mut mr: bits.stream.MergedBitCursor, data: [u8], mut w: bits.stream.BitWriter, x: f64, y: f64, z: f64) {
+    number(mut mr, data, mut w, x)
+    number(mut mr, data, mut w, y)
+    number(mut mr, data, mut w, z)
+}
+
+priv fn thick(mut mr: bits.stream.MergedBitCursor, data: [u8], mut w: bits.stream.BitWriter, value: f64) {
+    let from = mr.main.bit_position()
+    let old = mr.read_bit_thickness(data)
+    if same(old, value) { copy_bit_range(mut w, data, from, mr.main.bit_position()) }
+    else { w.write_bit_thickness(value) }
+}
+
+priv fn extrusion(mut mr: bits.stream.MergedBitCursor, data: [u8], mut w: bits.stream.BitWriter, x: f64, y: f64, z: f64) {
+    let from = mr.main.bit_position()
+    let old = mr.read_bit_extrusion(data)
+    if same(old.x, x) && same(old.y, y) && same(old.z, z) { copy_bit_range(mut w, data, from, mr.main.bit_position()) }
+    else { w.write_bit_extrusion(bits.version.Pt3 { x, y, z }) }
+}
+
+priv fn keep(mr: bits.stream.MergedBitCursor, data: [u8], mut w: bits.stream.BitWriter, from: u64) {
+    copy_bit_range(mut w, data, from, mr.main.bit_position())
+}
+
+priv fn refusal() -> Error { Error { msg: "this kind of entity cannot be rewritten inside the DWG" } }
+
+priv fn reshape(
+    mut mr: bits.stream.MergedBitCursor, data: [u8], mut w: bits.stream.BitWriter, ver: model.types.DxfVersion,
+    code: i16, f: Found, d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities,
+) -> u64 fails { Error } {
+    let i = f.row
+    if f.kind == model.entities.KIND_LINE && code == 19i16 {
+        let v = d.lines.view_of()
+        let flat = mr.read_bit(data)
+        let x1 = mr.read_raw_double(data)
+        let _ = mr.read_default_double(data, x1)
+        let y1 = mr.read_raw_double(data)
+        let _ = mr.read_default_double(data, y1)
+        if !flat {
+            let z1 = mr.read_raw_double(data)
+            let _ = mr.read_default_double(data, z1)
+        }
+        let level = flat && v.z1[i] == 0.0 && v.z2[i] == 0.0
+        w.write_bit(level)
+        w.write_raw_double(v.x1[i])
+        w.write_default_double(v.x2[i], v.x1[i])
+        w.write_raw_double(v.y1[i])
+        w.write_default_double(v.y2[i], v.y1[i])
+        if !level {
+            w.write_raw_double(v.z1[i])
+            w.write_default_double(v.z2[i], v.z1[i])
+        }
+        thick(mut mr, data, mut w, v.thickness[i])
+        extrusion(mut mr, data, mut w, v.nx[i], v.ny[i], v.nz[i])
+    } else if f.kind == model.entities.KIND_CIRCLE && code == 18i16 {
+        let v = d.circles.view_of()
+        triple(mut mr, data, mut w, v.cx[i], v.cy[i], v.cz[i])
+        number(mut mr, data, mut w, v.radius[i])
+        thick(mut mr, data, mut w, v.thickness[i])
+        extrusion(mut mr, data, mut w, v.nx[i], v.ny[i], v.nz[i])
+    } else if f.kind == model.entities.KIND_ARC && code == 17i16 {
+        let v = d.arcs.view_of()
+        triple(mut mr, data, mut w, v.cx[i], v.cy[i], v.cz[i])
+        number(mut mr, data, mut w, v.radius[i])
+        thick(mut mr, data, mut w, v.thickness[i])
+        extrusion(mut mr, data, mut w, v.nx[i], v.ny[i], v.nz[i])
+        angle(mut mr, data, mut w, v.start_angle[i])
+        angle(mut mr, data, mut w, v.end_angle[i])
+    } else if f.kind == model.entities.KIND_POINT && code == 27i16 {
+        let v = d.points.view_of()
+        triple(mut mr, data, mut w, v.x[i], v.y[i], v.z[i])
+        thick(mut mr, data, mut w, v.thickness[i])
+        extrusion(mut mr, data, mut w, v.nx[i], v.ny[i], v.nz[i])
+        angle(mut mr, data, mut w, v.x_axis_angle[i])
+    } else if f.kind == model.entities.KIND_ELLIPSE && code == 35i16 {
+        let v = d.ellipses.view_of()
+        triple(mut mr, data, mut w, v.cx[i], v.cy[i], v.cz[i])
+        triple(mut mr, data, mut w, v.mx[i], v.my[i], v.mz[i])
+        triple(mut mr, data, mut w, v.nx[i], v.ny[i], v.nz[i])
+        number(mut mr, data, mut w, v.ratio[i])
+        number(mut mr, data, mut w, v.start_param[i])
+        number(mut mr, data, mut w, v.end_param[i])
+    } else if (f.kind == model.entities.KIND_RAY && code == 40i16) || (f.kind == model.entities.KIND_XLINE && code == 41i16) {
+        let v = d.rays.view_of()
+        triple(mut mr, data, mut w, v.bx[i], v.by[i], v.bz[i])
+        triple(mut mr, data, mut w, v.dx[i], v.dy[i], v.dz[i])
+    } else if (f.kind == model.entities.KIND_SOLID || f.kind == model.entities.KIND_FACE3D) && (code == 31i16 || code == 32i16) {
+        let v = d.solids.view_of()
+        thick(mut mr, data, mut w, v.thickness[i])
+        if !same(v.z2[i], v.z1[i]) || !same(v.z3[i], v.z1[i]) || !same(v.z4[i], v.z1[i]) {
+            fail Error { msg: "a solid that leaves its plane cannot be stored" }
+        }
+        number(mut mr, data, mut w, v.z1[i])
+        for p in [(v.x1[i], v.y1[i]), (v.x2[i], v.y2[i]), (v.x3[i], v.y3[i]), (v.x4[i], v.y4[i])] {
+            let _ = mr.read_raw_double(data)
+            let _ = mr.read_raw_double(data)
+            w.write_raw_double(p.0)
+            w.write_raw_double(p.1)
+        }
+        extrusion(mut mr, data, mut w, v.nx[i], v.ny[i], v.nz[i])
+    } else if f.kind == model.entities.KIND_FACE3D && code == 28i16 {
+        let v = d.solids.view_of()
+        let no_flags = mr.read_bit(data)
+        let flat = mr.read_bit(data)
+        let x1 = mr.read_raw_double(data)
+        let y1 = mr.read_raw_double(data)
+        let z1 = if flat { 0.0 } else { mr.read_raw_double(data) }
+        let last = [x1, y1, z1]
+        for _ in 0u64..3u64 {
+            for axis in 0u64..3u64 { last[axis] = mr.read_default_double(data, last[axis]) }
+        }
+        let level = flat && v.z1[i] == 0.0
+        w.write_bit(no_flags)
+        w.write_bit(level)
+        w.write_raw_double(v.x1[i])
+        w.write_raw_double(v.y1[i])
+        if !level { w.write_raw_double(v.z1[i]) }
+        w.write_default_double(v.x2[i], v.x1[i])
+        w.write_default_double(v.y2[i], v.y1[i])
+        w.write_default_double(v.z2[i], v.z1[i])
+        w.write_default_double(v.x3[i], v.x2[i])
+        w.write_default_double(v.y3[i], v.y2[i])
+        w.write_default_double(v.z3[i], v.z2[i])
+        w.write_default_double(v.x4[i], v.x3[i])
+        w.write_default_double(v.y4[i], v.y3[i])
+        w.write_default_double(v.z4[i], v.z3[i])
+    } else if f.kind == model.entities.KIND_LWPOLYLINE && code == 77i16 {
+        let header = dwg.lightweight.read(mut mr, data, false) ?? fail Error { msg: "a polyline cannot be read" }
+        let px = 0.0
+        let py = 0.0
+        let k = 0u64
+        while k < header.vertices && !mr.main.has_error {
+            if k == 0u64 {
+                px = mr.read_raw_double(data)
+                py = mr.read_raw_double(data)
+            } else {
+                px = mr.read_default_double(data, px)
+                py = mr.read_default_double(data, py)
+            }
+            k = k + 1u64
+        }
+        for _ in 0u64..header.bulges { let _ = mr.read_bit_double(data) }
+        for _ in 0u64..header.ids { let _ = mr.read_bit_long(data) }
+        for _ in 0u64..header.widths * 2u64 { let _ = mr.read_bit_double(data) }
+        dwg.lightweight.write(mut w, d, i, header.ids > 0u64)
+    } else if f.kind == model.entities.KIND_TEXT && code == 1i16 {
+        let v = d.texts.view_of()
+        text_shape(mut mr, data, mut w, TextShape {
+            x: v.x[i], y: v.y[i], z: v.z[i], ax: v.ax[i], ay: v.ay[i], oblique: v.oblique[i],
+            rotation: v.rotation[i], height: v.height[i], width: v.width_factor[i],
+        })?
+    } else if f.kind == model.entities_ext.KIND_ATTRIB && code == 2i16 {
+        let v = e.attribs.view_of()
+        if v.embedded_index[i] != 0u32 { fail refusal() }
+        text_shape(mut mr, data, mut w, TextShape {
+            x: v.x[i], y: v.y[i], z: v.z[i], ax: v.ax[i], ay: v.ay[i], oblique: v.oblique[i],
+            rotation: v.rotation[i], height: v.height[i], width: v.width_factor[i],
+        })?
+    } else if f.kind == model.entities.KIND_MTEXT && code == 44i16 {
+        mtext_shape(mut mr, data, mut w, ver, d, i)?
+    } else if f.kind == model.entities.KIND_INSERT && (code == 7i16 || code == 8i16) {
+        let v = d.inserts.view_of()
+        let pattern = v.pattern[i]
+        triple(mut mr, data, mut w, v.x[i], v.y[i], v.z[i])
+        let from = mr.main.bit_position()
+        let form = mr.main.read_2bits(data)
+        let sx = 1.0
+        let sy = 1.0
+        let sz = 1.0
+        if form == 2u8 {
+            sx = mr.read_raw_double(data)
+            sy = sx
+            sz = sx
+        } else if form == 1u8 {
+            sy = mr.read_default_double(data, 1.0)
+            sz = mr.read_default_double(data, 1.0)
+        } else if form == 0u8 {
+            sx = mr.read_raw_double(data)
+            sy = mr.read_default_double(data, sx)
+            sz = mr.read_default_double(data, sx)
+        }
+        if same(sx, v.sx[i]) && same(sy, v.sy[i]) && same(sz, v.sz[i]) { keep(mr, data, mut w, from) }
+        else {
+            let x = v.sx[i]
+            if x == 1.0 && v.sy[i] == 1.0 && v.sz[i] == 1.0 { w.write_2bits(3u8) }
+            else if same(x, v.sy[i]) && same(x, v.sz[i]) {
+                w.write_2bits(2u8)
+                w.write_raw_double(x)
+            } else if x == 1.0 {
+                w.write_2bits(1u8)
+                w.write_default_double(v.sy[i], 1.0)
+                w.write_default_double(v.sz[i], 1.0)
+            } else {
+                w.write_2bits(0u8)
+                w.write_raw_double(x)
+                w.write_default_double(v.sy[i], x)
+                w.write_default_double(v.sz[i], x)
+            }
+        }
+        angle(mut mr, data, mut w, v.rotation[i])
+        triple(mut mr, data, mut w, pattern.nx, pattern.ny, pattern.nz)
+        if code == 8i16 {
+            let held = mr.main.bit_position()
+            let attributes = mr.read_bit(data)
+            if attributes { let _ = mr.read_bit_long(data) }
+            let _ = mr.read_bit_short(data)
+            let _ = mr.read_bit_short(data)
+            keep(mr, data, mut w, held)
+            number(mut mr, data, mut w, pattern.column_spacing)
+            number(mut mr, data, mut w, pattern.row_spacing)
+        }
+    } else if f.kind == model.entities_ext.KIND_SPLINE && code == 36i16 {
+        spline_shape(mut mr, data, mut w, ver, e, i)?
+    } else {
+        fail refusal()
+    }
+    mr.main.bit_position()
+}
+
+priv struct TextShape {
+    x: f64
+    y: f64
+    z: f64
+    ax: f64
+    ay: f64
+    oblique: f64
+    rotation: f64
+    height: f64
+    width: f64
+}
+
+priv fn text_shape(mut mr: bits.stream.MergedBitCursor, data: [u8], mut w: bits.stream.BitWriter, t: TextShape) fails { Error } {
+    let flags = mr.read_byte(data)
+    if (flags & 0x01u8) == 0u8 { let _ = mr.read_raw_double(data) }
+    let x = mr.read_raw_double(data)
+    let y = mr.read_raw_double(data)
+    if (flags & 0x02u8) == 0u8 {
+        let _ = mr.read_default_double(data, x)
+        let _ = mr.read_default_double(data, y)
+    }
+    let normal_from = mr.main.bit_position()
+    let normal = mr.read_bit_extrusion(data)
+    if normal.x != 0.0 || normal.y != 0.0 || normal.z != 1.0 || mr.read_bit_thickness(data) != 0.0 {
+        fail Error { msg: "tilted or thick text cannot be rewritten inside the DWG" }
+    }
+    let normal_to = mr.main.bit_position()
+    let oblique = if (flags & 0x04u8) == 0u8 { mr.read_raw_double(data) } else { 0.0 }
+    let rotation = if (flags & 0x08u8) == 0u8 { mr.read_raw_double(data) } else { 0.0 }
+    let _ = mr.read_raw_double(data)
+    if (flags & 0x10u8) == 0u8 { let _ = mr.read_raw_double(data) }
+    let next = flags
+    if t.z != 0.0 { next = next & 0xFEu8 }
+    if t.oblique != 0.0 { next = next & 0xFBu8 }
+    if t.rotation != 0.0 { next = next & 0xF7u8 }
+    if t.width != 1.0 { next = next & 0xEFu8 }
+    w.write_byte(next)
+    if (next & 0x01u8) == 0u8 { w.write_raw_double(t.z) }
+    w.write_raw_double(t.x)
+    w.write_raw_double(t.y)
+    if (next & 0x02u8) == 0u8 {
+        w.write_default_double(t.ax, t.x)
+        w.write_default_double(t.ay, t.y)
+    }
+    copy_bit_range(mut w, data, normal_from, normal_to)
+    if (next & 0x04u8) == 0u8 { w.write_raw_double(if same(oblique * DEGREES, t.oblique) { oblique } else { radians(t.oblique) }) }
+    if (next & 0x08u8) == 0u8 { w.write_raw_double(if same(rotation * DEGREES, t.rotation) { rotation } else { radians(t.rotation) }) }
+    w.write_raw_double(t.height)
+    if (next & 0x10u8) == 0u8 { w.write_raw_double(t.width) }
+}
+
+priv fn copy_value(
+    mut mr: bits.stream.MergedBitCursor, data: [u8], mut w: bits.stream.BitWriter, old: f64, next: f64, other: f64, renewed: f64,
+) -> bool {
+    let from = mr.main.bit_position()
+    let held = mr.read_bit_double(data)
+    if same(held, old) {
+        if same(old, next) { keep(mr, data, mut w, from) } else { w.write_bit_double(next) }
+    } else if same(held, other) {
+        if same(other, renewed) { keep(mr, data, mut w, from) } else { w.write_bit_double(renewed) }
+    } else { return false }
+    true
+}
+
+priv fn mtext_shape(
+    mut mr: bits.stream.MergedBitCursor, data: [u8], mut w: bits.stream.BitWriter, ver: model.types.DxfVersion,
+    d: model.doc.CadDocument, i: u64,
+) fails { Error } {
+    let v = d.mtexts.view_of()
+    let frame = v.frame[i]
+    let layout = v.layout[i]
+    let probe = mr.main
+    let ox = mr.read_bit_double(data)
+    let oy = mr.read_bit_double(data)
+    let oz = mr.read_bit_double(data)
+    let _ = mr.read_3bit_double(data)
+    let axis_x = mr.read_bit_double(data)
+    let axis_y = mr.read_bit_double(data)
+    let axis_z = mr.read_bit_double(data)
+    let old_width = mr.read_bit_double(data)
+    mr.main = probe
+    triple(mut mr, data, mut w, v.x[i], v.y[i], v.z[i])
+    triple(mut mr, data, mut w, frame.nx, frame.ny, frame.nz)
+    triple(mut mr, data, mut w, frame.dx, frame.dy, frame.dz)
+    number(mut mr, data, mut w, v.rect_width[i])
+    if ver >= .AC1021 { number(mut mr, data, mut w, layout.rect_height) }
+    number(mut mr, data, mut w, v.height[i])
+    let from = mr.main.bit_position()
+    let attachment = mr.read_bit_short(data)
+    let direction = mr.read_bit_short(data)
+    if attachment == v.attachment[i] && direction == v.drawing_dir[i] { keep(mr, data, mut w, from) }
+    else {
+        w.write_bit_short(v.attachment[i])
+        w.write_bit_short(v.drawing_dir[i])
+    }
+    let extents = mr.main
+    let old_tall = mr.read_bit_double(data)
+    let old_wide = mr.read_bit_double(data)
+    mr.main = extents
+    number(mut mr, data, mut w, layout.extents_height)
+    number(mut mr, data, mut w, layout.extents_width)
+    if ver < .AC1032 { return }
+    from = mr.main.bit_position()
+    let _ = mr.read_variable_text(data)
+    let _ = mr.read_handle_resolved(data)
+    let _ = mr.read_bit_short(data)
+    let _ = mr.read_bit_double(data)
+    let _ = mr.read_bit(data)
+    let flags = mr.read_bit_long(data)
+    if (flags & 1i32) != 0i32 {
+        let _ = mr.read_bit_double(data)
+        let _ = mr.read_cm_color(data)
+        let _ = mr.read_bit_long(data)
+    }
+    if (flags & 17i32) == 16i32 { fail Error { msg: "a text frame cannot be rewritten inside the DWG" } }
+    if !mr.read_bit(data) { keep(mr, data, mut w, from); return }
+    let _ = mr.read_bit_short(data)
+    let _ = mr.read_bit(data)
+    let _ = mr.read_handle_resolved(data)
+    let _ = mr.read_bit_long(data)
+    keep(mr, data, mut w, from)
+    let ok = true
+    for _ in 0u64..2u64 {
+        let point = mr.main
+        let a = mr.read_bit_double(data)
+        let b = mr.read_bit_double(data)
+        let c = mr.read_bit_double(data)
+        mr.main = point
+        if same(a, axis_x) && same(b, axis_y) && same(c, axis_z) { triple(mut mr, data, mut w, frame.dx, frame.dy, frame.dz) }
+        else if same(a, ox) && same(b, oy) && same(c, oz) { triple(mut mr, data, mut w, v.x[i], v.y[i], v.z[i]) }
+        else { ok = false }
+    }
+    ok = ok && copy_value(mut mr, data, mut w, old_width, v.rect_width[i], 0.0, 0.0)
+    from = mr.main.bit_position()
+    let _ = mr.read_bit_double(data)
+    keep(mr, data, mut w, from)
+    ok = ok && copy_value(mut mr, data, mut w, old_tall, layout.extents_height, old_wide, layout.extents_width)
+    ok = ok && copy_value(mut mr, data, mut w, old_wide, layout.extents_width, old_tall, layout.extents_height)
+    if !ok { fail Error { msg: "a text frame cannot be rewritten inside the DWG" } }
+    from = mr.main.bit_position()
+    let kind = mr.read_bit_short(data)
+    if kind == 0i16 { keep(mr, data, mut w, from) }
+    else { fail Error { msg: "text in columns cannot be rewritten inside the DWG" } }
+}
+
+priv fn spline_shape(
+    mut mr: bits.stream.MergedBitCursor, data: [u8], mut w: bits.stream.BitWriter, ver: model.types.DxfVersion,
+    e: model.entities_ext.ExtendedEntities, i: u64,
+) fails { Error } {
+    let v = e.splines.view_of()
+    let bad = Error { msg: "a spline cannot be rewritten inside the DWG" }
+    let from = mr.main.bit_position()
+    let scenario = mr.read_bit_long(data)
+    if is_r2013_plus(ver) {
+        let flags = mr.read_bit_long(data)
+        let parameter = mr.read_bit_long(data)
+        scenario = if parameter == 15i32 || (flags & 8i32) == 0i32 { 1i32 } else { 2i32 }
+    }
+    let _ = mr.read_bit_long(data)
+    if scenario == 1i32 {
+        let _ = mr.read_bit(data)
+        let _ = mr.read_bit(data)
+        let _ = mr.read_bit(data)
+        keep(mr, data, mut w, from)
+        number(mut mr, data, mut w, v.knot_tol[i])
+        number(mut mr, data, mut w, v.ctrl_tol[i])
+        from = mr.main.bit_position()
+        let knots = safe_count(mr.read_bit_long(data), mr)
+        let controls = safe_count(mr.read_bit_long(data), mr)
+        let weighted = mr.read_bit(data)
+        for _ in 0u64..knots { let _ = mr.read_bit_double(data) }
+        keep(mr, data, mut w, from)
+        let first = v.ctrl_start[i].to_u64()
+        if controls != v.ctrl_len[i].to_u64() || first + controls > e.spline_ctrls.len() { fail bad }
+        let p = e.spline_ctrls.view_of()
+        for k in first..first + controls {
+            triple(mut mr, data, mut w, p.x[k], p.y[k], p.z[k])
+            if weighted { number(mut mr, data, mut w, p.w[k]) }
+        }
+    } else {
+        keep(mr, data, mut w, from)
+        number(mut mr, data, mut w, v.fit_tol[i])
+        triple(mut mr, data, mut w, v.begin_tx[i], v.begin_ty[i], v.begin_tz[i])
+        triple(mut mr, data, mut w, v.end_tx[i], v.end_ty[i], v.end_tz[i])
+        from = mr.main.bit_position()
+        let count = safe_count(mr.read_bit_long(data), mr)
+        keep(mr, data, mut w, from)
+        let first = v.fit_start[i].to_u64()
+        if count != v.fit_len[i].to_u64() || first + count > e.spline_fits.len() { fail bad }
+        let p = e.spline_fits.view_of()
+        for k in first..first + count { triple(mut mr, data, mut w, p.x[k], p.y[k], p.z[k]) }
+    }
+}
+
+priv fn piece_shape(mut w: bits.stream.BitWriter, p: Piece) {
+    if p.arc {
+        w.write_3bit_double(bits.version.Pt3 { x: p.a.x, y: p.a.y, z: p.a.z })
+        w.write_bit_double(p.radius)
+        w.write_bit_thickness(p.thickness)
+        w.write_bit_extrusion(bits.version.Pt3 { x: p.normal.x, y: p.normal.y, z: p.normal.z })
+        w.write_bit_double(radians(p.start))
+        w.write_bit_double(radians(p.end))
+        return
+    }
+    let level = p.a.z == 0.0 && p.b.z == 0.0
+    w.write_bit(level)
+    w.write_raw_double(p.a.x)
+    w.write_default_double(p.b.x, p.a.x)
+    w.write_raw_double(p.a.y)
+    w.write_default_double(p.b.y, p.a.y)
+    if !level {
+        w.write_raw_double(p.a.z)
+        w.write_default_double(p.b.z, p.a.z)
+    }
+    w.write_bit_thickness(p.thickness)
+    w.write_bit_extrusion(bits.version.Pt3 { x: p.normal.x, y: p.normal.y, z: p.normal.z })
+}

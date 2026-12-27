@@ -14,6 +14,7 @@ struct Linetypes {
     layers: Vec<u64> = Vec.new<u64>()
     own: Map<u64, OwnType> = Map.new<u64, OwnType>()
     zero: u64 = 0u64
+    global: f64 = 1.0
 }
 
 priv fn slot_key(name: str, scale: f64) -> str { "$name|$scale" }
@@ -94,6 +95,7 @@ priv fn Linetypes.want(mut types: Linetypes, t: model.tables.Tables, name: str, 
     let key = slot_key(name, scale)
     if types.slots.lookup(key) is .Some(slot) { return slot }
     let slot = 0u64
+    if types.slots.len() >= 65536u64 { return 0u64 }
     if pattern_of(t, name, scale, glyphs) is .Some(style) {
         types.styles.push(move style)
         slot = types.styles.len()
@@ -122,11 +124,35 @@ fn needs_patterns(t: model.tables.Tables) -> bool {
     false
 }
 
-fn Linetypes.build(d: model.doc.CadDocument, glyphs: [model.entities_ext.ShapeGlyph]) -> Linetypes {
+priv fn gather(mut own: Map<u64, OwnType>, held: model.appearance.Bindings) {
+    if held.styles.len() == 0u64 { return }
+    for handle in held.styles.keys_view() {
+        let style = held.style(handle)
+        if style.linetype == model.appearance.BYLAYER && style.scale == 1.0 { continue }
+        own.insert(handle, OwnType { name: model.blocks.block_key(held.linetype_name(style)), scale: style.scale })
+    }
+}
+
+pub fn dashed(d: model.doc.CadDocument, e: model.entities_ext.ExtendedEntities) -> bool {
+    if needs_patterns(d.tables) { return true }
+    for held in d.appearance.styles.values_view() { if held.linetype > model.appearance.CONTINUOUS { return true } }
+    for held in e.appearance.styles.values_view() { if held.linetype > model.appearance.CONTINUOUS { return true } }
+    false
+}
+
+fn Linetypes.build(
+    d: model.doc.CadDocument, extra: model.appearance.Bindings, glyphs: [model.entities_ext.ShapeGlyph], factor: f64,
+) -> Linetypes {
     let types = Linetypes {}
-    if !needs_patterns(d.tables) { return move types }
+    gather(mut types.own, d.appearance)
+    gather(mut types.own, extra)
+    let named = false
+    for held in types.own.values_view() { if !inherited(held.name) { named = true } }
+    if !named && !needs_patterns(d.tables) { return Linetypes {} }
     let global = d.drafting.ltscale
     if !(global > 0.0) || !std.f64.is_finite(global) { global = 1.0 }
+    if factor > 0.0 && std.f64.is_finite(factor) { global = global * factor }
+    types.global = global
     let i = 0u64
     while i < d.tables.layers.len() {
         let name = "CONTINUOUS"
@@ -136,34 +162,35 @@ fn Linetypes.build(d: model.doc.CadDocument, glyphs: [model.entities_ext.ShapeGl
         i = i + 1u64
     }
     types.zero = (d.tables.find_layer("0") ?? model.tables.LayerId { id: 0u32 }).id.to_u64()
-    types.own = entity_linetypes(d.raw_source.view_of())
-    let used = Vec.new<(str, f64)>()
-    for held in types.own.values_view() { used.push((held.name.clone(), held.scale)) }
-    for (name, scale) in used {
-        if inherited(name) {
-            let k = 0u64
-            while k < types.names.len() {
-                let layer = types.names[k].clone()
-                let _ = types.want(d.tables, layer, global * scale, glyphs)
-                k = k + 1u64
-            }
-        } else {
-            let _ = types.want(d.tables, name, global * scale, glyphs)
+    let names = Map.new<str, bool>()
+    let scales = Map.new<str, f64>()
+    for held in types.own.values_view() {
+        if !inherited(held.name) { names.insert(held.name.clone(), true) }
+        let size = held.scale
+        scales.insert("$size", size)
+    }
+    for name in types.names { if !inherited(name) { names.insert(name.clone(), true) } }
+    for size in scales.values_view() {
+        for name in names.keys_view() {
+            let _ = types.want(d.tables, name, global * size, glyphs)
         }
+    }
+    for name in names.keys_view() {
+        let _ = types.want(d.tables, name, global, glyphs)
     }
     if types.styles.is_empty() { types.layers = Vec.new<u64>(); types.own = Map.new<u64, OwnType>() }
     move types
 }
 
+priv fn Linetypes.layer_name(types: Linetypes, layer: u64) -> str {
+    if layer < types.names.len() { types.names[layer].clone() } else { "CONTINUOUS" }
+}
+
 fn Linetypes.slot(types: Linetypes, d: model.doc.CadDocument, handle: u64, layer: u64) -> u64 {
     if types.own.len() != 0u64 && types.own.lookup(handle) is .Some(held) {
         if held.name == "BYBLOCK" { return 0u64 }
-        let global = d.drafting.ltscale
-        if !(global > 0.0) || !std.f64.is_finite(global) { global = 1.0 }
-        let name = if inherited(held.name) {
-            if layer < types.names.len() { types.names[layer].clone() } else { "CONTINUOUS" }
-        } else { held.name.clone() }
-        return types.slots.lookup(slot_key(name, global * held.scale)) ?? 0u64
+        let name = if inherited(held.name) { types.layer_name(layer) } else { held.name.clone() }
+        return types.slots.lookup(slot_key(name, types.global * held.scale)) ?? 0u64
     }
     if layer < types.layers.len() { types.layers[layer] } else { 0u64 }
 }
@@ -247,78 +274,17 @@ fn Scene.plain_source(mut s: Scene) {
 
 fn Linetypes.inside(types: Linetypes, d: model.doc.CadDocument, member: SourceRange, insert: SourceRange) -> u64 {
     if (member.flags & CURVE_SOURCE) == 0u16 || types.styles.is_empty() { return 0u64 }
-    let own = if types.own.lookup(member.handle) is .Some(held) { held.name.clone() } else { "" }
-    if own != "BYBLOCK" && !(member.layer.to_u64() == types.zero && (own == "" || own == "BYLAYER")) { return 0u64 }
-    types.slot(d, insert.handle, insert.layer.to_u64())
-}
-
-priv fn word(data: [u8], from: u64, to: u64) -> str {
-    let text = data[from..to].to_str() ?? ""
-    model.blocks.block_key(text)
-}
-
-priv fn entity_linetypes(data: [u8]) -> Map<u64, OwnType> {
-    let out = Map.new<u64, OwnType>()
-    if data.len() == 0u64 || data[0u64] == 65u8 { return move out }
-    let at = 0u64
-    let n = data.len()
-    let section = false
-    let named = false
-    let handle = 0u64
-    let markers = 0u64
-    let held = OwnType {}
-    let changed = false
-    while at < n {
-        let code = 0u64
-        let digits = 0u64
-        while at < n && data[at] != 10u8 {
-            let c = data[at]
-            if c >= 48u8 && c <= 57u8 && code < 100000u64 { code = code * 10u64 + (c - 48u8).to_u64(); digits = digits + 1u64 }
-            at = at + 1u64
-        }
-        at = at + 1u64
-        if digits == 0u64 || at > n { break }
-        let from = at
-        while at < n && data[at] != 10u8 { at = at + 1u64 }
-        let to = at
-        while to > from && (data[to - 1u64] == 13u8 || data[to - 1u64] == 32u8) { to = to - 1u64 }
-        while from < to && data[from] == 32u8 { from = from + 1u64 }
-        at = at + 1u64
-        if code == 0u64 {
-            if changed && handle != 0u64 { out.insert(handle, OwnType { name: held.name.clone(), scale: held.scale }) }
-            handle = 0u64
-            markers = 0u64
-            held = OwnType {}
-            changed = false
-            named = word(data, from, to) == "SECTION"
-            if word(data, from, to) == "ENDSEC" { section = false }
-            continue
-        }
-        if named && code == 2u64 {
-            let name = word(data, from, to)
-            section = name == "ENTITIES" || name == "BLOCKS"
-            named = false
-        }
-        if !section { continue }
-        if code == 100u64 { markers = markers + 1u64 }
-        if markers > 1u64 { continue }
-        if code == 5u64 {
-            let i = from
-            while i < to {
-                let c = data[i]
-                let v = if c >= 48u8 && c <= 57u8 { c - 48u8 } else if c >= 65u8 && c <= 70u8 { c - 55u8 }
-                    else if c >= 97u8 && c <= 102u8 { c - 87u8 } else { 0u8 }
-                if handle < 0x0FFFFFFFFFFFFFFFu64 { handle = handle * 16u64 + v.to_u64() }
-                i = i + 1u64
-            }
-        } else if code == 6u64 {
-            held.name = word(data, from, to)
-            changed = held.name != "BYLAYER"
-        } else if code == 48u64 {
-            let text = data[from..to].to_str() ?? ""
-            held.scale = std.num.parse_f64(text) ?? 1.0
-            if held.scale != 1.0 { changed = true }
-        }
+    let own = ""
+    let scale = 1.0
+    if types.own.lookup(member.handle) is .Some(held) {
+        own = held.name.clone()
+        scale = held.scale
     }
-    move out
+    if own != "BYBLOCK" && !(member.layer.to_u64() == types.zero && (own == "" || own == "BYLAYER")) { return 0u64 }
+    let name = types.layer_name(insert.layer.to_u64())
+    if own == "BYBLOCK" && types.own.lookup(insert.handle) is .Some(outer) {
+        if outer.name == "BYBLOCK" { return 0u64 }
+        if !inherited(outer.name) { name = outer.name.clone() }
+    }
+    types.slots.lookup(slot_key(name, types.global * scale)) ?? 0u64
 }
