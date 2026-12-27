@@ -55,4 +55,6 @@ DWG and DXF share associative data types. Change the namespace from `dwg.dynamic
 
 Dimension links use `model.assoc.Dimension` in place of `dwg.dynamic.Association`. The `Snap`, `ObjectPath`, `Subentities` and `SubentityStep` types also moved to `model.assoc`.
 
+Action parameters can embed ACIS bodies. Replace `dwg.dynamic.ActionParameter` with `solid.assoc.ActionParameter`. Use `model.assoc` for `Child`, `CurveValue`, `ParameterTarget` and `ParameterValue`.
+
 Constraint groups also use `model.assoc`. The moved types are `Relation`, `Spline`, `Geometry`, `Circular`, `Constraint`, `ConstraintNode`, `ConstraintGroup`.
