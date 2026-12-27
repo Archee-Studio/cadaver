@@ -1,0 +1,175 @@
+namespace edit.hatch
+
+priv struct Pen {
+    x: model.types.Vec3
+    y: model.types.Vec3
+    z: model.types.Vec3
+    elevation: f64
+    layer: u32
+    owner: u64
+    color_aci: i16
+    color_rgb: i32
+    line_weight: i16
+    flags: u16
+    limit: u64
+}
+
+priv fn Pen.world(pen: Pen, p: model.types.Vec2) -> model.types.Vec3 {
+    model.types.Vec3 {
+        x: pen.x.x * p.x + pen.y.x * p.y + pen.z.x * pen.elevation,
+        y: pen.x.y * p.x + pen.y.y * p.y + pen.z.y * pen.elevation,
+        z: pen.x.z * p.x + pen.y.z * p.y + pen.z.z * pen.elevation,
+    }
+}
+
+priv fn Pen.draw(pen: Pen, a: model.types.Vec2, b: model.types.Vec2, mut d: model.doc.CadDocument) -> bool {
+    if d.order_kind.len() >= pen.limit { return false }
+    let first = pen.world(a)
+    let v = sub(b, a)
+    if dot(v, v) <= EPS * EPS {
+        let _ = d.push_point(move model.entities.PointRow {
+            layer: pen.layer, owner: pen.owner, color_aci: pen.color_aci, color_rgb: pen.color_rgb,
+            line_weight: pen.line_weight, flags: pen.flags, x: first.x, y: first.y, z: first.z,
+        })
+    } else {
+        let last = pen.world(b)
+        let _ = d.push_line(move model.entities.LineRow {
+            layer: pen.layer, owner: pen.owner, color_aci: pen.color_aci, color_rgb: pen.color_rgb,
+            line_weight: pen.line_weight, flags: pen.flags, x1: first.x, y1: first.y, z1: first.z,
+            x2: last.x, y2: last.y, z2: last.z,
+        })
+    }
+    true
+}
+
+priv fn Pen.stroke(pen: Pen, base: model.types.Vec2, dir: model.types.Vec2, a: f64, b: f64,
+    dashes: Vec<f64>, period: f64, mut d: model.doc.CadDocument) -> bool {
+    if period <= EPS { return pen.draw(at(base, dir, a), at(base, dir, b), mut d) }
+    let t = a
+    let phase = std.f64.rem_euclid(a, period)
+    let i = 0u64
+    while i + 1u64 < dashes.len() && phase >= std.f64.abs(dashes[i]) - EPS {
+        phase = phase - std.f64.abs(dashes[i])
+        i = i + 1u64
+    }
+    let remaining = std.num.max(0.0, std.f64.abs(dashes[i]) - phase)
+    let stalled = 0u64
+    while t < b - EPS {
+        let end = t + remaining
+        let next = std.num.min(b, end)
+        if dashes[i] > EPS && !pen.draw(at(base, dir, t), at(base, dir, next), mut d) { return false }
+        if end > b + EPS { break }
+        if next <= t {
+            stalled = stalled + 1u64
+            if stalled > dashes.len() { return false }
+        } else { stalled = 0u64 }
+        t = next
+        i = (i + 1u64) % dashes.len()
+        remaining = std.f64.abs(dashes[i])
+        if remaining <= EPS {
+            let point = at(base, dir, t)
+            if dashes[i] >= 0.0 && !pen.draw(point, point, mut d) { return false }
+            i = (i + 1u64) % dashes.len()
+            remaining = std.f64.abs(dashes[i])
+        }
+    }
+    true
+}
+
+priv fn indices(line: model.entities_ext.PatternLine, dir: model.types.Vec2, lo: model.types.Vec2,
+    hi: model.types.Vec2, limit: u64) -> Option<(i64, i64)> {
+    let step = line.offset
+    let length = dot(step, step)
+    let spacing = cross(dir, step)
+    if length < EPS || std.f64.abs(spacing) <= EPS * std.num.max(1.0, std.f64.sqrt(length)) { return .Some((0i64, 0i64)) }
+    let first = 1e300
+    let last = -1e300
+    for x in [lo.x, hi.x] {
+        for y in [lo.y, hi.y] {
+            let value = cross(dir, sub(model.types.Vec2 { x, y }, line.base)) / spacing
+            first = std.num.min(first, value)
+            last = std.num.max(last, value)
+        }
+    }
+    first = std.f64.floor(first) - 2.0
+    last = std.f64.ceil(last) + 2.0
+    if !std.f64.is_finite(first) || !std.f64.is_finite(last) || first < -9e18 || last > 9e18 || last - first > limit.to_f64() { return .None }
+    .Some((first.to_i64(), last.to_i64()))
+}
+
+priv fn Pen.family(pen: Pen, line: model.entities_ext.PatternLine, rings: Vec<Ring>, style: u8,
+    lo: model.types.Vec2, hi: model.types.Vec2, mut hits: Vec<f64>, mut d: model.doc.CadDocument) -> bool {
+    if !std.f64.is_finite(line.angle) { return true }
+    let (sn, cs) = std.f64.sin_cos(line.angle)
+    let scale = std.f64.sqrt(sn * sn + cs * cs)
+    let dir = model.types.Vec2 { x: cs / scale, y: sn / scale }
+    let (first, index) = indices(line, dir, lo, hi, pen.limit) ?? return false
+    let dashes = Vec.new<f64>()
+    let period = 0.0
+    let draws = false
+    for dash in line.dashes {
+        if std.f64.is_finite(dash) {
+            period = period + std.f64.abs(dash)
+            dashes.push(dash)
+            if dash >= 0.0 { draws = true }
+        }
+    }
+    if !draws && period > EPS { return true }
+    while index >= first {
+        let base = at(line.base, line.offset, index.to_f64())
+        index = index - 1i64
+        hits.clear()
+        for ring in rings { ring.intersections(base, dir, mut hits) }
+        if hits.len() < 2u64 { continue }
+        hits.sort_unstable()
+        let a = hits[0u64]
+        let i = 1u64
+        while i < hits.len() {
+            let b = hits[i]
+            i = i + 1u64
+            if b - a <= TOL { continue }
+            if filled(rings, at(base, dir, (a + b) * 0.5), style) {
+                if !pen.stroke(base, dir, a, b, dashes, period, mut d) { return false }
+            }
+            a = b
+        }
+    }
+    true
+}
+
+pub fn explode(e: model.entities_ext.ExtendedEntities, row: u64, limit: u64) -> Option<model.doc.CadDocument> {
+    if row >= e.hatches.len() { return .None }
+    let h = e.hatches.view_of()
+    let d = model.doc.CadDocument.new()
+    if h.is_solid[row] || h.pattern_len[row] == 0u32 { return .Some(move d) }
+    let i = h.path_start[row].to_u64()
+    let end = i + h.path_len[row].to_u64()
+    let k = h.pattern_start[row].to_u64()
+    let stop = k + h.pattern_len[row].to_u64()
+    if end > e.hatch_paths.len() || stop > e.hatch_lines.len() { return .None }
+    let rings = Vec.new<Ring>()
+    let lo = model.types.Vec2 { x: 1e300, y: 1e300 }
+    let hi = model.types.Vec2 { x: -1e300, y: -1e300 }
+    while i < end {
+        let r = boundary(e, i) ?? return .None
+        lo.x = std.num.min(lo.x, r.lo.x)
+        lo.y = std.num.min(lo.y, r.lo.y)
+        hi.x = std.num.max(hi.x, r.hi.x)
+        hi.y = std.num.max(hi.y, r.hi.y)
+        if r.vertices.len() >= 3u64 { rings.push(move r) }
+        i = i + 1u64
+    }
+    if rings.len() == 0u64 { return .Some(move d) }
+    if h.style[row] == edit.layout.HATCH_STYLE_OUTER { parents(mut rings) }
+    let normal = model.types.Vec3 { x: h.nx[row], y: h.ny[row], z: h.nz[row] }
+    let (x, y, z) = model.transform.ocs_axes(normal)
+    let pen = Pen { x, y, z, elevation: h.elevation[row], owner: h.owner[row], layer: h.layer[row],
+        color_aci: h.color_aci[row], color_rgb: h.color_rgb[row], line_weight: h.line_weight[row], flags: h.flags[row],
+        limit: std.num.min(limit, 4294967295u64) }
+    let hits = Vec.new<f64>()
+    while k < stop {
+        if !pen.family(e.hatch_lines[k], rings, h.style[row], lo, hi, mut hits, mut d) { return .None }
+        k = k + 1u64
+    }
+    .Some(move d)
+}
