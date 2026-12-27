@@ -546,3 +546,11 @@ Use `model.pkt.workflow(parts)` to read the XAML flowchart of a package or `pars
 A step holds its activities in execution order. Nested sequences precede their children. A child's `parent` points to the sequence index in the same step. Geometry actions expose codes, positioning and link references. A variable or output assignment stores its target argument first and value second.
 
 `write_workflow` checks that every node is reachable and that the emitted XAML reads back to the same graph. `replace_workflow(mut parts, workflow)` updates an editor package while preserving its other parts. It rejects compiled packages and changes to parameter or variable declarations because those can require changes to the tool catalog and enumeration metadata.
+
+## Preview a subassembly layout
+
+Call `model.pkt.layout(w, meta.groups.view_of(), .Left, [("Width", model.pkt.Input.Number(4.0))])` with a workflow and its package metadata. Supply optional numeric, text and enumeration overrides by parameter name. Defaults apply to omitted inputs. Side selection reflects the offsets. Slope displacements use the absolute horizontal run.
+
+The result has named points with offset and elevation, links between point indices, shapes referencing link indices and codes in point, link and shape order. Auxiliary geometry can position later points without appearing in the output. The preview evaluates local assignments and follows decisions and switches. Output assignments have no effect on geometry.
+
+The evaluator recognizes bracketed arithmetic, comparisons, Boolean expressions, text concatenation, `IF`, selected `Math` functions, point properties and preview targets. It never runs a script or loads a library. Unsupported expressions, unknown or mistyped inputs, unresolved geometry, nonfinite coordinates and resource limits return no layout. The limits include 100,000 flowchart steps, 128 expression nesting levels and a cumulative budget for expression text and generated geometry.
