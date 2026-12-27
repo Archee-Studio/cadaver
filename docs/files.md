@@ -56,6 +56,12 @@ PDF, DWF and DGN references use separate dictionaries. Each entry identifies the
 
 A placement keeps its insertion point, extrusion direction, three scale factors, rotation, clipping polygon, contrast and fade. Use `clip_inverted` to edit the clipping direction. Angles in the model use degrees. The engine never opens a file named in an underlay and does not plot its contents.
 
+## Point cloud references
+
+`ExtendedEntities.clouds` contains both `POINTCLOUD` and `POINTCLOUDEX` placements. An older placement holds either a list of source files or a single scan with its bounds, count and intensity settings. The extended form keeps its crop planes, points, hidden scans and region IDs, plus the active display schemes. `cloud_defs` and `cloud_reactors` retain the linked definitions and reactors. Each definition stores a 64-bit point count.
+
+The older entity uses a 32-bit count in binary DXF group 92. Its box and polygon clips are DWG-only. Use R2018 DWG to keep those fields. Vellum does not load or draw external scan data.
+
 ## Coordination models
 
 The extended readers accept both `COORDINATION_MODEL` and `NAVISWORKSMODEL`. Each placement in `coordination_models` stores the 16 transform values in file order, followed by a separate unit factor. Its `definition_handle` selects a shared entry in `coordination_defs`. The definition keeps its path, extents, load status and host visibility. Conversion rebuilds the placement links and keeps the source dictionary name when available. Fresh drawings use `NAVISWORKSMODELDEF` as the default dictionary name. Set `coordination_dictionary` to change it.
