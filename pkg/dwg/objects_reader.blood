@@ -55,6 +55,7 @@ const KIND_EVAL_GRAPH: i16 = -111i16
 const KIND_BLOCK_VIS_PARAM: i16 = -112i16
 const KIND_BLOCK_REP_DATA: i16 = -113i16
 const KIND_OTHER_NON_GRAPH: i16 = -114i16
+const KIND_PLACEHOLDER: i16 = -118i16
 const KIND_VARIABLE: i16 = -115i16
 const KIND_MLEADERSTYLE: i16 = -116i16
 
@@ -116,6 +117,7 @@ fn ascii_upper(s: str) -> str {
 }
 
 fn dxf_name_to_object_kind(upper: str) -> i16 {
+    if upper == "ACDBPLACEHOLDER" { return KIND_PLACEHOLDER }
     if upper == "DICTIONARYVAR" { return KIND_VARIABLE }
     if upper == "MLEADERSTYLE" { return KIND_MLEADERSTYLE }
     if upper == "DICTIONARY" { return KIND_DICTIONARY }
@@ -460,6 +462,19 @@ fn read_dict_key(mut mr: bits.stream.MergedBitCursor, data: [u8], ver: model.typ
     name
 }
 
+priv fn dictionary_reactors(source: bits.stream.BitCursor, data: [u8], common: NonEntityCommon) -> Vec<u64> {
+    let ids = Vec.new<u64>()
+    if common.reactor_count > 0u64 {
+        let cursor = source
+        cursor.set_bit_position(data,common.reactor_start)
+        while ids.len() < common.reactor_count && !cursor.has_error {
+            let pair = cursor.read_handle(data)
+            if !cursor.has_error { ids.push(bits.stream.resolve_handle(pair.0,pair.1,common.handle)) }
+        }
+    }
+    move ids
+}
+
 fn read_dictionary_obj(
     mut mr: bits.stream.MergedBitCursor,
     data: [u8],
@@ -484,6 +499,8 @@ fn read_dictionary_obj(
         handle: common.handle,
         owner: common.owner_handle,
         hard_owner: hard_owner,
+        extension: common.extension,
+        reactors: dictionary_reactors(mr.handle,data,common),
         duplicate_cloning: dup_cloning,
         entries: Vec.with_capacity<(str, u64)>(num_entries),
     }
@@ -1212,7 +1229,6 @@ pub fn read_dwg_objects(data: [u8]) -> DwgObjectsResult fails { Error } {
 
     let records = Map.new<u64, ObjectInfo>()
     let store: model.objects.Store = model.objects.Store.new()
-    let values = Map.new<u64, str>()
     let patterns = Patterns {}
     let styles = Vec.new<model.objects.MLeaderStyle>()
     let graphs = Vec.new<dwg.dynamic.Graph>()
@@ -1256,7 +1272,9 @@ pub fn read_dwg_objects(data: [u8]) -> DwgObjectsResult fails { Error } {
             KIND_XRECORD
         } else if raw_tc == OBJ_LAYOUT {
             KIND_LAYOUT
-        } else if raw_tc == OBJ_PROXY_OBJECT || raw_tc == 75i16 || raw_tc == 76i16 || raw_tc == 80i16 || raw_tc == 81i16 {
+        } else if raw_tc == 80i16 {
+            KIND_PLACEHOLDER
+        } else if raw_tc == OBJ_PROXY_OBJECT || raw_tc == 75i16 || raw_tc == 76i16 || raw_tc == 81i16 {
             KIND_OTHER_NON_GRAPH
         } else if raw_tc >= 500i16 {
             match class_kind_map.lookup(raw_tc) {
@@ -1337,14 +1355,18 @@ pub fn read_dwg_objects(data: [u8]) -> DwgObjectsResult fails { Error } {
         } else if kind == KIND_PLOTSETTINGS {
             let ps: model.objects.PlotSettings = read_plot_settings_data(mut rec.mr, objects, sec.version, common)
             let _id: model.objects.PlotSettingsId = model.objects.Store.insert_plot_settings(mut store, move ps)
-        } else if kind == KIND_VARIABLE {
-            let _schema = bits.stream.MergedBitCursor.read_byte(mut rec.mr, objects)
-            let value = bits.stream.MergedBitCursor.read_variable_text(mut rec.mr, objects)
-            values.insert(common.handle, move value)
-            let _ = store.insert_unknown(model.objects.UnknownObject {
-                handle: common.handle, owner: common.owner_handle, type_name: "DICTIONARYVAR",
-                span: model.types.Span { start: rec.span_start, end: rec.span_end },
-            })
+        } else if kind == KIND_VARIABLE || kind == KIND_PLACEHOLDER {
+            let value: model.objects.MemberValue = if kind == KIND_VARIABLE {
+                .Variable(rec.mr.read_byte(objects),rec.mr.read_variable_text(objects))
+            } else { .Placeholder }
+            if truncated(rec.mr) {
+                let _ = store.insert_unknown(model.objects.UnknownObject {
+                    handle:common.handle,owner:common.owner_handle,type_name:if kind == KIND_VARIABLE { "DICTIONARYVAR" } else { "ACDBPLACEHOLDER" },
+                    span:model.types.Span { start:rec.span_start,end:rec.span_end } })
+            } else {
+                let _ = store.insert_member(model.objects.Member { handle:common.handle,owner:common.owner_handle,
+                    reactors:dictionary_reactors(rec.mr.handle,objects,common),extension:common.extension,value:move value })
+            }
         } else if kind == KIND_MLEADERSTYLE {
             let style = read_mleader(mut rec.mr, objects, common)
             styles.push(move style)
@@ -1422,21 +1444,7 @@ pub fn read_dwg_objects(data: [u8]) -> DwgObjectsResult fails { Error } {
             let _ = model.objects.Store.insert_mleaderstyle(mut store, move style)
         }
     }
-    let variables = model.variables.Drawing.new()
-    if model.objects.Store.resolve_dict_entry(store, hdr.named_objects_dict_handle, "AcDbVariableDictionary") is .Some(dict_h) {
-        if model.objects.Store.get_dictionary(store, dict_h) is .Some(dict) {
-            let j = 0u64
-            while j < dict.entries.len() {
-                let (name, target) = dict.entries[j]
-                if values.lookup(target) is .Some(value) {
-                    let key = name.clone()
-                    let text = value.clone()
-                    let _ = model.variables.Drawing.set(mut variables, key, text)
-                }
-                j = j + 1u64
-            }
-        }
-    }
+    let variables = store.drawing_variables(hdr.named_objects_dict_handle)
     let owners = map_owners(store, hdr.named_objects_dict_handle, objects, ver, handles, order.view_of())
     DwgObjectsResult {
         entity_classes: move entity_classes, names: move names, blocks: move blocks, handles: move handles, order: move order,

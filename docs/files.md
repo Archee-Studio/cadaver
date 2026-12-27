@@ -102,6 +102,12 @@ A VPORT table entry describes one model-space pane. The entries in `tables.vport
 
 `SECTIONOBJECT` keeps the front and back vertex lists, vertical direction, heights, indicator and settings handle in `ext_entities.sections`. The plotter draws the two plan traces independently. The settings handle remains a reference. A fresh geometry write does not copy the separate section settings object or compute a solid cut.
 
+## Legacy DXF commands
+
+Use `doc.legacy_at(ordinal)` to inspect `REPEAT`, `ENDREP`, `LOAD` or `JUMP` in drawing order. `doc.set_legacy(ordinal, move value)` accepts an edit of the same kind and marks the original span for delta saving. A filename is stored as text. Vellum never opens it. ASCII, binary and R12 DXF saves keep the commands in sequence with the geometry they surround.
+
+Some readers discard these obsolete records. In particular, ezdxf audits flag all four on R12 input. Keep the original when using a reader that removes them.
+
 ## Proxy entities
 
 ASCII DXF, binary DXF and native DWG type 498 expose `proxy_entities` on `model.entities_ext.ExtendedEntities`. Each entry carries cached graphics, opaque object and text streams with independent bit counts, and typed references. Class numbers from 500 index `proxy_classes` in first-use order. Compare class names across files because each save can renumber classes. An unresolved class becomes zero.
