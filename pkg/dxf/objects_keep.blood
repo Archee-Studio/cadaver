@@ -14,6 +14,7 @@ priv struct Spot {
     owner: u64
     reacting: bool
     extended: bool
+    stop: u64
 }
 
 priv struct Survey {
@@ -65,7 +66,7 @@ priv fn Survey.scan(mut s: Survey, src: [u8], from: u64, stop: u64) {
         let (x, y) = kept_line(src, mut at)
         if code == 0i64 {
             if handle != 0u64 {
-                s.found.insert(handle, Spot { area: if section == "OBJECTS" { 2u8 } else { 0u8 }, at: spot, owner, reacting, extended })
+                s.found.insert(handle, Spot { area: if section == "OBJECTS" { 2u8 } else if section == "TABLES" { 1u8 } else { 0u8 }, at: spot, owner, reacting, extended, stop: start })
                 let _ = s.missing.remove(handle)
             }
             if top { s.root = handle; s.root_end = start; top = false }
@@ -151,6 +152,7 @@ priv fn Keeping.target(k: Keeping, used: Map<u64, Spot>, source: u64) -> u64 {
 
 priv fn class_of(item: model.attached.Item) -> Option<(str, str, i64)> {
     if item.class == "ACDBPLACEHOLDER" { return .Some(("ACDBPLACEHOLDER", "AcDbPlaceHolder", 0i64)) }
+    if item.body is .Dictionary(d) && d.default_handle is .Some(_) { return .Some(("ACDBDICTIONARYWDFLT", "AcDbDictionaryWithDefault", 0i64)) }
     match item.body {
         .Scale(_) => .Some(("SCALE", "AcDbScale", 1153i64)),
         .Variable(_, _) => .Some(("DICTIONARYVAR", "AcDbDictionaryVar", 0i64)),
@@ -183,7 +185,10 @@ priv fn Keeping.emit(k: Keeping, a: model.attached.Attached, used: Map<u64, Spot
     if !reactors.is_empty() { braces(mut out, "{ACAD_REACTORS", 330i64, reactors.view_of()) }
     if k.moved.lookup(item.extension) is .Some(extension) { braces(mut out, "{ACAD_XDICTIONARY", 360i64, [extension]) }
     push_code_hex(mut out, 330i64, owner)
-    if item.class == "ACDBPLACEHOLDER" { return }
+    if item.class == "ACDBPLACEHOLDER" {
+        for app in item.apps { app.write_dxf(mut out) }
+        return
+    }
     match item.body {
         .Dictionary(d) => {
             push_code_str(mut out, 100i64, "AcDbDictionary")
@@ -193,6 +198,10 @@ priv fn Keeping.emit(k: Keeping, a: model.attached.Attached, used: Map<u64, Spot
                 let target = k.moved.lookup(e.1) ?? continue
                 push_code_str(mut out, 3i64, e.0)
                 push_code_hex(mut out, if d.hard_owner { 360i64 } else { 350i64 }, target)
+            }
+            if d.default_handle is .Some(fallback) {
+                push_code_str(mut out, 100i64, "AcDbDictionaryWithDefault")
+                push_code_hex(mut out, 340i64, k.moved.lookup(fallback) ?? 0u64)
             }
         }
         .Record(r) => {
@@ -248,6 +257,19 @@ priv fn Keeping.emit(k: Keeping, a: model.attached.Attached, used: Map<u64, Spot
         }
         _ => {}
     }
+    for app in item.apps { app.write_dxf(mut out) }
+}
+
+priv fn applications(src: [u8], from: u64, stop: u64) -> Map<str, bool> {
+    let found = Map.new<str, bool>()
+    let at = from
+    while at < stop {
+        let (a, b) = kept_line(src, mut at)
+        if at >= stop { break }
+        let (x, y) = kept_line(src, mut at)
+        if kept_code(src, a, b) == 1001i64 { found.insert(model.blocks.block_key(std.bytes.to_str(src[x..y]) ?? ""), true) }
+    }
+    found
 }
 
 priv fn missing_classes(mut known: Map<str, bool>, wanted: [(str, str, i64)], mut out: std.bytes.Bytes) {
@@ -275,7 +297,7 @@ fn keep_objects(d: model.doc.CadDocument, move written: Vec<u8>) -> Vec<u8> {
     let geometry_at = section_at(src, "BLOCKS", tables_at, false) ?? section_at(src, "ENTITIES", tables_at, false) ?? objects_at
     let s = Survey {}
     for item in a.items {
-        if item.body is .Host && (item.extension != 0u64 || !item.reactors.is_empty()) { s.missing.insert(item.handle, true) }
+        if item.body is .Host && (item.extension != 0u64 || !item.reactors.is_empty() || (!item.entity && !item.apps.is_empty())) { s.missing.insert(item.handle, true) }
         if item.body is .Group(g) { for member in g.entity_handles { s.missing.insert(member, true) } }
         if item.body is .Order(table) { for row in table.entries { s.missing.insert(row.1, true) } }
     }
@@ -353,6 +375,14 @@ fn keep_objects(d: model.doc.CadDocument, move written: Vec<u8>) -> Vec<u8> {
         if !spot.reacting && !reactors.is_empty() { braces(mut text, "{ACAD_REACTORS", 330i64, reactors.view_of()) }
         if extension != 0u64 { braces(mut text, "{ACAD_XDICTIONARY", 360i64, [extension]) }
         if text.len() > 0u64 { splices.push(Splice { at: spot.at, until: spot.at, text: text.into_vec() }) }
+        if spot.area == 1u8 && !a.items[i].apps.is_empty() {
+            let present = applications(src, spot.at, spot.stop)
+            let kept = std.bytes.Bytes.new()
+            for app in a.items[i].apps {
+                if !present.contains(model.blocks.block_key(app.app_name)) { app.write_dxf(mut kept) }
+            }
+            if kept.len() > 0u64 { splices.push(Splice { at: spot.stop, until: spot.stop, text: dxf.reader.encode_document(d, move kept, .Ascii) }) }
+        }
     }
     if named.len() > 0u64 { splices.push(Splice { at: s.root_end, until: s.root_end, text: dxf.reader.encode_document(d, move named, .Ascii) }) }
     if objects.len() > 0u64 { splices.push(Splice { at: s.end, until: s.end, text: dxf.reader.encode_document(d, move objects, .Ascii) }) }
