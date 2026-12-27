@@ -236,6 +236,8 @@ R2018 output links DIMENSION and LEADER to their named styles and resolves arrow
 
 When a picture is absent, the plotter uses the named style for label height, color and numeric formatting. Use `model.dimensions.label` with a length in drawing units or an angle in degrees. It handles rounding, scale factors, precision, zero suppression, decimal commas, prefixes, suffixes and text overrides. A single space hides the label. The first `\X` starts a second line.
 
+The geometry readers retain per-dimension ACAD XDATA in `dimension_xdata`. Use `model.dimstyle.apply` on a copy of the named style to apply the DSTYLE record. Picture construction and fallback labels use the overrides. DSTYLE stores the jog angle in radians.
+
 The DWG reader uses block control order to resolve anonymous picture names. A dimension keeps its picture block across conversions. DXF group 70 bit 128 marks user placement of the text. DWG bit zero marks default placement.
 
 ## Feature control frames
@@ -440,6 +442,8 @@ Set `scene.visual_style` before `Drawing.compile_into` to request fills. The sha
 The DWG reader numbers viewports independently on each layout. The first viewport in the layout list owns the paper boundary, even when its handle comes last. The active viewport is a fallback when the list is missing. On R2004 and newer layouts without either link, authored windows begin at 2. IDs above 32767 remain unassigned.
 
 DXF group 68 preserves stacking order and off-screen windows alongside group 90. Sheets skip zero and negative display states. When converting to DWG, a zero state without the always-enabled flag sets the viewport off bit. A parked window can be visible again on a different display.
+
+Each orthographic window projects geometry along its view direction. The target, display center, view height and twist position the result on paper. Set `scene.collect_representations` before compiling your own model for a sheet. This keeps elevations for strokes, faces, curves, meshes, text and block members. The sheet compiler does this automatically. Solid modeler geometry, clipped inserts, image stamps and flat symbol overlays still use the plan view.
 
 A layout uses each viewport’s saved render mode. Wireframe modes draw the solid edges. Flat and Gouraud modes select projected front faces, with edges for modes 5 and 6. Hidden mode uses background fills and edges. Mixed sheets compile one shared model and select the geometry per window. The planar renderer does not compute per-pixel lighting or a depth buffer.
 

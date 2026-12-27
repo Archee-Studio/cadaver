@@ -46,6 +46,8 @@ struct Representation {
 }
 
 pub struct Scene {
+    depth: Vec<(f32, f32)> = Vec.new<(f32, f32)>()
+    face_z: Vec<f32> = Vec.new<f32>()
     pub collect_representations: bool = false
     pictures: Map<u64,Representation> = Map.new<u64,Representation>()
     pub annotation_frames: Map<u64, model.transform.Mat4> = Map.new<u64, model.transform.Mat4>()
@@ -110,6 +112,8 @@ pub fn Scene.with_capacity(est_segs: u64) -> Scene {
 pub fn Scene.clear(mut s: Scene) {
     s.skipped_inserts = 0u64
     s.sources.clear()
+    s.depth.clear()
+    s.face_z.clear()
     s.pictures.clear()
     s.annotation_frames.clear()
     s.images.clear()
@@ -439,6 +443,7 @@ fn emit_ellipse(
     mut out: Scene,
     cx: f64,
     cy: f64,
+    cz: f64,
     mx: f64,
     my: f64,
     mz: f64,
@@ -466,6 +471,7 @@ fn emit_ellipse(
     let st: f64 = s0
     let px: f64 = cx + mx * ct + bx * st
     let py: f64 = cy + my * ct + by * st
+    let pz = cz + mz * ct + minor.z * st
     let i: u64 = 1u64
     while i < segs {
         let nct: f64 = ct * cs - st * sn
@@ -475,12 +481,18 @@ fn emit_ellipse(
         let nx: f64 = cx + mx * ct + bx * st
         let ny: f64 = cy + my * ct + by * st
         Scene.push_seg(mut out, px, py, nx, ny, rgba)
+        if out.collect_representations {
+            let nz = cz + mz * ct + minor.z * st
+            out.save_depth(pz, nz)
+            pz = nz
+        }
         px = nx
         py = ny
         i = i + 1u64
     }
     let (se, ce): (f64, f64) = std.f64.sin_cos(start_param + sweep)
     Scene.push_seg(mut out, px, py, cx + mx * ce + bx * se, cy + my * ce + by * se, rgba)
+    if out.collect_representations { out.save_depth(pz, cz + mz * ce + minor.z * se) }
 }
 
 @inline
@@ -519,10 +531,12 @@ priv fn compile_core(d: model.doc.CadDocument, glyphs: [model.entities_ext.Shape
                     let u = a / length
                     let v = b / length
                     out.push_seg(row.x1 + u * dx, row.y1 + u * dy, row.x1 + v * dx, row.y1 + v * dy, rgba)
+                    if out.collect_representations { out.save_depth(row.z1 + u * dz, row.z1 + v * dz) }
                 }
                 draw_marks(styles[style], length, row.x1, row.y1, dx, dy, rgba, mut out)
             } else {
                 Scene.push_seg(mut out, row.x1, row.y1, row.x2, row.y2, rgba)
+                if out.collect_representations { out.save_depth(row.z1, row.z2) }
             }
         }
         i = i + 1u64
@@ -533,7 +547,15 @@ priv fn compile_core(d: model.doc.CadDocument, glyphs: [model.entities_ext.Shape
     while i < nc {
         if d.circles.get_view(i) is .Some(row) {
             let rgba: u32 = source_color(d, row.handle, row.owner, row.flags, row.layer, row.color_aci, row.color_rgb, row.line_weight, mut out)
-            emit_circle(mut out, row.cx, row.cy, row.radius, chord_tol, rgba)
+            if row.nx == 0.0 && row.ny == 0.0 && row.nz >= 0.0 {
+                let first = out.segment_count()
+                emit_circle(mut out, row.cx, row.cy, row.radius, chord_tol, rgba)
+                if out.collect_representations { out.elevate(first, row.cz) }
+            } else {
+                let center = model.types.Vec3 { x:row.cx.to_owned(), y:row.cy.to_owned(), z:row.cz.to_owned() }
+                let normal = model.types.Vec3 { x:row.nx.to_owned(), y:row.ny.to_owned(), z:row.nz.to_owned() }
+                inclined_arc(center, normal, row.radius, 0.0, 360.0, chord_tol, rgba, mut out)
+            }
         }
         i = i + 1u64
     }
@@ -543,16 +565,15 @@ priv fn compile_core(d: model.doc.CadDocument, glyphs: [model.entities_ext.Shape
     while i < na {
         if d.arcs.get_view(i) is .Some(row) {
             let rgba: u32 = source_color(d, row.handle, row.owner, row.flags, row.layer, row.color_aci, row.color_rgb, row.line_weight, mut out)
-            emit_arc(
-                mut out,
-                row.cx,
-                row.cy,
-                row.radius,
-                row.start_angle,
-                row.end_angle,
-                chord_tol,
-                rgba,
-            )
+            if row.nx == 0.0 && row.ny == 0.0 && row.nz >= 0.0 {
+                let first = out.segment_count()
+                emit_arc(mut out, row.cx, row.cy, row.radius, row.start_angle, row.end_angle, chord_tol, rgba)
+                if out.collect_representations { out.elevate(first, row.cz) }
+            } else {
+                let center = model.types.Vec3 { x:row.cx.to_owned(), y:row.cy.to_owned(), z:row.cz.to_owned() }
+                let normal = model.types.Vec3 { x:row.nx.to_owned(), y:row.ny.to_owned(), z:row.nz.to_owned() }
+                inclined_arc(center, normal, row.radius, row.start_angle, row.end_angle, chord_tol, rgba, mut out)
+            }
         }
         i = i + 1u64
     }
@@ -563,6 +584,7 @@ priv fn compile_core(d: model.doc.CadDocument, glyphs: [model.entities_ext.Shape
         if d.lwpolylines.get_view(i) is .Some(poly) {
             let vlen: u64 = poly.vert_len.to_owned().to_u64()
             if vlen >= 2u64 {
+                let first = out.segment_count()
                 let vstart: u64 = poly.vert_start.to_owned().to_u64()
                 let closed: bool = (poly.poly_flags.to_owned() & 1u16) != 0u16
                 let rgba: u32 = source_color(d, poly.handle, poly.owner, poly.flags, poly.layer, poly.color_aci, poly.color_rgb, poly.line_weight, mut out)
@@ -603,6 +625,7 @@ priv fn compile_core(d: model.doc.CadDocument, glyphs: [model.entities_ext.Shape
                         }
                     }
                 }
+                if out.collect_representations { out.elevate(first, poly.elevation) }
             }
         }
         i = i + 1u64
@@ -617,6 +640,7 @@ priv fn compile_core(d: model.doc.CadDocument, glyphs: [model.entities_ext.Shape
                 mut out,
                 row.cx,
                 row.cy,
+                row.cz,
                 row.mx,
                 row.my,
                 row.mz,
@@ -644,16 +668,16 @@ priv fn compile_core(d: model.doc.CadDocument, glyphs: [model.entities_ext.Shape
             let y3: f64 = row.y3.to_owned()
             let x4: f64 = row.x4.to_owned()
             let y4: f64 = row.y4.to_owned()
-            let is_quad: bool = std.f64.abs(x4 - x3) > 0.000000001 || std.f64.abs(y4 - y3) > 0.000000001
-            if row.is_face3d.to_owned() {
-                Scene.push_tri(mut out, x1, y1, x2, y2, x3, y3, rgba)
-                if is_quad {
-                    Scene.push_tri(mut out, x1, y1, x3, y3, x4, y4, rgba)
-                }
-            } else {
-                Scene.push_tri(mut out, x1, y1, x2, y2, x3, y3, rgba)
-                if is_quad {
-                    Scene.push_tri(mut out, x2, y2, x4, y4, x3, y3, rgba)
+            let is_quad = std.f64.abs(x4 - x3) > 1e-9 || std.f64.abs(y4 - y3) > 1e-9 || std.f64.abs(row.z4 - row.z3) > 1e-9
+            out.push_tri(x1, y1, x2, y2, x3, y3, rgba)
+            out.save_face(row.z1, row.z2, row.z3)
+            if is_quad {
+                if row.is_face3d.to_owned() {
+                    out.push_tri(x1, y1, x3, y3, x4, y4, rgba)
+                    out.save_face(row.z1, row.z3, row.z4)
+                } else {
+                    out.push_tri(x2, y2, x4, y4, x3, y3, rgba)
+                    out.save_face(row.z2, row.z4, row.z3)
                 }
             }
         }
@@ -688,6 +712,7 @@ priv fn compile_core(d: model.doc.CadDocument, glyphs: [model.entities_ext.Shape
             let py: f64 = row.y.to_owned()
             Scene.push_seg(mut out, px - mark, py, px + mark, py, rgba)
             Scene.push_seg(mut out, px, py - mark, px, py + mark, rgba)
+            if out.collect_representations { out.elevate(out.segment_count() - 2u64, row.z) }
         }
         i = i + 1u64
     }

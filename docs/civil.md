@@ -530,3 +530,11 @@ Use `model.aec.civil.station_of_point(segments, start, point)` for the nearest s
 Call `model.pkt.read_parts(bytes, limit)` with the total number of uncompressed bytes you are willing to read. Each part is also capped at 64 MiB. Stored and deflated entries keep their archive order. The reader checks CRCs and rejects duplicate names. It never loads executable content.
 
 Use `model.pkt.metadata(parts)` for catalog and tool IDs, help and preview settings, workflow references, enumerations, variables and slope settings. Workflow contents and compiled libraries remain opaque. `set_description(mut parts, text)` updates the matching tooltip while preserving a customized one. `write_parts(parts)` repacks the result with DEFLATE. Use `same_parts` for comparison when XML formatting or archive timestamps may differ.
+
+## Gravity part catalogs
+
+Pass APC bytes and the manifest path to `model.civil_catalog.parse_manifest` to inspect chapters, family IDs, images, search attributes and units. Supply the parsed manifests to `table_for(catalogs, catalog_id, part_id)` to resolve a drawing's catalog and part IDs. Table references accept either slash and reject absolute paths, empty segments, parent traversal and drive letters. The caller supplies file contents and controls filesystem access.
+
+Use `parse_family(bytes)` on the referenced LandPart XML. Keyed tables join every cell by row ID. Find the row with `row_by_id` and inspect a choices column's `values` separately. Tables without keys enumerate the product of the choice lists in document order with the last choice changing fastest. `row_by_picks` converts a choice per list to a zero-based index without expanding the product.
+
+Use `value(row, name)`, `context_value(row, context)` and `size_name(row)` to resolve only the requested columns. Calculations support numeric arithmetic, quoted text with variable substitution, `Sqr` and `FormatNumber`. A missing cell invalidates the table. An ambiguous keyed choice, invalid expression or cyclic calculation returns no value. Evaluation bounds nesting at 64 levels and limits combined expression and text expansion to one MiB.
