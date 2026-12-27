@@ -106,3 +106,7 @@ Use `model.objects` for the shared `PointCloudColorMap`, `ColorRamp`, `GeoMapIma
 ## DXF XRecord entries
 
 Read coordinate groups as one `.Point3D(x,y,z)` entry. A missing Y or Z coordinate defaults to zero. Recalculate stored entry indices after a point. Group codes 320 through 329 hold strings. Values in groups 330 through 369 also appear in `references`.
+
+## DXF draw order
+
+DXF and DWG now return each `SortEntsTable.entries` pair as `(sort_key, entity_handle)`. Older DXF readers reversed those values.
