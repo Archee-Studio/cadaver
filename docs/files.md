@@ -56,6 +56,12 @@ PDF, DWF and DGN references use separate dictionaries. Each entry identifies the
 
 A placement keeps its insertion point, extrusion direction, three scale factors, rotation, clipping polygon, contrast and fade. Use `clip_inverted` to edit the clipping direction. Angles in the model use degrees. The engine never opens a file named in an underlay and does not plot its contents.
 
+## Point cloud references
+
+`ExtendedEntities.clouds` contains both `POINTCLOUD` and `POINTCLOUDEX` placements. An older placement holds either a list of source files or a single scan with its bounds, count and intensity settings. The extended form keeps its crop planes, points, hidden scans and region IDs, plus the active display schemes. `cloud_defs` and `cloud_reactors` retain the linked definitions and reactors. Each definition stores a 64-bit point count.
+
+The older entity uses a 32-bit count in binary DXF group 92. Its box and polygon clips are DWG-only. Use R2018 DWG to keep those fields. Vellum does not load or draw external scan data.
+
 ## Coordination models
 
 The extended readers accept both `COORDINATION_MODEL` and `NAVISWORKSMODEL`. Each placement in `coordination_models` stores the 16 transform values in file order, followed by a separate unit factor. Its `definition_handle` selects a shared entry in `coordination_defs`. The definition keeps its path, extents, load status and host visibility. Conversion rebuilds the placement links and keeps the source dictionary name when available. Fresh drawings use `NAVISWORKSMODELDEF` as the default dictionary name. Set `coordination_dictionary` to change it.
@@ -260,3 +266,11 @@ For older files, call `solid.acis_brep.for_version(mut body, target)` before wri
 `Drawing.open_plot` loads inline SAT and binary solid bodies. The default top view follows face boundaries. It removes repeated projected segments within each body and skips unreadable bodies. Spheres and tori without trim loops get analytic rings. Curved outlines use the drawing chord tolerance with a maximum of 128 segments per ring.
 
 Set `scene.visual_style` before `Drawing.compile_into` to request fills. The shaded view uses front-facing mesh triangles and falls back to outlines when no triangle projects. Block instances use the same placement and color rules as linework. These are planar projections. They do not resolve occlusion between bodies, and views of tilted tori use approximate rings.
+
+### Viewport rendering
+
+A layout uses each viewport’s saved render mode. Wireframe modes draw the solid edges. Flat and Gouraud modes select projected front faces, with edges for modes 5 and 6. Hidden mode uses background fills and edges. Mixed sheets compile one shared model and select the geometry per window. The planar renderer does not compute per-pixel lighting or a depth buffer.
+
+`plot.sheet.VisualStylePreset.from_name` recognizes the 14 standard styles and their alternate spellings. `VisualStyleConfig.from_preset` resolves the face, edge, lighting, opacity and visibility settings. `from_fields` accepts the corresponding custom style fields. The resolved flags describe the requested appearance. Individual export formats support different subsets.
+
+Saved viewport style handles take precedence over numeric render modes when the referenced display settings are available. Model-space SVG, PNG and PDF exports select the active VPORT. Set `scene.use_active_style` to use this selection with `Drawing.compile_into`. The extended reader indexes display settings in `visual_styles` by object handle. The DXF writer retains the source VISUALSTYLE record, including properties outside the plotting subset.
