@@ -38,6 +38,12 @@ A STYLE record carries the primary and big font filenames, text generation flags
 
 The filenames describe resources referenced by the drawing. Reading a drawing does not load fonts from the filesystem.
 
+## Arc length and jogged dimensions
+
+`ARC_DIMENSION` and `LARGE_RADIAL_DIMENSION` keep their native subclasses through DXF and AC1032. The arc subclass uses groups 70, 71 and 41 again for partial arcs, leaders and the end parameter. The common dimension still carries its type, attachment and line spacing. Arc parameters and the jog angle use radians.
+
+For radial and diameter dimensions, `DimensionRow` uses `d1` for DXF group 10 and `d4` for group 15 in both readers. For old DWG radius rows, move `d1` to `d4` and `d2` to `d1`. For old diameter rows move `d2` to `d4`. The plotter uses the cached dimension block with its insertion scale and rotation when present. Without one it traces the offset arc and optional leader, or draws the jog in plan view. The measurement comes from the source geometry.
+
 ## Underlays
 
 PDF, DWF and DGN references use separate dictionaries. Each entry identifies the source file and page, sheet or model. The extended readers link every placement to its definition by handle. The R2018 and DXF writers rebuild these dictionaries and record all placements as reactors. The ACAD `NOLOAD` marker survives conversion.
