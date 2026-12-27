@@ -1,0 +1,157 @@
+namespace model.pkt
+
+priv fn write_parameter(mut d: model.civil_xml.Document, group: u64, p: Parameter) {
+    let name = p.name
+    if p.initial is .Some(v) { d.put(0u64, "this:Subassembly.$name", v) }
+    let dir = if p.output { "OutArgument" } else { "InArgument" }
+    let ty = p.type_name
+    let i = d.leaf(group, "x:Property", "")
+    d.put(i, "Name", name)
+    d.put(i, "Type", "$dir($ty)")
+    if p.enabled is .None && p.display is .None && p.description is .None { return }
+    let attrs = d.leaf(i, "x:Property.Attributes", "")
+    if p.enabled is .Some(b) {
+        let j = d.leaf(attrs, "asw:EnabledFlag2Attribute", "")
+        d.put(j, "EnabledFlag", flag(b))
+    }
+    if p.display is .Some(s) {
+        let j = d.leaf(attrs, "asw:DisplayName2Attribute", "")
+        d.put(j, "DisplayName", s)
+    }
+    if p.description is .Some(s) {
+        let j = d.leaf(attrs, "asw:Description2Attribute", "")
+        d.put(j, "Description", s)
+    }
+}
+
+priv fn write_members(mut d: model.civil_xml.Document, w: Workflow) -> u64 {
+    d.nodes.push(move model.civil_xml.Element { name: "Activity" })
+    d.put(0u64, "mc:Ignorable", w.ignorable)
+    d.put(0u64, "x:Class", "Subassembly")
+    for ns in w.namespaces {
+        let prefix = ns.0
+        d.put(0u64, if prefix == "" { "xmlns" } else { "xmlns:$prefix" }, ns.1)
+    }
+    let group = d.leaf(0u64, "x:Members", "")
+    for name in ["Geometry", "SubassemblyErrorCenter", "SubassemblyRunMode"] {
+        let i = d.leaf(group, "x:Property", "")
+        d.put(i, "Name", name)
+        d.put(i, "Type", "InOutArgument(asw:$name)")
+    }
+    for p in w.parameters { write_parameter(mut d, group, p) }
+    if w.hint_size is .Some(text) { let _ = d.leaf(0u64, HINT, text) }
+    if w.vb_settings is .Some(text) { let _ = d.leaf(0u64, VB, text) }
+    let flow = d.leaf(0u64, "Flowchart", "")
+    if w.flow_settings is .Some(text) { d.put(flow, VB, text) }
+    if w.variables.len() > 0u64 {
+        let vars = d.leaf(flow, "Flowchart.Variables", "")
+        for v in w.variables {
+            let i = d.leaf(vars, "Variable", "")
+            d.put(i, "Name", v.name)
+            d.put(i, "x:TypeArguments", v.type_name)
+            if v.initial is .Some(text) { d.put(i, "Default", text) }
+            if v.read_only { d.put(i, "Modifiers", "ReadOnly") }
+        }
+    }
+    write_view(mut d, flow, w.view)
+    flow
+}
+
+priv struct Visit {
+    parent: u64
+    index: u64
+    key: Option<str> = .None
+}
+
+priv fn write_node(mut d: model.civil_xml.Document, n: Node, item: Visit, seen: bool, mut stack: Vec<Visit>) -> bool {
+    if seen {
+        let i = d.leaf(item.parent, "x:Reference", n.reference)
+        if item.key is .Some(k) { d.put(i, "x:Key", k) }
+        return true
+    }
+    let tag = if n.kind == .Step { "FlowStep" } else if n.kind == .Decision { "FlowDecision" } else { "FlowSwitch" }
+    let i = d.leaf(item.parent, tag, "")
+    d.put(i, "x:Name", n.reference)
+    if item.key is .Some(k) { d.put(i, "x:Key", k) }
+    if n.display is .Some(s) { d.put(i, "DisplayName", s) }
+    if n.kind == .Switch {
+        d.put(i, "x:TypeArguments", n.type_name)
+        d.put(i, "Expression", n.expression)
+        let j = n.cases.len()
+        while j > 0u64 {
+            j = j - 1u64
+            stack.push(move Visit { parent: i, index: n.cases[j].1, key: .Some(n.cases[j].0.clone()) })
+        }
+        if n.otherwise is .Some(k) {
+            let parent = d.leaf(i, "FlowSwitch.Default", "")
+            stack.push(move Visit { parent, index: k })
+        }
+        write_view(mut d, i, n.view)
+        return true
+    }
+    write_view(mut d, i, n.view)
+    if n.kind == .Step {
+        if !write_actions(mut d, i, n.activities.view_of()) { return false }
+        if n.next is .Some(k) {
+            let parent = d.leaf(i, "FlowStep.Next", "")
+            stack.push(move Visit { parent, index: k })
+        }
+    } else {
+        d.put(i, "Condition", n.expression)
+        let yes = if n.next is .Some(_) { d.leaf(i, "FlowDecision.True", "") } else { 0u64 }
+        if n.otherwise is .Some(k) {
+            let no = d.leaf(i, "FlowDecision.False", "")
+            stack.push(move Visit { parent: no, index: k })
+        }
+        if n.next is .Some(k) { stack.push(move Visit { parent: yes, index: k }) }
+    }
+    true
+}
+
+pub fn write_workflow(w: Workflow) -> Option<Vec<u8>> {
+    let d = model.civil_xml.Document {}
+    let flow = write_members(mut d, w)
+    let start = d.leaf(flow, "Flowchart.StartNode", "")
+    let stack = Vec.new<Visit>()
+    if w.start is .Some(k) { stack.push(move Visit { parent: start, index: k }) }
+    else { let _ = d.leaf(start, "x:Null", "") }
+    let seen = Vec.filled<bool>(w.nodes.len(), false)
+    while stack.len() != 0u64 {
+        let item = stack.pop() ?? return .None
+        let i = item.index
+        if i >= w.nodes.len() || !write_node(mut d, w.nodes[i], item, seen[i], mut stack) { return .None }
+        seen[i] = true
+    }
+    let i = 0u64
+    for n in w.nodes {
+        if !seen[i] { return .None }
+        let _ = d.leaf(flow, "x:Reference", n.reference)
+        i = i + 1u64
+    }
+    let bytes = d.render(true) ?? return .None
+    let checked = parse_workflow(bytes.view_of()) ?? return .None
+    if checked != w { return .None }
+    .Some(move bytes)
+}
+
+pub fn replace_workflow(mut parts: Vec<Part>, w: Workflow) -> bool {
+    let old = workflow(parts.view_of()) ?? return false
+    if old.parameters != w.parameters || old.variables != w.variables { return false }
+    let meta = metadata(parts.view_of()) ?? return false
+    let id = meta.part
+    let i = 0u64
+    while i < parts.len() {
+        if parts[i].name.ends_with(".dll") { return false }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < parts.len() {
+        if parts[i].name == "$id.xaml" {
+            let data = write_workflow(w) ?? return false
+            parts[i].data = move data
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
