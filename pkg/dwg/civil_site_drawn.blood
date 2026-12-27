@@ -1,0 +1,318 @@
+namespace dwg.aec
+
+fn copy_member(m: SiteMember) -> SiteMember {
+    let out = SiteMember { handle: m.handle, kind: m.kind, closed: m.closed }
+    for k in m.path { out.path.push(k) }
+    for x in m.elevation_points { out.elevation_points.push(x) }
+    for x in m.ids { out.ids.push(x) }
+    if m.read is .Some(r) {
+        out.read = .Some(ReadEdge {
+            flags: r.flags, points: r.points.clone(), inserted_z: r.inserted_z.clone(), plain: r.plain.clone(),
+            inserted: r.inserted.clone(), shape: r.shape.clone(),
+        })
+    }
+    move out
+}
+
+fn copy_members(members: [SiteMember], except: u64) -> Vec<SiteMember> {
+    let out = Vec.new<SiteMember>()
+    let i = 0u64
+    for m in members {
+        if i != except { out.push(copy_member(m)) }
+        i = i + 1u64
+    }
+    move out
+}
+
+fn met_line(members: [SiteMember]) -> Option<(u64, bool)> {
+    if members.is_empty() { return .None }
+    let k = members.len() - 1u64
+    let line = members[k]
+    if line.path.is_empty() { return .None }
+    let ends = [xy(line.path[0u64]), xy(line.path[line.path.len() - 1u64])]
+    for side in 0u64..2u64 {
+        if side == 1u64 && line.closed_path() { break }
+        for o in 0u64..k {
+            if members[o].kind != .FeatureLine { continue }
+            for q in members[o].path {
+                if same_name_point(xy(q), ends[side]) { return .Some((o, side == 1u64)) }
+            }
+        }
+    }
+    .None
+}
+
+fn run_holds(run: SiteRun, node: i32) -> bool {
+    for v in run.vertices { if v.node == node { return true } }
+    false
+}
+
+fn run_owns(run: SiteRun, node: i32) -> bool {
+    for v in run.vertices { if v.node == node && !v.inserted { return true } }
+    false
+}
+
+fn crossings_on(a: Arranged, o: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for v in a.edges[o].vertices {
+        if !v.inserted { continue }
+        let i = v.node.to_u64() - 1u64
+        if kept_handle(out.view_of(), i) { continue }
+        let own = false
+        for e in a.edges { if run_owns(e, v.node) { own = true } }
+        if !own { out.push(i) }
+    }
+    move out
+}
+
+priv fn drawn_state(members: [SiteMember], outside: i32, j: u64, closed: bool) -> Option<Arranged> {
+    let k = members.len() - 1u64
+    let prefix = copy_member(members[k])
+    prefix.path.truncate(j)
+    prefix.elevation_points.truncate(j)
+    prefix.closed = closed
+    if prefix.kind == .ClosedLotLine && !closed { prefix.kind = .LotLine }
+    if !closed && prefix.path.len() > 0u64 { prefix.path[prefix.path.len() - 1u64].bulge = 0.0 }
+    let all = copy_members(members, k)
+    all.push(move prefix)
+    arranged_of(all.view_of(), outside)
+}
+
+priv fn drawn_times(line: SiteMember, j: u64) -> u64 {
+    (if j == 2u64 { 3u64 } else { 2u64 }) + (if line.path[j - 2u64].z == 0.0 { 1u64 } else { 0u64 })
+}
+
+priv fn made_by(members: [SiteMember], outside: i32, before: Arranged, j: u64, closed: bool) -> Option<(i32, i32)> {
+    let k = members.len() - 1u64
+    let a = drawn_state(members, outside, j, closed) ?? return .None
+    let own = Vec.new<i32>()
+    for v in a.edges[k].vertices { if !v.inserted && v.node.to_u64() > before.nodes.len() { own.push(v.node) } }
+    own.sort()
+    let count = 0u64
+    for i in 0u64..own.len() { if i == 0u64 || own[i] != own[i - 1u64] { count = count + 1u64 } }
+    .Some((a.nodes.len().to_i32() - before.nodes.len().to_i32() - count.to_i32(), a.next_face - before.next_face))
+}
+
+priv fn place_point(mut d: DrawnIds, before: Arranged, line: SiteMember, i: u64) {
+    d.own.push(d.nodes)
+    for q in before.nodes { if same_name_point(flat(q), xy(line.path[i])) { return } }
+    d.nodes = d.nodes + 1i32
+}
+
+priv fn put_event(mut d: DrawnIds, made: (i32, i32)) {
+    d.crossings = d.nodes
+    d.nodes = d.nodes + made.0
+    d.face_skip = d.faces
+    d.faces = d.faces + made.1
+}
+
+priv fn put_again(mut d: DrawnIds, members: [SiteMember], outside: i32, j: u64) -> bool {
+    let met = d.met ?? return true
+    let o = met.0
+    let a = drawn_state(members, outside, j, false) ?? return false
+    let others = copy_members(members, o)
+    let b = drawn_state(others.view_of(), outside, j, false) ?? return false
+    d.met_crossings = d.nodes
+    d.nodes = d.nodes + crossings_on(a, o).len().to_i32()
+    d.met_faces = d.faces
+    if a.faces.len() > b.faces.len() { d.faces = d.faces + (a.faces.len() - b.faces.len()).to_i32() }
+    true
+}
+
+fn drawn_numbering(members: [SiteMember], outside: i32) -> Option<DrawnIds> {
+    let k = members.len() - 1u64
+    let line = members[k]
+    let n = line.path.len()
+    if n < 2u64 { return .None }
+    let before = arranged_of(members[0u64..k], outside) ?? return .None
+    let d = DrawnIds {}
+    d.met = met_line(members)
+    place_point(mut d, before, line, 0u64)
+    place_point(mut d, before, line, 1u64)
+    let met = false
+    let at_end = false
+    if d.met is .Some(m) { met = true; at_end = m.1 }
+    let j = 2u64
+    while j <= n {
+        if j > 2u64 { place_point(mut d, before, line, j - 1u64) }
+        let times = drawn_times(line, j)
+        let made = made_by(members, outside, before, j, false) ?? return .None
+        for t in 0u64..times {
+            put_event(mut d, made)
+            if t == 1u64 && met && ((j == 2u64 && !at_end) || (j == n && at_end)) {
+                if !put_again(mut d, members, outside, j) { return .None }
+            }
+        }
+        j = j + 1u64
+    }
+    if line.closed_path() {
+        let made = made_by(members, outside, before, n, true) ?? return .None
+        put_event(mut d, made)
+    }
+    if met && at_end && !put_again(mut d, members, outside, n) { return .None }
+    .Some(move d)
+}
+
+fn split_key(a: Arranged, k: u64, mine: [u64], node_ids: [i32], i: u64) -> (i32, u64) {
+    let best = (2147483647i32, 0xFFFFFFFFu64)
+    let o = 0u64
+    for edge in a.edges {
+        if o != k {
+            let at = 0u64
+            let count = edge.vertices.len()
+            while at < count && edge.vertices[at].node.to_u64() - 1u64 != i { at = at + 1u64 }
+            if at < count {
+                let j = at
+                while j > 0u64 {
+                    j = j - 1u64
+                    let node = edge.vertices[j].node.to_u64() - 1u64
+                    if kept_handle(mine, node) { continue }
+                    let key = (node_ids[node], o)
+                    if key.0 < best.0 || (key.0 == best.0 && key.1 < best.1) { best = key }
+                    break
+                }
+            }
+        }
+        o = o + 1u64
+    }
+    best
+}
+
+priv struct Touch {
+    faces: Vec<i32> = Vec.new<i32>()
+    across: Option<(i32, i32)> = .None
+}
+
+priv fn touches_at(before: Arranged, p: model.types.Vec2, way: Option<model.types.Vec2>) -> Touch {
+    let out = Touch {}
+    for e in before.edges {
+        let i = 0u64
+        while i + 1u64 < e.vertices.len() {
+            let w = e.vertices[i]
+            let s = before.point(w.node)
+            let q = before.point(e.vertices[i + 1u64].node)
+            i = i + 1u64
+            let d = model.types.Vec2 { x: q.x - s.x, y: q.y - s.y }
+            let len2 = d.x * d.x + d.y * d.y
+            if len2 == 0.0 { continue }
+            let t = ((p.x - s.x) * d.x + (p.y - s.y) * d.y) / len2
+            let off = (p.x - s.x) * d.y - (p.y - s.y) * d.x
+            if t < -1e-9 || t > 1.0 + 1e-9 || std.f64.abs(off) > 1e-6 * std.f64.sqrt(len2) { continue }
+            out.faces.push(w.left)
+            out.faces.push(w.right)
+            if t > 1e-9 && t < 1.0 - 1e-9 && out.across is .None {
+                if way is .Some(g) {
+                    out.across = .Some(if d.x * g.y - d.y * g.x > 0.0 { (w.left, w.right) } else { (w.right, w.left) })
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn face_after(touch: [Touch], i: u64) -> Option<i32> {
+    if touch[i].across is .Some(f) { return .Some(f.0) }
+    let j = i + 1u64
+    while j < touch.len() {
+        if touch[j].across is .Some(f) { return .Some(f.1) }
+        j = j + 1u64
+    }
+    .None
+}
+
+fn piece_order(a: Arranged, before: Arranged, k: u64, new: [u64]) -> Vec<u64> {
+    let line = a.edges[k].vertices.view_of()
+    let touch = Vec.new<Touch>()
+    for i in 0u64..line.len() {
+        let p = a.point(line[i].node)
+        let way = Option<model.types.Vec2>.None
+        if i + 1u64 < line.len() {
+            let q = a.point(line[i + 1u64].node)
+            way = .Some(model.types.Vec2 { x: q.x - p.x, y: q.y - p.y })
+        }
+        touch.push(touches_at(before, p, way))
+    }
+    let order = Vec.new<u64>()
+    let pieces = Vec.new<(u64, u64)>()
+    pieces.push((0u64, if line.len() == 0u64 { 0u64 } else { line.len() - 1u64 }))
+    while !pieces.is_empty() {
+        let (lo, hi) = pieces[pieces.len() - 1u64]
+        pieces.truncate(pieces.len() - 1u64)
+        if hi <= lo + 1u64 { continue }
+        let face = face_after(touch.view_of(), lo)
+        let inner = Vec.new<u64>()
+        if face is .Some(f) {
+            for i in (lo + 1u64)..hi { if held(touch[i].faces.view_of(), f) { inner.push(i) } }
+        }
+        if inner.is_empty() { for i in (lo + 1u64)..hi { inner.push(i) } }
+        if inner.is_empty() { continue }
+        let best = inner[0u64]
+        for i in inner {
+            let p = a.point(line[i].node)
+            let q = a.point(line[best].node)
+            if p.x < q.x || (p.x == q.x && p.y < q.y) { best = i }
+        }
+        let node = line[best].node.to_u64() - 1u64
+        if kept_handle(new, node) && !kept_handle(order.view_of(), node) { order.push(node) }
+        pieces.push((best, hi))
+        pieces.push((lo, best))
+    }
+    let rest = Vec.new<u64>()
+    for i in new { if !kept_handle(order.view_of(), i) { rest.push(i) } }
+    for i in rest { order.push(i) }
+    move order
+}
+
+fn renumbered(next: SiteState, id: i32, skip: i32) -> i32 {
+    for item in next.face_map { if item.0 == id { return item.1 } }
+    if id >= next.face_next.0 { next.face_next.1 + skip + id - next.face_next.0 } else { id }
+}
+
+fn SiteState.number_faces(next: SiteState, mut a: Arranged) {
+    if next.face_map.is_empty() && next.drawn is .None { return }
+    let skip = 0i32
+    if next.drawn is .Some(d) { skip = d.face_skip }
+    for i in 0u64..a.face_ids.len() { a.face_ids[i] = renumbered(next, a.face_ids[i], skip) }
+    let drawn = false
+    let faces = 0i32
+    if next.drawn is .Some(d) {
+        drawn = true
+        faces = d.faces
+        if d.met is .Some(m) {
+            if m.1 {
+                let o = m.0
+                let fresh = next.face_next.1 + d.face_skip
+                let renewed = next.face_next.1 + d.met_faces
+                let sides = Vec.new<i32>()
+                if o < a.edges.len() {
+                    for v in a.edges[o].vertices {
+                        if sides.is_empty() || sides[sides.len() - 1u64] != v.left { sides.push(v.left) }
+                        if sides[sides.len() - 1u64] != v.right { sides.push(v.right) }
+                    }
+                }
+                for f in sides {
+                    if f < 1i32 || f.to_u64() > a.face_ids.len() { continue }
+                    let id = a.face_ids[f.to_u64() - 1u64]
+                    if id >= fresh && id < next.face_next.1 + d.met_faces && renewed < next.face_next.1 + d.faces {
+                        a.face_ids[f.to_u64() - 1u64] = renewed
+                        renewed = renewed + 1i32
+                    }
+                }
+            }
+        }
+    }
+    a.next_face = if drawn { next.face_next.1 + faces } else { renumbered(next, a.next_face, skip) }
+}
+
+fn member_edge_ids(next: SiteState, count: u64) -> Vec<i32> {
+    let ids = Vec.new<i32>()
+    for id in next.edge_ids { if ids.len() < count { ids.push(id) } }
+    let free = 1i32
+    for id in ids { if id + 1i32 > free { free = id + 1i32 } }
+    if next.next_edge > free { free = next.next_edge }
+    while ids.len() < count {
+        ids.push(free)
+        free = free + 1i32
+    }
+    move ids
+}
