@@ -54,6 +54,7 @@ For CPU profiling, build the benchmark with `--symbols` and run `perf record -e 
 | [Copy nested blocks](nested/README.md) | 8,192 inserts | 14.82 ms | 2.39 ms | 6.20× |
 | [Mirror a selection](batch/README.md) | 65,536 lines | 23.49 ms | 5.57 ms | 4.22× |
 | [Bridge mesh seams](gaps/README.md) | 2,048 pairs | 754.57 ms | 24.04 ms | 31.39× |
+| [Resolve nested placements](hierarchy/README.md) | 8,192 nodes | 408.623 ms | 0.30627 ms | 1,334.19× |
 | [Clip a patterned hatch](hatches/README.md) | 16,384 holes | 4,576.47 ms | 101.73 ms | 44.99× |
 | [Build dimension pictures](dimensions/README.md) | 16,384 pictures | 1,566.89 ms | 38.11 ms | 41.11× |
 | [Draw stroke labels](lettering/README.md) | 100,000 labels | 1,380.84 ms | 162.49 ms | 8.50× |
