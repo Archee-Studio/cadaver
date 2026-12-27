@@ -63,3 +63,5 @@ A move keeps the stored angles of an arc, where acadrust brings them into one tu
 ## Escapes in text
 
 Before R2007, `\U+XXXX` in a drawing stands for a character its code page cannot hold, and Vellum decodes it. From R2007 on text is Unicode, so the same letters are what a person typed and Vellum keeps them as text, as acadrust does.
+
+In a DXF, `\U+` escapes in names are decoded in every version, a byte that is not UTF-8 in a drawing with no code page reads as Windows-1252, ANSI_1361 is Johab, a code page counts without `$ACADVER` and in binary files, and names lose their outer spaces. A damaged value that starts with a number is read where acadrust drops it, and a point keeps its readable coordinates.
