@@ -1,0 +1,204 @@
+namespace dwg.headers
+
+const PAGE_MARK: u32 = 0x4163043Bu32
+const PAGE_KEY: u32 = 0x4164536Bu32
+const FALLBACK_PAGE: u64 = 0x7400u64
+const SALVAGE_SECTION_BYTES: u64 = 536870912u64
+const MOST_PAGES: u64 = 65536u64
+const MOST_SECTIONS: u64 = 64u64
+
+pub struct Salvage {
+    pub sections: DwgSections
+    pub problems: Vec<str> = Vec.new<str>()
+    pub solids_damaged: bool = false
+}
+
+pub fn salvage_sections(data: [u8]) -> Salvage fails { DwgHeaderError } {
+    let version = detect_version(data)
+    if version == .Unknown || version.is_pre_r13() || data.len() < 0x80u64 {
+        fail DwgHeaderError { msg: "The file header is gone, so nothing in this file can be read" }
+    }
+    if version <= .AC1015 { return salvage_locators(data, version) }
+    let whole: Option<DwgSections> = try { .Some(extract_extended(data)?) } catch { DwgHeaderError { .. } => .None }
+    if whole is .Some(sections) {
+        if sections.objects.len() > 0u64 && (sections.handles.len() > 0u64 || version == .AC1021) {
+            let found = Salvage { sections: move sections }
+            if version != .AC1021 { check_pages(data, mut found) }
+            return found
+        }
+    }
+    if version == .AC1021 {
+        fail DwgHeaderError { msg: "The section map of this R2007 drawing is damaged, and nothing else says where its data is" }
+    }
+    salvage_pages(data, version)
+}
+
+priv fn salvage_locators(data: [u8], version: model.types.DxfVersion) -> Salvage {
+    let out = is_empty_sections(version, data[0x0Bu64], read_u16_le(data, 0x13u64), true)
+    let problems = Vec.new<str>()
+    let count = read_u32_le(data, 0x15u64).to_u64()
+    if count > 6u64 {
+        problems.push("section locator table")
+        count = 6u64
+    }
+    let i = 0u64
+    while i < count {
+        let pos = 0x19u64 + i * 9u64
+        i = i + 1u64
+        let num = data[pos]
+        let at = read_u32_le(data, pos + 1u64).to_u64()
+        let size = read_u32_le(data, pos + 5u64).to_u64()
+        if size == 0u64 { continue }
+        if at >= data.len() || size > data.len() - at {
+            problems.push("a section runs past the end of the file")
+        }
+        if num == 0u8 { out.header = clone_range(data, at, size) }
+        else if num == 1u8 { out.classes = clone_range(data, at, size) }
+        else if num == 2u8 { out.handles = clone_range(data, at, size) }
+        else if num == 4u8 { out.template = clone_range(data, at, size) }
+        else if num == 5u8 { out.aux_header = clone_range(data, at, size) }
+    }
+    out.objects = clone_range(data, 0u64, data.len())
+    Salvage { sections: move out, problems: move problems }
+}
+
+@derive(Copy)
+struct FoundPage {
+    section: u32
+    start: u64
+    payload: u64
+    size: u64
+    checksum: u32
+}
+
+priv fn found_pages(data: [u8]) -> Vec<FoundPage> {
+    let pages = Vec.new<FoundPage>()
+    let at = AC18_DATA_START
+    let held_bytes = 0u64
+    while at + AC18_DATA_HEADER_LEN <= data.len() && pages.len() < MOST_PAGES && held_bytes <= data.len() * 2u64 {
+        let key = PAGE_KEY ^ (at & 0xFFFFFFFFu64).to_u32()
+        if (read_u32_le(data, at) ^ key) == PAGE_MARK {
+            let section = read_u32_le(data, at + 4u64) ^ key
+            let size = (read_u32_le(data, at + 8u64) ^ key).to_u64()
+            let start = (read_u32_le(data, at + 16u64) ^ key).to_u64()
+            if size > 0u64 && size <= AC18_MAX_DATA_PAGE_COMP && start < SALVAGE_SECTION_BYTES {
+                let payload = at + AC18_DATA_HEADER_LEN
+                let held = if size <= data.len() - payload { size } else { data.len() - payload }
+                let checksum = read_u32_le(data, at + 28u64) ^ key
+                pages.push(FoundPage { section, start, payload, size: held, checksum })
+                held_bytes = held_bytes + held
+            }
+        }
+        at = at + 0x20u64
+    }
+    pages
+}
+
+priv fn page_span(pages: [FoundPage], section: u32) -> u64 {
+    let span = 0u64
+    for a in pages {
+        if a.section != section || a.start == 0u64 { continue }
+        if span == 0u64 || a.start < span { span = a.start }
+    }
+    if span == 0u64 || span > DATA_PAGE { FALLBACK_PAGE } else { span }
+}
+
+priv fn assemble(data: [u8], pages: [FoundPage], section: u32) -> Vec<u8> {
+    let span = page_span(pages, section)
+    let end = 0u64
+    for p in pages {
+        if p.section == section && p.start + span > end { end = p.start + span }
+    }
+    if end > SALVAGE_SECTION_BYTES || end > data.len() * 64u64 { return Vec.new<u8>() }
+    let out = Vec.filled<u8>(end, 0u8)
+    for p in pages {
+        if p.section != section || p.size == 0u64 { continue }
+        let raw = data[p.payload..p.payload + p.size]
+        let plain = bits.lz.decompress_ac18(raw, span)
+        if p.size == span && plain.len() < span { copy_page_into(mut out, end, p.start, raw) }
+        else { copy_page_into(mut out, end, p.start, plain.view_of()) }
+    }
+    out
+}
+
+priv fn starts_with(body: [u8], mark: [u8]) -> bool {
+    if body.len() < mark.len() { return false }
+    let i = 0u64
+    while i < mark.len() {
+        if body[i] != mark[i] { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn looks_like_handles(body: [u8]) -> bool {
+    if body.len() < 8u64 { return false }
+    let size = (body[0u64].to_u64() << 8u64) | body[1u64].to_u64()
+    if size < 4u64 || size > 2040u64 || size + 2u64 > body.len() { return false }
+    let stored = (body[size].to_u16() << 8u16) | body[size + 1u64].to_u16()
+    bits.crc.crc16(bits.crc.CRC16_SEED, body[0u64..size]) == stored
+}
+
+priv fn check_pages(data: [u8], mut found: Salvage) {
+    let pages = found_pages(data)
+    let store: [u8; 4] = [0x6Au8, 0x61u8, 0x72u8, 0x64u8]
+    let looked = Map.new<u32, bool>()
+    for p in pages {
+        if p.size > 0u64 && dwg.pages.adler32_checksum(0u32, data[p.payload..p.payload + p.size]) == p.checksum { continue }
+        if found.problems.is_empty() { found.problems.push("a data page with a wrong checksum") }
+        if looked.contains(p.section) || looked.len() >= MOST_SECTIONS { continue }
+        looked.insert(p.section, true)
+        let body = assemble(data, pages.view_of(), p.section)
+        if starts_with(body.view_of(), store[0u64..4u64]) {
+            found.solids_damaged = true
+            found.sections.acds.clear()
+        }
+    }
+    if !found.problems.is_empty() && !found.sections.acds.is_empty() && !starts_with(found.sections.acds.view_of(), store[0u64..4u64]) {
+        found.solids_damaged = true
+        found.sections.acds.clear()
+    }
+}
+
+priv fn salvage_pages(data: [u8], version: model.types.DxfVersion) -> Salvage {
+    let out = is_empty_sections(version, data[0x0Bu64], read_u16_le(data, 0x13u64), false)
+    let problems = Vec.new<str>()
+    problems.push("page map or data pages")
+    let pages = found_pages(data)
+    let seen = Map.new<u32, bool>()
+    let header_mark: [u8; 4] = [0xCFu8, 0x7Bu8, 0x1Fu8, 0x23u8]
+    let class_mark: [u8; 4] = [0x8Du8, 0xA1u8, 0xC4u8, 0xB8u8]
+    let object_mark: [u8; 4] = [0xCAu8, 0x0Du8, 0x00u8, 0x00u8]
+    let data_store_mark: [u8; 4] = [0x6Au8, 0x61u8, 0x72u8, 0x64u8]
+    let largest = Vec.new<u8>()
+    for p in pages {
+        if seen.contains(p.section) || seen.len() >= MOST_SECTIONS { continue }
+        seen.insert(p.section, true)
+        let body = assemble(data, pages.view_of(), p.section)
+        if starts_with(body.view_of(), header_mark[0u64..4u64]) { out.header = move body }
+        else if starts_with(body.view_of(), class_mark[0u64..4u64]) { out.classes = move body }
+        else if starts_with(body.view_of(), object_mark[0u64..4u64]) { out.objects = move body }
+        else if starts_with(body.view_of(), data_store_mark[0u64..4u64]) { out.acds = move body }
+        else if looks_like_handles(body.view_of()) { out.handles = move body }
+        else if body.len() > largest.len() { largest = move body }
+    }
+    if out.objects.is_empty() { out.objects = move largest }
+    let found = Salvage { sections: move out, problems: move problems }
+    check_pages(data, mut found)
+    found
+}
+
+pub fn sentinel_section_ok(body: [u8]) -> bool {
+    if body.len() < 38u64 { return false }
+    let at = 20u64
+    while at + 16u64 <= body.len() {
+        let k = 0u64
+        while k < 16u64 && body[at + k] == (body[k] ^ 0xFFu8) { k = k + 1u64 }
+        if k == 16u64 {
+            let stored = body[at - 2u64].to_u16() | (body[at - 1u64].to_u16() << 8u16)
+            return bits.crc.crc16(bits.crc.CRC16_SEED, body[16u64..at - 2u64]) == stored
+        }
+        at = at + 1u64
+    }
+    false
+}
