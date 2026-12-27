@@ -88,7 +88,13 @@ See [dynamic block properties](dynamic-blocks.md) for saved parameter values and
 
 A `Registered` result distinguishes point cloud definitions and color ramps, render settings and backgrounds, motion paths, section and detail styles, model views, object data records and context managers. A point count joins two raw 32-bit words. A model view keeps every model, each sketch's geometry, references and path data. A view standard uses five values in R2010 and six from R2013.
 
-External references are data only. The reader never opens a linked file, connects to a data source or executes project content. A project record exposes its declared size and inline bytes if present. An external project section remains in the source drawing. Spatial indexes remain opaque.
+External references are data only. The reader never opens a linked file, connects to a data source or executes project content. A project record exposes its declared size and inline bytes if present. An external project section remains in the source drawing. DWG spatial indexes remain opaque.
+
+## DXF index and dimension break objects
+
+`ExtendedDxfDoc.data_object(handle)` reads index timestamps as Julian day and milliseconds. It also exposes layer entries and their ID buffers, spatial index extents and references when available, partial viewing bounds, layer filters, dimension break points and data markers.
+
+Use `replace_data_object` to change an `INDEX` timestamp, the names in a `LAYERFILTER`, bounds in a `PARTIAL_VIEWING_INDEX` or points in a `BREAKDATA` record. Keep the original object references and version. Layer and spatial caches are read-only. Saving preserves their source records without rebuilding the caches.
 
 ## Editing dictionaries and XRecords
 

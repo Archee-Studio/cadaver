@@ -412,3 +412,15 @@ In R2018 use `drag_label` once on an unmodified section mark, a vertical group w
 `dwg.aec.add_alignment_label` creates station offsets, spiral labels and ordinary or indexed points of intersection. A fixed station label takes an XY point. A relative one takes the station and signed offset. Both need a marker. The drawing anchor is explicit for each label. For a spiral, supply the element ID, fractional position and stored anchor code. The writer checks the element kind against the alignment.
 
 `drag_label` stores the offset on the station label's existing override block. On an unmodified element label it adds a pair of null references. `set_label_collector` supports station, tangent, curve, spiral and ordinary intersection labels in their original reference layouts.
+
+### Catchments and drainage labels
+
+`dwg.aec.add_catchment` creates a named catchment in a new group. Reuse the collection handle to register more groups. The first catchment uses the drawing's style tree or installs the standard marker and intersection styles if the tree is missing. The native create form carries references for group, surface and style. The reader checks the referenced group class to distinguish this form from records with a leading extra reference. `rename_catchment` rewrites the name while preserving the other text, data and references.
+
+Supply a collector and a drawing point to `add_catchment_label`. Choose `Area` or `Flow`. `edit_catchment_label` accepts one flip on either form. On an unmodified area label it can also store a drag to an absolute location or text with a single collector text component. The drag is stored relative to the recorded point.
+
+### Mass haul
+
+`dwg.aec.add_mass_haul` links a line to a sample group and an existing mass haul line style. Supply a style body with its owner in the drawing. The writer does not generate a style. Curve points are station and volume in increasing station order. `set_haul_balance` inserts or replaces one adjustment strictly between two stations in an unstamped R2018 record. It checks that the original record encodes exactly before writing the new balance, display curve, indices and volume limits.
+
+`MassHaul.display` keeps the original sampled volumes intact and returns the display curve, including the vertical step at the balance station. `haul_crossing` with no datum uses the native zero crossing correction of 2⁻⁴⁰. Pass a datum explicitly for an ordinary level crossing.
