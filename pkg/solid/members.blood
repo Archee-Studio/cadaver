@@ -1,0 +1,196 @@
+namespace solid.split
+
+pub struct Piece {
+    pub bounds: model.types.BBox3 = model.types.BBox3.empty()
+    pub volume: f64 = 0.0
+    pub triangles: u64 = 0u64
+    indices: Vec<u64> = Vec.new<u64>()
+}
+
+pub struct Partition {
+    pub pieces: Vec<Piece> = Vec.new<Piece>()
+    pub stray_edges: u64
+    pub failed_caps: u64
+    mesh: Surface
+    ids: Vec<u64>
+}
+
+pub struct Members {
+    pub surfaces: Vec<Surface>
+    pub cancelled_pairs: u64
+}
+
+@derive(Copy, Eq, Hash)
+struct Link {
+    mask: u64
+    low: u64
+    high: u64
+}
+
+priv fn root(mut parent: Vec<u64>, id: u64) -> u64 {
+    let i = id
+    while parent[i] != i {
+        parent[i] = parent[parent[i]]
+        i = parent[i]
+    }
+    i
+}
+
+priv fn connected(ids: Vec<u64>, masks: Vec<u64>) -> Vec<u64> {
+    let parent = Vec.with_capacity<u64>(masks.len())
+    let edges = Map.with_capacity<Link, u64>(ids.len()/2u64)
+    let i = 0u64
+    while i < masks.len() {
+        parent.push(i)
+        let j = i*3u64
+        while j < i*3u64+3u64 {
+            let a = ids[j]
+            let b = ids[next(j)]
+            let key = Link { mask: masks[i], low: std.num.min(a, b), high: std.num.max(a, b) }
+            if edges.lookup(key) is .Some(other) {
+                let left = root(mut parent, i)
+                let right = root(mut parent, other)
+                parent[left] = right
+            } else { edges.insert(key, i) }
+            j = j+1u64
+        }
+        i = i+1u64
+    }
+    parent
+}
+
+priv fn Piece.append(mut piece: Piece, s: Surface, i: u64) {
+    let a = s.positions[i]
+    let b = s.positions[i+1u64]
+    let c = s.positions[i+2u64]
+    piece.bounds.expand_pt(a.x, a.y, a.z)
+    piece.bounds.expand_pt(b.x, b.y, b.z)
+    piece.bounds.expand_pt(c.x, c.y, c.z)
+    piece.volume = piece.volume + dot(a, cross(b, c))/6.0
+    piece.indices.push(i)
+    piece.triangles = piece.triangles+1u64
+}
+
+priv fn order(a: Piece, b: Piece) -> std.Ordering {
+    let low = compare(model.types.Vec3 { x: a.bounds.min_x, y: a.bounds.min_y, z: a.bounds.min_z },
+        model.types.Vec3 { x: b.bounds.min_x, y: b.bounds.min_y, z: b.bounds.min_z })
+    if !(low is .Equal) { return low }
+    let high = compare(model.types.Vec3 { x: a.bounds.max_x, y: a.bounds.max_y, z: a.bounds.max_z },
+        model.types.Vec3 { x: b.bounds.max_x, y: b.bounds.max_y, z: b.bounds.max_z })
+    if !(high is .Equal) { return high }
+    if a.indices[0u64] < b.indices[0u64] { .Less } else if a.indices[0u64] == b.indices[0u64] { .Equal } else { .Greater }
+}
+
+pub fn partition(points: [model.types.Vec3], normals: [model.types.Vec3], planes: [AxisPlane], tolerance: f64) -> Option<Partition> {
+    if planes.len() > 64u64 || tolerance < 0.0 || !std.f64.is_finite(tolerance) { return .None }
+    for plane in planes {
+        if plane.axis > 2u8 || !std.f64.is_finite(plane.at) { return .None }
+    }
+    let input = check_mesh(points)
+    let cuts = Cuts { mesh: weld(points, normals, 0.0, false), masks: Vec.with_capacity<u64>(input.triangles) }
+    let i = 0u64
+    while i < input.triangles {
+        cuts.masks.push(0u64)
+        i = i+1u64
+    }
+    let failed = 0u64
+    i = 0u64
+    for plane in planes {
+        let bit = 1u64 << i
+        let clipped = cut(mut cuts, plane, bit, tolerance)
+        cuts = move clipped
+        failed = failed + cap(mut cuts, plane, bit)
+        i = i+1u64
+    }
+    compact(mut cuts, planes, tolerance)
+    let ids = vertex_ids(cuts.mesh.positions.view_of())
+    let parent = connected(ids, cuts.masks)
+    let index = Map.new<u64, u64>()
+    let pieces = Vec.new<Piece>()
+    i = 0u64
+    while i < parent.len() {
+        let id = root(mut parent, i)
+        let slot = pieces.len()
+        if index.lookup(id) is .Some(existing) { slot = existing } else {
+            index.insert(id, slot)
+            pieces.push(move Piece {})
+        }
+        pieces[slot].append(cuts.mesh, i*3u64)
+        i = i+1u64
+    }
+    pieces.sort_unstable_by(|a, b| { order(a, b) })
+    .Some(Partition { mesh: move cuts.mesh, ids: move ids, pieces: move pieces,
+        stray_edges: input.open_edges+input.nonmanifold_edges, failed_caps: failed })
+}
+
+@derive(Copy, Eq, Hash)
+struct Face {
+    member: u64
+    first: u64
+    second: u64
+    third: u64
+}
+
+@derive(Copy)
+struct Balance {
+    even: u64 = 0u64
+    odd: u64 = 0u64
+}
+
+priv fn Partition.face(p: Partition, i: u64, member: u64) -> (Face, bool) {
+    let a = p.ids[i]
+    let b = p.ids[i+1u64]
+    let c = p.ids[i+2u64]
+    let low = std.num.min(a, std.num.min(b, c))
+    let high = std.num.max(a, std.num.max(b, c))
+    let middle = a+b+c-low-high
+    let second = if low == a { b } else if low == b { c } else { a }
+    (Face { member, first: low, second: middle, third: high }, second == middle)
+}
+
+pub fn Partition.join(p: Partition, assignments: [u64], count: u64) -> Option<Members> {
+    if count == 0u64 || assignments.len() != p.pieces.len() { return .None }
+    let index = Map.new<Face, u64>()
+    let seen = Vec.new<Balance>()
+    let i = 0u64
+    while i < p.pieces.len() {
+        let member = std.num.min(count-1u64, assignments[i])
+        for j in p.pieces[i].indices {
+            let (face, even) = p.face(j, member)
+            let k = seen.len()
+            if index.lookup(face) is .Some(id) { k = id } else {
+                index.insert(face, k)
+                seen.push(Balance {})
+            }
+            if even { seen[k].even = seen[k].even+1u64 } else { seen[k].odd = seen[k].odd+1u64 }
+        }
+        i = i+1u64
+    }
+    let pairs = 0u64
+    i = 0u64
+    while i < seen.len() {
+        let n = std.num.min(seen[i].even, seen[i].odd)
+        pairs = pairs+n
+        seen[i] = Balance { even: n, odd: n }
+        i = i+1u64
+    }
+    let surfaces = Vec.with_capacity<Surface>(count)
+    while surfaces.len() < count { surfaces.push(move Surface.new(0u64)) }
+    i = 0u64
+    while i < p.pieces.len() {
+        let member = std.num.min(count-1u64, assignments[i])
+        for j in p.pieces[i].indices {
+            let (face, even) = p.face(j, member)
+            let k = index.lookup(face) ?? return .None
+            if even && seen[k].even > 0u64 { seen[k].even = seen[k].even-1u64 }
+            else if !even && seen[k].odd > 0u64 { seen[k].odd = seen[k].odd-1u64 }
+            else {
+                surfaces[member].corner(p.mesh, j)
+                surfaces[member].corner(p.mesh, j+1u64)
+                surfaces[member].corner(p.mesh, j+2u64)
+            }
+        }
+        i = i+1u64
+    }
+    .Some(Members { surfaces: move surfaces, cancelled_pairs: pairs })
+}
