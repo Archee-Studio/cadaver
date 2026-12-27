@@ -260,6 +260,8 @@ When a new helix has only parameters, Vellum generates a bounded linear spline a
 
 Each `LwPolylineRow` stores an object plane. The vertices live in that plane at `elevation`. Groups 210, 220 and 230 carry the extrusion normal and group 39 carries the signed thickness. The default normal is positive Z. Bit 1 of group 70 closes the path and bit 128 continues its linetype across vertices.
 
+Plotting and explosion use the object plane for arcs and map straight edges into world coordinates. Moving or reflecting a path updates its plane and vertices together. Queries use the world bounds of the vertex rectangle, which can omit a bulge or stroke width extending beyond it.
+
 All four modern DWG writers share a single vertex encoder. The reader checks that each optional array fits the vertex count and that the record has enough bits before reading any vertices.
 
 ### Polyline vertex identifiers
