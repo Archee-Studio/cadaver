@@ -12,6 +12,12 @@
 - A broken drawing opens as far as it can, with a list of what was lost.
 - When a file and its written specification disagree, the file made by the original program wins, and the reason goes in this folder.
 
+## Stored thumbnails
+
+`vellum thumbnail plan.dwg image.bin` reads the header and preview container without decoding any drawing entities. It writes the original payload and reports `dib`, `png` or `wmf` and the byte count. DIB data has no BMP file header. A missing or invalid preview returns a nonzero exit code and leaves the output untouched.
+
+`dwg.preview.read` accepts a complete DWG byte slice. The full reader also exposes `CadDocument.preview`. R2000, R2004, R2007 and R2018 writers preserve this image and update its absolute offset. Editing the drawing does not regenerate the thumbnail. Clear the field to remove a stale image.
+
 ## File dependencies
 
 The DWG reader exposes `AcDb:FileDepList` as `CadDocument.file_dependencies`. R2004, R2007 and R2018 saves keep the feature name, filename, stored path, identifiers, timestamp in seconds since 1980, byte count, graphics flag and reference count. An empty identifier means the file did not supply one. Paths are metadata. Opening the drawing does not open the files they name.
