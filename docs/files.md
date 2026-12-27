@@ -20,6 +20,8 @@
 
 ## Summary information
 
+`CadDocument.code_page` selects the text encoding for native R2000 and R2004 DWG. Set it before writing, for example to `ANSI_932` for Japanese or `DOS850` for Western European text. The serial and parallel readers apply the stored page to drawing text, symbol names, registered applications and line type labels. R2004 summary and dependency records use the same page. Unrepresentable characters use Unicode escapes. Legacy DWG uses Windows-1252 for the ASCII and UTF-8 indices, matching acadrust. R2007 and newer DWG store Unicode directly.
+
 `CadDocument.summary_info` stores the eight built-in DWG text properties and an ordered list of custom name and value pairs. Repeated names keep their order. R2004 uses the drawing code page and Unicode escapes. R2007 and R2018 use UTF-16. A save writes at most 65,535 nonempty pairs. Each string has a 16-bit length including its terminator. Summary timestamps are not restored.
 
 ## File dependencies
@@ -179,6 +181,8 @@ vellum convert drawing.dwg drawing.dxf dxf --shx panel.shx
 vellum convert drawing.dxf drawing.dwg dwg-ac32 --shx panel.shx
 vellum convert drawing.dxf view.svg svg --shx panel.shx
 ```
+
+The same option accepts UTF-8 shape source. For a style naming `panel.shx`, pass `--shx panel.shp` to compile the source in memory. The library provides `plot.shx.load_font(bytes)` for either input and `plot.shx.compile_shp(bytes)` for a shapes 1.0 byte stream. The compiler recomputes record lengths, reads a leading zero as hexadecimal and preserves signed arc direction. File size is limited to 8 MiB. Shape numbers and compiled record lengths must fit in 16 bits.
 
 Repeat `--shx` for each shape file. The command matches the filename to the shape STYLE and only opens files you specify. When a DXF omits the STYLE, the first supplied font containing the name wins. Conversion to R2018 DWG or modern DXF fails if the destination needs a missing shape number or name. A plot skips unresolved shapes.
 
@@ -412,3 +416,9 @@ Open a `dwg.lazy.DwgIndex` and call `dwg.filer.read(index, handle)` for an R2010
 The generic reader recognizes named prefixes for Vehicle Tracking, spatial indexes, IDW, Map resources and DM classes. It infers the remaining bit, integer and double boundaries with a minimum-cost parse. A read succeeds only if re-encoding reproduces the entire body and handle bit count. Several interpretations can have the same bytes. Use a class-specific reader when the meaning of a field matters.
 
 For a raw record use `dwg.filer.decode` and `dwg.filer.encode` with the body after the size headers and before the CRC. The handle bit count includes the final padding. The low-level writer preserves the original common data and appends the supplied tail bits before byte alignment. A longer tail can decode as an extra reference.
+
+## Built-in stroke font
+
+Vellum uses Acadrust Stroke for built-in lettering. The cap height is 72 units and the descender is 20 units. The 202 glyphs include distinct lowercase letters, accented forms, fractions and engineering symbols. The digits have equal advances. Use `plot.shx.builtin_shx()` for a compiled shapes 1.0 font or `plot.shx.builtin_shp()` for its text source.
+
+The renderer stores 277 distinct paths. The glyph table gives each character its path range and advance. Printable ASCII has a direct index. Other code points use a presence mask and a population count within a 64-code block. Horizontal text scales the precomputed bounds. Rotated text computes bounds from transformed strokes. See the [Linux lettering benchmark](../bench/lettering/README.md).
