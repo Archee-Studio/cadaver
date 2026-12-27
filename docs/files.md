@@ -377,7 +377,7 @@ Vellum refuses a file that acadrust reads in part: a face that names a missing v
 
 ### Mesh output
 
-`vellum convert input part.glb glb` writes mesh output from a drawing or a mesh file. The targets are `glb`, `gltf` with a `.bin` beside it, `fbx` (ASCII 7.4), `obj` with a `.mtl` beside it, `dae` and `stl` (binary).
+`vellum convert input part.glb glb` writes mesh output from a drawing or a mesh file. The targets are `glb`, `gltf` with a `.bin` beside it, `fbx` (binary 7.4, which Blender opens), `fbx-ascii`, `obj` with a `.mtl` beside it, `dae` and `stl` (binary).
 
 | Target | Unit | Up axis |
 | --- | --- | --- |
@@ -389,7 +389,7 @@ A mesh file keeps its node names, hierarchy, materials, normals and texture coor
 
 A drawing gives the faces of the GLB model export as one object per block name used by a model-space insert, and one per layer for the rest, with layer colors and normals. acadrust makes one object per insert. A drawing with more than 128 such block names gets objects per layer only, with a warning. Each block name costs one more pass over the drawing. A drawing with no faces is refused.
 
-In Blood, build a `solid.drawing.Scene` with a mesh reader or with `scene_drawing`, then call `write_scene_glb`, `write_scene_gltf`, `write_scene_fbx`, `write_scene_obj`, `write_scene_collada` or `write_scene_stl`.
+In Blood, build a `solid.drawing.Scene` with a mesh reader or with `scene_drawing`, then call `write_scene_glb`, `write_scene_gltf`, `write_scene_fbx_binary`, `write_scene_fbx` (ASCII), `write_scene_obj`, `write_scene_collada` or `write_scene_stl`.
 
 ### Mesh seams
 
