@@ -456,3 +456,11 @@ On readback, `scan.network.connected_part(handle, index)` follows reciprocal con
 For R2018, `dwg.aec.set_pipe_values` takes optional start and end coordinates. It rejects a move of a connected pipe. Use `set_pipe_slope` with `.Rise(ratio)` or `.Fall(ratio)` to adjust only the end elevation over the horizontal distance. Vertical pipes have no plan slope.
 
 `set_structure_values` takes an optional insertion point and optional rotation in radians. Moving a junction translates the attached pipe ends in plan and preserves their elevations. The edit also moves the four plan arcs of a null structure. For a pipe with two connectors their order determines which end to move. For a single connector the nearest end in plan moves. An equal distance fails the edit. The writer checks all affected records before replacing them together.
+
+### Pressure networks
+
+Call `dwg.aec.install_pressure_catalog(mut objects)` to install the default pressure parts list and styles. The catalog can share a drawing with the gravity catalog. Use the returned list when creating a pressure `System`.
+
+`dwg.civil_network.pressure_part_descriptions()` returns the 12 pipe sizes followed by 182 elbows, tees, crosses and gate valves. Pass a `PressureRun` to `add_pressure_pipe(mut objects, mut system, catalog, move pipe)`. It uses the nominal diameter in inches, supplies the catalog links and accepts a bulge for an arc. Use `add_pressure_part(mut doc, mut objects, mut system, catalog, part)` with a `PressurePart` selected by description. Each size shares a definition, a solid block built from the catalog extents and a plan symbol made of arcs or lines. The solid is a bounding box.
+
+Use `connect_pressure_parts(mut objects, first, first_port, second, second_port)` before writing the system. Ports use zero-based indices. Both ports must be free, in the same network and within one millionth of a drawing unit in 3D. Both connections are recorded together. When reading, use the port's `connected_handle` and `connected_port` to find its peer.
