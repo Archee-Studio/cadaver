@@ -1,0 +1,675 @@
+namespace sdk
+
+pub struct Written {
+    pub inventory: Inventory = Inventory {}
+    pub unkept: Inventory = Inventory {}
+    pub unnamed: Inventory = Inventory {}
+}
+
+pub struct Inventory {
+    pub total: u64 = 0u64
+    pub names: Vec<str> = Vec.new<str>()
+    pub counts: Vec<u64> = Vec.new<u64>()
+}
+
+fn unreadable(msg: str) -> Error {
+    Error { msg: "$msg. If the file is damaged, cadaver recover may read part of it" }
+}
+
+priv fn custom_dictionaries(entries: [(str, u64)]) -> bool {
+    for entry in entries {
+        if entry.0.split(":").len() > 1u64 { continue }
+        let key = std.text.ascii_upper_str(entry.0)
+        if key != "ACDBVARIABLEDICTIONARY" && model.doc.object_kind(key) == "" && key != "ACAD_LAYOUT" && key != "ACAD_PLOTSTYLENAME" && key != "ACAD_IMAGE_DICT" { return true }
+    }
+    false
+}
+
+priv fn holds_styles(named: [(str, u64)]) -> bool {
+    for entry in named {
+        let key = std.text.upper(entry.0)
+        if key == "ACAD_SCALELIST" || key == "ACAD_MLEADERSTYLE" || key == "ACAD_TABLESTYLE" || key == "ACAD_VISUALSTYLE" || key == "ACAD_DETAILVIEWSTYLE" { return true }
+    }
+    false
+}
+
+priv fn referenced_profiles(d: model.doc.CadDocument, e: model.extended.Entities, handles: [u64]) -> Vec<model.surfaces.Profile> {
+    let out = Vec.new<model.surfaces.Profile>()
+    for handle in handles {
+        let profile = dwg.dynamic.entity_profile(d, e, handle) ?? return Vec.new<model.surfaces.Profile>()
+        out.push(move profile)
+    }
+    out
+}
+
+priv fn definition_class(class: str) -> bool {
+    class.starts_with("ACDBASSOC") || class.starts_with("ASSOC") || class.starts_with("ACDBPERSSUBENT") ||
+        class == "PERSUBENTMGR" || class == "ACDBPERSUBENTMGR" || class == "DIMASSOC" || class.starts_with("BLOCK") ||
+        class.starts_with("ACSH_") || class.starts_with("ACDB_BLOCKREPRESENTATION") || class.starts_with("ACDB_DYNAMICBLOCK") ||
+        class == "ACAD_EVALUATION_GRAPH" || class.ends_with("CONTEXTDATA_CLASS")
+}
+
+priv fn associative(move data: dxf.extended.Association, h: u64, name: str) -> dwg.dynamic.DefinitionRecord {
+    let body: dwg.dynamic.Component = match move data {
+        .Action(a) => return .Associative(move a),
+        .Network(a) => return .Network(move a),
+        .Variable(v) => return .Variable(move v),
+        .Group(g) => return .Group(move g),
+        .Dependency(d) => return .Dependency(h, move d),
+        .Surface(s) => .Surface(move s),
+        .Annotation(a) => .Annotation(move a),
+        .ArrayParameters(_, items, shape) => .ArrayParameters(move items, shape),
+        .Array(a) => .Array(move a),
+        .Implied(v, version) => .Implied(v, version),
+        .Center(_, v, legacy, version) => .Center(v, move legacy, version),
+        .View(v, version, rep, kind, angle) => .View(v, version, rep, kind, angle),
+        .Dimension(d) => .Dimension(move d),
+        .DimensionBody(version, base, label, v) => .DimensionBody(version, base, move label, v),
+        .Parameter(_, p) => .Parameter(move p),
+        .Manager(s) => .Subentities(move s),
+    }
+    .Component(h, name.clone(), move body)
+}
+
+priv fn Drawing.seal_definitions(mut drw: Drawing) {
+    let wanted = for item in drw.doc.attached.items {
+        if !item.entity && definition_class(item.class) { break true }
+    } else { false }
+    if !wanted { return }
+    let classes = model.classes.Registry {}
+    let _ = classes.update_defaults()
+    for found in move dxf.extended.read_definitions(drw.doc.raw_source.view_of()) {
+        let at = drw.doc.attached.find(found.handle) ?? continue
+        if !(drw.doc.attached.items[at].body is .Other) { continue }
+        let name = drw.doc.attached.items[at].class.clone()
+        let prefixed = if classes.by_name(name) is .Some(_) { name.clone() } else { "ACDB$name" }
+        let entry = classes.by_name(prefixed) ?? continue
+        let extension = drw.doc.attached.items[at].extension
+        let reactors = drw.doc.attached.items[at].reactors.clone()
+        if found.context is .Some(leaf) {
+            let owner = drw.doc.attached.items[at].owner
+            let stored = dwg.write.seal_context(leaf, entry, found.handle, owner, extension, reactors.view_of(), drw.doc.version) ?? continue
+            stored.dxf_name = name.clone()
+            drw.doc.attached.items[at].body = .Stored(move stored)
+            continue
+        }
+        let made: Option<(dwg.dynamic.DefinitionRecord, u64)> = match move found.record {
+            .Some(r) => {
+                let owner = r.owner
+                .Some((associative(move r.data, found.handle, name), owner))
+            }
+            .None => dwg.dynamic.from_groups(name, found.handle, found.groups.view_of()),
+        }
+        let (def, owner) = match move made {
+            .Some(pair) => move pair
+            .None => continue
+        }
+        let stored = dwg.write.seal(def, entry, found.handle, owner, extension, reactors.view_of(), drw.doc.version) ?? continue
+        stored.dxf_name = name.clone()
+        drw.doc.attached.items[at].owner = owner
+        drw.doc.attached.items[at].body = .Stored(move stored)
+    }
+}
+
+priv fn Drawing.keep_model_records(mut drw: Drawing) {
+    if drw.extended is .None { return }
+    let ext = match move drw.extended {
+        .Some(held) => move held
+        .None => model.extended.Entities.new()
+    }
+    edit.loft.restore_inputs(drw.doc, mut ext)
+    edit.history.restore_surface(drw.doc, mut ext)
+    for target in edit.loft.surfaces(ext) {
+        let (owner, at) = target
+        if ext.surfaces[at].profiles.is_empty() && ext.surfaces[at].guides.is_empty() && ext.surfaces[at].path.bits == 0u64 {
+            if edit.loft.references(drw.doc, owner) is .Some(found) {
+                let sections = referenced_profiles(drw.doc, ext, found.sections.view_of())
+                let guides = referenced_profiles(drw.doc, ext, found.guides.view_of())
+                let path = dwg.dynamic.entity_profile(drw.doc, ext, found.path) ?? model.surfaces.Profile {}
+                ext.surfaces[at].profiles = move sections
+                ext.surfaces[at].guides = move guides
+                ext.surfaces[at].path = move path
+            }
+        }
+        let inputs = edit.loft.inputs_of(ext.surfaces[at])
+        for i in 0u64..inputs.sections.len() { inputs.sections[i] = dwg.dynamic.current_profile(inputs.sections[i]) }
+        for i in 0u64..inputs.guides.len() { inputs.guides[i] = dwg.dynamic.current_profile(inputs.guides[i]) }
+        inputs.path = dwg.dynamic.current_profile(inputs.path)
+        edit.loft.store_inputs(mut drw.doc, owner, inputs)
+    }
+    edit.history.store_surface(mut drw.doc, ext)
+    drw.extended = .Some(move ext)
+}
+
+fn Drawing.read_attached(mut drw: Drawing, all: bool) {
+    if drw.format != .Dwg {
+        drw.doc.controls = dxf.extended.read_attached(drw.doc.raw_source.view_of(), mut drw.doc.attached)
+        if drw.doc.named_dictionaries.is_empty() { drw.doc.named_dictionaries = drw.doc.attached.named() }
+        drw.seal_definitions()
+        return
+    }
+    if !all && drw.doc.attached.hosts.is_empty() && drw.doc.tables.extra_apps().len() == 0u64 && !custom_dictionaries(drw.doc.named_dictionaries.view_of()) { return }
+    let held = match move drw.source {
+        .Some(found) => found,
+        .None => {
+            drw.source = .None
+            return
+        }
+    }
+    held.attached(mut drw.doc.attached)
+    if all { held.defaults(mut drw.doc.attached) }
+    drw.source = .Some(move held)
+}
+
+fn Drawing.load_objects(mut drw: Drawing, data: [u8]) {
+    let found = dwg.objects.read(data) ?? return
+    drw.apply_objects(found)
+}
+
+fn Drawing.shape_figures(mut drw: Drawing, data: [u8]) {
+    let held = match move drw.extended {
+        .Some(entities) => entities,
+        .None => {
+            drw.extended = .None
+            return
+        }
+    }
+    arch.figure.fill(data, mut held.cached_graphics)
+    drw.extended = .Some(move held)
+}
+
+fn Drawing.needs_objects(drw: Drawing) -> bool {
+    if drw.extended is .Some(e) {
+        if e.tables.len() > 0u64 { return true }
+        for flag in e.hatches.view_of().is_mpolygon[0u64..e.hatches.len()] { if flag { return true } }
+    }
+    false
+}
+
+fn Drawing.apply_variables(mut drw: Drawing, objects: model.objects.Store) {
+    if objects.variable("POLYDISPLAY") is .Some(value) {
+        drw.doc.drafting.polydisplay = (std.num.parse_i64(value) ?? 0i64).to_i16()
+    }
+}
+
+priv fn Drawing.apply_objects(mut drw: Drawing, found: dwg.objects.Objects) {
+    drw.apply_variables(found.store)
+    let held = match move drw.extended {
+        .Some(entities) => entities,
+        .None => {
+            drw.extended = .None
+            return
+        }
+    }
+    let up = Set.new<u64>()
+    for handle in held.tables.view_of().style_handle[0u64..held.tables.len()] {
+        if found.decode(handle) is .Some(.TableStyle(style)) && style.settings.flow_direction == 1i16 { let _ = up.insert(handle) }
+    }
+    held.bind_table_flow(up)
+    drw.extended = .Some(move held)
+}
+
+fn Drawing.hold_entities(mut drw: Drawing, move entities: model.extended.Entities) fails { Error } {
+    let meshes = entities.meshes.view_of()
+    let i = 0u64
+    while i < entities.meshes.len() {
+        if meshes.faces_truncated[i] {
+            let h = meshes.handle[i]
+            fail Error { msg: "MESH handle $h exceeds the face budget" }
+        }
+        i = i + 1u64
+    }
+    entities.relabel(drw.doc.annotation_sources.view_of())
+    edit.hatch.convert_r14(mut drw.doc, mut entities)
+    drw.extended = .Some(move entities)
+}
+
+priv fn Inventory.take(mut v: Inventory, gone: (Vec<str>, Vec<u64>)) {
+    let i = 0u64
+    while i < gone.0.len() {
+        v.add(gone.0[i].clone(), gone.1[i])
+        i = i + 1u64
+    }
+}
+
+priv fn Inventory.of(v: Inventory, name: str) -> u64 {
+    let family = if name == "DIMENSION" { "DIMENSION_" } else { "" }
+    let found = 0u64
+    let i = 0u64
+    while i < v.names.len() {
+        if v.names[i] == name || (family != "" && v.names[i].starts_with(family)) { found = found + v.counts[i] }
+        i = i + 1u64
+    }
+    found
+}
+
+priv fn inventory_of(doc: model.doc.CadDocument) -> Inventory {
+    let v = Inventory { total: doc.entity_count() }
+    for at in 0u64..doc.order_kind.len() {
+        if doc.order_kind[at] != model.entities.KIND_RAW { continue }
+        let row = doc.raw_entities[doc.order_index[at].to_u64()]
+        let i = 0u64
+        while i < v.names.len() && v.names[i] != row.type_name { i = i + 1u64 }
+        if i == v.names.len() {
+            v.names.push(row.type_name.clone())
+            v.counts.push(1u64)
+        } else {
+            v.counts[i] = v.counts[i] + 1u64
+        }
+    }
+    v
+}
+
+priv fn object_entry(key: str) -> str {
+    if model.doc.is_standard(key) { return "" }
+    let parts = key.split(":")
+    if parts.len() < 2u64 { return "" }
+    model.doc.object_kind(parts[0u64])
+}
+
+priv fn names_objects(source: [(str, u64)]) -> bool {
+    for entry in source {
+        if object_entry(std.text.ascii_upper_str(entry.0)) != "" { return true }
+    }
+    false
+}
+
+priv fn objects_missing(written: [(str, u64)], source: [(str, u64)]) -> Inventory {
+    if !names_objects(source) { return Inventory {} }
+    let held = Map.new<str, u64>()
+    for entry in written { held.insert(std.text.ascii_upper_str(entry.0), entry.1) }
+    let v = Inventory {}
+    let scales = 0u64
+    for entry in written {
+        if std.text.ascii_upper_str(entry.0).starts_with("ACAD_SCALELIST:") { scales = scales + 1u64 }
+    }
+    for entry in source {
+        let key = std.text.ascii_upper_str(entry.0)
+        let kind = object_entry(key)
+        if kind == "" { continue }
+        if kind == "SCALE" && scales > 0u64 { scales = scales - 1u64 }
+        else if kind == "SCALE" || held.lookup(key) is .None { v.add(kind, 1u64) }
+    }
+    v
+}
+
+pub fn Drawing.recomposed_annotations(drw: Drawing) -> u64 {
+    if drw.format == .Dwg || dxf.extended.count_annotative_layers(drw.doc.tables) == 0u64 { return 0u64 }
+    let ext = dxf.extended.read(drw.doc.raw_source.view_of())
+    ext.recompose_layers()
+}
+
+pub fn Drawing.read_layouts(mut drw: Drawing, data: [u8]) {
+    if drw.format != .Dwg {
+        let ext = dxf.extended.read(drw.doc.raw_source.view_of())
+        for l in ext.objects.layouts.values_view() { drw.doc.layouts.push(l.clone()) }
+        return
+    }
+    let found = dwg.objects.read(data) ?? return
+    for l in found.store.layouts.values_view() { drw.doc.layouts.push(l.clone()) }
+}
+
+pub fn Drawing.keep_layouts(mut drw: Drawing) {
+    let viewports = match drw.extended { .Some(e) => e.viewports.len(), .None => 0u64 }
+    if drw.format != .Dwg && viewports == 0u64 && !drw.doc.tables.has_extra_layouts() && !drw.doc.has_paper() { return }
+    if drw.format != .Dwg {
+        let ext = dxf.extended.read(drw.doc.raw_source.view_of())
+        for l in ext.objects.layouts.values_view() { drw.doc.layouts.push(l.clone()) }
+        return
+    }
+    let held = match move drw.source {
+        .Some(found) => found,
+        .None => {
+            drw.source = .None
+            return
+        }
+    }
+    held.layouts(mut drw.doc)
+    drw.source = .Some(move held)
+}
+
+pub fn Drawing.has_layer_data(drw: Drawing) -> bool {
+    for name in drw.doc.tables.extra_apps() {
+        if drw.doc.tables.app_ids.get_view(name) is .Some(row) {
+            let key = std.text.ascii_upper_str(row.name)
+            if key == "ACAECLAYERSTANDARD" || key == "ACCMTRANSPARENCY" { return true }
+        }
+    }
+    false
+}
+
+pub fn Drawing.keep_styles(mut drw: Drawing) {
+    if drw.format != .Dwg || drw.extended is .None || !holds_styles(drw.doc.named_dictionaries.view_of()) { return }
+    let held = match move drw.source {
+        .Some(found) => found,
+        .None => {
+            drw.source = .None
+            return
+        }
+    }
+    match std.mem.take(mut drw.extended) {
+        .Some(ext) => {
+            let styles = model.extended.Styles {}
+            held.styles(mut styles)
+            ext.styles = move styles
+            drw.extended = .Some(move ext)
+        }
+        .None => {}
+    }
+    drw.source = .Some(move held)
+}
+
+pub fn Drawing.keep_attached(mut drw: Drawing) {
+    drw.read_attached(false)
+    drw.keep_model_records()
+}
+
+pub fn Drawing.keep_objects(mut drw: Drawing) {
+    drw.read_attached(true)
+    drw.keep_model_records()
+}
+
+pub fn Drawing.fold_solid_history(mut drw: Drawing) {
+    if drw.extended is .None { return }
+    let has_solids = match drw.extended {
+        .Some(held) => !held.solid3ds.is_empty()
+        .None => false
+    }
+    if has_solids && drw.doc.attached.items.is_empty() {
+        drw.read_attached(true)
+    }
+    let ext = match move drw.extended {
+        .Some(held) => move held
+        .None => model.extended.Entities.new()
+    }
+    edit.history.fold_solid(mut drw.doc, mut ext)
+    drw.extended = .Some(move ext)
+}
+
+pub fn Drawing.source_attributes(mut drw: Drawing) -> Option<u64> {
+    let held = match move drw.source {
+        .Some(found) => found,
+        .None => {
+            drw.source = .None
+            return .None
+        }
+    }
+    let count = held.entities(dwg.extended.MeshBudget.unlimited()).attribs.len()
+    drw.source = .Some(move held)
+    .Some(count)
+}
+
+pub fn Drawing.source_data_store(drw: Drawing) -> Vec<u8> {
+    match drw.source {
+        .Some(source) => source.acds(),
+        .None => Vec.new<u8>(),
+    }
+}
+
+pub fn Drawing.save_dwg(drw: Drawing, fmt: str) -> Vec<u8> fails { Error } {
+    let version = if fmt == "dwg-ac15" { bits.version.Version.AC1015 }
+        else if fmt == "dwg-ac18" { bits.version.Version.AC1018 }
+        else if fmt == "dwg-ac21" { bits.version.Version.AC1021 }
+        else { bits.version.Version.AC1032 }
+    try {
+        if drw.extended is .Some(ext) { return dwg.write.encode(drw.doc, ext, version)? }
+        dwg.write.encode(drw.doc, model.extended.Entities.new(), version)?
+    } catch { dwg.write.Error { msg } => fail Error { msg: "Drawing could not be encoded for this DWG version: $msg" } }
+}
+
+pub fn Drawing.save_dwg_r12(drw: Drawing) -> Vec<u8> {
+    if drw.extended is .Some(ext) {
+        return dwg.write.r12_extended(drw.doc, ext)
+    }
+    dwg.write.r12(drw.doc)
+}
+
+pub fn Drawing.save_dxf_binary(drw: Drawing) -> Vec<u8> fails { Error } {
+    let ascii = drw.save_dxf_delta()?
+    try {
+        if drw.doc.version.is_pre_r13() {
+            dxf.binary.from_ascii_r12(ascii.view_of())?
+        } else {
+            dxf.binary.from_ascii(ascii.view_of())?
+        }
+    } catch {
+        dxf.binary.Error { msg } => { fail Error { msg: msg } }
+    }
+}
+
+pub fn Drawing.save_dxf_delta(drw: Drawing) -> Vec<u8> fails { Error } {
+    try {
+        dxf.write.delta_checked(drw.doc)?
+    } catch {
+        dxf.write.DeltaError { msg } => fail Error { msg }
+    }
+}
+
+pub fn Drawing.save_dxf_full(drw: Drawing) -> Vec<u8> fails { Error } {
+    try { dxf.write.full_checked(drw.doc)? }
+    catch { dxf.write.DeltaError { msg } => fail Error { msg } }
+}
+
+pub fn Drawing.save_dxf_r12(drw: Drawing) -> Vec<u8> {
+    if drw.extended is .Some(ext) {
+        return dxf.r12.write_extended(drw.doc, ext)
+    }
+    dxf.r12.write(drw.doc)
+}
+
+pub fn Drawing.convert_dxf(move drw: Drawing, binary: bool) -> Vec<u8> fails { Error } {
+    if drw.format != .Dwg {
+        if binary { return drw.save_dxf_binary()? }
+        if drw.format == .BinaryDxf || drw.doc.version.is_pre_r13() { return drw.save_dxf_delta()? }
+        return drw.save_dxf_full()?
+    }
+    if drw.doc.version.is_pre_r13() { drw.doc.version = .AC1015 }
+    let ascii = try {
+        match move drw.extended {
+            .Some(ext) => dxf.write.geometry(drw.doc, move ext)?
+            .None => dxf.write.full_checked(drw.doc)?
+        }
+    } catch { dxf.write.DeltaError { msg } => fail Error { msg } }
+    if !binary { return ascii }
+    try { dxf.binary.from_ascii(ascii.view_of())? }
+    catch { dxf.binary.Error { msg } => fail Error { msg } }
+}
+
+pub fn Drawing.read_written(drw: Drawing, out: [u8], count: bool, named: [(str, u64)]) -> Written fails { Error } {
+    let v = Written {}
+    let named_wanted = names_objects(named)
+    let attached_wanted = !drw.doc.attached.items.is_empty()
+    if !count && !named_wanted && !attached_wanted { return v }
+    let source = try { dwg.source.Source.open(out)? }
+    catch {
+        dwg.headers.Error { msg } => {
+            if count { fail unreadable(msg) }
+            v.unnamed = objects_missing(Vec.new<(str, u64)>().view_of(), named)
+            return v
+        }
+    }
+    if count {
+        let doc = source.document(out)
+        v.inventory = inventory_of(doc)
+        v.unnamed = objects_missing(doc.named_dictionaries.view_of(), named)
+    } else if named_wanted {
+        v.unnamed = objects_missing(source.named_dictionaries().view_of(), named)
+    }
+    if attached_wanted {
+        let back = model.attached.Attached {}
+        for item in drw.doc.attached.items {
+            if item.body is .Host { back.hosts.push(item.handle) }
+        }
+        source.attached(mut back)
+        v.unkept.take(drw.doc.attached.missing_from(back, false))
+    }
+    v
+}
+
+pub fn Drawing.dxf_objects(drw: Drawing) -> model.attached.Attached {
+    let found = model.attached.Attached {}
+    if drw.format != .Dwg { let _ = dxf.extended.read_attached(drw.doc.raw_source.view_of(), mut found) }
+    found
+}
+
+pub fn dxf_objects_missing(output: [u8], source: model.attached.Attached) -> Inventory {
+    let v = Inventory {}
+    if source.items.is_empty() { return v }
+    let written = model.attached.Attached {}
+    if dxf.binary.is_binary(output) {
+        try {
+            let text = dxf.binary.to_ascii(output)?
+            let _ = dxf.extended.read_attached(text.view_of(), mut written)
+        } catch { dxf.binary.Error { .. } => return v }
+    } else { let _ = dxf.extended.read_attached(output, mut written) }
+    v.take(source.missing_from(written, true))
+    v
+}
+
+pub fn Drawing.unlisted(drw: Drawing) -> u64 {
+    drw.doc.unlisted + (match drw.extended { .Some(e) => e.unlisted, .None => 0u64 })
+}
+
+pub fn Drawing.inventory(drw: Drawing) -> Inventory {
+    inventory_of(drw.doc)
+}
+
+pub fn Drawing.unheld(drw: Drawing, fmt: str) -> Inventory {
+    let v = Inventory {}
+    let plan = model.blocks.Plan.build(drw.doc)
+    let sheet = drw.doc.tables.paper_space()
+    let i = 0u64
+    while i < drw.doc.order_kind.len() {
+        let k = drw.doc.order_kind[i]
+        let owner = drw.doc.entity_owner(k, drw.doc.order_index[i].to_u64())
+        let lost = fmt != "dxf-r12" && fmt != "dwg-r12" && plan.is_outside(sheet, owner)
+        let copy = fmt != "dxf-r12" && drw.doc.annotation_copies.contains(drw.doc.handle_at(i))
+        if k != model.entities.KIND_RAW && lost && !copy { v.add(model.entities.kind_name(k), 1u64) }
+        i = i + 1u64
+    }
+    if fmt == "dwg-r12" && drw.extended is .Some(ext) {
+        let held = Map.new<u64, bool>()
+        for j in 0u64..drw.doc.inserts.len() {
+            let handle = drw.doc.inserts.view_of().handle[j]
+            if handle != 0u64 { held.insert(handle, true) }
+        }
+        for j in 0u64..ext.attribs.len() {
+            if !held.contains(ext.attribs.view_of().owner[j]) { v.add("ATTRIB", 1u64) }
+        }
+    }
+    v
+}
+
+pub fn Inventory.add(mut v: Inventory, name: str, count: u64) {
+    let i = 0u64
+    while i < v.names.len() && v.names[i] != name { i = i + 1u64 }
+    if i == v.names.len() {
+        v.names.push(name.clone())
+        v.counts.push(count)
+    } else {
+        v.counts[i] = v.counts[i] + count
+    }
+    v.total = v.total + count
+}
+
+pub fn Inventory.join(mut v: Inventory, other: Inventory) {
+    if other.names.is_empty() { return }
+    if v.names.len() == 1u64 && v.names[0u64] == "ENTITY" {
+        v.names.clear()
+        v.counts.clear()
+        v.total = 0u64
+    }
+    let i = 0u64
+    while i < other.names.len() {
+        v.add(other.names[i].clone(), other.counts[i])
+        i = i + 1u64
+    }
+}
+
+pub fn Drawing.annotation_copies(drw: Drawing) -> Inventory {
+    let v = Inventory {}
+    let names = ["TEXT", "MTEXT", "INSERT", "LWPOLYLINE"]
+    let kinds = [model.entities.KIND_TEXT, model.entities.KIND_MTEXT, model.entities.KIND_INSERT, model.entities.KIND_LWPOLYLINE]
+    let counts = [0u64; 4]
+    let i = 0u64
+    while i < drw.doc.order_kind.len() {
+        if drw.doc.annotation_copies.contains(drw.doc.handle_at(i)) {
+            for k in [0u64, 1u64, 2u64, 3u64] {
+                if drw.doc.order_kind[i] == kinds[k] { counts[k] = counts[k] + 1u64 }
+            }
+        }
+        i = i + 1u64
+    }
+    for k in [0u64, 1u64, 2u64, 3u64] {
+        if counts[k] == 0u64 { continue }
+        v.names.push(names[k].clone())
+        v.counts.push(counts[k])
+        v.total = v.total + counts[k]
+    }
+    v
+}
+
+pub fn Inventory.missing_from(before: Inventory, after: Inventory) -> Inventory {
+    if after.total >= before.total { return Inventory {} }
+    let lost = before.names_missing_from(after)
+    if lost.total == 0u64 {
+        lost.total = before.total - after.total
+        lost.names.push("ENTITY")
+        lost.counts.push(lost.total)
+    }
+    lost
+}
+
+pub fn Inventory.names_missing_from(before: Inventory, after: Inventory) -> Inventory {
+    let lost = Inventory {}
+    let i = 0u64
+    while i < before.names.len() {
+        let found = after.of(before.names[i])
+        if before.counts[i] > found {
+            lost.names.push(before.names[i].clone())
+            lost.counts.push(before.counts[i] - found)
+            lost.total = lost.total + before.counts[i] - found
+        }
+        i = i + 1u64
+    }
+    lost
+}
+
+pub fn Drawing.lower(mut drw: Drawing, fmt: str) -> plot.legacy.Report {
+    let format: plot.legacy.Format = if fmt == "dwg-r12" { .R12Dwg } else if fmt == "dxf-r12" { .R12Dxf } else { .Legacy }
+    if format == .Legacy && drw.extended is .None { return plot.legacy.Report {} }
+    let ext = match move drw.extended {
+        .Some(held) => held
+        .None => model.extended.Entities.new()
+    }
+    let report = plot.legacy.lower(mut drw.doc, mut ext, format, 1000000u64)
+    drw.extended = .Some(move ext)
+    report
+}
+
+pub fn Drawing.needs_proof(drw: Drawing) -> bool {
+    for i in 0u64..drw.doc.order_kind.len() {
+        let kind = drw.doc.order_kind[i]
+        if kind == model.entities.KIND_TEXT {
+            if drw.doc.texts.view_of().value[drw.doc.order_index[i].to_u64()].len() > 60000u64 { return true }
+        } else if kind != model.entities.KIND_LINE && kind != model.entities.KIND_CIRCLE && kind != model.entities.KIND_ARC
+            && kind != model.entities.KIND_POINT && kind != model.entities.KIND_LWPOLYLINE && kind != model.entities.KIND_SOLID
+            && kind != model.entities.KIND_FACE3D {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Drawing.kept(drw: Drawing) -> u64 {
+    let n = 0u64
+    for i in 0u64..drw.doc.order_kind.len() {
+        if drw.doc.order_kind[i] == model.entities.KIND_RAW {
+            let name = drw.doc.raw_entities[drw.doc.order_index[i].to_u64()].type_name
+            if name == "ATTRIB" || name == "ATTDEF" { continue }
+        }
+        if drw.doc.annotation_copies.contains(drw.doc.handle_at(i)) { continue }
+        n = n + 1u64
+    }
+    n
+}
