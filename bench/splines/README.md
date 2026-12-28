@@ -20,6 +20,6 @@ Run from the repository root.
 
 ```sh
 blood pkg fetch
-blood build splines --release -o /tmp/cadaver-splines
-/tmp/cadaver-splines 100000
+blood build bench/splines --release -o /tmp/splines
+/tmp/splines 100000
 ```

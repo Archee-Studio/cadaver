@@ -18,6 +18,10 @@ cd "$work/unpack"
 tar -xzf "$dest/$name.tar.gz"
 test "$(cat "$name/VERSION")" = "$version"
 test "$("$name/cadaver" --version)" = "cadaver $version"
+max_glibc=$(objdump -T "$name/cadaver" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu | tail -n 1)
+test -n "$max_glibc"
+echo "max glibc: $max_glibc"
+printf '%s\nGLIBC_2.35\n' "$max_glibc" | sort -VC
 printf '%s\n' 0 SECTION 2 ENTITIES 0 LINE 5 100 8 0 10 1 20 2 11 4 21 6 0 ENDSEC 0 EOF > sample.dxf
 "$name/cadaver" convert sample.dxf sample.dwg dwg-ac32
 "$name/cadaver" parity sample.dwg > report.json

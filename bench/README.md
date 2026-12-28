@@ -17,7 +17,7 @@ The pool helped on DWG. The single-thread SIMD reader was faster on this DXF and
 
 The Rust reference was [acadrust 0.6.9](https://github.com/hakanaktt/acadrust/tree/198c1e27) with default features, rustc 1.100.1 and Cargo release settings. For each file start an Instant after reading into a byte vector, then time `DwgReader::from_stream(Cursor::new(bytes)).read()` or `DxfReader::from_reader(Cursor::new(bytes)).unwrap().read()` through the return of the document. Cadaver used `a5f2a914` with Blood 0.0.24 in release mode. The two libraries materialize different document structures.
 
-All runs returned 1,000,000 entities. In the Cadaver runs the FNV-1a hash over ordered little-endian 64-bit handles was `950D6CCB57D7B98D`, and at six decimal places the line endpoint coordinates summed to 7576005600.000000 and the circle centers and radii summed to 757930559.999561. These are quick checks. See [field comparisons, edits, queries, rendering and earlier runs](../docs/benchmarks.md) for the scope of the deeper checks.
+All runs returned 1,000,000 entities. In the Cadaver runs the FNV-1a hash over ordered little-endian 64-bit handles was `950D6CCB57D7B98D`, and at six decimal places the line endpoint coordinates summed to 7576005600.000000 and the circle centers and radii summed to 757930559.999561. See the [benchmarks overview](../docs/benchmarks.md) for a concise summary, caveats, and CLI reproduction.
 
 ## Run it
 
@@ -67,13 +67,15 @@ Measured on `a5f2a914` with Blood 0.0.24 vs `acadrust` 0.6.9 (`198c1e27`), 8 alt
 | [Agent CLI loop (DWG)](agent/README.md) | 100,000 entities | 642.95 ms | 186.08 ms | 3.46× | 207.7 MiB | 68.7 MiB | 22.06M → 2.30M |
 | [Agent CLI loop (DXF)](agent/README.md) | 100,000 entities | 813.74 ms | 155.16 ms | 5.24× | 174.2 MiB | 78.5 MiB | 21.64M → 2.21M |
 
+On the 16×16 civil arrangement, Blood runs 1.46× faster with lower RSS, though with higher LLC misses (1.13M vs 910K) and lower IPC (3.98 vs 4.60). On 5,000-entity SVG export, Blood uses higher RSS (48.7 vs 36.8 MiB) and LLC misses (167K vs 153K), reversing by 20,000 entities.
+
 ## In-memory operations
 
-Each row links to its method. The measured builds were not recorded unless the linked page says so.
+Fifteen standalone Linux suites compare individual algorithms against `acadrust` 0.6.9 (`198c1e27`) in alternating fresh processes. Each link holds all sizes, methodology, parity checks, and raw `linux.csv`.
 
 | Operation | Size | Rust | Blood | Speedup |
 | --- | ---: | ---: | ---: | ---: |
-| [Join shuffled walls](walls/README.md) | 20,000 walls | 688.67 ms | 2.71 ms | 254.5× |
+| [Join shuffled walls](walls/README.md) | 20,000 walls | 688.67 ms | 2.71 ms | 254.51× |
 | [Resolve shuffled labels](fields/README.md) | 24,576 fields | 2,417.72 ms | 8.41 ms | 287.47× |
 | [Copy nested blocks](nested/README.md) | 8,192 inserts | 14.82 ms | 2.39 ms | 6.20× |
 | [Mirror a selection](batch/README.md) | 65,536 lines | 23.49 ms | 5.57 ms | 4.22× |
@@ -82,10 +84,13 @@ Each row links to its method. The measured builds were not recorded unless the l
 | [Clip a patterned hatch](hatches/README.md) | 16,384 holes | 4,576.47 ms | 101.73 ms | 44.99× |
 | [Build dimension pictures](dimensions/README.md) | 16,384 pictures | 1,566.89 ms | 38.11 ms | 41.11× |
 | [Draw stroke labels](lettering/README.md) | 100,000 labels | 1,380.84 ms | 162.49 ms | 8.50× |
+| [Close a cubic spline fit](splines/README.md) | 4,096 fit points | 533.38 ms | 0.23 ms | 2,275.26× |
 | [Convert SAT to SAB](sab/README.md) | 131,072 records | 96.90 ms | 33.15 ms | 2.92× |
 | [Split interleaved 3D bodies](bodies/README.md) | 1,024 boxes | 184.76 ms | 26.89 ms | 6.87× |
 | [Decode a DIB with zero alpha](bitmap/README.md) | 4,096 × 64 | 246.73 ms | 0.337 ms | 733.07× |
 | [Decode a DIB with alpha 255](bitmap/README.md) | 4,096 × 64 | 0.417 ms | 0.206 ms | 2.02× |
+
+At 100,000 fit points, the closed cubic spline fit completed in 4.61 ms in Blood (Rust's dense matrix exceeds 80 GB). At 1,000,000 hierarchy nodes, Blood finished in 88.47 ms.
 
 The [DWG dependency list](dependencies/README.md) benchmark covers six name distributions. At 16,384 files, Blood was 2.56× faster for four shared feature names and 76.75× faster in the synthetic all-distinct case.
 

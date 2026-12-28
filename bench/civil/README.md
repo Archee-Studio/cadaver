@@ -16,6 +16,8 @@ Medians across 8 alternating fresh processes pinned to logical CPU 2 on a 4-vCPU
 | `tin` | 200 | 290.65 | 70.18 | 4.14× | 59.8 MiB | 51.0 MiB | 3.63B | 1.45B | 3.40M | 1.92M |
 | `tin` | 300 | 713.42 | 167.63 | 4.26× | 158.1 MiB | 116.9 MiB | 7.97B | 3.17B | 10.87M | 5.97M |
 
+On `arrangement` at `16`, Blood finishes 1.46× faster with lower RSS (`8.2` vs `13.3 MiB`) and half the instructions (`15.38B` vs `31.18B`), while recording higher LLC misses (`1.13M` vs `909.9K`) and lower IPC (`3.98` vs `4.60`).
+
 ## Reproduce
 
 ```sh
