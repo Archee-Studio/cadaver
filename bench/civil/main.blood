@@ -1,0 +1,168 @@
+namespace civil_bench
+
+priv fn blank_drawing() -> Vec<u8> fails { dwg.write.Error } {
+    dwg.write.encode(model.doc.CadDocument.new(), model.extended.Entities.new(), .AC1032)?
+}
+
+priv fn ring_area(ring: [model.types.Vec2]) -> f64 {
+    let n = ring.len()
+    if n < 3u64 { return 0.0 }
+    let sum = 0.0
+    let i = 0u64
+    while i < n {
+        let j = (i + 1u64) % n
+        sum = sum + (ring[i].x * ring[j].y - ring[j].x * ring[i].y)
+        i = i + 1u64
+    }
+    std.f64.abs(sum) * 0.5
+}
+
+priv fn run_arrangement(n: u64) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, dwg.write.Error, civil.record.Error } {
+    if n < 2u64 { return 2u8 }
+    let raw = blank_drawing()?
+    let site = civil.site.add(raw.view_of(), "Lots", "")?
+    let span = n.to_f64() * 10.0
+    let outer = [
+        model.types.Vec2 { x: 0.0, y: 0.0 },
+        model.types.Vec2 { x: span, y: 0.0 },
+        model.types.Vec2 { x: span, y: span },
+        model.types.Vec2 { x: 0.0, y: span },
+    ]
+    let current = civil.parcel.add(site.drawing.view_of(), site.handle, outer, "0")?.drawing
+    let i = 1u64
+    while i < n {
+        let c = i.to_f64() * 10.0
+        let h_line = [(model.types.Vec2 { x: 0.0, y: c }, 0.0f64), (model.types.Vec2 { x: span, y: c }, 0.0f64)]
+        current = civil.parcel.add_lot(current.view_of(), site.handle, h_line, false, "0")?.drawing
+        let v_line = [(model.types.Vec2 { x: c, y: 0.0 }, 0.0f64), (model.types.Vec2 { x: c, y: span }, 0.0f64)]
+        current = civil.parcel.add_lot(current.view_of(), site.handle, v_line, false, "0")?.drawing
+        i = i + 1u64
+    }
+    let start = std.perf.now_ns()
+    let geom = civil.site.geometry(current.view_of(), site.handle)?
+    let elapsed = std.perf.now_ns() - start
+    let faces = geom.faces.len()
+    let expected_faces = n * n
+    if faces != expected_faces {
+        std.sys.Stdio.eprintln("arrangement face count mismatch: got $faces, expected $expected_faces")
+        return 1u8
+    }
+    let total_area = 0.0
+    for f in geom.faces {
+        total_area = total_area + ring_area(f.1.view_of())
+    }
+    let area_milli = std.f64.round(total_area * 1000.0).to_u64()
+    let expected_area_milli = expected_faces * 100000u64
+    if area_milli != expected_area_milli {
+        std.sys.Stdio.eprintln("arrangement area mismatch: got $area_milli, expected $expected_area_milli")
+        return 1u8
+    }
+    let checksum = faces + area_milli
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    out.push_str("Blood,arrangement,$n,$elapsed,$faces,$checksum\n")
+    std.sys.Stdio.write_out(out.view_of())?
+    0u8
+}
+
+priv fn run_tin(m: u64) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, dwg.write.Error, civil.record.Error } {
+    if m < 2u64 { return 2u8 }
+    let raw = blank_drawing()?
+    let stride = m + 1u64
+    let vertices = Vec.with_capacity<model.types.Vec3>(stride * stride)
+    let r = 0u64
+    while r <= m {
+        let y = r.to_f64() * 10.0
+        let c = 0u64
+        while c <= m {
+            let x = c.to_f64() * 10.0
+            let h = ((r * 73u64 + c * 151u64) % 97u64).to_f64() * 0.25
+            let z = 100.0 + h + x * 0.05 + y * 0.02
+            vertices.push(model.types.Vec3 { x, y, z })
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    let hole = m / 2u64
+    let has_hole = m >= 4u64
+    let triangles = Vec.with_capacity<[u32; 3]>(2u64 * m * m)
+    let hidden = Vec.with_capacity<bool>(2u64 * m * m)
+    r = 0u64
+    while r < m {
+        let c = 0u64
+        while c < m {
+            if !has_hole || r != hole || c != hole {
+                let a = (r * stride + c).to_u32()
+                let b = a + 1u32
+                let d = a + stride.to_u32()
+                let e = d + 1u32
+                let hide = ((r * m + c) % 13u64) == 0u64
+                triangles.push([a, b, e])
+                hidden.push(hide)
+                triangles.push([a, e, d])
+                hidden.push(false)
+            }
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    let props = civil.surface.Properties { name: "Surface", layer: "0" }
+    let start = std.perf.now_ns()
+    let added = civil.surface.from_triangles(raw.view_of(), props, vertices.view_of(), triangles.view_of(), hidden.view_of())?
+    let elapsed = std.perf.now_ns() - start
+    let scan = civil.record.scan(added.drawing.view_of())?
+    let total_verts = scan.civil.tin_verts.len()
+    let total_tris = scan.civil.tin_tris.len()
+    let flags = scan.civil.tin_tris.view_of().flags
+    let visible_tris = 0u64
+    let i = 0u64
+    while i < total_tris {
+        if (flags[i] & 5i32) == 0i32 { visible_tris = visible_tris + 1u64 }
+        i = i + 1u64
+    }
+    let expected_verts = stride * stride + 4u64
+    if total_verts != expected_verts {
+        std.sys.Stdio.eprintln("tin vertex count mismatch: got $total_verts, expected $expected_verts")
+        return 1u8
+    }
+    if total_tris <= triangles.len() {
+        std.sys.Stdio.eprintln("tin fill missing: got $total_tris triangles")
+        return 1u8
+    }
+    let z_milli = 0u64
+    let zs = scan.civil.tin_verts.view_of().z
+    let j = 0u64
+    while j < total_verts {
+        z_milli = z_milli + std.f64.round(zs[j] * 1000.0).to_u64()
+        j = j + 1u64
+    }
+    let checksum = (total_verts * 1000003u64) ^ (visible_tris * 1009u64) ^ z_milli
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    out.push_str("Blood,tin,$m,$elapsed,$total_tris,$checksum\n")
+    std.sys.Stdio.write_out(out.view_of())?
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.len() != 2u64 {
+            std.sys.Stdio.eprintln("usage: civil_bench <arrangement|tin> <size>")
+            return 2u8
+        }
+        let size = std.num.parse_u64(args[1u64]) ?? return 2u8
+        try {
+            match args[0u64] {
+                "arrangement" => run_arrangement(size)?
+                "tin" => run_tin(size)?
+                _ => {
+                    std.sys.Stdio.eprintln("unknown mode: expected arrangement or tin")
+                    2u8
+                }
+            }
+        } catch {
+            std.sys.IoError { path, kind: _ } => { std.sys.Stdio.eprintln(path); 1u8 }
+            dwg.write.Error { msg } => { std.sys.Stdio.eprintln(msg); 1u8 }
+            civil.record.Error { msg } => { std.sys.Stdio.eprintln(msg); 1u8 }
+        }
+    }
+}

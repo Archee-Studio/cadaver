@@ -22,7 +22,7 @@ For a size `n`, visit `i` from zero through `n - 1`. Let `k = (7919 * i) % n`. S
 
 The timed interval starts with the segments in memory and ends when the chain is returned. Each call builds its own temporary data structures. After timing, both programs check for exactly one chain, its dimensions, every point and every ordered handle. The checksum is the sum of each handle times its one-based position. All runs passed.
 
-The Rust reference used the joining loop from `src/classes/aec/arch/continuous.rs` in acadrust 0.6.9 at `198c1e27763f089f3d9f2884ed02c6fd0c601ff2`. A standalone harness supplied the prepared handle and geometry vector, the original joining and tolerance functions, and basic Cartesian point operations. It compiled with `rustc 1.100.1 --edition 2021 -O`. The Blood harness called `Store.continuous_walls` from `4b8348a5` with Blood 0.0.24 in release mode. The implementation is also in `a51d043d`.
+The Rust reference used the joining loop from `src/classes/aec/arch/continuous.rs` in acadrust 0.6.9 at `198c1e27763f089f3d9f2884ed02c6fd0c601ff2`. A standalone harness supplied the prepared handle and geometry vector, the original joining and tolerance functions, and basic Cartesian point operations. It compiled with `rustc 1.100.1 --edition 2021 -O`. The Blood harness called `Store.continuous_walls` with Blood 0.0.24 in release mode.
 
 The Rust loop scans candidates in drawing order for each extension. Blood indexes the two endpoints per segment in square cells and checks nearby cells, then uses the same order to break ties. The index costs time on tiny inputs. These walls have at most two segments at any joint. Many overlapping endpoints or dissimilar widths in the same cell can increase the work per lookup.
 

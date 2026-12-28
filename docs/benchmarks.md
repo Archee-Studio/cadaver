@@ -1,86 +1,71 @@
 # Benchmarks
 
-[Linux Rust → Blood results and raw samples](../bench/README.md) cover the million-entity DWG and DXF.
+Cadaver (Blood) is benchmarked head-to-head against [acadrust 0.6.9](https://github.com/hakanaktt/acadrust/tree/198c1e27) (Rust) on Linux x86-64 using identical inputs, alternating fresh processes, and verified outputs. Full raw samples, hardware `perf stat` counters, and reproduction scripts live in [`bench/`](../bench/README.md).
 
-Measured on 100,000-entity stress drawings (10-iteration median) on Apple Silicon. Both `Cadaver` (Blood, `--opt 3 --lto thin`) and `acadrust` (Rust, `--release`) run on the same drawings with matching handles, entity counts, and bounding boxes.
+Measured with Blood 0.0.24 (`a5f2a914`, release) vs `acadrust` 0.6.9 (`198c1e27`, `rustc 1.100.1`, release) on one four-vCPU AMD EPYC VM. Every reported timing and peak RSS is the median of 8 fresh processes; `perf stat` counters come from pinned runs (`instructions`, `IPC`, and LLC `cache-misses`).
 
-These figures arrived with the first commit of the port, `c776b710`, and the measured build was not recorded. They do not describe current main: its macOS arm64 release binary, for one, is 8.5 MB.
+## Million-entity readers
 
-## Results
+One million network entities loaded from memory (disk I/O, checksums, and teardown excluded from the timer). Both readers return 1,000,000 entities; Cadaver's ordered little-endian 64-bit handle FNV-1a checksum is `950D6CCB57D7B98D`.
 
-| Workload | Metric | Cadaver (Blood) | acadrust (Rust) | AutoCAD 2027 |
-| --- | --- | ---: | ---: | ---: |
-| 100k DXF (24.11 MB) | Open (single-thread) | 21.95 ms (217 allocs, 13.1 MB) | 207.07 ms | 3,236–6,261 ms* |
-| 100k DXF (24.11 MB) | Open (parallel) | 9.75 ms | — | — |
-| 100k DXF (24.11 MB) | Peak RSS | 82.6 MB | 210.6–213.6 MB | — |
-| 100k DXF (24.11 MB) | Edit 1 + delta / full save | 0.43 ms / 9.57 ms | 126.49 ms (full) | — |
-| 100k DXF (24.11 MB) | Linear bbox + layer query | 67.17 µs | 4,183.9 µs | — |
-| 100k DXF (24.11 MB) | Morton BVH spatial query | 0.24–8.0 µs | — | — |
-| 100k R2018 DWG (5.67 MB) | Open (single-thread) | 21.46 ms | 75.71 ms | 3,385–6,583 ms* |
-| 100k R2018 DWG (5.67 MB) | Open (parallel) | 11.89 ms | 75.71 ms | — |
-| 100k R2018 DWG (5.67 MB) | Lazy open / handle lookup | 11.65 ms / 1.54 µs | — | — |
-| 100k R2018 DWG (5.67 MB) | Peak RSS | 48.0 MB | 224.5 MB | — |
-| 100k R2018 DWG (5.67 MB) | Linear bbox + layer query | 125.3 µs | 5,659.3 µs | — |
-| 100k R2018 DWG (5.67 MB) | Binary DWG delta patch | 2.47–3.03 ms | — | — |
-| 100k drawing | Render compile (steady) | 2.30 ms (0 allocs) | — | — |
-| Size | Native binary | 762–811 KB | 8.5 MB | — |
-| Size | WebAssembly (0 imports) | 62.9 KiB gz (DXF) / 203.9 KiB gz (full) | — | — |
+| Input | Metric | acadrust (Rust) | Cadaver (Blood) | vs Rust | Cadaver worker pool | Pool vs Rust |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| R2018 DWG (18.42 MB) | Elapsed time | 2,030.12 ms | 348.15 ms | 5.83× faster | 250.27 ms | 8.11× faster |
+| Text DXF (123.27 MB) | Elapsed time | 2,756.98 ms | 254.11 ms | 10.85× faster | 337.32 ms | 8.17× faster |
+| R2018 DWG | Peak RSS | 1,020.56 MiB | 253.09 MiB | 4.03× less | 402.11 MiB | 2.54× less |
+| Text DXF | Peak RSS | 897.52 MiB | 283.03 MiB | 3.17× less | 391.66 MiB | 2.29× less |
+| R2018 DWG | Instructions / IPC / LLC misses | 11.40B / 1.46 / 63.00M | 5.69B / 4.66 / 0.99M | 63.6× fewer misses | 6.57B / 4.09 / 3.07M | 20.5× fewer misses |
+| Text DXF | Instructions / IPC / LLC misses | 24.52B / 2.21 / 62.52M | 3.19B / 3.46 / 1.63M | 38.4× fewer misses | 7.62B / 4.12 / 2.42M | 25.9× fewer misses |
 
-*\*`AcCoreConsole` wall-clock time includes process and Qt startup.*
+The worker pool wins on DWG. The single-thread SIMD reader is faster and leaner on this DXF. Raw samples: [`bench/linux.csv`](../bench/linux.csv) and [`bench/perf.csv`](../bench/perf.csv).
+
+## End-to-end pipelines, writers, Civil 3D, GLB, and agent loops
+
+Pinned to logical CPU 2 on the same VM (8 alternating fresh processes per suite and size). Each link holds every tested size, raw `linux.csv`, and `perf.csv`.
+
+| Workload | Size | Rust | Blood | Speedup | Rust RSS | Blood RSS | LLC misses (R → B) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| [Write R2018 DWG](../bench/writers/README.md) | 100,000 entities | 179.82 ms | 88.63 ms | 2.03× | 184.8 MiB | 55.9 MiB | 11.40M → 1.14M |
+| [Write R12 DWG](../bench/writers/README.md) | 50,000 entities | 207.30 ms | 21.55 ms | 9.62× | 177.2 MiB | 39.5 MiB | 8.95M → 0.71M |
+| [Write Text DXF](../bench/writers/README.md) | 100,000 entities | 147.31 ms | 25.15 ms | 5.86× | 174.8 MiB | 48.0 MiB | 11.65M → 0.79M |
+| [Plot scene compile](../bench/plot/README.md) | 20,000 entities | 40.14 ms | 11.86 ms | 3.39× | 45.8 MiB | 28.8 MiB | 435K → 167K |
+| [Plot SVG / PDF](../bench/plot/README.md) | 20,000 entities | 325.42 / 261.59 ms | 121.79 / 104.81 ms | 2.67× / 2.50× | 129.7 / 98.8 MiB | 112.8 / 81.8 MiB | 622K / 779K → 225K / 228K |
+| [Plot 1080p PNG](../bench/plot/README.md) | 20,000 entities | 218.46 ms | 114.00 ms | 1.92× | 64.5 MiB | 38.3 MiB | 682K → 409K |
+| [Civil planar arrangement](../bench/civil/README.md) | 256 faces (16×16) | 121.59 ms | 83.37 ms | 1.46× | 13.3 MiB | 8.2 MiB | 910K → 1.13M |
+| [Civil TIN + DWG encode](../bench/civil/README.md) | 181,204 tris (300×300) | 713.42 ms | 167.63 ms | 4.26× | 158.1 MiB | 116.9 MiB | 10.87M → 5.97M |
+| [3D mesh scene to GLB](../bench/glb/README.md) | 4,096 bodies (49k tris) | 13.94 ms | 11.53 ms | 1.21× | 26.5 MiB | 24.4 MiB | 301K → 260K |
+| [Agent CLI loop (DWG)](../bench/agent/README.md) | 100,000 entities | 642.95 ms | 186.08 ms | 3.46× | 207.7 MiB | 68.7 MiB | 22.06M → 2.30M |
+| [Agent CLI loop (DXF)](../bench/agent/README.md) | 100,000 entities | 813.74 ms | 155.16 ms | 5.24× | 174.2 MiB | 78.5 MiB | 21.64M → 2.21M |
+
+## In-memory hot paths
+
+Fifteen standalone Linux suites compare individual geometry, editing, annotation, solid, and image algorithms against `acadrust`. See [`bench/README.md`](../bench/README.md#in-memory-operations) for the full summary table and per-suite links:
+
+- **Algorithms & editing:** [walls](../bench/walls/README.md), [fields](../bench/fields/README.md), [nested](../bench/nested/README.md), [batch](../bench/batch/README.md), [splines](../bench/splines/README.md), [hatches](../bench/hatches/README.md), [dimensions](../bench/dimensions/README.md), [lettering](../bench/lettering/README.md), [dependencies](../bench/dependencies/README.md)
+- **Solids & interchange:** [gaps](../bench/gaps/README.md), [hierarchy](../bench/hierarchy/README.md), [sab](../bench/sab/README.md), [bodies](../bench/bodies/README.md)
+- **Bitmaps & PNG:** [bitmap](../bench/bitmap/README.md), [png](../bench/png/README.md)
+
+## Where Rust wins or matches closely
+
+- **Tiny wall chains** ([`bench/walls`](../bench/walls/README.md)): Rust's linear loop is faster at 16 (`0.68×`) and 32 (`0.84×`) segments; Cadaver's grid index pulls ahead from 64 segments onward (`254.51×` at 20,000).
+- **Incompressible PNG filters** ([`bench/png`](../bench/png/README.md)): Rust leads on 4 of 5 filters (None `0.95×`, Sub `0.86×`, Up `0.99×`, Average `0.85×`); Blood leads on Paeth (`1.08×`).
+- **Civil planar arrangement** ([`bench/civil`](../bench/civil/README.md)): Blood runs `1.46×` faster with less memory (`8.2` vs `13.3 MiB`) at 16×16, while recording more LLC misses (`1.13M` vs `910K`) and lower IPC (`3.98` vs `4.60`).
+- **Intermediate plot SVG and small GLB sizes**: At 5,000 entities, SVG uses higher peak RSS (`48.7` vs `36.8 MiB`) and LLC misses (`167K` vs `153K`), reversing by 20,000 entities (`112.8` vs `129.7 MiB`, `225K` vs `622K`).
 
 ## Reproduce
+
+Run quick timings on any drawing via the CLI:
 
 ```sh
 cadaver bench path/to/drawing.dxf
 cadaver bench path/to/drawing.dwg
 ```
 
-## Million-entity stress test
-
-Build with Blood 0.0.24 and run on a machine with enough memory for the original drawing, two decodes, the edited drawing and the display list.
+To reproduce the 1,000,000-entity Linux benchmark, generate the stress drawing and run the reader harness in [`bench/README.md`](../bench/README.md#run-it):
 
 ```sh
 blood build examples/headless-pipeline --release -o /tmp/headless-pipeline
 /tmp/headless-pipeline --stress --out /tmp/network
 ```
 
-This preset generates one million entities and translates 1,024 circles distributed across the network. It fails if the open counts or spatial counts disagree, the handle lookup misses, the patch falls back to a full rewrite, the semantic diff deviates from 1,024 changes and 998,976 unchanged entities, or the internal audit reports a problem.
-
-### Linux results
-
-These figures were added in `92988fe7`; the measured build was not recorded.
-
-Medians of five consecutive release runs on a four-CPU Linux x86-64 VM with Blood 0.0.24. The original file occupied 18,293,383 bytes. Each reader started with the bytes in memory. The measurements exclude disk I/O.
-
-| Operation | Median |
-| --- | ---: |
-| Write R2018 | 586.58 ms |
-| Open on one thread | 285.94 ms |
-| Open with the worker pool | 312.32 ms |
-| Build handle index | 69.96 ms |
-| Look up one handle | 7.1 µs |
-| Build spatial tree | 56.12 ms |
-| Count 63,359 hits | 48.0 µs |
-| Patch 1,024 circles | 107.25 ms |
-| Compute semantic diff | 317.01 ms |
-
-On the same input, acadrust 0.6.9 took a median 1,232.96 ms for `DwgReader::from_stream(...).read()`. Both readers returned a million entities and the ordered handle checksum `e0830e09eb414fed` before and after editing. The line and circle coordinate sums matched to six decimal places. These checks cover aggregate values. The readers materialize different amounts of drawing data.
-
-An independent comparison checked ordered handles, entity kinds, 8.1 million binary64 fields, label bytes, polyline lengths and closure flags in both drawings. The serial and parallel readers on macOS and Linux matched the reference after converting angles to the same units. For labels with default alignment, the comparison used the reference reader’s stored coordinates because its document model omits unused alignment points. Only the X and Y centers of 1,024 circles changed. This check excludes table and drawing metadata.
-
-### Parallel reader and page cache
-
-Added in `7ea1a567`. A follow-up run on the same four-CPU VM alternated the old and new executables five times each. The new reader decodes each catalog shard directly and appends numeric columns in bulk. The patcher addresses edited pages by index. Both original drawings matched byte for byte, as did both patched drawings.
-
-| Operation | Before | After |
-| --- | ---: | ---: |
-| Single-thread open | 299.69 ms | 291.99 ms |
-| Parallel open | 306.65 ms | 159.76 ms |
-| Count 63,359 hits | 47.7 µs | 46.9 µs |
-| Patch 1,024 circles | 106.07 ms | 92.03 ms |
-
-The single-thread reader and spatial query were unchanged. Their timings show the variation between runs.
-
-### Reverse-order DXF edits
-
-Added in `344d85ba`. One release executable compared the previous and new ordering routines on macOS. It translated 10,000 lines in reverse file order in a 1,047,035-byte text DXF. After two warmups, 24 paired trials alternated which routine ran first. The median write took 138.93 ms with insertion sorting and 3.03 ms with packed keys. Each pair produced identical 1,047,051-byte output. The machine was shared. This case stresses ordering and does not predict the cost of a single edit.
+The `--stress` preset generates one million entities, translates 1,024 scattered circles, and fails if entity counts, spatial query counts, handle lookup, delta patching, semantic diff (1,024 changed / 998,976 unchanged), or the internal audit disagree. Note that the two libraries materialize different document structures; see each suite README for its exact parity checks.

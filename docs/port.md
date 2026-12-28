@@ -117,3 +117,15 @@ A pipe whose two ends are equal is refused, also when it is added by size, where
 MTEXT: an SHX font is written back with `\F` and keeps a comma in its name, which names the big font beside it, where acadrust writes `\f` and splits it. `\p;` takes its semicolon. Indents inside `\p` may start with a point or a minus. A height or width code of zero or without a finite number is ignored. Stacked text keeps an escaped semicolon.
 
 Reading a point group query keeps its case sensitivity. acadrust drops it, and then does not read a case-sensitive custom query as the query it wrote.
+
+COLLADA node transform chains are multiplied in specification order (`parent * child`), where acadrust multiplies them in reverse order.
+
+TrueType and OpenType fonts resolve glyph indices from Unicode `cmap` subtables and do not fall back to legacy MacRoman or Shift-JIS subtables (`plat=1`), where `fontdue` falls back for code points absent from Unicode subtables.
+
+Empty TIN surface names, parcel renumberings whose next manual number falls below 1, parcel property edits with a zero style handle, and degenerate zero-length lot-line segments with a non-zero bulge are refused, where acadrust accepts them. New subassembly packages created directly set `creator` to `"Cadaver"`, where acadrust leaves it empty.
+
+TrueType and OpenType CFF2 variable fonts are decoded at their default variation coordinates (`blend` keeps default operands), producing outlines where `fontdue` returns empty bounds while matching advance widths bit for bit.
+
+Extra vendor tags inside `TABLECONTENT` are preserved verbatim through DXF rewrites, where acadrust drops unknown group codes while reading. Table control and dictionary handles belong to the written file and are not carried across conversions.
+
+In-place grading removals preserve the stored class `instance_count` while members remain, where acadrust recounts it on full rewrite. Duplicated or imported assembly styles assign deterministic handle-derived GUIDs to copied roadway marker styles, where acadrust generates random GUIDs.

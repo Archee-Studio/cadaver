@@ -1156,12 +1156,61 @@ fn eed_real(mut eed: Vec<u8>, value: f64) {
     push_finite(mut eed, value)
 }
 
-fn view_record(ext: model.extended.Entities, i: u64, frozen: [i16]) -> Vec<u8> {
+fn emit_r12_shape(mut out: Vec<u8>, mut hg: HandleGen, ext: model.extended.Entities, tables: R12TablesOut, i: u64) {
+    let s = ext.shapes.view_of()
+    let opts: u16 = 0u16
+    if s.rotation[i] != 0.0 { opts = opts | 1u16 }
+    let style_idx = map_style_idx(tables, s.style_name[i])
+    if s.style_name[i].len() > 0u64 && style_idx >= 0i16 { opts = opts | 2u16 }
+    if s.rel_x_scale[i] != 1.0 { opts = opts | 4u16 }
+    if s.oblique[i] != 0.0 { opts = opts | 8u16 }
+    let rec: Vec<u8> = begin_entity(
+        4u8, 0u8, map_layer_idx(tables, s.layer[i]), opts,
+        s.color_aci[i], s.flags[i], s.z[i], s.thickness[i], false, mut hg,
+    )
+    push_finite(mut rec, s.x[i])
+    push_finite(mut rec, s.y[i])
+    push_finite(mut rec, s.size[i])
+    rec.push((s.shape_number[i] & 0xFFi32).to_u8())
+    if (opts & 1u16) != 0u16 { push_finite(mut rec, s.rotation[i] * DEG_TO_RAD) }
+    if (opts & 2u16) != 0u16 { rec.push(style_idx.to_u8()) }
+    if (opts & 4u16) != 0u16 { push_finite(mut rec, s.rel_x_scale[i]) }
+    if (opts & 8u16) != 0u16 { push_finite(mut rec, s.oblique[i] * DEG_TO_RAD) }
+    finish_entity(mut out, mut rec)
+}
+
+fn find_mview_range(values: [model.xdata.Value]) -> (u64, u64) {
+    let n = values.len()
+    let i = 0u64
+    while i + 1u64 < n {
+        let is_mview = match values[i] { .Str(s) => s == "MVIEW", _ => false }
+        let is_open = match values[i + 1u64] { .ControlBrace(open) => open, _ => false }
+        if is_mview && is_open {
+            let depth = 0i32
+            let j = i + 1u64
+            while j < n {
+                match values[j] {
+                    .ControlBrace(open) => {
+                        if open { depth = depth + 1i32 }
+                        else {
+                            depth = depth - 1i32
+                            if depth == 0i32 { return (i, j + 1u64) }
+                        }
+                    }
+                    _ => {}
+                }
+                j = j + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    (n, n)
+}
+
+fn view_mview_body(ext: model.extended.Entities, i: u64, frozen: [i16]) -> Vec<u8> {
     let v = ext.viewports.view_of()
     let status = v.status_flags[i]
     let eed = Vec.new<u8>()
-    eed.push(1u8)
-    push_i16_le(mut eed, 0i16)
     eed_text(mut eed, "MVIEW")
     eed_brace(mut eed, false)
     eed_short(mut eed, 16i16)
@@ -1199,12 +1248,60 @@ priv fn frozen_indices(d: model.doc.CadDocument, ext: model.extended.Entities, t
     move out
 }
 
-fn emit_viewport(mut out: Vec<u8>, mut hg: HandleGen, ext: model.extended.Entities, tables: R12TablesOut, frozen: [i16], i: u64) {
+fn view_record(d: model.doc.CadDocument, ext: model.extended.Entities, tables: R12TablesOut, i: u64, frozen: [i16]) -> Vec<u8> {
+    let v = ext.viewports.view_of()
+    let handle = v.handle[i]
+    let body = view_mview_body(ext, i, frozen)
+    let eed = Vec.new<u8>()
+    eed.push(1u8)
+    push_i16_le(mut eed, 0i16)
+    let found_acad = false
+    if handle != 0u64 {
+        if d.attached.find(handle) is .Some(at) {
+            for app in d.attached.items[at].apps {
+                if std.text.eq_ignore_ascii_case(app.app_name, "ACAD") {
+                    found_acad = true
+                    let range = find_mview_range(app.values.view_of())
+                    for k in 0u64..range.0 { pack(tables, app.values[k], mut eed) }
+                    append_bytes(mut eed, body.view_of())
+                    for k in range.1..app.values.len() { pack(tables, app.values[k], mut eed) }
+                }
+            }
+            if !found_acad { append_bytes(mut eed, body.view_of()) }
+            for app in d.attached.items[at].apps {
+                if std.text.eq_ignore_ascii_case(app.app_name, "ACAD") { continue }
+                let index = tables.appids.len()
+                for j in 0u64..tables.appids.len() {
+                    if std.text.eq_ignore_ascii_case(tables.appids[j], sanitize_r12_name(app.app_name)) { index = j }
+                }
+                if index == tables.appids.len() { continue }
+                eed.push(1u8)
+                push_i16_le(mut eed, index.to_i16())
+                for value in app.values { pack(tables, value, mut eed) }
+            }
+        } else {
+            append_bytes(mut eed, body.view_of())
+        }
+    } else {
+        append_bytes(mut eed, body.view_of())
+    }
+    if eed.len() > 16384u64 {
+        let fallback = Vec.new<u8>()
+        fallback.push(1u8)
+        push_i16_le(mut fallback, 0i16)
+        append_bytes(mut fallback, body.view_of())
+        return move fallback
+    }
+    move eed
+}
+
+fn emit_viewport(mut out: Vec<u8>, mut hg: HandleGen, d: model.doc.CadDocument, ext: model.extended.Entities, tables: R12TablesOut, frozen: [i16], i: u64) {
     let v = ext.viewports.view_of()
     let color = v.color_aci[i]
     let has_color = color >= 0i16 && color <= 255i16
     let flag: u8 = 0x20u8 | 0x40u8 | (if has_color { 1u8 } else { 0u8 }) | (if hg.linetype >= 0i16 { 2u8 } else { 0u8 })
-    let eed = view_record(ext, i, frozen)
+    let _ = std.mem.take(mut hg.data)
+    let eed = view_record(d, ext, tables, i, frozen)
     let rec = Vec.with_capacity<u8>(320u64)
     rec.push(24u8)
     rec.push(flag)
@@ -1492,7 +1589,8 @@ fn encode_entities(
             if s.targets.lookup(d.handle_at(ord)) is .Some(t) {
                 if t.kind == model.extended.KIND_POLYLINE { emit_polyline(mut out, mut hg, d, ext, tables, t.row, base_addr) }
                 else if t.kind == model.extended.KIND_DIMENSION { emit_dimension(mut out, mut hg, ext, tables, t.row) }
-                else if t.kind == model.extended.KIND_VIEWPORT { emit_viewport(mut out, mut hg, ext, tables, frozen_indices(d, ext, tables, t.row).view_of(), t.row) }
+                else if t.kind == model.extended.KIND_SHAPE { emit_r12_shape(mut out, mut hg, ext, tables, t.row) }
+                else if t.kind == model.extended.KIND_VIEWPORT { emit_viewport(mut out, mut hg, d, ext, tables, frozen_indices(d, ext, tables, t.row).view_of(), t.row) }
             }
         }
     }
@@ -1704,6 +1802,23 @@ fn encode_dimstyle_table(tables: R12TablesOut) -> Vec<u8> {
     out
 }
 
+fn encode_vx_table(d: model.doc.CadDocument) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < d.tables.vx.len() {
+        let vx = d.tables.vx[i]
+        let flags: u8 = (vx.flags & 0x7Fu16).to_u8()
+        let rec: Vec<u8> = push_table_header(flags, vx.name)
+        push_u16_le(mut rec, vx.legacy_viewport_entity_address)
+        push_i16_le(mut rec, vx.legacy_viewport_index)
+        push_i16_le(mut rec, vx.legacy_previous_entry_index)
+        finalize_crc16(mut rec)
+        append_bytes(mut out, rec.view_of())
+        i = i + 1u64
+    }
+    out
+}
+
 fn append_table_section(
     mut table_bytes: Vec<u8>,
     base_addr: u32,
@@ -1849,8 +1964,11 @@ fn write_r12_header(
     set_i16_le(mut hdr, 0x50Cu64, 6i16)
     set_i16_le(mut hdr, 0x50Eu64, 3i16)
     set_i16_le(mut hdr, 0x510u64, -1i16)
+    set_i16_le(mut hdr, 0x51Cu64, 1i16)
     set_i16_le(mut hdr, 0x51Eu64, 5i16)
     set_i16_le(mut hdr, 0x520u64, 1i16)
+    set_i16_le(mut hdr, 0x537u64, 3i16)
+    set_i16_le(mut hdr, 0x539u64, 70i16)
 
     set_f64_le(mut hdr, 0x53Fu64, 1.0)
     set_f64_le(mut hdr, 0x547u64, 1.0)
@@ -1865,8 +1983,8 @@ fn write_r12_header(
     set_f64_le(mut hdr, 0x6ABu64, 0.09)
     if !r11 { set_i16_le(mut hdr, 0x6BBu64, if visretain { 1i16 } else { 0i16 }) }
 
-    put_variables(mut hdr, drafting, times, insbase)
     if legacy is .Some(state) { put_legacy(mut hdr, state) }
+    put_variables(mut hdr, drafting, times, insbase)
     finalize_crc16(mut hdr)
     append_bytes(mut hdr, ENTITIES_BEGIN[0..16])
     hdr
@@ -1989,7 +2107,7 @@ pub fn r12_extended(d: model.doc.CadDocument, ext: model.extended.Entities) -> V
     )
     locators[9u64] = append_table_section(
         mut table_bytes, tables_start, 9u64, TBL_VX_BEGIN, TBL_VX_END,
-        empty_bytes, 0u16,
+        encode_vx_table(d), d.tables.vx.len().to_u16(),
     )
 
     let handle_seed: u64 = if d.handseed > hg.next { d.handseed } else { hg.next }

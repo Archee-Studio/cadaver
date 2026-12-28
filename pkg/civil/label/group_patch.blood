@@ -247,3 +247,90 @@ pub fn set_interval(data: [u8], handle: u64, interval: f64) -> Vec<u8> fails { c
     if !s.put(move body) { fail civil.record.Error { msg: "The group record cannot be written" } }
     s.finish()?
 }
+
+priv fn band_section_group(name: str) -> bool {
+    name == "AECC_PROFILEDATABAND_LABELGROUP" ||
+    name == "AECC_VERTICALGEOMETRYBAND_LABELGROUP" ||
+    name == "AECC_HORIZONTALGEOMETRYBAND_LABELGROUP" ||
+    name == "AECC_SUPERELEVATIONBAND_LABELGROUP" ||
+    name == "AECC_PIPENETWORKBAND_LABELGROUP" ||
+    name == "AECC_SECTIONALDATABAND_LABELGROUP" ||
+    name == "AECC_SECTIONDATABAND_LABELGROUP" ||
+    name == "AECC_SECTION_GRADEBREAK_LABEL_GROUP"
+}
+
+pub fn remove_valignment_group(data: [u8], handle: u64) -> Vec<u8> fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    if !civil.record.vertical_group(s.class_of(handle)) {
+        fail civil.record.Error { msg: "The record is not a vertical-alignment label group" }
+    }
+    let index = civil.record.record_index(s.scan, handle) ?? fail civil.record.Error { msg: "The label group was not found" }
+    if civil.record.stored_labels(s.scan, index) is .None {
+        fail civil.record.Error { msg: "The label group record does not re-encode bit for bit" }
+    }
+    let plan = dwg.delta.RecordPlan.new()
+    for minor in s.handles_of("AECC_VALIGNMENT_MINOR_STATION_LABEL_GROUP") {
+        let mi = civil.record.record_index(s.scan, minor) ?? continue
+        if civil.record.stored_labels(s.scan, mi) is .None {
+            fail civil.record.Error { msg: "A minor station group record does not re-encode bit for bit" }
+        }
+        let body = s.body(minor) ?? fail civil.record.Error { msg: "A minor station group cannot be read" }
+        let refs = civil.record.body_references(body)
+        if refs.len() > 0u64 && refs[refs.len() - 1u64] == (5u8, handle) {
+            let _ = plan.remove(minor)
+        }
+    }
+    let _ = plan.remove(handle)
+    try { dwg.delta.patch_plan(s.data.view_of(), plan)? } catch { dwg.delta.Error { msg } => fail civil.record.Error { msg } }
+}
+
+priv fn clear_group_refs(scan: civil.record.DwgScan, index: u64, target: u64) -> Option<Vec<u8>> {
+    let row = scan.records[index]
+    let data = scan.object_bytes.view_of()
+    let rec = civil.record.read_object_record_at(data, row.span_start.to_u64(), scan.version)
+    if !rec.ok { return .None }
+    let refs = rec.mr.handle.bit_position()
+    let raw = data[rec.mr.main.base..row.span_end.to_u64()]
+    let limit = raw.len() * 8u64 - (raw.len() * 8u64 - refs) % 8u64
+    let r = bits.stream.BitCursor.slice(0u64, raw.len(), .AC1032)
+    r.seek(raw, refs)
+    let w = bits.stream.BitWriter.new(.AC1032)
+    dwg.delta.copy_bit_range(mut w, raw, 0u64, refs)
+    let changed = false
+    while r.bit_position() < limit && !r.has_error {
+        let (code, delta) = r.read_handle(raw)
+        if r.has_error || r.bit_position() > limit { return .None }
+        let resolved = bits.stream.resolve_handle(code, delta, row.handle)
+        if resolved == target {
+            w.write_handle(code, 0u64)
+            changed = true
+        } else {
+            w.write_handle(code, resolved)
+        }
+    }
+    if !changed { return .None }
+    dwg.delta.copy_bit_range(mut w, raw, r.bit_position(), limit)
+    .Some(dwg.delta.wrap_body(move w.into_bytes(), refs))
+}
+
+pub fn remove_band_group(data: [u8], handle: u64) -> Vec<u8> fails { civil.record.Error } {
+    let s = civil.record.open_stored(data)?
+    if !band_section_group(s.class_of(handle)) {
+        fail civil.record.Error { msg: "The record is not a band or section label group" }
+    }
+    let index = civil.record.record_index(s.scan, handle) ?? fail civil.record.Error { msg: "The label group was not found" }
+    if civil.record.stored_labels(s.scan, index) is .None {
+        fail civil.record.Error { msg: "The label group record does not re-encode bit for bit" }
+    }
+    let plan = dwg.delta.RecordPlan.new()
+    for i in 0u64..s.scan.records.len() {
+        let row = s.scan.records[i]
+        if row.is_object || row.handle == handle { continue }
+        if !row.dxf_name.starts_with("AECC_") { continue }
+        if clear_group_refs(s.scan, i, handle) is .Some(repaired) {
+            let _ = plan.change(row.handle, move repaired)
+        }
+    }
+    let _ = plan.remove(handle)
+    try { dwg.delta.patch_plan(s.data.view_of(), plan)? } catch { dwg.delta.Error { msg } => fail civil.record.Error { msg } }
+}

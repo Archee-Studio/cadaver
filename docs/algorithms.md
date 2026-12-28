@@ -63,7 +63,7 @@ and locate the starting band of each edge by binary search.
 Each pattern family stops after 100,001 rows. All families share a budget
 of 16 million projected vertices, rows, crossings and dash steps. A solid
 fill with over two million edge-band intersections falls back to an outline.
-A large vertex count alone no longer forces an outline.
+A large vertex count alone does not force an outline.
 
 The bounded model checks all 256 subsets of eight directed edges over five
 rows and all 2,048 one-edge transitions. A second test compares the ordered

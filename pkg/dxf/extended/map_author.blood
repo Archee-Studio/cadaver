@@ -154,3 +154,124 @@ fn MapGraph.emit(g: MapGraph, root: u64, tables: [model.map.Table], mut out: std
         h = h + 1u64
     }
 }
+
+priv fn map_next_handle(d: Doc) -> u64 {
+    let next = std.num.max(d.objects.highest_handle + 1u64, 1u64)
+    for h in d.app_objects.handles.keys_view() { if h >= next { next = h + 1u64 } }
+    for h in d.extensions.keys_view() { if h >= next { next = h + 1u64 } }
+    for h in d.extensions.values_view() { if h >= next { next = h + 1u64 } }
+    for h in d.objects.handle_map.keys_view() { if h >= next { next = h + 1u64 } }
+    next
+}
+
+priv fn map_store_app(mut d: Doc, h: u64, owner: u64, name: str, move body: Vec<u8>) {
+    let _ = d.app_objects.keep(h, std.bytes.of_str(name).view_of(), body.view_of())
+    let _ = d.objects.insert_unknown(model.objects.Unknown {
+        handle:h, owner, type_name:name.clone(), span:model.types.Span { start:0u32, end:0u32 },
+    })
+    if h > d.objects.highest_handle { d.objects.highest_handle = h }
+}
+
+priv fn map_root_dict(mut d: Doc) -> u64 {
+    for dict in d.objects.dictionaries.values_view() {
+        if dict.owner == 0u64 { return dict.handle }
+    }
+    let h = map_next_handle(d)
+    let _ = d.objects.insert_dictionary(model.objects.Dictionary {
+        handle:h, owner:0u64, hard_owner:false, duplicate_cloning:1i16, entries:Vec.new<(str,u64)>(),
+    })
+    if h > d.objects.highest_handle { d.objects.highest_handle = h }
+    h
+}
+
+priv fn map_write_dsc_dict(mut out: std.bytes.Bytes, h: u64, root: u64, ids: [u64]) {
+    dictionary_header(mut out,"IRD_DSC_DICT",h,root,0u64,[root])
+    w_str(mut out,100i64,"AcDbDictionary")
+    w_i64(mut out,280i64,0i64)
+    w_i64(mut out,281i64,1i64)
+    let n = 1u64
+    for id in ids {
+        w_str(mut out,3i64,"*A$n")
+        w_hex(mut out,350i64,id)
+        n = n + 1u64
+    }
+    w_str(mut out,100i64,"CIrdDscDict")
+    w_f64(mut out,1040i64,0.0)
+}
+
+priv fn map_dsc_dict(mut d: Doc, root: u64) -> u64 {
+    if d.objects.dictionary(root) is .Some(rd) {
+        if rd.lookup(model.map.DICTIONARY) is .Some(existing) { return existing }
+    }
+    let h = map_next_handle(d)
+    let ids = Vec.new<u64>()
+    let cur = h + 1u64
+    for b in model.map.descriptors() {
+        let body = std.bytes.Bytes.new()
+        map_description(mut body,cur,h,b.0,b.1,b.2.view_of())
+        map_store_app(mut d,cur,h,"IRD_DSC_RECORD",body.into_vec())
+        ids.push(cur)
+        cur = cur + 1u64
+    }
+    let dbody = std.bytes.Bytes.new()
+    map_write_dsc_dict(mut dbody,h,root,ids.view_of())
+    map_store_app(mut d,h,root,"IRD_DSC_DICT",dbody.into_vec())
+    if d.objects.lookup(root) is .Some(r) && r.kind == model.objects.OBJ_DICTIONARY {
+        let id = model.objects.DictionaryId { id:r.id }
+        d.objects.dictionaries.update_at(id, |mut rd| {
+            rd.entries.push((model.map.DICTIONARY,h))
+        })
+    }
+    h
+}
+
+pub fn Doc.add_map_table(mut d: Doc, table: model.map.Table) -> u64 fails { dxf.write.DeltaError } {
+    if table.name == "" || !proxy_line(table.name) { fail dxf.write.DeltaError { msg:"Invalid Map table name" } }
+    let key = model.blocks.key(table.name)
+    for item in d.map_tables() {
+        if model.blocks.key(item.1.name) == key { fail dxf.write.DeltaError { msg:"Duplicate Map table name" } }
+    }
+    let root = map_root_dict(mut d)
+    let dict = map_dsc_dict(mut d,root)
+    let ids = try { map_descriptors(d,dict)? } catch { InvalidTable { .. } => fail dxf.write.DeltaError { msg:"Invalid Map descriptor dictionary" } }
+    let h = map_next_handle(d)
+    let body = std.bytes.Bytes.new()
+    map_description(mut body,h,dict,model.map.TABLE_KIND,"${table.name}-_-ade",table.descriptor().view_of())
+    map_store_app(mut d,h,dict,"IRD_DSC_RECORD",body.into_vec())
+    ids.push(h)
+    let dbody = std.bytes.Bytes.new()
+    map_write_dsc_dict(mut dbody,dict,root,ids.view_of())
+    if d.app_objects.handles.lookup(dict) is .Some(idx) {
+        d.app_objects.records[idx].replace_body(dbody.into_vec())
+    }
+    h
+}
+
+pub fn Doc.attach_map_data(mut d: Doc, entity: u64, table: u64, values: [model.map.Value]) -> u64 fails { dxf.write.DeltaError } {
+    if entity == 0u64 { fail dxf.write.DeltaError { msg:"Invalid Map row entity" } }
+    let schema = d.map_table(table) ?? fail dxf.write.DeltaError { msg:"Unknown Map table handle" }
+    let data = schema.record(values) ?? fail dxf.write.DeltaError { msg:"Map values do not match table" }
+    let ext_dict = if d.extensions.lookup(entity) is .Some(existing) { existing } else {
+        let dh = map_next_handle(d)
+        let _ = d.objects.insert_dictionary(model.objects.Dictionary {
+            handle:dh, owner:entity, hard_owner:true, duplicate_cloning:1i16, entries:Vec.new<(str,u64)>(),
+        })
+        if dh > d.objects.highest_handle { d.objects.highest_handle = dh }
+        d.extensions.insert(entity,dh)
+        dh
+    }
+    let h = map_next_handle(d)
+    let body = std.bytes.Bytes.new()
+    map_header(mut body,h,ext_dict,data.view_of(),true)
+    w_hex(mut body,330i64,table)
+    map_store_app(mut d,h,ext_dict,"IRD_OBJ_RECORD",body.into_vec())
+    if d.objects.lookup(ext_dict) is .Some(r) && r.kind == model.objects.OBJ_DICTIONARY {
+        let id = model.objects.DictionaryId { id:r.id }
+        d.objects.dictionaries.update_at(id, |mut ed| {
+            ed.duplicate_cloning = 1i16
+            let key = "*A${ed.entries.len() + 1u64}"
+            ed.entries.push((move key,h))
+        })
+    }
+    h
+}

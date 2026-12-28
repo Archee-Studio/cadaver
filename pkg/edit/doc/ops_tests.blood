@@ -475,3 +475,213 @@ test "nested copy guards array expansion and does not wrap the output handle" {
     let s = ncopy_entities(d,"B",model.transform.Mat4.identity(),10u32)
     assert s.copied_entities == 0u64 && s.expansion_limit_hit
 }
+
+test "loft parameters, inputs, references and surface history roundtrip through extension records" {
+    let d = model.doc.CadDocument.new()
+    d.handseed = 100u64
+    let surface = 50u64
+    let hist = 60u64
+    d.attached.add(model.attached.Item { handle: surface, class: "SURFACE", owner: 1u64, entity: true })
+    d.attached.add(model.attached.Item { handle: hist, class: "SOLIDHISTORY", owner: surface, body: .Other })
+    let params = edit.loft.Parameters {
+        normals: 2i32, start_draft_angle: 0.25, end_draft_angle: 0.5, start_magnitude: 1.0, end_magnitude: 2.0,
+        start_continuity: 1i32, end_continuity: 0i32, start_bulge: 0.75, end_bulge: 0.25,
+        closed: true, surface: true, align_direction: true, periodic: false,
+    }
+    params.section_counts.push(2u64)
+    params.section_counts.push(3u64)
+    edit.loft.store_parameters(mut d, hist, .Some(move params))
+    let got_p = edit.loft.parameters(d, hist)
+    assert got_p is .Some(_)
+    if got_p is .Some(p) {
+        assert p.normals == 2i32 && p.closed && p.surface && !p.periodic
+        assert p.section_counts.len() == 2u64 && p.section_counts[1u64] == 3u64
+    }
+    let bad = Vec.new<(i32, model.objects.XRecordValue)>()
+    bad.push((90i32, .I32(2i32)))
+    assert edit.loft.decode_parameters(bad) is .None
+    let refs = edit.loft.References { path: 90u64 }
+    refs.sections.push(70u64)
+    refs.guides.push(80u64)
+    edit.loft.store_references(mut d, surface, refs)
+    let got_r = edit.loft.references(d, surface)
+    assert got_r is .Some(_)
+    if got_r is .Some(r) {
+        assert r.sections.len() == 1u64 && r.sections[0u64] == 70u64
+        assert r.guides.len() == 1u64 && r.guides[0u64] == 80u64
+        assert r.path == 90u64
+    }
+    let e = model.extended.Entities.new()
+    e.surfaces.push(model.surfaces.Surface {})
+    e.solid3ds.push(move model.extended.Solid3D { handle: surface, owner: 1u64, acis_kind: model.extended.ACIS_SURFACE, surface_kind: 3u8, surface_index: 0u64, history_handle: hist })
+    edit.history.store_surface(mut d, e)
+    e.set_history(0u64, 0u64)
+    edit.history.restore_surface(d, mut e)
+    assert e.solid3ds.view_of().history_handle[0u64] == hist
+}
+
+test "layer snapshots capture and restore current layer from drafting settings" {
+    let d = model.doc.CadDocument.new()
+    let _ = d.tables.upsert_layer(model.tables.Layer { name: "Walls", handle: 201u64 })
+    let _ = d.tables.upsert_layer(model.tables.Layer { name: "Doors", handle: 202u64 })
+    let def_snap = save_state("Default", "", d)
+    assert def_snap.current_layer == "0"
+    d.drafting.keep("$$CLAYER", .Handle(347i32, 201u64))
+    let by_handle = save_state("ByHandle", "", d)
+    assert by_handle.current_layer == "Walls"
+    d.drafting.keep("$$CLAYER", .Str(1i32, "Doors"))
+    let by_name = save_state("ByName", "", d)
+    assert by_name.current_layer == "Doors"
+    d.drafting.keep("$$CLAYER", .Str(1i32, "0"))
+    let _ = restore_state(by_handle, mut d, LS_NONE)
+    assert d.drafting.text("$$CLAYER") == "Walls"
+    by_name.current_layer = "doors"
+    let _ = restore_state(by_name, mut d, LS_NONE)
+    assert d.drafting.text("$$CLAYER") == "Doors"
+    by_name.current_layer = "MissingLayer"
+    let _ = restore_state(by_name, mut d, LS_NONE)
+    assert d.drafting.text("$$CLAYER") == "Doors"
+}
+
+test "document journal, snapshot, solid history removal, and handle lookup roundtrip" {
+    let d = model.doc.CadDocument.new()
+    d.handseed = 300u64
+    let j = model.doc.Journal {}
+    let h1 = j.add(mut d, .Line(model.entities.LineRow { x1: 1.0, x2: 5.0 }))
+    let shot = d.snapshot()
+    let prev = j.replace(mut d, h1, .Line(model.entities.LineRow { handle: h1, x1: 2.0, x2: 9.0 }))
+    assert prev is .Some(_)
+    let entries = j.take()
+    assert entries.len() == 1u64
+    assert entries[0u64].handle == h1
+    assert entries[0u64].entity is .None
+    assert d.lines.view_of().x2[0u64] == 9.0
+    let j2 = model.doc.Journal {}
+    let _ = j2.replace(mut d, h1, .Line(model.entities.LineRow { handle: h1, x1: 3.0, x2: 12.0 }))
+    let back = j2.take()
+    assert back.len() == 1u64
+    if back[0u64].entity is .Some(old) {
+        let _ = d.replace(h1, old.clone())
+    } else {
+        assert false
+    }
+    assert d.lines.view_of().x2[0u64] == 9.0
+    let _ = d.restore(move shot)
+    assert d.handseed == 301u64
+    assert d.handle_at(0u64) == h1
+    assert d.entity(0u64) is .Some(_)
+
+    let e = model.extended.Entities.new()
+    let hist = 400u64
+    d.attached.add(model.attached.Item { handle: hist, class: "SOLIDHISTORY", owner: 401u64, body: .Other })
+    e.solid3ds.push(move model.extended.Solid3D { handle: 401u64, owner: 1u64, history_handle: hist })
+    assert drop_history(mut d, mut e, 0u64)
+    assert e.solid3ds.view_of().history_handle[0u64] == 0u64
+    assert d.attached.find(hist) is .None
+    assert !drop_history(mut d, mut e, 0u64)
+}
+
+test "owner chain reaches handles direct, multi-hop, cycles, and depth limit" {
+    let d = model.doc.CadDocument.new()
+    add_dictionary(mut d, 10u64, 0u64, false)
+    add_dictionary(mut d, 11u64, 10u64, false)
+    add_dictionary(mut d, 12u64, 11u64, false)
+    add_dictionary(mut d, 20u64, 21u64, false)
+    add_dictionary(mut d, 21u64, 20u64, false)
+    assert owner_chain_reaches(d, 10u64, 10u64)
+    assert owner_chain_reaches(d, 12u64, 10u64)
+    assert !owner_chain_reaches(d, 10u64, 12u64)
+    assert !owner_chain_reaches(d, 20u64, 99u64)
+    let cur = 100u64
+    d.attached.add(model.attached.Item { handle: cur, class: "DICTIONARY", owner: 0u64, body: .Dictionary(model.objects.Dictionary.new(cur, 0u64)) })
+    let i = 1u64
+    while i <= 18u64 {
+        let h = 100u64 + i
+        add_dictionary(mut d, h, cur, false)
+        cur = h
+        i = i + 1u64
+    }
+    assert owner_chain_reaches(d, 116u64, 100u64)
+    assert !owner_chain_reaches(d, 117u64, 100u64)
+}
+
+test "dynamic visibility resolves direct and evaluated anonymous inserts" {
+    let d = model.doc.CadDocument.new()
+    let _ = d.tables.block_records.alloc(model.tables.BlockRecord { handle: 40u64, name: "DoorDyn" })
+    let _ = d.tables.block_records.alloc(model.tables.BlockRecord { handle: 41u64, name: "*U1" })
+    add_dictionary(mut d, 50u64, 40u64, true)
+    d.attached.add(model.attached.Item { handle: 51u64, class: "BLOCKVISIBILITYPARAMETER", owner: 50u64, body: .Other })
+    let _ = d.push_insert(move model.entities.InsertRow { handle: 60u64, owner: 1u64, block_handle: 40u64, block_name: "DoorDyn" })
+    let _ = d.push_insert(move model.entities.InsertRow { handle: 61u64, owner: 1u64, block_handle: 41u64, block_name: "*U1" })
+    let xd = model.objects.Dictionary.new(70u64, 61u64)
+    let _ = xd.insert("AcDbBlockRepresentation", 71u64)
+    let xd_item = model.attached.Item { handle: 70u64, class: "DICTIONARY", owner: 61u64, body: .Dictionary(move xd) }
+    d.attached.add(move xd_item)
+    let rep_item = model.attached.Item { handle: 71u64, class: "ACDBBLOCKREPRESENTATIONDATA", owner: 70u64, body: .Other }
+    let rep_tag = model.xdata.AppXData.new("AcDbBlockRepBTag")
+    rep_tag.values.push(.DatabaseHandle(40u64))
+    rep_item.apps.push(move rep_tag)
+    d.attached.add(move rep_item)
+    d.attached.add(model.attached.Item { handle: 61u64, class: "INSERT", owner: 1u64, entity: true, extension: 70u64, body: .Host })
+    let p_direct = block_visibility_param_for_def(d, 40u64)
+    assert p_direct is .Some(51u64)
+    assert block_visibility_param_for_def(d, 41u64) is .None
+    let reps = Map.new<u64, u64>()
+    reps.insert(71u64, 40u64)
+    assert dynamic_definition_for_insert(d, 60u64, reps) is .Some(40u64)
+    assert dynamic_definition_for_insert(d, 61u64, reps) is .Some(40u64)
+    assert dynamic_visibility_for_insert(d, 60u64, reps) is .Some((40u64, 51u64))
+    assert dynamic_visibility_for_insert(d, 61u64, reps) is .Some((40u64, 51u64))
+    assert dynamic_visibility_for_insert_doc(d, 61u64) is .Some((40u64, 51u64))
+    assert dynamic_visibility_for_insert(d, 999u64, reps) is .None
+}
+
+test "document helper parity: names, dictionaries, xdata, and reactors" {
+    assert is_valid_name("Walls")
+    assert is_valid_name("A-1_B")
+    assert !is_valid_name("")
+    assert !is_valid_name("A<B")
+    assert !is_valid_name("A>B")
+    assert !is_valid_name("A/B")
+    assert !is_valid_name("A\\B")
+    assert !is_valid_name("A\"B")
+    assert !is_valid_name("A:B")
+    assert !is_valid_name("A;B")
+    assert !is_valid_name("A?B")
+    assert !is_valid_name("A*B")
+    assert !is_valid_name("A|B")
+    assert !is_valid_name("A,B")
+    assert !is_valid_name("A=B")
+    assert !is_valid_name("A`B")
+
+    let d = model.doc.CadDocument.new()
+    d.handseed = 100u64
+    assert allocate_handle(mut d) == 100u64
+    assert d.handseed == 101u64
+    add_dictionary(mut d, 200u64, 0u64, true)
+    assert is_dictionary(d, 200u64)
+    assert !is_dictionary(d, 999u64)
+    set_entry(mut d, 200u64, "Alpha", 301u64)
+    assert dictionary_entry(d, 200u64, "ALPHA") is .Some(301u64)
+    set_entry(mut d, 200u64, "alpha", 302u64)
+    assert dictionary_entry(d, 200u64, "Alpha") is .Some(302u64)
+    assert dictionary_entry(d, 200u64, "Missing") is .None
+
+    add_reactor(mut d, 200u64, 400u64)
+    add_reactor(mut d, 200u64, 400u64)
+    add_reactor(mut d, 200u64, 401u64)
+    let rs = reactors(d, 200u64)
+    assert rs.len() == 2u64 && rs[0u64] == 400u64 && rs[1u64] == 401u64
+
+    let rec = model.xdata.AppXData.new("MyApp")
+    rec.values.push(.Str("v1"))
+    set_xdata(mut d, 200u64, move rec)
+    assert xdata(d, 200u64).len() == 1u64
+    let rec2 = model.xdata.AppXData.new("MYAPP")
+    rec2.values.push(.Str("v2"))
+    set_xdata(mut d, 200u64, move rec2)
+    assert xdata(d, 200u64).len() == 1u64
+    assert remove_xdata(mut d, 200u64, "myapp")
+    assert !remove_xdata(mut d, 200u64, "myapp")
+    assert xdata(d, 200u64).is_empty()
+}
