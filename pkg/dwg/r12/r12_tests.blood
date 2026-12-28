@@ -147,3 +147,112 @@ test "R11 and R12 retain both signatures, header sizes and fixed width unit labe
         i = i + 1u64
     }
 }
+
+priv fn push_u32_test(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn r12_crc_finish(mut rec: Vec<u8>) {
+    let sz = rec.len() + 2u64
+    rec[2u64] = (sz & 0xFFu64).to_u8()
+    rec[3u64] = ((sz >> 8u64) & 0xFFu64).to_u8()
+    let crc = bits.crc.crc16(bits.crc.CRC16_SEED, rec.view_of())
+    rec.push((crc & 0xFFu16).to_u8())
+    rec.push(((crc >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn r12_seq_frame(kind: u8, flag: u8, body: [u8]) -> Vec<u8> {
+    let rec = Vec.new<u8>()
+    rec.push(kind)
+    rec.push(flag)
+    rec.push(0u8)
+    rec.push(0u8)
+    rec.push(0u8)
+    rec.push(0u8)
+    rec.push(0u8)
+    rec.push(0u8)
+    for b in body { rec.push(b) }
+    r12_crc_finish(mut rec)
+    rec
+}
+
+priv fn r12_test_span(pos: u64, end: u64) -> Cursor { Cursor { pos, end } }
+
+test "R12 traversal validates SEQEND owner forms and rejects orphan or mismatched owners" {
+    let spans: [Cursor; 3] = [r12_test_span(0x2000u64, 0x2100u64), r12_test_span(0x1000u64, 0x1100u64), r12_test_span(0x3000u64, 0x3100u64)]
+    assert seqend_owner_matches(0x1000u32, 0x1000u64, spans)
+    assert seqend_owner_matches(0x0000u32, 0x1000u64, spans)
+    assert seqend_owner_matches(0x40000010u32, 0x2010u64, spans)
+    assert seqend_owner_matches(0x00000010u32, 0x2010u64, spans)
+    assert seqend_owner_matches(0x80000020u32, 0x3020u64, spans)
+    assert !seqend_owner_matches(0x00000000u32, 0x2010u64, spans)
+    assert !seqend_owner_matches(0x1001u32, 0x1000u64, spans)
+}
+
+test "R12 traversal rejects malformed JUMP tags, cross-section jumps and out-of-bounds targets" {
+    let spans: [Cursor; 3] = [r12_test_span(0x2000u64, 0x2040u64), r12_test_span(0x1000u64, 0x1040u64), r12_test_span(0x3000u64, 0x3040u64)]
+    let (end_pos, _) = jump_target(0x40u32, spans, false)?
+    assert end_pos == 0x1040u64
+    let (blk_pos, _) = jump_target(0x40000010u32, spans, true)?
+    assert blk_pos == 0x2010u64
+    let (ext_pos, _) = jump_target(0x80000008u32, spans, false)?
+    assert ext_pos == 0x3008u64
+    for bad in [0x20000000u32, 0x40000000u32, 0x80000041u32] {
+        let rejected = try {
+            let _ = jump_target(bad, spans, false)?
+            false
+        } catch { Error { msg: _ } => true }
+        assert rejected
+    }
+    let cross_block = try {
+        let _ = jump_target(0x00u32, spans, true)?
+        false
+    } catch { Error { msg: _ } => true }
+    assert cross_block
+}
+
+test "R12 traversal rejects SEQEND with wrong owner and entity outside BLOCK/ENDBLK" {
+    let p = R10_HEADER_VARS_END
+    let raw = r10_bytes(p, 0u64)
+    let d = model.doc.CadDocument.new()
+    let ext = model.extended.Entities.new()
+    let tables = R12Tables {
+        layer_ids: Vec.new<u32>(), block_names: Vec.new<str>(), block_owners: Map.new<u64, u64>(),
+        handle_base: 0u64, style_names: Vec.new<str>(), ltype_names: Vec.new<str>(),
+        dimstyle_names: Vec.new<str>(), app_names: Vec.new<str>(),
+    }
+    let _ = model.tables.Tables.intern_layer(mut d.tables, "0")
+    tables.layer_ids.push(0u32)
+    let empty_loc = TableLocator {}
+    let empty_body = Vec.new<u8>()
+    let poly = r12_seq_frame(19u8, 128u8, empty_body.view_of())
+    let wrong_owner = Vec.new<u8>()
+    push_u32_test(mut wrong_owner, 0x00000001u32)
+    let seq = r12_seq_frame(17u8, 0u8, wrong_owner.view_of())
+    let stream = Vec.new<u8>()
+    for b in poly { stream.push(b) }
+    for b in seq { stream.push(b) }
+    let spans: [Cursor; 3] = [r12_test_span(0u64, 0u64), r12_test_span(0u64, stream.len()), r12_test_span(stream.len(), stream.len())]
+    let rejected = try {
+        decode_streams(stream.view_of(), spans, tables, empty_loc, false, mut d, mut ext)?
+        false
+    } catch { Error { msg: _ } => true }
+    assert rejected
+    let blk_spans: [Cursor; 3] = [r12_test_span(0u64, poly.len()), r12_test_span(poly.len(), poly.len()), r12_test_span(poly.len(), poly.len())]
+    let tables2 = R12Tables {
+        layer_ids: Vec.new<u32>(), block_names: Vec.new<str>(), block_owners: Map.new<u64, u64>(),
+        handle_base: 0u64, style_names: Vec.new<str>(), ltype_names: Vec.new<str>(),
+        dimstyle_names: Vec.new<str>(), app_names: Vec.new<str>(),
+    }
+    tables2.layer_ids.push(0u32)
+    let blk_rejected = try {
+        decode_streams(poly.view_of(), blk_spans, tables2, empty_loc, false, mut d, mut ext)?
+        false
+    } catch { Error { msg: _ } => true }
+    assert blk_rejected
+    let _ = raw
+    let _ = p
+}
