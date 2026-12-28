@@ -547,7 +547,7 @@ priv fn geometry(mut work: Work, data: [u8], sheet: edit.splice.Sheet, selected:
     let new_sheet = scan(new.view_of())?
     let copying = operation == .Copy
     let shift = carry(request)
-    let all = edit.splice.objects(data, sheet)
+    let all = if copying { edit.splice.objects(data, sheet) } else { edit.splice.Objects {} }
     for at in 0u64..moving.len() {
         let record = moving[at]
         let before = counterpart(data, sheet, record, old, old_sheet) ?? fail refuse(operation, data, sheet, record, "it cannot be rewritten faithfully")
@@ -574,10 +574,9 @@ priv fn geometry(mut work: Work, data: [u8], sheet: edit.splice.Sheet, selected:
         }
         let i = 0u64
         while i < unit.len() {
-            if edit.splice.unmoved(data, sheet, unit[i], old, old_sheet, before[i]) is .Some(code) {
-                fail refuse(operation, data, sheet, record, "group $code holds geometry that would stay behind")
-            }
-            let change = edit.splice.changes(data, sheet, unit[i], old, old_sheet, before[i], new.view_of(), new_sheet, next[i])
+            let bad_code = 0i64
+            let change = edit.splice.checked_changes(data, sheet, unit[i], old, old_sheet, before[i], new.view_of(), new_sheet, next[i], dwg_out && unit[i] == before[i], mut bad_code)
+                ?? fail refuse(operation, data, sheet, record, "group $bad_code holds geometry that would stay behind")
             edit.splice.carry(data, sheet, unit[i], shift.matrix, shift.size, mut change)
             if i == 0u64 && outcome.changed > 0u64 && !change.touched && modeled(kind_text(data, sheet, record)) {
                 fail refuse(operation, data, sheet, record, "its modeler body is stored where it cannot be rewritten")
@@ -610,22 +609,45 @@ priv struct Parts {
     members: Vec<u64> = Vec.new<u64>()
 }
 
-priv fn members(data: [u8], sheet: edit.splice.Sheet, name: [u8]) -> Option<Vec<u64>> {
+priv fn block_name_key(held: [u8]) -> Option<str> {
+    try {
+        let text = held.to_str()?
+        .Some(text.clone())
+    } catch { std.Malformed { .. } => .None }
+}
+
+priv fn build_block_index(data: [u8], sheet: edit.splice.Sheet) -> Map<str, u64> {
+    let idx = Map.new<str, u64>()
     let i = 0u64
     while i < sheet.records.len() {
-        if edit.splice.is_word(edit.splice.kind_of(data, sheet, i), "BLOCK")
-            && edit.splice.value(data, sheet, i, 2i64) is .Some(held) && edit.splice.is_same(held, name) {
-            let out = Vec.new<u64>()
-            let k = i + 1u64
-            while k < sheet.records.len() && !edit.splice.is_word(edit.splice.kind_of(data, sheet, k), "ENDBLK") {
-                out.push(k)
-                k = k + 1u64
+        if edit.splice.is_word(edit.splice.kind_of(data, sheet, i), "BLOCK") {
+            if edit.splice.value(data, sheet, i, 2i64) is .Some(held) {
+                if block_name_key(held) is .Some(key) {
+                    if !idx.contains(key) { idx.insert(key, i + 1u64) }
+                }
             }
-            return .Some(move out)
         }
         i = i + 1u64
     }
-    .None
+    move idx
+}
+
+priv fn members_cached(data: [u8], sheet: edit.splice.Sheet, name: [u8], mut cache: Option<Map<str, u64>>) -> Option<Vec<u64>> {
+    if cache is .None {
+        cache = .Some(build_block_index(data, sheet))
+    }
+    let key = name.to_str() ?? return .None
+    let start = match cache {
+        .Some(idx) => idx.lookup(key) ?? return .None,
+        .None => return .None,
+    }
+    let out = Vec.new<u64>()
+    let k = start
+    while k < sheet.records.len() && !edit.splice.is_word(edit.splice.kind_of(data, sheet, k), "ENDBLK") {
+        out.push(k)
+        k = k + 1u64
+    }
+    .Some(move out)
 }
 
 priv fn plain(kind: str) -> bool {
@@ -633,27 +655,33 @@ priv fn plain(kind: str) -> bool {
         || kind == "TEXT" || kind == "MTEXT" || kind == "SOLID" || kind == "3DFACE" || kind == "RAY" || kind == "XLINE" || kind == "INSERT"
 }
 
-priv fn ordinal(d: model.doc.CadDocument, handle: u64) -> Option<u64> {
-    let i = 0u64
-    while i < d.order_kind.len() {
-        if d.handle_at(i) == handle { return .Some(i) }
-        i = i + 1u64
+priv fn ordinal_cached(d: model.doc.CadDocument, handle: u64, mut cache: Option<Map<u64, u64>>) -> Option<u64> {
+    if cache is .None {
+        let map = Map.with_capacity<u64, u64>(d.order_kind.len())
+        let i = 0u64
+        while i < d.order_kind.len() {
+            let h = d.handle_at(i)
+            if h != 0u64 && !map.contains(h) { map.insert(h, i) }
+            i = i + 1u64
+        }
+        cache = .Some(move map)
     }
-    .None
+    match cache {
+        .Some(map) => map.lookup(handle),
+        .None => .None,
+    }
 }
 
-priv fn parts(mut m: Model, data: [u8], sheet: edit.splice.Sheet, record: u64) -> Parts fails { sdk.Error } {
+priv fn parts(mut m: Model, data: [u8], sheet: edit.splice.Sheet, record: u64,
+    mut explosion: Option<edit.explode.Explosion>, mut ord_cache: Option<Map<u64, u64>>, mut block_cache: Option<Map<str, u64>>) -> Parts fails { sdk.Error } {
     let handle = sheet.records[record].handle
     let kind = kind_text(data, sheet, record)
     let limit = 1000000u64
-    let out = model.doc.CadDocument.new()
+    let out = edit.doc.bare_doc(m.doc)
     let painted = false
     let inside = Vec.new<u64>()
-    let wanted = Map.new<u64, u8>()
-    wanted.insert(handle, 1u8)
-    let extended = m.ext.targets(wanted)
     if kind == "LWPOLYLINE" || kind == "SOLID" || kind == "3DFACE" || kind == "MTEXT" || kind == "INSERT" || kind == "CIRCLE" {
-        let ord = ordinal(m.doc, handle) ?? fail refuse(.Explode, data, sheet, record, "it was not read")
+        let ord = ordinal_cached(m.doc, handle, mut ord_cache) ?? fail refuse(.Explode, data, sheet, record, "it was not read")
         let row = m.doc.order_index[ord].to_u64()
         if kind == "LWPOLYLINE" { let _ = edit.explode.lwpolyline(m.doc, row, mut out) }
         else if kind == "SOLID" || kind == "3DFACE" { let _ = edit.explode.solid(m.doc, row, mut out) }
@@ -664,50 +692,61 @@ priv fn parts(mut m: Model, data: [u8], sheet: edit.splice.Sheet, record: u64) -
         } else {
             if edit.splice.unit(sheet, record).len() > 1u64 { fail refuse(.Explode, data, sheet, record, "it carries attributes") }
             let name = edit.splice.value(data, sheet, record, 2i64) ?? fail refuse(.Explode, data, sheet, record, "it names no block")
-            inside = members(data, sheet, name) ?? fail refuse(.Explode, data, sheet, record, "its block definition is missing")
+            inside = members_cached(data, sheet, name, mut block_cache) ?? fail refuse(.Explode, data, sheet, record, "its block definition is missing")
             for member in inside {
                 let held = kind_text(data, sheet, member)
                 if !plain(held) || edit.splice.unit(sheet, sheet.records[member].head).len() > 1u64 {
                     fail sdk.Error { msg: "cannot explode handle ${hex_text(handle)} (INSERT): its block holds a $held; nothing was written" }
                 }
             }
-            let x = edit.explode.Explosion.build(m.doc)
-            out = x.insert(m.doc, row) ?? fail refuse(.Explode, data, sheet, record, "arrays and non-explodable or unevenly scaled blocks are not supported")
+            let held_x = std.mem.replace(mut explosion, Option<edit.explode.Explosion>.None)
+            let x = match move held_x {
+                .Some(existing) => move existing
+                .None => edit.explode.Explosion.build(m.doc)
+            }
+            let ok = x.insert_into(m.doc, row, mut out)
+            explosion = .Some(move x)
+            if !ok { fail refuse(.Explode, data, sheet, record, "arrays and non-explodable or unevenly scaled blocks are not supported") }
             if out.order_kind.len() != inside.len() || out.tables.block_records.len() != 0u64 {
                 fail refuse(.Explode, data, sheet, record, "its block content cannot be rebuilt one to one")
             }
         }
-    } else if extended.lookup(handle) is .Some(target) {
-        if target.kind == model.extended.KIND_POLYLINE {
-            if m.ext.polylines.view_of().poly_kind[target.row] >= model.extended.POLY_POLYFACE {
+    } else {
+        let wanted = Map.new<u64, u8>()
+        wanted.insert(handle, 1u8)
+        let extended = m.ext.targets(wanted)
+        if extended.lookup(handle) is .Some(target) {
+            if target.kind == model.extended.KIND_POLYLINE {
+                if m.ext.polylines.view_of().poly_kind[target.row] >= model.extended.POLY_POLYFACE {
+                    painted = true
+                    out = edit.mesh.explode(m.ext, .Polyline(target.row), .Native, limit) ?? fail refuse(.Explode, data, sheet, record, "it is too large or damaged")
+                } else { let _ = edit.explode.polyline(m.ext, target.row, mut out) }
+            }
+            else if target.kind == model.extended.KIND_SPLINE { let _ = edit.explode.spline(m.ext, target.row, mut out) }
+            else if target.kind == model.extended.KIND_MLINE {
                 painted = true
-                out = edit.mesh.explode(m.ext, .Polyline(target.row), .Native, limit) ?? fail refuse(.Explode, data, sheet, record, "it is too large or damaged")
-            } else { let _ = edit.explode.polyline(m.ext, target.row, mut out) }
-        }
-        else if target.kind == model.extended.KIND_SPLINE { let _ = edit.explode.spline(m.ext, target.row, mut out) }
-        else if target.kind == model.extended.KIND_MLINE {
-            painted = true
-            out = edit.explode.mline(m.ext, target.row, limit) ?? fail refuse(.Explode, data, sheet, record, "it is too large or damaged")
-        } else if target.kind == model.extended.KIND_WIPEOUT {
-            out = edit.explode.wipeout(m.ext, target.row, limit) ?? fail refuse(.Explode, data, sheet, record, "it is too large or damaged")
-        } else if target.kind == model.extended.KIND_HATCH {
-            out = edit.hatch.explode(m.ext, target.row, limit) ?? fail refuse(.Explode, data, sheet, record, "its boundary or pattern cannot be drawn")
-        } else if target.kind == model.extended.KIND_MESH {
-            out = edit.mesh.explode(m.ext, .Mesh(target.row), .Native, limit) ?? fail refuse(.Explode, data, sheet, record, "it is too large or damaged")
-        } else if target.kind == model.extended.KIND_LEADER || target.kind == model.extended.KIND_MULTILEADER {
-            painted = true
-            let source: edit.leaders.Source = if target.kind == model.extended.KIND_LEADER { .Leader(target.row) } else { .MultiLeader(target.row) }
-            let made = edit.leaders.explode(m.ext, source, .Flatten, limit) ?? fail refuse(.Explode, data, sheet, record, "it is too large or damaged")
-            if !made.spline_positions.is_empty() { fail refuse(.Explode, data, sheet, record, "its curved path cannot be written") }
-            out = made.doc
+                out = edit.explode.mline(m.ext, target.row, limit) ?? fail refuse(.Explode, data, sheet, record, "it is too large or damaged")
+            } else if target.kind == model.extended.KIND_WIPEOUT {
+                out = edit.explode.wipeout(m.ext, target.row, limit) ?? fail refuse(.Explode, data, sheet, record, "it is too large or damaged")
+            } else if target.kind == model.extended.KIND_HATCH {
+                out = edit.hatch.explode(m.ext, target.row, limit) ?? fail refuse(.Explode, data, sheet, record, "its boundary or pattern cannot be drawn")
+            } else if target.kind == model.extended.KIND_MESH {
+                out = edit.mesh.explode(m.ext, .Mesh(target.row), .Native, limit) ?? fail refuse(.Explode, data, sheet, record, "it is too large or damaged")
+            } else if target.kind == model.extended.KIND_LEADER || target.kind == model.extended.KIND_MULTILEADER {
+                painted = true
+                let source: edit.leaders.Source = if target.kind == model.extended.KIND_LEADER { .Leader(target.row) } else { .MultiLeader(target.row) }
+                let made = edit.leaders.explode(m.ext, source, .Flatten, limit) ?? fail refuse(.Explode, data, sheet, record, "it is too large or damaged")
+                if !made.spline_positions.is_empty() { fail refuse(.Explode, data, sheet, record, "its curved path cannot be written") }
+                out = made.doc
+            } else { fail refuse(.Explode, data, sheet, record, "exploding this kind is not supported") }
         } else { fail refuse(.Explode, data, sheet, record, "exploding this kind is not supported") }
-    } else { fail refuse(.Explode, data, sheet, record, "exploding this kind is not supported") }
+    }
     if out.order_kind.is_empty() { fail refuse(.Explode, data, sheet, record, "it has nothing to explode into") }
     Parts { doc: move out, painted, members: move inside }
 }
 
-priv fn ellipse_spline(doc: model.doc.CadDocument, handle: u64) -> Option<Vec<u8>> {
-    let ord = ordinal(doc, handle) ?? return .None
+priv fn ellipse_spline(doc: model.doc.CadDocument, handle: u64, mut ord_cache: Option<Map<u64, u64>>) -> Option<Vec<u8>> {
+    let ord = ordinal_cached(doc, handle, mut ord_cache) ?? return .None
     let ext = model.extended.Entities.new()
     if !edit.explode.ellipse(doc, doc.order_index[ord].to_u64(), mut ext) { return .None }
     let v = ext.splines.view_of()
@@ -812,6 +851,9 @@ priv fn explode(mut work: Work, data: [u8], sheet: edit.splice.Sheet, selected: 
     let m = load(raw)?
     let plan = dwg.delta.EditPlan {}
     let all = edit.splice.objects(data, sheet)
+    let explosion: Option<edit.explode.Explosion> = .None
+    let ord_cache: Option<Map<u64, u64>> = .None
+    let block_cache: Option<Map<str, u64>> = .None
     for record in selected {
         if dwg_out {
             let kind = kind_text(data, sheet, record)
@@ -824,7 +866,7 @@ priv fn explode(mut work: Work, data: [u8], sheet: edit.splice.Sheet, selected: 
             let pieces = if curve == "HELIX" {
                 helix_spline(data, sheet, record) ?? fail refuse(.Explode, data, sheet, record, "it holds no spline")
             } else {
-                ellipse_spline(m.doc, sheet.records[record].handle) ?? fail refuse(.Explode, data, sheet, record, "it has no length")
+                ellipse_spline(m.doc, sheet.records[record].handle, mut ord_cache) ?? fail refuse(.Explode, data, sheet, record, "it has no length")
             }
             let piece_sheet = scan(pieces.view_of())?
             let done = Change { handle: sheet.records[record].handle, kind: curve }
@@ -844,7 +886,7 @@ priv fn explode(mut work: Work, data: [u8], sheet: edit.splice.Sheet, selected: 
                 }
             }
             let name = edit.splice.value(data, sheet, record, 2i64) ?? fail refuse(.Explode, data, sheet, record, "it has no picture block")
-            let drawn = members(data, sheet, name) ?? fail refuse(.Explode, data, sheet, record, "its picture block is missing")
+            let drawn = members_cached(data, sheet, name, mut block_cache) ?? fail refuse(.Explode, data, sheet, record, "its picture block is missing")
             if drawn.is_empty() { fail refuse(.Explode, data, sheet, record, "its picture block is empty") }
             let done = Change { handle: sheet.records[record].handle, kind: curve }
             let added = std.bytes.Bytes.new()
@@ -860,8 +902,8 @@ priv fn explode(mut work: Work, data: [u8], sheet: edit.splice.Sheet, selected: 
             work.changes.push(move done)
             continue
         }
-        let built = parts(mut m, data, sheet, record)?
-        let text = std.bytes.Bytes.new()
+        let built = parts(mut m, data, sheet, record, mut explosion, mut ord_cache, mut block_cache)?
+        let text = std.bytes.Bytes.with_capacity(256u64)
         text.push_str("0\nSECTION\n2\nENTITIES\n")
         built.doc.tables = move m.doc.tables
         let i = 0u64
@@ -870,7 +912,7 @@ priv fn explode(mut work: Work, data: [u8], sheet: edit.splice.Sheet, selected: 
             i = i + 1u64
         }
         m.doc.tables = move built.doc.tables
-        built.doc.tables = model.tables.Tables.empty()
+        built.doc.tables = edit.doc.empty_tables()
         text.push_str("0\nENDSEC\n0\nEOF\n")
         let pieces = text.into_vec()
         let piece_sheet = scan(pieces.view_of())?

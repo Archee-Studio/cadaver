@@ -2,7 +2,7 @@
 
 | Format | Reads | Writes |
 | --- | --- | --- |
-| DWG | R10 to R2018 | `convert`: R12, R2000, R2004, R2007, R2018. `edit`: also R2010 and R2013 in place |
+| DWG | R10 to R2018 | `convert`: R12, R2000, R2004, R2007, R2010, R2013, R2018. `edit`: in place on R2004, R2010, R2013 and R2018 |
 | DXF | R12 to R2018, text and binary | text and binary, and R12 |
 
 [Known limits](release.md#known-limits) lists what a save can lose. See also [plotting](plot.md), [records and library calls](entities.md), [solids](solids.md) and [DXF](dxf.md).
@@ -34,7 +34,7 @@ The layout follows acadrust: RC4 on each page marked as encrypted, with a key fr
 
 ## Saving and converting
 
-The `convert` targets `dwg-ac15`, `dwg-ac18`, `dwg-ac21` and `dwg-ac32` write R2000, R2004, R2007 and R2018. From Blood, `dwg.write.encode(drawing, extended, .AC1032)` saves R2018 with named block geometry.
+The `convert` targets `dwg-ac15`, `dwg-ac18`, `dwg-ac21`, `dwg-ac24`, `dwg-ac27` and `dwg-ac32` write R2000, R2004, R2007, R2010, R2013 and R2018. From Blood, `dwg.write.encode(drawing, extended, .AC1032)` (or `.AC1024`, `.AC1027`) saves with named block geometry, and `dwg.write.encode_parallel` parallelizes multi-core encoding across the task pool.
 
 The R10 DWG reader accepts AC1006 drawings with 158 or 160 header variables. It follows relocation records and assigns handles when the file omits them. An unknown numeric DWG signature returns an error.
 

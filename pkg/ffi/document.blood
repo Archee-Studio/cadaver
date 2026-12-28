@@ -1,20 +1,15 @@
 namespace ffi
 
-pub struct Loaded {
-    pub doc: model.doc.CadDocument
-    pub extended: Option<model.extended.Entities> = .None
-    pub source: Option<dwg.source.Source> = .None
-    pub format: u8
+pub fn dwg_signature(data: [u8]) -> bool {
+    sdk.dwg_signature(data)
 }
 
-pub fn dwg_signature(data: [u8]) -> bool {
-    if data.len() < 6u64 || data[0u64] != 65u8 || (data[1u64] != 67u8 && data[1u64] != 68u8) { return false }
-    let i = 2u64
-    while i < 6u64 {
-        if data[i] < 48u8 || data[i] > 57u8 { return false }
-        i = i + 1u64
+pub fn format_byte(fmt: sdk.Format) -> u8 {
+    match fmt {
+        .Dwg => FMT_DWG
+        .Dxf => FMT_DXF
+        .BinaryDxf => FMT_DXF_BINARY
     }
-    true
 }
 
 pub fn version_code(v: model.types.DxfVersion) -> u8 {
@@ -41,123 +36,130 @@ pub fn format_name(fmt: u8) -> str {
 }
 
 pub fn unlock_bytes(data: [u8], password: str) -> Vec<u8> fails { Error } {
-    if !dwg_signature(data) {
-        let copy = Vec.with_capacity<u8>(data.len())
-        copy.push_bytes(data)
-        return move copy
-    }
-    if password == "" {
-        if dwg.security.is_protected(data) {
-            fail Error { code: STATUS_PARSE, msg: "drawing is password protected" }
-        }
-        let copy = Vec.with_capacity<u8>(data.len())
-        copy.push_bytes(data)
-        return move copy
-    }
+    let copy = Vec.with_capacity<u8>(data.len())
+    copy.push_bytes(data)
     try {
-        dwg.security.unlock(data, password)?
+        sdk.unlock(move copy, password)?
     } catch {
-        dwg.headers.Error { msg } => fail Error { code: STATUS_PARSE, msg }
+        sdk.Error { msg } => fail Error { code: STATUS_PARSE, msg }
     }
 }
 
-priv fn open_loaded(raw: [u8], password: str, with_extended: bool, with_attached: bool) -> Loaded fails { Error } {
-    let data = unlock_bytes(raw, password)?
-    if dwg_signature(data.view_of()) {
-        let version = dwg.headers.detect_version(data.view_of())
+priv fn load_dxf_ext(mut drw: sdk.Drawing, with_extended: bool, with_attached: bool) {
+    if !with_extended && !with_attached { return }
+    if !dxf.read.is_attached(drw.doc.raw_source.view_of(), drw.doc) { return }
+    let ext = dxf.extended.read(drw.doc.raw_source.view_of())
+    if with_attached {
+        if drw.doc.layouts.is_empty() {
+            for l in ext.objects.layouts.values_view() { drw.doc.layouts.push(l.clone()) }
+        }
+        if drw.doc.attached.items.is_empty() {
+            drw.doc.controls = dxf.extended.read_attached(drw.doc.raw_source.view_of(), mut drw.doc.attached)
+            if drw.doc.named_dictionaries.is_empty() { drw.doc.named_dictionaries = drw.doc.attached.named() }
+        }
+    }
+    if !with_extended { return }
+    let up = Set.new<u64>()
+    for style in ext.objects.table_styles.values_view() {
+        if style.flow_direction == 1i16 { let _ = up.insert(style.handle) }
+    }
+    ext.ext_entities.bind_table_flow(up)
+    let geometry = dxf.extended.Doc.into_geometry(move ext)
+    if drw.doc.version.is_pre_r13() { dxf.read.bind_legacy(drw.doc.raw_source.view_of(), drw.doc, mut geometry) }
+    geometry.relabel(drw.doc.annotation_sources.view_of())
+    edit.hatch.convert_r14(mut drw.doc, mut geometry)
+    drw.extended = .Some(move geometry)
+}
+
+const PARALLEL_DWG_MIN_BYTES: u64 = 1048576u64
+
+priv fn open_dwg_simple(data: [u8]) -> sdk.Drawing needs { std.tasks.Tasks } fails { Error } {
+    if data.len() >= PARALLEL_DWG_MIN_BYTES {
+        let ver = dwg.headers.detect_version(data)
+        if ver != .Unknown && !ver.is_pre_r13() {
+            let width = std.tasks.Tasks.width()
+            let shards = if width < 2u64 { 1u64 } else if width > 8u64 { 8u64 } else { width }
+            if shards >= 2u64 {
+                let doc = try {
+                    dwg.parallel.read(data, shards)?
+                } catch {
+                    dwg.parallel.Error { msg } => fail Error { code: STATUS_PARSE, msg }
+                }
+                return sdk.Drawing { doc: move doc, format: .Dwg, bvh: .None }
+            }
+        }
+    }
+    try { sdk.Drawing.open_bytes(data)? }
+    catch { sdk.Error { msg } => fail Error { code: STATUS_PARSE, msg } }
+}
+
+priv fn open_unlocked(data: [u8], with_extended: bool, with_attached: bool) -> sdk.Drawing needs { std.tasks.Tasks } fails { Error } {
+    if dwg_signature(data) {
+        let version = dwg.headers.detect_version(data)
         if version == .Unknown {
             fail Error { code: STATUS_PARSE, msg: "unrecognized DWG version header" }
         }
-        if version.is_pre_r13() {
-            let doc = try { dwg.read.bytes(data.view_of())? }
-            catch { dwg.read.Error { msg } => fail Error { code: STATUS_PARSE, msg } }
-            let ext: Option<model.extended.Entities> = if with_extended {
-                let held = try { dwg.extended.read_bounded(data.view_of(), dwg.extended.MeshBudget.unlimited())? }
-                catch { dwg.extended.Error { msg } => fail Error { code: STATUS_PARSE, msg } }
-                edit.hatch.convert_r14(mut doc, mut held)
-                .Some(move held)
-            } else { .None }
-            return Loaded { doc: move doc, extended: move ext, source: .None, format: FMT_DWG }
-        }
         if !with_extended && !with_attached {
-            let doc = try { dwg.read.bytes(data.view_of())? }
-            catch { dwg.read.Error { msg } => fail Error { code: STATUS_PARSE, msg } }
-            return Loaded { doc: move doc, extended: .None, source: .None, format: FMT_DWG }
+            return open_dwg_simple(data)?
         }
-        let source = try { dwg.source.Source.open(data.view_of())? }
-        catch { dwg.headers.Error { msg } => fail Error { code: STATUS_PARSE, msg } }
-        let doc = source.document(data.view_of())
-        let ext: Option<model.extended.Entities> = if with_extended {
-            let held = source.entities(dwg.extended.MeshBudget.unlimited())
-            held.relabel(doc.annotation_sources.view_of())
-            edit.hatch.convert_r14(mut doc, mut held)
-            .Some(move held)
+        let copy = Vec.with_capacity<u8>(data.len())
+        copy.push_bytes(data)
+        let budget: Option<dwg.extended.MeshBudget> = if with_extended {
+            .Some(dwg.extended.MeshBudget.unlimited())
         } else { .None }
+        let drw = try { sdk.Drawing.open_source(move copy, budget)? }
+        catch { sdk.Error { msg } => fail Error { code: STATUS_PARSE, msg } }
         if with_attached {
-            source.layouts(mut doc)
-            source.attached(mut doc.attached)
-            source.defaults(mut doc.attached)
+            match move drw.source {
+                .Some(source) => {
+                    source.layouts(mut drw.doc)
+                    source.attached(mut drw.doc.attached)
+                    source.defaults(mut drw.doc.attached)
+                    drw.source = .Some(move source)
+                }
+                .None => { drw.source = .None }
+            }
         }
-        return Loaded { doc: move doc, extended: move ext, source: .Some(move source), format: FMT_DWG }
+        return drw
     }
-    if dxf.binary.is_binary(data.view_of()) {
-        let ascii = try { dxf.binary.to_ascii(data.view_of())? }
-        catch { dxf.binary.Error { msg } => fail Error { code: STATUS_PARSE, msg } }
-        let doc = dxf.read.owned(move ascii)
-        let ext = load_dxf_ext(mut doc, with_extended, with_attached)
-        return Loaded { doc: move doc, extended: move ext, source: .None, format: FMT_DXF_BINARY }
+    if !with_extended && !with_attached && data.len() >= PARALLEL_DWG_MIN_BYTES && !dxf.binary.is_binary(data) && dxf.read.is_text(data) && std.tasks.Tasks.width() >= 2u64 {
+        let doc = dxf.simd.read_parallel(data)
+        return sdk.Drawing { doc: move doc, format: .Dxf, bvh: .None }
     }
-    if !dxf.read.is_text(data.view_of()) {
-        fail Error { code: STATUS_PARSE, msg: "missing or invalid drawing header" }
-    }
-    let doc = dxf.read.owned(move data)
-    let ext = load_dxf_ext(mut doc, with_extended, with_attached)
-    Loaded { doc: move doc, extended: move ext, source: .None, format: FMT_DXF }
+    let copy = Vec.with_capacity<u8>(data.len())
+    copy.push_bytes(data)
+    let drw = try { sdk.Drawing.open_vec(move copy)? }
+    catch { sdk.Error { msg } => fail Error { code: STATUS_PARSE, msg } }
+    load_dxf_ext(mut drw, with_extended, with_attached)
+    drw
 }
 
-priv fn load_dxf_ext(mut doc: model.doc.CadDocument, with_extended: bool, with_attached: bool) -> Option<model.extended.Entities> {
-    if !with_extended && !with_attached { return .None }
-    if !dxf.read.is_attached(doc.raw_source.view_of(), doc) { return .None }
-    let ext = dxf.extended.read(doc.raw_source.view_of())
-    if with_attached {
-        if doc.layouts.is_empty() {
-            for l in ext.objects.layouts.values_view() { doc.layouts.push(l.clone()) }
-        }
-        if doc.attached.items.is_empty() {
-            doc.controls = dxf.extended.read_attached(doc.raw_source.view_of(), mut doc.attached)
-            if doc.named_dictionaries.is_empty() { doc.named_dictionaries = doc.attached.named() }
-        }
-    }
-    if !with_extended { return .None }
-    let geometry = dxf.extended.Doc.into_geometry(move ext)
-    if doc.version.is_pre_r13() { dxf.read.bind_legacy(doc.raw_source.view_of(), doc, mut geometry) }
-    geometry.relabel(doc.annotation_sources.view_of())
-    edit.hatch.convert_r14(mut doc, mut geometry)
-    .Some(move geometry)
+priv fn open_loaded(raw: [u8], password: str, with_extended: bool, with_attached: bool) -> sdk.Drawing needs { std.tasks.Tasks } fails { Error } {
+    let unlocked = unlock_bytes(raw, password)?
+    open_unlocked(unlocked.view_of(), with_extended, with_attached)?
 }
 
-priv fn load_handle(doc: u64, with_extended: bool, with_attached: bool) -> Loaded needs { Mem, std.Unsafe } fails { Error } {
+priv fn load_handle(doc: u64, with_extended: bool, with_attached: bool) -> sdk.Drawing needs { Mem, std.Unsafe, std.tasks.Tasks } fails { Error } {
     let data = read_doc_data(doc)?
-    let password = read_doc_password(doc)
-    open_loaded(data.view_of(), password, with_extended, with_attached)?
+    open_unlocked(data.view_of(), with_extended, with_attached)?
 }
 
-pub fn summary_json(loaded: Loaded) -> Vec<u8> {
-    let counts = edit.audit.count_entities(loaded.doc)
-    let bb = model.doc.CadDocument.typed_bbox(loaded.doc)
+pub fn summary_json(drw: sdk.Drawing) -> Vec<u8> {
+    let counts = edit.audit.count_entities(drw.doc)
+    let bb = model.doc.CadDocument.typed_bbox(drw.doc)
     let out = std.bytes.Bytes.with_capacity(512u64)
     out.push_str("{\"format\":\"")
-    out.push_str(format_name(loaded.format))
+    out.push_str(format_name(format_byte(drw.format)))
     out.push_str("\",\"version\":\"")
-    out.push_str(loaded.doc.version.as_str())
+    out.push_str(drw.doc.version.as_str())
     out.push_str("\",\"entity_count\":")
-    out.push_u64(loaded.doc.entity_count())
+    out.push_u64(drw.doc.entity_count())
     out.push_str(",\"layer_count\":")
-    out.push_u64(loaded.doc.tables.layers.len())
+    out.push_u64(drw.doc.tables.layers.len())
     out.push_str(",\"block_count\":")
-    out.push_u64(loaded.doc.tables.block_records.len())
+    out.push_u64(drw.doc.tables.block_records.len())
     out.push_str(",\"layout_count\":")
-    out.push_u64(loaded.doc.layouts.len())
+    out.push_u64(drw.doc.layouts.len())
     out.push_str(",\"counts\":{")
     let i = 0u64
     while i < counts.by_kind.len() {
@@ -189,12 +191,11 @@ pub fn summary_json(loaded: Loaded) -> Vec<u8> {
     out.into_vec()
 }
 
-pub fn audit_json(move loaded: Loaded, do_fix: bool) -> Vec<u8> {
-    let doc = move loaded.doc
+pub fn audit_json(move drw: sdk.Drawing, do_fix: bool) -> Vec<u8> {
     let report = if do_fix {
-        edit.audit.fix(mut doc)
+        edit.audit.fix(mut drw.doc)
     } else {
-        edit.audit.check(doc)
+        edit.audit.check(drw.doc)
     }
     let out = std.bytes.Bytes.with_capacity(256u64 + report.issues.len() * 80u64)
     out.push_str("{\"checked_entities\":")
@@ -241,6 +242,9 @@ priv fn hi4(a: f64, b: f64, c: f64, d: f64) -> f64 { hi2(hi2(a, b), hi2(c, d)) }
 
 pub fn query_bbox_handles(d: model.doc.CadDocument, q: model.types.BBox3) -> Vec<u64> {
     let out = Vec.new<u64>()
+    if !q.valid || !(q.min_x <= q.max_x && q.min_y <= q.max_y && q.min_z <= q.max_z) {
+        return move out
+    }
     let lines = d.lines.view_of()
     let i = 0u64
     while i < d.lines.len() {
@@ -658,171 +662,67 @@ pub fn entities_json(d: model.doc.CadDocument, kind_filter: str, layer_filter: s
     out.into_vec()
 }
 
-pub fn save_loaded(move loaded: Loaded, fmt: str) -> Vec<u8> fails { Error } {
-    if fmt == "dwg-ac32" || fmt == "dwg-ac21" || fmt == "dwg-ac18" || fmt == "dwg-ac15" {
-        let ver: bits.version.Version = if fmt == "dwg-ac15" { .AC1015 }
-            else if fmt == "dwg-ac18" { .AC1018 }
-            else if fmt == "dwg-ac21" { .AC1021 }
-            else { .AC1032 }
-        return try {
-            if loaded.extended is .Some(ext) {
-                dwg.write.encode(loaded.doc, ext, ver)?
-            } else {
-                dwg.write.encode(loaded.doc, model.extended.Entities.new(), ver)?
-            }
-        } catch {
-            dwg.write.Error { msg } => fail Error { code: STATUS_UNSUPPORTED, msg }
-        }
+pub fn save_loaded(move drw: sdk.Drawing, fmt: str) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    if sdk.dwg_format_version(fmt) is .Some(_) {
+        if fmt == "dwg-ac32" { drw.doc.data_store = drw.source_data_store() }
+        drw.keep_layouts()
+        drw.keep_attached()
+        drw.keep_styles()
+        if sdk.is_modern_dwg_format(fmt) || fmt == "dwg-ac21" { drw.fold_solid_history() }
+        drw.source = .None
+        return try { drw.save_dwg_parallel(fmt)? }
+        catch { sdk.Error { msg } => fail Error { code: STATUS_UNSUPPORTED, msg } }
     }
     if fmt == "dwg-r12" {
-        let ext = match move loaded.extended { .Some(e) => move e, .None => model.extended.Entities.new() }
-        let _ = plot.legacy.lower(mut loaded.doc, mut ext, .R12Dwg, 1000000u64)
-        return dwg.write.r12_extended(loaded.doc, ext)
+        let _ = drw.lower(fmt)
+        return drw.save_dwg_r12()
     }
     if fmt == "dxf-r12" {
-        let ext = match move loaded.extended { .Some(e) => move e, .None => model.extended.Entities.new() }
-        let _ = plot.legacy.lower(mut loaded.doc, mut ext, .R12Dxf, 1000000u64)
-        return dxf.r12.write_extended(loaded.doc, ext)
+        let _ = drw.lower(fmt)
+        return drw.save_dxf_r12()
     }
     if fmt == "dxf" || fmt == "dxf-binary" {
-        let binary = fmt == "dxf-binary"
-        let ascii = if loaded.format != FMT_DWG {
-            try {
-                if binary || loaded.format == FMT_DXF_BINARY || loaded.doc.version.is_pre_r13() {
-                    dxf.write.delta_checked(loaded.doc)?
-                } else {
-                    dxf.write.full_checked(loaded.doc)?
-                }
-            } catch {
-                dxf.write.DeltaError { msg } => fail Error { code: STATUS_UNSUPPORTED, msg }
-            }
-        } else {
-            if loaded.doc.version.is_pre_r13() { loaded.doc.version = .AC1015 }
-            try {
-                match move loaded.extended {
-                    .Some(ext) => dxf.write.geometry(loaded.doc, move ext)?
-                    .None => dxf.write.full_checked(loaded.doc)?
-                }
-            } catch {
-                dxf.write.DeltaError { msg } => fail Error { code: STATUS_UNSUPPORTED, msg }
-            }
+        if drw.format == .Dwg {
+            drw.keep_layouts()
+            drw.keep_objects()
+            drw.keep_styles()
+            drw.source = .None
         }
-        if !binary { return ascii }
-        return try {
-            if loaded.doc.version.is_pre_r13() {
-                dxf.binary.from_ascii_r12(ascii.view_of())?
-            } else {
-                dxf.binary.from_ascii(ascii.view_of())?
-            }
-        } catch {
-            dxf.binary.Error { msg } => fail Error { code: STATUS_UNSUPPORTED, msg }
-        }
+        return try { sdk.Drawing.convert_dxf(move drw, fmt == "dxf-binary")? }
+        catch { sdk.Error { msg } => fail Error { code: STATUS_UNSUPPORTED, msg } }
     }
     fail Error { code: STATUS_INVALID_ARG, msg: "unknown target format: $fmt" }
 }
 
 pub fn recover_bytes(raw: [u8], password: str) -> (Vec<u8>, Vec<u8>, u8) fails { Error } {
     let data = unlock_bytes(raw, password)?
-    let damage = model.damage.Damage {}
-    let repaired = Vec.new<u8>()
-    let is_dwg = dwg_signature(data.view_of())
-    let checked = is_dwg && dwg.headers.detect_version(data.view_of()) != .AC1006
-    if is_dwg {
-        if dwg.headers.detect_version(data.view_of()).is_pre_r13() {
-            try {
-                let found = dwg.r12.repair(data.view_of())?
-                damage = move found.damage
-                if !found.intact { repaired = move found.bytes }
-            } catch {
-                dwg.r12.Error { msg } => fail Error { code: STATUS_PARSE, msg }
-            }
-        } else {
-            try {
-                let found = dwg.read.repair(data.view_of())?
-                damage = move found.damage
-                if !found.intact { repaired = move found.bytes }
-            } catch {
-                dwg.read.Error { msg } => fail Error { code: STATUS_PARSE, msg }
-            }
-        }
-    } else {
-        try {
-            let found = dxf.recover.repair(data.view_of())?
-            damage = move found.damage
-            if !found.intact { repaired = move found.bytes }
-        } catch {
-            dxf.recover.Error { msg } => fail Error { code: STATUS_PARSE, msg }
-        }
-    }
-    damage.has_checksums = checked
-    let out_bytes = if repaired.is_empty() { move data } else { move repaired }
+    let recovered = try { sdk.Drawing.recover_bytes(data.view_of())? }
+    catch { sdk.Error { msg } => fail Error { code: STATUS_PARSE, msg } }
+    let out_bytes = if recovered.bytes.is_empty() { move data } else { move recovered.bytes }
     let fmt: u8 = if dwg_signature(out_bytes.view_of()) { FMT_DWG }
         else if dxf.binary.is_binary(out_bytes.view_of()) { FMT_DXF_BINARY }
         else { FMT_DXF }
-    let report = damage.to_json()
+    let report = recovered.damage.to_json()
     (move out_bytes, move report, fmt)
 }
 
-priv fn pixel_part(bb: model.types.BBox3, width: f64, height: f64) -> Option<f64> {
-    if !bb.valid { return .None }
-    let across = (bb.max_x - bb.min_x) / width
-    let down = (bb.max_y - bb.min_y) / height
-    let pixel = if across > down { across } else { down }
-    if std.f64.is_finite(pixel) && pixel > 0.0 { .Some(pixel * 0.2) } else { .None }
+pub fn render_svg(drw: sdk.Drawing, width: u64, height: u64) -> Vec<u8> {
+    drw.plot_svg(width, height)
 }
 
-pub fn build_scene(loaded: Loaded, width: u32, height: u32) -> plot.render.Scene {
-    let wide = if width == 0u32 { 2048.0 } else { width.to_f64() }
-    let high = if height == 0u32 { 2048.0 } else { height.to_f64() }
-    let bb = model.doc.CadDocument.typed_bbox(loaded.doc)
-    let tol = pixel_part(bb, wide, high) ?? 0.01
-    let scene = scene_for_sheet(loaded, 0u64, tol)
-    if !scene.is_blank() { return scene }
-    for sheet in plot.render.paper_sheets(loaded.doc) {
-        let page = scene_for_sheet(loaded, sheet.0, tol)
-        if !page.is_blank() {
-            page.sheet_name = sheet.1.clone()
-            return page
-        }
-    }
-    scene
+pub fn render_pdf(drw: sdk.Drawing, width: f64, height: f64) -> Vec<u8> {
+    drw.plot_pdf(width, height)
 }
 
-priv fn scene_for_sheet(loaded: Loaded, sheet: u64, tol: f64) -> plot.render.Scene {
-    let scene = plot.render.Scene.new()
-    scene.model_only = true
-    scene.only_sheet = sheet
-    scene.use_active_style = true
-    if loaded.extended is .Some(e) {
-        plot.render.compile_extended(loaded.doc, e, tol, mut scene)
-    } else {
-        plot.render.compile_into(loaded.doc, tol, mut scene)
-    }
-    scene
+pub fn render_png(drw: sdk.Drawing, width: u32, height: u32, bg_rgba: u32) -> Vec<u8> {
+    drw.plot_png(width, height, bg_rgba)
 }
 
-pub fn render_svg(loaded: Loaded, width: u64, height: u64) -> Vec<u8> {
-    let scene = build_scene(loaded, 0u32, 0u32)
-    scene.write_svg(width, height)
-}
-
-pub fn render_pdf(loaded: Loaded, width: f64, height: f64) -> Vec<u8> {
-    let scene = build_scene(loaded, 0u32, 0u32)
-    scene.write_pdf(width, height)
-}
-
-pub fn render_png(loaded: Loaded, width: u32, height: u32, bg_rgba: u32) -> Vec<u8> {
-    let scene = build_scene(loaded, width, height)
-    let fb = plot.raster.rasterize(scene, width, height, bg_rgba, 16.0)
-    fb.encode_png()
-}
-
-pub fn export_glb(loaded: Loaded) -> Vec<u8> fails { Error } {
-    let settings = solid.gltf.Settings { insunits: loaded.doc.drafting.insunits, base: loaded.doc.insbase }
+pub fn export_glb(drw: sdk.Drawing) -> Vec<u8> fails { Error } {
     try {
-        let exported = plot.glb.export(loaded.doc, loaded.extended, settings)?
+        let exported = drw.export_model()?
         move exported.glb
     } catch {
-        solid.gltf.Error { msg } => fail Error { code: STATUS_INTERNAL, msg }
+        sdk.Error { msg } => fail Error { code: STATUS_INTERNAL, msg }
     }
 }

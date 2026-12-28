@@ -23,8 +23,8 @@ Change the documentation in the same pull request when a decision changes.
 | `pkg/sdk` | the high-level capability-free Blood SDK facade (`caps: []`) |
 | `pkg/ffi` | the C-ABI staticlib export layer (`--emit staticlib --rt-prefix cadaver_rt`), pure Blood |
 | `sdk/rust` | thin safe Rust wrapper crates (`cadaver-sys`, `cadaver-rs`) linking `libcadaver.a` in-process |
-| `records` | one table for each kind of record, which the readers and writers follow |
-| `drawings` | the place for real drawings to test against, each with its origin and licence; none yet |
+| `sdk/python` | native Python 3.14 extension (`PyO3` + `maturin`) wrapping `cadaver-rs` with GIL release |
+| `pkg/aec` | Civil 3D and AEC static catalog tables shared by `dwg` and `civil` |
 | `bench` | Linux reader measurements, raw samples and reproduction steps |
 | `examples/headless-pipeline` | 100k-entity headless open, query, binary delta patch, diff, and plot showcase |
 | `examples/entity-atlas` | full CAD entity gallery matching acadrust's entity atlas |
@@ -54,7 +54,7 @@ Change the documentation in the same pull request when a decision changes.
 
 ## Rules
 
-- All CAD core packages (`app`, `pkg/*`, `records/*`, `bench/*`, `examples/*`) are 100% pure Blood — zero C files, zero Rust in `pkg/`. Only `pkg/gpu` (system graphics library) and `pkg/ffi` (C-ABI staticlib export surface) declare `ffi`, and `app` does not depend on either. `sdk/rust` holds the optional thin Rust binding crates over `pkg/ffi`.
+- All CAD core packages (`app`, `pkg/*`, `bench/*`, `examples/*`) are 100% pure Blood — zero C files, zero Rust in `pkg/`. Only `pkg/gpu` (system graphics library) and `pkg/ffi` (C-ABI staticlib export surface) declare `ffi`, and `app` does not depend on either. `sdk/rust` and `sdk/python` hold optional thin host bindings over `pkg/ffi`.
 - Only `app` can touch files in production. The benchmark reads its input before timing. Every package in `pkg` works on bytes it is given, so a bad drawing can do nothing else.
 - A drawing is untrusted. It can be wrong, huge or hostile, and it must never crash Cadaver.
 - What Cadaver does not understand, it keeps and writes back unchanged.
