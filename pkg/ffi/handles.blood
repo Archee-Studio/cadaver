@@ -1,0 +1,398 @@
+namespace ffi
+
+pub const STATUS_OK: i32 = 0i32
+pub const STATUS_BUFFER_TOO_SMALL: i32 = 1i32
+pub const STATUS_INVALID_ARG: i32 = 2i32
+pub const STATUS_PARSE: i32 = 3i32
+pub const STATUS_UNSUPPORTED: i32 = 4i32
+pub const STATUS_INTERNAL: i32 = 5i32
+
+pub const FMT_UNKNOWN: u8 = 0u8
+pub const FMT_DWG: u8 = 1u8
+pub const FMT_DXF: u8 = 2u8
+pub const FMT_DXF_BINARY: u8 = 3u8
+
+pub const CACHE_AUDIT_CHECK: u64 = 1u64
+pub const CACHE_AUDIT_FIX: u64 = 2u64
+pub const CACHE_TABLES: u64 = 3u64
+pub const CACHE_ENTITIES: u64 = 4u64
+pub const CACHE_SAVE: u64 = 5u64
+pub const CACHE_SVG: u64 = 6u64
+pub const CACHE_PDF: u64 = 7u64
+pub const CACHE_PNG: u64 = 8u64
+pub const CACHE_GLB: u64 = 9u64
+
+const DOC_DATA_PTR: u64 = 0u64
+const DOC_DATA_LEN: u64 = 1u64
+const DOC_PW_PTR: u64 = 2u64
+const DOC_PW_LEN: u64 = 3u64
+const DOC_SUM_PTR: u64 = 4u64
+const DOC_SUM_LEN: u64 = 5u64
+const DOC_CACHE_PTR: u64 = 6u64
+const DOC_CACHE_LEN: u64 = 7u64
+const DOC_CACHE_KEY: u64 = 8u64
+const DOC_ENTITY_COUNT: u64 = 9u64
+const DOC_META: u64 = 10u64
+const DOC_SLOTS: u64 = 11u64
+
+@derive(Show)
+pub struct Error {
+    pub code: i32
+    pub msg: str
+}
+
+@repr(C)
+@derive(Copy)
+pub struct CtxState {
+    pub err_ptr: u64 = 0u64
+    pub err_len: u64 = 0u64
+}
+
+pub extern service Mem {
+    fn calloc(count: u64, size: u64) -> u64 = "calloc"
+    fn free(ptr: u64) = "free"
+    fn copy_in(to: u64, @ptr from: [u8], size: u64) = "memmove"
+    fn copy_out(@ptr mut to: [u8], from: u64, size: u64) = "memmove"
+    fn copy_raw(to: u64, from: u64, size: u64) = "memmove"
+    fn zero(to: u64, val: i32, size: u64) = "memset"
+}
+
+priv fn pack_meta(format: u8, vcode: u8, has_cache: u8) -> u64 {
+    format.to_u64() | (vcode.to_u64() << 8u64) | (has_cache.to_u64() << 16u64)
+}
+
+priv fn slot_get(doc: u64, idx: u64) -> u64 needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(doc).read_at(idx)
+}
+
+priv fn slot_set(doc: u64, idx: u64, val: u64) needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(doc).write_at(idx, val)
+}
+
+priv fn free_ptr(ptr: u64) needs { Mem } {
+    if ptr != 0u64 { Mem.free(ptr) }
+}
+
+priv fn zero_free(ptr: u64, len: u64) needs { Mem } {
+    if ptr == 0u64 { return }
+    if len > 0u64 { Mem.zero(ptr, 0i32, len) }
+    Mem.free(ptr)
+}
+
+priv fn dup_slice(src: [u8]) -> (u64, bool) needs { Mem } {
+    let n = src.len()
+    if n == 0u64 { return (0u64, true) }
+    let ptr = Mem.calloc(n, 1u64)
+    if ptr == 0u64 { return (0u64, false) }
+    Mem.copy_in(ptr, src, n)
+    (ptr, true)
+}
+
+priv fn dup_raw(src: u64, len: u64) -> (u64, bool) needs { Mem } {
+    if len == 0u64 || src == 0u64 { return (0u64, true) }
+    let ptr = Mem.calloc(len, 1u64)
+    if ptr == 0u64 { return (0u64, false) }
+    Mem.copy_raw(ptr, src, len)
+    (ptr, true)
+}
+
+pub fn ctx_new() -> u64 needs { Mem, std.Unsafe } {
+    let ptr = Mem.calloc(1u64, std.mem.size_of<CtxState>())
+    if ptr == 0u64 { return 0u64 }
+    std.ffi.MutPtr.from_raw<CtxState>(ptr).write(CtxState {})
+    ptr
+}
+
+pub fn ctx_free(ctx: u64) needs { Mem, std.Unsafe } {
+    if ctx == 0u64 { return }
+    let state = std.ffi.MutPtr.from_raw<CtxState>(ctx).read()
+    free_ptr(state.err_ptr)
+    Mem.free(ctx)
+}
+
+pub fn ctx_set_err(ctx: u64, msg: str) needs { Mem, std.Unsafe } {
+    if ctx == 0u64 { return }
+    let p = std.ffi.MutPtr.from_raw<CtxState>(ctx)
+    let state = p.read()
+    free_ptr(state.err_ptr)
+    let bytes = std.bytes.of_str(msg)
+    let (ptr, ok) = dup_slice(bytes.view_of())
+    if !ok {
+        state.err_ptr = 0u64
+        state.err_len = 0u64
+    } else {
+        state.err_ptr = ptr
+        state.err_len = bytes.len()
+    }
+    p.write(state)
+}
+
+pub fn ctx_clear_err(ctx: u64) needs { Mem, std.Unsafe } {
+    if ctx == 0u64 { return }
+    let p = std.ffi.MutPtr.from_raw<CtxState>(ctx)
+    let state = p.read()
+    if state.err_len == 0u64 && state.err_ptr == 0u64 { return }
+    free_ptr(state.err_ptr)
+    state.err_ptr = 0u64
+    state.err_len = 0u64
+    p.write(state)
+}
+
+pub fn ctx_read_err(ctx: u64, mut out: [u8], mut needed: u64) -> i32 needs { Mem, std.Unsafe } {
+    if ctx == 0u64 {
+        needed = 0u64
+        return STATUS_OK
+    }
+    let state = std.ffi.MutPtr.from_raw<CtxState>(ctx).read()
+    needed = state.err_len
+    if out.len() < state.err_len { return STATUS_BUFFER_TOO_SMALL }
+    if state.err_len > 0u64 && state.err_ptr != 0u64 {
+        Mem.copy_out(mut out, state.err_ptr, state.err_len)
+    }
+    STATUS_OK
+}
+
+pub fn fail_status(ctx: u64, err: Error) -> i32 needs { Mem, std.Unsafe } {
+    ctx_set_err(ctx, err.msg)
+    err.code
+}
+
+pub fn doc_new(
+    data: [u8],
+    password: [u8],
+    summary: [u8],
+    format: u8,
+    version_code: u8,
+    entity_count: u64,
+) -> u64 needs { Mem, std.Unsafe } {
+    let ptr = Mem.calloc(DOC_SLOTS, std.mem.size_of<u64>())
+    if ptr == 0u64 { return 0u64 }
+    let (dp, dok) = dup_slice(data)
+    if !dok {
+        Mem.free(ptr)
+        return 0u64
+    }
+    let (pp, pok) = dup_slice(password)
+    if !pok {
+        free_ptr(dp)
+        Mem.free(ptr)
+        return 0u64
+    }
+    let (sp, sok) = dup_slice(summary)
+    if !sok {
+        zero_free(pp, password.len())
+        free_ptr(dp)
+        Mem.free(ptr)
+        return 0u64
+    }
+    slot_set(ptr, DOC_DATA_PTR, dp)
+    slot_set(ptr, DOC_DATA_LEN, data.len())
+    slot_set(ptr, DOC_PW_PTR, pp)
+    slot_set(ptr, DOC_PW_LEN, password.len())
+    slot_set(ptr, DOC_SUM_PTR, sp)
+    slot_set(ptr, DOC_SUM_LEN, summary.len())
+    slot_set(ptr, DOC_ENTITY_COUNT, entity_count)
+    slot_set(ptr, DOC_META, pack_meta(format, version_code, 0u8))
+    ptr
+}
+
+pub fn doc_free(doc: u64) needs { Mem, std.Unsafe } {
+    if doc == 0u64 { return }
+    free_ptr(slot_get(doc, DOC_CACHE_PTR))
+    free_ptr(slot_get(doc, DOC_SUM_PTR))
+    zero_free(slot_get(doc, DOC_PW_PTR), slot_get(doc, DOC_PW_LEN))
+    free_ptr(slot_get(doc, DOC_DATA_PTR))
+    Mem.free(doc)
+}
+
+pub fn doc_clone(doc: u64) -> u64 needs { Mem, std.Unsafe } {
+    if doc == 0u64 { return 0u64 }
+    let ptr = Mem.calloc(DOC_SLOTS, std.mem.size_of<u64>())
+    if ptr == 0u64 { return 0u64 }
+    let dlen = slot_get(doc, DOC_DATA_LEN)
+    let plen = slot_get(doc, DOC_PW_LEN)
+    let slen = slot_get(doc, DOC_SUM_LEN)
+    let (dp, dok) = dup_raw(slot_get(doc, DOC_DATA_PTR), dlen)
+    if !dok {
+        Mem.free(ptr)
+        return 0u64
+    }
+    let (pp, pok) = dup_raw(slot_get(doc, DOC_PW_PTR), plen)
+    if !pok {
+        free_ptr(dp)
+        Mem.free(ptr)
+        return 0u64
+    }
+    let (sp, sok) = dup_raw(slot_get(doc, DOC_SUM_PTR), slen)
+    if !sok {
+        zero_free(pp, plen)
+        free_ptr(dp)
+        Mem.free(ptr)
+        return 0u64
+    }
+    slot_set(ptr, DOC_DATA_PTR, dp)
+    slot_set(ptr, DOC_DATA_LEN, dlen)
+    slot_set(ptr, DOC_PW_PTR, pp)
+    slot_set(ptr, DOC_PW_LEN, plen)
+    slot_set(ptr, DOC_SUM_PTR, sp)
+    slot_set(ptr, DOC_SUM_LEN, slen)
+    slot_set(ptr, DOC_ENTITY_COUNT, slot_get(doc, DOC_ENTITY_COUNT))
+    slot_set(ptr, DOC_META, slot_get(doc, DOC_META) & 0xFFFFu64)
+    ptr
+}
+
+pub fn doc_format(doc: u64) -> u8 needs { std.Unsafe } {
+    if doc == 0u64 { return FMT_UNKNOWN }
+    (slot_get(doc, DOC_META) & 0xFFu64).to_u8()
+}
+
+pub fn doc_entity_count(doc: u64) -> u64 needs { std.Unsafe } {
+    if doc == 0u64 { return 0u64 }
+    slot_get(doc, DOC_ENTITY_COUNT)
+}
+
+pub fn doc_copy_data(doc: u64, mut out: [u8], mut needed: u64) -> i32 needs { Mem, std.Unsafe } {
+    let dlen = slot_get(doc, DOC_DATA_LEN)
+    let dptr = slot_get(doc, DOC_DATA_PTR)
+    needed = dlen
+    if out.len() < dlen { return STATUS_BUFFER_TOO_SMALL }
+    if dlen > 0u64 && dptr != 0u64 {
+        Mem.copy_out(mut out, dptr, dlen)
+    }
+    STATUS_OK
+}
+
+pub fn doc_copy_summary(doc: u64, mut out: [u8], mut needed: u64) -> i32 needs { Mem, std.Unsafe } {
+    let slen = slot_get(doc, DOC_SUM_LEN)
+    let sptr = slot_get(doc, DOC_SUM_PTR)
+    needed = slen
+    if out.len() < slen { return STATUS_BUFFER_TOO_SMALL }
+    if slen > 0u64 && sptr != 0u64 {
+        Mem.copy_out(mut out, sptr, slen)
+    }
+    STATUS_OK
+}
+
+pub fn doc_replace(
+    doc: u64,
+    data: [u8],
+    summary: [u8],
+    format: u8,
+    version_code: u8,
+    entity_count: u64,
+) -> bool needs { Mem, std.Unsafe } {
+    if doc == 0u64 { return false }
+    let (dp, dok) = dup_slice(data)
+    if !dok { return false }
+    let (sp, sok) = dup_slice(summary)
+    if !sok {
+        free_ptr(dp)
+        return false
+    }
+    free_ptr(slot_get(doc, DOC_CACHE_PTR))
+    free_ptr(slot_get(doc, DOC_SUM_PTR))
+    free_ptr(slot_get(doc, DOC_DATA_PTR))
+    slot_set(doc, DOC_DATA_PTR, dp)
+    slot_set(doc, DOC_DATA_LEN, data.len())
+    slot_set(doc, DOC_SUM_PTR, sp)
+    slot_set(doc, DOC_SUM_LEN, summary.len())
+    slot_set(doc, DOC_CACHE_PTR, 0u64)
+    slot_set(doc, DOC_CACHE_LEN, 0u64)
+    slot_set(doc, DOC_CACHE_KEY, 0u64)
+    slot_set(doc, DOC_ENTITY_COUNT, entity_count)
+    slot_set(doc, DOC_META, pack_meta(format, version_code, 0u8))
+    true
+}
+
+pub fn write_out(src: [u8], mut out: [u8], mut needed: u64) -> i32 {
+    needed = src.len()
+    if out.len() < src.len() {
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    let i = 0u64
+    while i < src.len() {
+        out[i] = src[i]
+        i = i + 1u64
+    }
+    STATUS_OK
+}
+
+pub fn write_cached(doc: u64, key: u64, src: [u8], mut out: [u8], mut needed: u64) -> i32 needs { Mem, std.Unsafe } {
+    needed = src.len()
+    if out.len() < src.len() {
+        if doc != 0u64 {
+            let (cp, ok) = dup_slice(src)
+            if ok {
+                free_ptr(slot_get(doc, DOC_CACHE_PTR))
+                slot_set(doc, DOC_CACHE_PTR, cp)
+                slot_set(doc, DOC_CACHE_LEN, src.len())
+                slot_set(doc, DOC_CACHE_KEY, key)
+                let meta = slot_get(doc, DOC_META)
+                slot_set(doc, DOC_META, meta | (1u64 << 16u64))
+            }
+        }
+        return STATUS_BUFFER_TOO_SMALL
+    }
+    write_out(src, mut out, mut needed)
+}
+
+pub fn try_serve_cached(doc: u64, key: u64, mut out: [u8], mut needed: u64) -> Option<i32> needs { Mem, std.Unsafe } {
+    if doc == 0u64 { return .None }
+    let meta = slot_get(doc, DOC_META)
+    if (meta & (1u64 << 16u64)) == 0u64 || slot_get(doc, DOC_CACHE_KEY) != key { return .None }
+    let clen = slot_get(doc, DOC_CACHE_LEN)
+    let cptr = slot_get(doc, DOC_CACHE_PTR)
+    needed = clen
+    if out.len() < clen { return .Some(STATUS_BUFFER_TOO_SMALL) }
+    if clen > 0u64 && cptr != 0u64 {
+        Mem.copy_out(mut out, cptr, clen)
+    }
+    .Some(STATUS_OK)
+}
+
+pub fn read_doc_data(doc: u64) -> Vec<u8> needs { Mem, std.Unsafe } fails { Error } {
+    if doc == 0u64 { fail Error { code: STATUS_INVALID_ARG, msg: "invalid document handle" } }
+    if doc_format(doc) == FMT_UNKNOWN {
+        fail Error { code: STATUS_INVALID_ARG, msg: "invalid document handle" }
+    }
+    let dlen = slot_get(doc, DOC_DATA_LEN)
+    let dptr = slot_get(doc, DOC_DATA_PTR)
+    let buf = Vec.filled<u8>(dlen, 0u8)
+    if dlen > 0u64 && dptr != 0u64 {
+        Mem.copy_out(mut buf.items.slice_mut(0u64, dlen), dptr, dlen)
+    }
+    move buf
+}
+
+pub fn read_doc_password(doc: u64) -> str needs { Mem, std.Unsafe } {
+    if doc == 0u64 { return "" }
+    let plen = slot_get(doc, DOC_PW_LEN)
+    let pptr = slot_get(doc, DOC_PW_PTR)
+    if plen == 0u64 || pptr == 0u64 { return "" }
+    let buf = Vec.filled<u8>(plen, 0u8)
+    Mem.copy_out(mut buf.items.slice_mut(0u64, plen), pptr, plen)
+    (buf.view_of().to_str() ?? "").clone()
+}
+
+pub fn hash_mix(seed: u64, v: u64) -> u64 {
+    (seed ^ v).wrapping_mul(0x9E3779B97F4A7C15u64)
+}
+
+pub fn hash_bytes(seed: u64, bytes: [u8]) -> u64 {
+    let h = seed
+    let i = 0u64
+    while i < bytes.len() {
+        h = hash_mix(h, bytes[i].to_u64() + 1u64)
+        i = i + 1u64
+    }
+    h
+}
+
+pub fn parse_utf8_arg(raw: [u8], label: str) -> str fails { Error } {
+    if raw.len() == 0u64 { return "" }
+    try {
+        (raw.to_str()?).clone()
+    } catch {
+        std.Malformed { .. } => fail Error { code: STATUS_INVALID_ARG, msg: "$label is not valid UTF-8" }
+    }
+}

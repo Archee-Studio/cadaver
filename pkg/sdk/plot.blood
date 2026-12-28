@@ -1,0 +1,399 @@
+namespace sdk
+
+priv fn default_chord_tol(d: model.doc.CadDocument) -> f64 {
+    pixel_tolerance(d, 2048.0, 2048.0)
+}
+
+priv fn layout_chord_tol(d: model.doc.CadDocument, e: model.extended.Entities) -> f64 {
+    let tol = default_chord_tol(d)
+    let bb = model.doc.CadDocument.typed_bbox(d)
+    if !bb.valid { return tol }
+    let reach = std.num.max(std.num.max(std.f64.abs(bb.min_x), std.f64.abs(bb.max_x)), std.num.max(std.f64.abs(bb.min_y), std.f64.abs(bb.max_y)))
+    if reach < plot.render.REACH { return tol }
+    let v = e.viewports.view_of()
+    let i = 0u64
+    while i < e.viewports.len() {
+        let pixel = std.f64.abs(v.view_height[i]) * 0.2 / 2048.0
+        if v.vp_id[i] != 1i16 && std.f64.is_finite(pixel) && pixel > 0.0 && pixel < tol { tol = pixel }
+        i = i + 1u64
+    }
+    tol
+}
+
+priv fn pixel_tolerance(d: model.doc.CadDocument, width: f64, height: f64) -> f64 {
+    pixel_part(model.doc.CadDocument.typed_bbox(d), width, height) ?? 0.01
+}
+
+priv fn pixel_part(bb: model.types.BBox3, width: f64, height: f64) -> Option<f64> {
+    if !bb.valid { return .None }
+    let across = (bb.max_x - bb.min_x) / width
+    let down = (bb.max_y - bb.min_y) / height
+    let pixel = if across > down { across } else { down }
+    if std.f64.is_finite(pixel) && pixel > 0.0 { .Some(pixel * 0.2) } else { .None }
+}
+
+priv fn fitted_scene(drw: Drawing, sheet: u64, wide: f64, high: f64, styled: bool) -> plot.render.Scene {
+    let tol = pixel_tolerance(drw.doc, wide, high)
+    let scene = plot_scene(drw, sheet, tol, styled)
+    let passes = 0u64
+    while passes < 3u64 {
+        let needed = pixel_part(scene.bounds, wide, high) ?? break
+        if !(needed < tol * (if passes == 0u64 { 0.5 } else { 0.0625 })) { break }
+        tol = needed
+        scene = plot_scene(drw, sheet, tol, styled)
+        passes = passes + 1u64
+    }
+    scene
+}
+
+priv fn Drawing.pictured(drw: Drawing, mut scene: plot.render.Scene) {
+    if drw.image_files is .Some(files) {
+        let decoded = Vec.new<(str, plot.raster.Framebuffer)>()
+        for file in files {
+            if plot.raster.decode_bitmap(file.1.view_of()) is .Some(image) { decoded.push((file.0.clone(), move image)) }
+        }
+        scene.linked = .Some(move decoded)
+    }
+}
+
+priv fn Drawing.typeface(drw: Drawing, tol: f64, mut scene: plot.render.Scene) {
+    if drw.fonts.is_empty() { return }
+    let book = plot.fonts.Book.load(drw.fonts.view_of())
+    book.bind(drw.doc.tables)
+    book.tolerance = tol
+    scene.book = move book
+}
+
+fn compile_local(drw: Drawing, tol: f64, mut scene: plot.render.Scene) {
+    if drw.extended is .Some(e) {
+        plot.render.compile_extended(drw.doc, e, tol, mut scene)
+    } else {
+        plot.render.compile_into(drw.doc, tol, mut scene)
+    }
+}
+
+priv fn plot_scene(drw: Drawing, sheet: u64, tol: f64, styled: bool) -> plot.render.Scene {
+    let weighted = drw.doc.drafting.flag("$$LWDISPLAY", false)
+    if !weighted && sheet == 0u64 && drw.selection.is_empty() && drw.xref_files.is_empty() && drw.fonts.is_empty() && drw.extended is .None { return plot.render.compile_model(drw.doc, tol) }
+    let scene = plot.render.Scene.new()
+    scene.model_only = true
+    scene.only_sheet = sheet
+    scene.use_active_style = styled
+    scene.collect_sources = weighted
+    drw.compile_into(tol, mut scene)
+    if weighted { plot.viewport.weigh(drw.doc, drw.extended, mut scene) }
+    scene
+}
+
+priv fn layout(drw: Drawing, e: model.extended.Entities, index: u64, pens: plot.viewport.StyleTable, tol: f64) -> Option<plot.viewport.ComposedSheet> {
+    if drw.selection.is_empty() && drw.xref_files.is_empty() && drw.fonts.is_empty() && drw.image_files is .None { return plot.viewport.project_layout(drw.doc, e, index, pens, tol) }
+    if index >= e.viewports.len() { return .None }
+    let model = plot.render.Scene.new()
+    model.collect_sources = true
+    model.collect_representations = true
+    model.visual_style = .FlatShadedWithEdges
+    drw.compile_into(tol, mut model)
+    plot.viewport.project_compiled(drw.doc, e, index, pens, move model)
+}
+
+priv fn pen_scene(drw: Drawing, tol: f64) -> plot.render.Scene {
+    let scene = plot.render.Scene.new()
+    scene.model_only = true
+    scene.collect_sources = true
+    scene.use_active_style = true
+    drw.compile_into(tol, mut scene)
+    scene
+}
+
+priv fn shape_filename(path: str) -> str {
+    let start = 0u64
+    let i = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 { start = i + 1u64 }
+        i = i + 1u64
+    }
+    std.text.from_utf8_slice(std.bytes.of_str(path).view_of()[start..path.len()]) ?? ""
+}
+
+priv fn shape_key(file: str) -> str {
+    let key = model.blocks.key(file)
+    if !key.ends_with(".SHP") { return key }
+    let prefix = std.text.from_utf8_slice(std.bytes.of_str(key).view_of()[0u64..key.len()-1u64]) ?? return key
+    "${prefix}X"
+}
+
+priv fn Drawing.holds_shapes(drw: Drawing, style: u64) -> bool {
+    if drw.extended is .Some(e) {
+        for glyph in e.shape_glyphs {
+            if glyph.style == style { return true }
+        }
+    }
+    false
+}
+
+priv fn underlay_definitions(drw: Drawing, path: str, kind: u8) -> Vec<(u64,u64)> fails { Error } {
+    let (key, filename) = file_keys(path)
+    if filename == "" { fail Error { msg: "Missing underlay filename" } }
+    let matches = Vec.new<(u64,u64)>()
+    let exact = false
+    if drw.extended is .Some(e) {
+        for def in e.underlay_defs {
+            if def.kind != kind || def.unloaded || def.handle == 0u64 { continue }
+            let (target, name) = file_keys(def.path)
+            if target == key && !exact { matches.clear(); exact = true }
+            if target == key || (!exact && filename == name) {
+                let page = std.num.parse_u64(def.page) ?? 0u64
+                matches.push((def.handle, if page == 0u64 { 0u64 } else { page - 1u64 }))
+            }
+        }
+    }
+    if matches.is_empty() { fail Error { msg: "No loaded underlay definition matches the supplied file" } }
+    matches
+}
+
+pub fn Drawing.picture(drw: Drawing, width: u32, height: u32, styled: bool) -> plot.render.Scene {
+    let wide = if width == 0u32 { 2048.0 } else { width.to_f64() }
+    let high = if height == 0u32 { 2048.0 } else { height.to_f64() }
+    let scene = fitted_scene(drw, 0u64, wide, high, styled)
+    if !scene.is_blank() { return scene }
+    for sheet in plot.render.paper_sheets(drw.doc) {
+        let page = fitted_scene(drw, sheet.0, wide, high, styled)
+        if !page.is_blank() {
+            page.sheet_name = sheet.1.clone()
+            return page
+        }
+    }
+    scene
+}
+
+pub fn Drawing.compile_into(drw: Drawing, tol: f64, mut scene: plot.render.Scene) {
+    drw.pictured(mut scene)
+    drw.typeface(tol, mut scene)
+    let collect = scene.collect_sources
+    let first = scene.sources.len()
+    if !drw.selection.is_empty() { scene.collect_sources = true }
+    if drw.xref_files.is_empty() { compile_local(drw, tol, mut scene) }
+    else { compile_with_xrefs(drw, drw.xref_files.view_of(), tol, mut scene) }
+    if !drw.selection.is_empty() {
+        drw.selection.highlight(mut scene, first)
+        if !collect { scene.sources.truncate(first); scene.collect_sources = false }
+    }
+}
+
+pub fn Drawing.layout_scene(drw: Drawing, index: u64) -> plot.render.Scene fails { Error } {
+    if drw.extended is .Some(e) {
+        let pens = plot.viewport.aci_table()
+        if layout(drw, e, index, pens, layout_chord_tol(drw.doc, e)) is .Some(sheet) {
+            return move sheet.scene
+        }
+    }
+    fail Error { msg: "No printable layout for this viewport" }
+}
+
+pub fn Drawing.layout_names(drw: Drawing) -> Vec<str> {
+    let tabs = Vec.new<(i16, str)>()
+    for l in drw.doc.layouts {
+        let at = tabs.len()
+        while at > 0u64 && tabs[at - 1u64].0 > l.tab_order { at = at - 1u64 }
+        try { tabs.insert(at, (l.tab_order, l.name.clone()))? }
+        catch { std.NotFound { .. } => return Vec.new<str>() }
+    }
+    let names = Vec.new<str>()
+    for tab in tabs { names.push(tab.1.clone()) }
+    move names
+}
+
+pub fn Drawing.layout_block(drw: Drawing, name: str) -> u64 fails { Error } {
+    let wanted = model.blocks.key(name)
+    for l in drw.doc.layouts {
+        if model.blocks.key(l.name) == wanted { return if wanted == "MODEL" { 0u64 } else { l.block_record_handle } }
+    }
+    let names = drw.layout_names()
+    if names.is_empty() { fail Error { msg: "No layout named $name. This drawing stores no layouts" } }
+    let listed = std.bytes.Bytes.new()
+    for held in names {
+        if listed.len() > 0u64 { listed.push_str(", ") }
+        listed.push_str(held)
+    }
+    fail Error { msg: "No layout named $name. Layouts: ${listed.to_str() ?? ""}" }
+}
+
+pub fn Drawing.layout_window(drw: Drawing, block: u64) -> Option<u64> {
+    if block == 0u64 { return .None }
+    if drw.extended is .Some(e) {
+        let v = e.viewports.view_of()
+        let i = 0u64
+        while i < e.viewports.len() {
+            if v.owner[i] == block { return .Some(i) }
+            i = i + 1u64
+        }
+    }
+    .None
+}
+
+pub fn Drawing.sheet_picture(drw: Drawing, block: u64, width: u32, height: u32) -> plot.render.Scene {
+    fitted_scene(drw, block, width.to_f64(), height.to_f64(), false)
+}
+
+pub fn Drawing.ctb_scene(drw: Drawing, index: Option<u64>, data: [u8]) -> plot.render.Scene fails { Error } {
+    let table = try { edit.ctb.read(data)? }
+    catch { edit.ctb.Error { msg } => fail Error { msg } }
+    if table.is_stb { fail Error { msg: "Expected a color-dependent pen table" } }
+    let pens = plot.viewport.StyleTable.from_ctb(table)
+    let tolerance = default_chord_tol(drw.doc)
+    if index is .Some(id) {
+        if drw.extended is .Some(e) {
+            if layout(drw, e, id, pens, layout_chord_tol(drw.doc, e)) is .Some(sheet) {
+                sheet.scene.paper = true
+                for seg in sheet.segments.view_of() { sheet.scene.widths_mm.push(seg.lineweight_mm) }
+                return move sheet.scene
+            }
+        }
+        fail Error { msg: "No printable layout for this viewport" }
+    }
+    let tol = tolerance
+    let scene = pen_scene(drw, tol)
+    let passes = 0u64
+    while passes < 3u64 {
+        let needed = pixel_part(scene.bounds, 2048.0, 2048.0) ?? break
+        if !(needed < tol * 0.0625) { break }
+        tol = needed
+        scene = pen_scene(drw, tol)
+        passes = passes + 1u64
+    }
+    plot.viewport.paper_scene(drw.doc, scene, pens)
+}
+
+pub fn Drawing.plot_svg(drw: Drawing, w: u64, h: u64) -> Vec<u8> {
+    let scene: plot.render.Scene = drw.picture(0u32, 0u32, true)
+    scene.write_svg(w, h)
+}
+
+pub fn Drawing.plot_pdf(drw: Drawing, w: f64, h: f64) -> Vec<u8> {
+    let scene: plot.render.Scene = drw.picture(0u32, 0u32, true)
+    scene.write_pdf(w, h)
+}
+
+pub fn Drawing.plot_png(drw: Drawing, w: u32, h: u32, bg_rgba: u32) -> Vec<u8> {
+    let scene: plot.render.Scene = drw.picture(w, h, true)
+    let fb: plot.raster.Framebuffer = plot.raster.rasterize(scene, w, h, bg_rgba, 16.0)
+    fb.encode_png()
+}
+
+pub fn Drawing.export_model(drw: Drawing) -> solid.gltf.Export fails { Error } {
+    let settings = solid.gltf.Settings { insunits:drw.doc.drafting.insunits, base:drw.doc.insbase }
+    try { plot.glb.export(drw.doc, drw.extended, settings)? }
+    catch { solid.gltf.Error { msg } => fail Error { msg } }
+}
+
+pub fn Drawing.export_model_parts(drw: Drawing) -> Vec<plot.glb.PartExport> fails { Error } {
+    let settings = solid.gltf.Settings { insunits:drw.doc.drafting.insunits, base:drw.doc.insbase }
+    try { plot.glb.export_parts(drw.doc, drw.extended, settings, Vec.new<str>())? }
+    catch { solid.gltf.Error { msg } => fail Error { msg } }
+}
+
+pub fn Drawing.export_glb(drw: Drawing) -> Vec<u8> {
+    let mesh: solid.mesh.Buffer = solid.mesh.extract(drw.doc)
+    mesh.write_glb()
+}
+
+pub fn Drawing.bind_shx(mut drw: Drawing, file: str, bytes: [u8]) -> u64 fails { Error } {
+    let font = try { plot.shx.load_font(bytes)? } catch { plot.shx.Error { msg } => fail Error { msg } }
+    let filename = shape_filename(file)
+    let key = shape_key(filename)
+    let ext = match move drw.extended { .Some(e) => move e, .None => model.extended.Entities.new() }
+    let matched = 0u64
+    let i = 0u64
+    let next = drw.doc.handseed
+    while i < drw.doc.tables.text_styles.len() {
+        if drw.doc.tables.text_styles.get_view(model.tables.TextStyleId { id: i.to_u32() }) is .Some(s) {
+            if s.handle >= next && s.handle < 0xFFFFFF0000000000u64 { next = s.handle + 1u64 }
+            if (s.flags & 1u16) != 0u16 && shape_key(shape_filename(s.font)) == key {
+                matched = matched + plot.render.bind_shapes(mut ext, s, font)
+                matched = matched + plot.render.line_shapes(mut ext, drw.doc.tables, s.handle, font)
+            }
+        }
+        i = i + 1u64
+    }
+    if matched == 0u64 && drw.format != .Dwg {
+        if next == 0u64 || next >= 0xFFFFFF0000000000u64 { next = 1u64 }
+        let style = model.tables.TextStyle { handle: next, name: "", font: filename, flags: 1u16 }
+        matched = plot.render.bind_shapes(mut ext, style, font)
+        if matched != 0u64 {
+            let _ = drw.doc.tables.text_styles.alloc(move style)
+            drw.doc.handseed = next + 1u64
+        }
+    }
+    drw.extended = .Some(move ext)
+    matched
+}
+
+pub fn Drawing.shape_files(drw: Drawing) -> Vec<(u64, str)> {
+    let out = Vec.new<(u64, str)>()
+    let i = 0u64
+    while i < drw.doc.tables.text_styles.len() {
+        if drw.doc.tables.text_styles.get_view(model.tables.TextStyleId { id: i.to_u32() }) is .Some(s) {
+            if (s.flags & 1u16) != 0u16 && s.font.len() > 0u64 && !drw.holds_shapes(s.handle) {
+                out.push((i, s.font.clone()))
+            }
+        }
+        i = i + 1u64
+    }
+    move out
+}
+
+pub fn Drawing.bind_shape_style(mut drw: Drawing, index: u64, bytes: [u8]) {
+    let font = try { plot.shx.load_font(bytes)? } catch { plot.shx.Error { .. } => return }
+    let ext = match move drw.extended { .Some(e) => move e, .None => model.extended.Entities.new() }
+    if drw.doc.tables.text_styles.get_view(model.tables.TextStyleId { id: index.to_u32() }) is .Some(s) {
+        let _ = plot.render.bind_shapes(mut ext, s, font)
+        let _ = plot.render.line_shapes(mut ext, drw.doc.tables, s.handle, font)
+    }
+    drw.extended = .Some(move ext)
+}
+
+pub fn Drawing.check_shape_numbers(drw: Drawing) fails { Error } {
+    if drw.extended is .Some(e) {
+        let i = 0u64
+        while i < e.shapes.len() {
+            if e.shapes.view_of().shape_name[i] != "" && e.shapes.view_of().shape_number[i] == 0i32 {
+                fail Error { msg: "SHAPE needs a number for DWG. Supply its shape file with --shx." }
+            }
+            i = i + 1u64
+        }
+    }
+}
+
+pub fn Drawing.bind_underlay(mut drw: Drawing, path: str, data: [u8]) -> u64 fails { Error } {
+    if data.len() < 5u64 || !model.types.is_same(data[0u64..5u64], "%PDF-") { return drw.bind_dwf(path, data)? }
+    let matches = underlay_definitions(drw, path, model.extended.UNDERLAY_PDF)?
+    let book = try { plot.pdf.index(data)? } catch { plot.pdf.Error { msg } => fail Error { msg } }
+    let pages = Vec.new<model.extended.UnderlayPage>()
+    let slots = Map.new<u64,u64>()
+    for pair in matches {
+        if (slots.get(pair.1) ?? pages.len()) < pages.len() { continue }
+        let page = try { book.read(data, pair.1)? } catch { plot.pdf.Error { msg } => fail Error { msg } }
+        slots.insert(pair.1, pages.len())
+        pages.push(move page)
+    }
+    let ext = match move drw.extended { .Some(e) => move e, .None => model.extended.Entities.new() }
+    let base = ext.underlay_pages.len()
+    for pair in matches { ext.underlay_index.insert(pair.0, base + pages.len() - 1u64 - (slots.get(pair.1) ?? 0u64)) }
+    while !pages.is_empty() {
+        let page = pages.pop() ?? break
+        ext.underlay_pages.push(move page)
+    }
+    drw.extended = .Some(move ext)
+    matches.len()
+}
+
+pub fn Drawing.bind_dwf(mut drw: Drawing, path: str, data: [u8]) -> u64 fails { Error } {
+    let matches = underlay_definitions(drw, path, model.extended.UNDERLAY_DWF)?
+    let lines = try { plot.dwf.read(data)? } catch { plot.dwf.Error { msg } => fail Error { msg } }
+    let ext = match move drw.extended { .Some(e) => move e, .None => model.extended.Entities.new() }
+    for h in matches { ext.underlay_index.insert(h.0, ext.underlay_pages.len()) }
+    ext.underlay_pages.push(move model.extended.UnderlayPage { lines: move lines })
+    drw.extended = .Some(move ext)
+    matches.len()
+}

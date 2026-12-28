@@ -1,0 +1,143 @@
+use cadaver_rs::{
+    convert_bytes, patch_dwg_bytes, version, CadDocument, DrawingFormat, DwgReader, DwgVersion,
+    DwgWriter, DxfFormat, DxfReader, DxfWriter, EditOp, EditSelection, Recover,
+};
+
+fn sample_dxf() -> Vec<u8> {
+    concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1027\n9\n$HANDSEED\n5\n100\n0\nENDSEC\n",
+        "0\nSECTION\n2\nTABLES\n",
+        "0\nTABLE\n2\nLAYER\n70\n1\n",
+        "0\nLAYER\n5\n10\n330\n2\n100\nAcDbSymbolTableRecord\n100\nAcDbLayerTableRecord\n2\n0\n70\n0\n62\n7\n6\nContinuous\n",
+        "0\nENDTAB\n0\nENDSEC\n",
+        "0\nSECTION\n2\nENTITIES\n",
+        "0\nLINE\n5\n20\n330\n1F\n100\nAcDbEntity\n8\n0\n100\nAcDbLine\n10\n0.0\n20\n0.0\n30\n0.0\n11\n10.0\n21\n5.0\n31\n0.0\n",
+        "0\nCIRCLE\n5\n21\n330\n1F\n100\nAcDbEntity\n8\n0\n100\nAcDbCircle\n10\n2.0\n20\n3.0\n30\n0.0\n40\n4.0\n",
+        "0\nTEXT\n5\n22\n330\n1F\n100\nAcDbEntity\n8\n0\n100\nAcDbText\n10\n1.0\n20\n1.0\n30\n0.0\n40\n2.5\n1\nHello\n",
+        "0\nENDSEC\n0\nEOF\n",
+    )
+    .as_bytes()
+    .to_vec()
+}
+
+#[test]
+fn full_roundtrip_edit_diff_save_render() {
+    let ver = version().expect("version");
+    assert!(!ver.is_empty(), "version must be non-empty");
+
+    let raw = sample_dxf();
+    let doc = DxfReader::from_bytes(&raw).expect("open dxf");
+    assert_eq!(doc.format(), DrawingFormat::Dxf);
+    assert_eq!(doc.entity_count(), 3);
+
+    let sum = doc.summary().expect("summary");
+    assert_eq!(sum.entity_count, 3);
+    assert_eq!(sum.counts.get("LINE"), Some(&1));
+    assert_eq!(sum.counts.get("CIRCLE"), Some(&1));
+    assert_eq!(sum.counts.get("TEXT"), Some(&1));
+    assert!(sum.extents.is_some());
+
+    let audit = doc.audit(false).expect("audit");
+    assert_eq!(audit.checked_entities, 3);
+
+    let tables = doc.tables().expect("tables");
+    assert!(tables.layers.iter().any(|l| l.name == "0"));
+
+    let lines = doc.entities(Some("LINE"), None, 0, 10).expect("entities");
+    assert_eq!(lines.total_matched, 1);
+    assert_eq!(lines.returned, 1);
+    assert_eq!(lines.entities[0]["handle"], "20");
+
+    let hits = doc.query_bbox([0.0, 0.0, -1.0], [11.0, 6.0, 1.0]).expect("bbox");
+    assert_eq!(hits.len(), 3);
+
+    let mut edited: CadDocument = doc.try_clone().expect("clone");
+    let edit_report = edited
+        .apply_edit(
+            &EditOp::Move {
+                dx: 5.0,
+                dy: 10.0,
+                dz: 0.0,
+            },
+            &EditSelection::Handles(vec!["20".into()]),
+        )
+        .expect("edit move");
+    assert_eq!(edit_report.operation, "move");
+    assert_eq!(edit_report.selected, 1);
+
+    let diff = doc.diff(&edited, 1e-6).expect("diff");
+    assert_eq!(diff.modified, 1);
+    assert_eq!(diff.unchanged, 2);
+
+    let moved_lines = edited.entities(Some("LINE"), None, 0, 10).expect("moved line");
+    assert_eq!(moved_lines.entities[0]["start"][0], 5.0);
+    assert_eq!(moved_lines.entities[0]["start"][1], 10.0);
+
+    for dwg_ver in [
+        DwgVersion::Ac1032,
+        DwgVersion::Ac1021,
+        DwgVersion::Ac1018,
+        DwgVersion::Ac1015,
+        DwgVersion::R12,
+    ] {
+        let bytes = DwgWriter::to_bytes(&edited, dwg_ver).expect("save dwg");
+        assert!(bytes.starts_with(b"AC"), "missing AC signature for {dwg_ver:?}");
+        let reopened = DwgReader::from_bytes(&bytes).expect("reopen dwg");
+        assert_eq!(reopened.format(), DrawingFormat::Dwg);
+        assert!(reopened.entity_count() >= 3, "lost entities for {dwg_ver:?}");
+    }
+
+    let ac32 = DwgWriter::to_bytes(&doc, DwgVersion::Ac1032).expect("save ac32");
+    let patched = patch_dwg_bytes(
+        &ac32,
+        "",
+        &EditOp::Move {
+            dx: 2.0,
+            dy: 3.0,
+            dz: 0.0,
+        },
+        &EditSelection::Handles(vec!["20".into()]),
+    )
+    .expect("patch ac32");
+    let patched_doc = DwgReader::from_bytes(&patched).expect("reopen patched");
+    let patched_lines = patched_doc
+        .entities(Some("LINE"), None, 0, 10)
+        .expect("patched line");
+    assert_eq!(patched_lines.entities[0]["start"][0], 2.0);
+    assert_eq!(patched_lines.entities[0]["start"][1], 3.0);
+
+    for dxf_fmt in [DxfFormat::Ascii, DxfFormat::Binary, DxfFormat::R12] {
+        let bytes = DxfWriter::to_bytes(&edited, dxf_fmt).expect("save dxf");
+        let reopened = DxfReader::from_bytes(&bytes).expect("reopen dxf");
+        assert!(reopened.entity_count() >= 3, "lost entities for {dxf_fmt:?}");
+    }
+
+    let converted = convert_bytes(&raw, "", "dwg-ac32").expect("convert_bytes");
+    assert!(converted.starts_with(b"AC1032"));
+
+    let (recovered, report) = Recover::from_bytes(&raw).expect("recover");
+    assert_eq!(recovered.entity_count(), 3);
+    assert!(report.is_object());
+
+    let svg = edited.render_svg(640, 480).expect("svg");
+    assert!(std::str::from_utf8(&svg).unwrap().contains("<svg"));
+
+    let pdf = edited.render_pdf(612.0, 792.0).expect("pdf");
+    assert!(pdf.starts_with(b"%PDF"));
+
+    let png = edited.render_png(128, 96, 0xFFFF_FFFF).expect("png");
+    assert!(png.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]));
+
+    let glb = edited.export_glb().expect("glb");
+    assert!(glb.len() >= 12);
+    assert_eq!(&glb[0..4], b"glTF");
+}
+
+#[test]
+fn invalid_input_returns_error_not_trap() {
+    let err = DxfReader::from_bytes(b"not a valid drawing").err().expect("error");
+    assert!(
+        !matches!(err, cadaver_rs::CadaverError::Trap { .. }),
+        "expected structured error, got trap: {err}"
+    );
+}

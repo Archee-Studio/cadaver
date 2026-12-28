@@ -9,7 +9,7 @@ const read = (path: string) => readFileSync(join(root, path), "utf8");
 const allowed = new Set([
   ".gitattributes", ".github", ".gitignore", "AGENTS.md", "LICENSE", "README.md", "SECURITY.md",
   "THIRD_PARTY_NOTICES.md", "VERSION", "app", "bench", "docs", "drawings", "examples", "justfile",
-  "package.lock", "pkg", "records", "workspace.blood",
+  "package.lock", "pkg", "records", "sdk", "workspace.blood",
 ]);
 const problems: string[] = portProblems();
 

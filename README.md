@@ -18,7 +18,7 @@ blood build app --release -o cadaver
 
 The last line moves every line 10 units in X and writes a new drawing. It needs an R2004, R2010, R2013 or R2018 DWG; for any other drawing, name the output `.dxf`.
 
-[Known limits](docs/release.md) · [Drawing formats](docs/files.md) · [Edit from the command line](docs/files.md#editing-from-the-command-line) · [Rust → Blood benchmarks](bench/README.md)
+[Known limits](docs/release.md) · [Drawing formats](docs/files.md) · [Edit from the command line](docs/files.md#editing-from-the-command-line) · [Blood SDK](docs/sdk.md) · [Rust SDK](docs/rust-sdk.md) · [Rust → Blood benchmarks](bench/README.md)
 
 ## Somebody has to open it.
 

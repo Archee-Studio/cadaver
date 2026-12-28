@@ -20,6 +20,9 @@ Change the documentation in the same pull request when a decision changes.
 | `pkg/edit` | every change a person can make to a drawing |
 | `pkg/plot` | the drawing as it prints |
 | `pkg/gpu` | the drawing on the graphics card, optional |
+| `pkg/sdk` | the high-level capability-free Blood SDK facade (`caps: []`) |
+| `pkg/ffi` | the C-ABI staticlib export layer (`--emit staticlib --rt-prefix cadaver_rt`), pure Blood |
+| `sdk/rust` | thin safe Rust wrapper crates (`cadaver-sys`, `cadaver-rs`) linking `libcadaver.a` in-process |
 | `records` | one table for each kind of record, which the readers and writers follow |
 | `drawings` | the place for real drawings to test against, each with its origin and licence; none yet |
 | `bench` | Linux reader measurements, raw samples and reproduction steps |
@@ -51,7 +54,7 @@ Change the documentation in the same pull request when a decision changes.
 
 ## Rules
 
-- Everything is Blood. No C, no Rust. Only `pkg/gpu` makes foreign calls, to the system graphics library, and `app` does not depend on it.
+- All CAD core packages (`app`, `pkg/*`, `records/*`, `bench/*`, `examples/*`) are 100% pure Blood — zero C files, zero Rust in `pkg/`. Only `pkg/gpu` (system graphics library) and `pkg/ffi` (C-ABI staticlib export surface) declare `ffi`, and `app` does not depend on either. `sdk/rust` holds the optional thin Rust binding crates over `pkg/ffi`.
 - Only `app` can touch files in production. The benchmark reads its input before timing. Every package in `pkg` works on bytes it is given, so a bad drawing can do nothing else.
 - A drawing is untrusted. It can be wrong, huge or hostile, and it must never crash Cadaver.
 - What Cadaver does not understand, it keeps and writes back unchanged.
