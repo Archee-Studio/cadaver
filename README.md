@@ -2,7 +2,7 @@
 
 ## Why do you need a window to open a drawing?
 
-**[Cadaver 0.0.1 Research Preview](https://github.com/Archee-Studio/cadaver/releases/tag/v0.0.1)** is out. Expect bugs. Work on copies and check the result in a second reader before relying on it. `main` is ahead of 0.0.1 (including `edit`, `recover`, the glibc 2.35 Linux build fix, and 442/475 ported files verified against acadrust).
+**[Cadaver 0.0.2 Research Preview](https://github.com/Archee-Studio/cadaver/releases/tag/v0.0.2)** is out. Expect bugs. Work on copies and check the result in a second reader before relying on it (463/475 ported files verified against acadrust, `edit`, `recover`, and glibc 2.35 Linux builds).
 
 Build it with Blood 0.0.24 from the repository root:
 

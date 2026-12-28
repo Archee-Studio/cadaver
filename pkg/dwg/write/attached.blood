@@ -657,10 +657,52 @@ priv fn copied_visual(v: model.objects.VisualStyle, older: bool) -> model.object
     }
 }
 
+priv fn patch_solid_history(body: [u8], handle_bits: u64, version: bits.version.Version, target: u64) -> Option<(Vec<u8>, u64)> {
+    let r = bits.stream.BitCursor.slice(0u64, body.len(), version)
+    let tc = r.read_type(body)
+    if tc != OBJ_3DSOLID && (version >= .AC1032 || (tc != 37i16 && tc != 39i16)) { return .None }
+    let total = body.len() * 8u64
+    let sized = version < .AC1024
+    let size_at = r.bit_position()
+    let split = if sized { r.read_rl(body).to_u64() }
+        else if handle_bits <= total { total - handle_bits } else { return .None }
+    if split > total { return .None }
+    r.seek(body, split)
+    let last_at = split
+    while r.remaining() >= 8u64 {
+        let before = r.bit_position()
+        let _ = r.read_handle(body)
+        if r.has_error { return .None }
+        last_at = before
+    }
+    if last_at == split { return .None }
+    let w = bits.stream.BitWriter.new(version)
+    dwg.delta.copy_bit_range(mut w, body, 0u64, last_at)
+    w.write_handle(REF_SOFT_PTR, target)
+    w.pad_ones()
+    let out = w.into_bytes()
+    if sized { patch_raw_i32_at_bit(mut out, size_at, split.to_i32()) }
+    .Some((move out, out.len() * 8u64 - split))
+}
+
+priv fn solid_histories(solids: model.extended.Solid3D.SoA) -> Vec<(u64, u64)> {
+    let out = Vec.new<(u64, u64)>()
+    let v = solids.view_of()
+    let i = 0u64
+    while i < solids.len() {
+        if v.handle[i] != 0u64 && v.history_handle[i] != 0u64 {
+            out.push((v.handle[i], v.history_handle[i]))
+        }
+        i = i + 1u64
+    }
+    out
+}
+
 priv fn carry_attached(
     mut data: Vec<u8>, mut entries: Vec<dwg.sections.HandleEntry>, d: model.doc.CadDocument,
     version: bits.version.Version, page: u16, ordinals: [u64], origins: [(u64, u64)], names: [u64],
     app_names: [str], app_first: u64, layers: [(str, u64)], seed: u64, classes: [dwg.sections.Class],
+    histories: [(u64, u64)],
     mut extra: Vec<model.attached.Stored>,
 ) -> u64 {
     let a = d.attached
@@ -776,6 +818,12 @@ priv fn carry_attached(
             c.patches[at].extension = target
         }
     }
+    if version >= .AC1021 {
+        for pair in histories {
+            let owner = c.moved.lookup(pair.0) ?? continue
+            let _ = c.adopt(a, pair.1, owner)
+        }
+    }
     i = 0u64
     while i < c.created.len() {
         let (at, _, owner) = c.created[i]
@@ -811,6 +859,42 @@ priv fn carry_attached(
             let _ = c.moved.remove(item.handle)
             changed = true
         }
+    }
+    let replaced = Map.new<u64, (Vec<u8>, u64)>()
+    if version >= .AC1021 {
+        for pair in histories {
+            let owner = c.moved.lookup(pair.0) ?? continue
+            let slot = c.slots.lookup(owner) ?? continue
+            let target = c.moved.lookup(pair.1) ?? 0u64
+            if target != 0u64 && dropped.contains(target) { target = 0u64 }
+            let bounds = record_bounds(data.view_of(), entries[slot].offset, measured)
+            if patch_solid_history(data[bounds.0..bounds.0 + bounds.1], bounds.2, version, target) is .Some(next) {
+                replaced.insert(owner, move next)
+            }
+        }
+    }
+    if !replaced.is_empty() {
+        let next_data = Vec.with_capacity<u8>(data.len() + 64u64)
+        dwg.delta.append_range(mut next_data, data.view_of(), 0u64, 4u64)
+        let ri = 0u64
+        while ri < entries.len() {
+            let h = entries[ri].handle
+            let off = entries[ri].offset
+            let pos = next_data.len()
+            if replaced.get_view(h) is .Some(pair) {
+                dwg.delta.push_modular_short(mut next_data, pair.0.len())
+                if measured { dwg.delta.push_modular_char_unsigned(mut next_data, pair.1) }
+                dwg.delta.append_range(mut next_data, pair.0.view_of(), 0u64, pair.0.len())
+            } else {
+                let bounds = record_bounds(data.view_of(), off, measured)
+                dwg.delta.append_range(mut next_data, data.view_of(), off, bounds.0 + bounds.1)
+            }
+            let crc = bits.crc.crc16(bits.crc.CRC16_SEED, next_data[pos..next_data.len()])
+            dwg.delta.push_u16_le(mut next_data, crc)
+            entries[ri].offset = pos
+            ri = ri + 1u64
+        }
+        data = move next_data
     }
     let numbers = Map.new<str, i16>()
     let last = 499i16

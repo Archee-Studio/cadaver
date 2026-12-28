@@ -4,7 +4,7 @@ Cadaver reads and writes DWG and DXF in Blood. This preview is for experiments w
 
 ## Known limits
 
-These describe current `main` (442 done, 33 partial, 13 skipped in [port.tsv](port.tsv)). The 0.0.1 download is older; its release notes list what was checked then.
+These describe 0.0.2 (463 done, 12 partial, 13 skipped in [port.tsv](port.tsv)). The 0.0.1 download is older; its release notes list what was checked then.
 
 Only early output files were ever audited, in AutoCAD 2027 before the 0.0.1 release. AutoCAD rejected modern text DXF then; it was repaired later, and nothing written since has been opened in AutoCAD.
 
@@ -16,12 +16,12 @@ Only early output files were ever audited, in AutoCAD 2027 before the 0.0.1 rele
 - DWG output can leave out table styles, visual styles, multileader styles, section and detail view styles, and some extended data, records and fields of the source. They are counted.
 - R2000 to R2007 DWG output also leaves out tables, solids, OLE objects, lights, underlays, point clouds, proxies and other records that only the R2018 writer encodes.
 - R12 has no true colour, lineweight, transparency or linetype scale and only one paper layout. Newer entities become simpler ones or are lost. [Drawing formats](files.md#saving-and-converting) lists each. R12 `SHAPE`, `VX` table records, active `VPORT` and legacy header variables are encoded and decoded.
-- ASCII DXF to DXF keeps extended data, extension dictionaries, `TABLECONTENT` extra vendor tags and named layer states (`ACAD_LAYERSTATES` / `$$CLAYER`; see [layer states](layer-states.md)). DWG to DXF still drops visual, table, multiline and multileader styles, dynamic, associative and context records, and does not count every loss in full.
+- ASCII DXF to DXF keeps extended data, extension dictionaries, `TABLECONTENT` extra vendor tags and named layer states (`ACAD_LAYERSTATES` / `$$CLAYER`; see [layer states](layer-states.md)). DWG to DXF carries visual, table, multiline, multileader and detail-view styles, while dynamic, associative, context, `SORTENTSTABLE` and `MATERIAL` extension `XRECORD` records can still be dropped.
 
 **Reading and editing**
 
 - A cut-off DXF can open with what could be read and no warning. A damaged DWG can be refused. [`recover`](files.md#damaged-drawings) reports what it lost, and is newer than the 0.0.1 download.
-- `audit` on an opened DWG runs on the core document without loading the attached object map, so `OwnerMismatch`, `DanglingReference` and `UnsupportedRecord` checks are incomplete on raw DWGs.
+- `audit` on an opened DWG loads reachable attached objects (`read_attached(true)`), matching `acadrust` clean status on 31/37 public drawings; unreferenced records remain outside the reachable walk.
 - An entity type Cadaver does not read survives DXF to DXF. DWG and R12 output from that DXF leave it out and count it. Proxy and custom entities from a DWG can be left out too.
 - Constraints are stored data to Cadaver. It does not solve them or run dynamic block actions, so an edit does not move what a constraint ties to it. A DWG conversion can leave constraint groups and dynamic block data out, and counts them.
 - Extended block explode (`Explosion.insert_extended`) and dimension, hatch, leader, mesh, helix and table explosions work in DXF output. In-place DWG `explode` supports inserts, lightweight polylines, solids and 3D faces on R2004, R2010, R2013 and R2018.
@@ -35,7 +35,7 @@ Only early output files were ever audited, in AutoCAD 2027 before the 0.0.1 rele
 - Referenced raster images are drawn only from folders you name with `--image-dir`, beneath lines and fills.
 - Wipeouts mask lines, fills, referenced images and paper-space viewports drawn before them in PNG, SVG and PDF, but do not mask in a plot with `--xref`.
 - Without `--font-dir`, text is drawn in the built-in stroke font. With `--font-dir`, TrueType and OpenType fonts including CFF2 variable fonts (at default variation coordinates) are supported. Arrowhead blocks of approximated dimensions and annotation-scale leaders, complex annotation, clipped references and modeler surfaces can differ from the program that made the drawing.
-- `pkg/gpu` `wgpu`-native command submission and Linux/Windows hardware pixel tests have not yet been executed.
+- `pkg/gpu` wires the `wgpu-native` v29 backend in pure Blood (`dlopen`/`@indirect`), but Linux/Windows hardware pixel tests against a live `libwgpu_native` library have not yet been executed.
 
 See [drawing formats](files.md), [plotting](plot.md), [layer states](layer-states.md), [dynamic blocks](dynamic-blocks.md), [Civil objects](civil.md), [Architecture](architecture.md) and [port progress](port.md). The port is in progress.
 
