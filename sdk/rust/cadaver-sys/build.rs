@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const RT_PREFIX: &str = "cadaver_rt";
-const BLOOD_RELEASE: &str = "v0.0.24";
+const BLOOD_RELEASE: &str = "v0.0.25";
 
 fn find_blood() -> Option<PathBuf> {
     if let Ok(explicit) = env::var("BLOOD_BIN") {

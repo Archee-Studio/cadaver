@@ -2,23 +2,16 @@
 
 ## Why do you need a window to open a drawing?
 
-**[Cadaver 0.0.2 Research Preview](https://github.com/Archee-Studio/cadaver/releases/tag/v0.0.2)** is out. Expect bugs. Work on copies and check the result in a second reader before relying on it (463/475 ported files verified against acadrust, `edit`, `recover`, and glibc 2.35 Linux builds).
-
-Build it with Blood 0.0.24 from the repository root:
-
 ```sh
-blood pkg fetch
-blood build app --release -o cadaver
-./cadaver parity ../drawing.dwg
-./cadaver audit ../drawing.dwg
-./cadaver render-png ../drawing.dwg preview.png
-./cadaver convert ../drawing.dwg drawing.dxf dxf
-./cadaver edit ../drawing.dwg moved.dwg move 10 0 --kind LINE
+brew install archee-studio/tap/cadaver
+cadaver parity drawing.dwg
+cadaver render-png drawing.dwg preview.png
+cadaver edit drawing.dwg moved.dwg move 10 0 --kind LINE
 ```
 
-The last line moves every line 10 units in X and writes a new drawing. It needs an R2004, R2010, R2013 or R2018 DWG; for any other drawing, name the output `.dxf`.
+**[Cadaver 0.0.3 Research Preview](https://github.com/Archee-Studio/cadaver/releases/tag/v0.0.3)** is out for macOS and Linux. Expect bugs — work on copies and check outputs in a second reader. Or build from source with Blood 0.0.25 (`blood pkg fetch && blood build app --release -o cadaver`).
 
-[Known limits](docs/release.md) · [Drawing formats](docs/files.md) · [Edit from the command line](docs/files.md#editing-from-the-command-line) · [Blood SDK](docs/sdk.md) · [Rust SDK](docs/rust-sdk.md) · [Rust → Blood benchmarks](bench/README.md)
+[Known limits](docs/release.md) · [Drawing formats](docs/files.md) · [Editing](docs/files.md#editing-from-the-command-line) · [Blood SDK](docs/sdk.md) · [Rust SDK](docs/rust-sdk.md) · [Benchmarks](bench/README.md)
 
 ## Somebody has to open it.
 
