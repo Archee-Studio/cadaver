@@ -604,23 +604,149 @@ pub fn check(d: model.doc.CadDocument) -> Report {
     }
 
     check_tables_and_xdata(mut report, d)
+    check_document_graph(mut report, d, seen)
 
     report
 }
 
-priv fn check_tables_and_xdata(mut report: Report, d: model.doc.CadDocument) {
-    if d.tables.is_stale() {
-        push_issue(mut report, .Warning, 0u64, "STALE_TABLE_KEY", "layer table contains a stale lookup key")
+priv fn add_known(mut known: Map<u64, bool>, h: u64) {
+    if h != 0u64 { known.insert(h, true) }
+}
+
+priv fn check_document_graph(mut report: Report, d: model.doc.CadDocument, seen: Map<u64, bool>) {
+    let known = Map.with_capacity<u64, bool>(seen.len() + d.attached.items.len() + 64u64)
+    for h in seen.keys() { add_known(mut known, h) }
+    add_known(mut known, d.controls.blocks)
+    add_known(mut known, d.controls.layers)
+    add_known(mut known, d.controls.styles)
+    add_known(mut known, d.controls.line_types)
+    add_known(mut known, d.controls.views)
+    add_known(mut known, d.controls.ucs)
+    add_known(mut known, d.controls.vports)
+    add_known(mut known, d.controls.apps)
+    add_known(mut known, d.controls.dim_styles)
+    add_known(mut known, d.controls.named_objects)
+    add_known(mut known, d.controls.vx)
+
+    let i = 0u64
+    while i < d.tables.layers.len() {
+        if d.tables.layers.get_view(model.tables.LayerId { id: i.to_u32() }) is .Some(r) { add_known(mut known, r.handle) }
+        i = i + 1u64
     }
-    let li = 0u64
-    while li < d.tables.layers.len() {
-        if d.tables.layers.get_view(model.tables.LayerId { id: li.to_u32() }) is .Some(layer) {
-            if layer.name.len() == 0u64 {
-                push_issue(mut report, .Error, layer.handle, "EMPTY_NAME", "layer table entry has an empty name")
+    i = 0u64
+    while i < d.tables.line_types.len() {
+        if d.tables.line_types.get_view(model.tables.LineTypeId { id: i.to_u32() }) is .Some(r) { add_known(mut known, r.handle) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < d.tables.text_styles.len() {
+        if d.tables.text_styles.get_view(model.tables.TextStyleId { id: i.to_u32() }) is .Some(r) { add_known(mut known, r.handle) }
+        i = i + 1u64
+    }
+    let block_handles = Map.new<u64, bool>()
+    i = 0u64
+    while i < d.tables.block_records.len() {
+        if d.tables.block_records.get_view(model.tables.BlockId { id: i.to_u32() }) is .Some(r) {
+            add_known(mut known, r.handle)
+            add_known(mut known, r.block_entity_handle)
+            add_known(mut known, r.block_end_handle)
+            if r.handle != 0u64 { block_handles.insert(r.handle, true) }
+        }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < d.tables.dim_styles.len() {
+        if d.tables.dim_styles.get_view(model.tables.DimStyleId { id: i.to_u32() }) is .Some(r) { add_known(mut known, r.handle) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < d.tables.app_ids.len() {
+        if d.tables.app_ids.get_view(model.tables.AppRef { id: i.to_u32() }) is .Some(r) { add_known(mut known, r.handle) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < d.tables.views.len() {
+        if d.tables.views.get_view(model.tables.ViewId { id: i.to_u32() }) is .Some(r) { add_known(mut known, r.handle) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < d.tables.vports.len() {
+        if d.tables.vports.get_view(model.tables.VPortId { id: i.to_u32() }) is .Some(r) { add_known(mut known, r.handle) }
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < d.tables.ucs.len() {
+        if d.tables.ucs.get_view(model.tables.UcsId { id: i.to_u32() }) is .Some(r) { add_known(mut known, r.handle) }
+        i = i + 1u64
+    }
+    for r in d.tables.vx { add_known(mut known, r.handle) }
+    for l in d.layouts { add_known(mut known, l.handle) }
+    for item in d.attached.items { add_known(mut known, item.handle) }
+
+    let ord = 0u64
+    if !d.version.is_pre_r13() && !block_handles.is_empty() {
+        while ord < d.order_kind.len() {
+            let kind = d.order_kind[ord]
+            let row = d.order_index[ord].to_u64()
+            let owner = d.entity_owner(kind, row)
+            if owner != 0u64 {
+                if !known.contains(owner) {
+                    push_issue(mut report, .Error, owner, "DANGLING_REFERENCE", "entity owner handle is dangling")
+                }
+                if !block_handles.contains(owner) {
+                    push_issue(mut report, .Warning, owner, "OWNER_MISMATCH", "entity owner is not a block record")
+                }
+            }
+            ord = ord + 1u64
+        }
+    }
+
+    let dict_children = Map.new<u64, Map<u64, bool>>()
+    for item in d.attached.items {
+        if item.body is .Dictionary(dict) {
+            let children = Map.new<u64, bool>()
+            for entry in dict.entries {
+                if entry.1 != 0u64 {
+                    children.insert(entry.1, true)
+                    if !known.contains(entry.1) {
+                        push_issue(mut report, .Error, entry.1, "DANGLING_REFERENCE", "dictionary entry target is dangling")
+                    }
+                }
+            }
+            dict_children.insert(item.handle, move children)
+        }
+    }
+
+    for item in d.attached.items {
+        if !(item.body is .Host) {
+            if std.text.ascii_upper_str(item.class) == "UNKNOWN" {
+                push_issue(mut report, .Warning, item.handle, "UNSUPPORTED_RECORD", "unsupported object retained as raw record")
+            }
+            if item.owner != 0u64 {
+                if !known.contains(item.owner) {
+                    push_issue(mut report, .Error, item.owner, "DANGLING_REFERENCE", "object owner handle is dangling")
+                }
+                if dict_children.get_view(item.owner) is .Some(children) {
+                    if !children.contains(item.handle) {
+                        push_issue(mut report, .Error, item.handle, "OWNER_MISMATCH", "object owner does not list the object")
+                    }
+                }
+            } else if item.handle != d.attached.root && item.handle != d.controls.named_objects {
+                push_issue(mut report, .Error, item.handle, "OWNER_MISMATCH", "object owner handle is null")
             }
         }
-        li = li + 1u64
+        if item.extension != 0u64 && !known.contains(item.extension) {
+            push_issue(mut report, .Error, item.extension, "DANGLING_REFERENCE", "object extension dictionary is dangling")
+        }
+        for target in item.reactors {
+            if target != 0u64 && !known.contains(target) {
+                push_issue(mut report, .Warning, target, "DANGLING_REFERENCE", "object reactor handle is dangling")
+            }
+        }
     }
+}
+
+priv fn check_xdata_lists(mut report: Report, d: model.doc.CadDocument) {
     for item in d.attached.items {
         for app in item.apps {
             let depth = 0i64
@@ -641,6 +767,60 @@ priv fn check_tables_and_xdata(mut report: Report, d: model.doc.CadDocument) {
             }
         }
     }
+}
+
+pub fn check_header_and_xdata(d: model.doc.CadDocument) -> Report {
+    let report = Report {
+        checked_entities: d.order_kind.len(),
+        issues: Vec.new<Issue>(),
+        fixed: 0u64,
+    }
+    let resolved = false
+    let clayer_handle = 0u64
+    if d.drafting.kept.get_view_str("$$CLAYER") is .Some(val) {
+        match val {
+            .Str(_, name) => {
+                if name != "" && d.tables.find_layer(name) is .Some(_) { resolved = true }
+            }
+            .Handle(_, h) => {
+                clayer_handle = h
+                if h != 0u64 {
+                    let li = 0u64
+                    while li < d.tables.layers.len() {
+                        if d.tables.layers.get_view(model.tables.LayerId { id: li.to_u32() }) is .Some(layer) {
+                            if layer.handle == h {
+                                resolved = true
+                                break
+                            }
+                        }
+                        li = li + 1u64
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if !resolved {
+        push_issue(mut report, .Warning, clayer_handle, "UNRESOLVED_CURRENT_LAYER", "current layer names no layer table entry")
+    }
+    check_xdata_lists(mut report, d)
+    report
+}
+
+priv fn check_tables_and_xdata(mut report: Report, d: model.doc.CadDocument) {
+    if d.tables.is_stale() {
+        push_issue(mut report, .Warning, 0u64, "STALE_TABLE_KEY", "layer table contains a stale lookup key")
+    }
+    let li = 0u64
+    while li < d.tables.layers.len() {
+        if d.tables.layers.get_view(model.tables.LayerId { id: li.to_u32() }) is .Some(layer) {
+            if layer.name.len() == 0u64 {
+                push_issue(mut report, .Error, layer.handle, "EMPTY_NAME", "layer table entry has an empty name")
+            }
+        }
+        li = li + 1u64
+    }
+    check_xdata_lists(mut report, d)
 }
 
 priv fn max_handle_in_doc(d: model.doc.CadDocument) -> u64 {
