@@ -4,7 +4,7 @@ Cadaver reads and writes DWG and DXF in Blood. This preview is for experiments w
 
 ## Known limits
 
-These describe 0.0.2 (463 done, 12 partial, 13 skipped in [port.tsv](port.tsv)). The 0.0.1 download is older; its release notes list what was checked then.
+These describe 0.0.3 (463 done, 12 partial, 13 skipped in [port.tsv](port.tsv)), adding the pure-Blood SDK (`pkg/sdk`), C-ABI staticlib (`pkg/ffi`), safe Rust SDK (`sdk/rust`), and multi-platform (`macos-arm64`, `linux-x86_64`, `linux-arm64`) release archives.
 
 Only early output files were ever audited, in AutoCAD 2027 before the 0.0.1 release. AutoCAD rejected modern text DXF then; it was repaired later, and nothing written since has been opened in AutoCAD.
 
@@ -43,20 +43,20 @@ See [drawing formats](files.md), [plotting](plot.md), [layer states](layer-state
 
 `VERSION` supplies the version number. Research preview tags are prereleases.
 
-1. Run `just version 0.0.2` with the intended version. Include `VERSION` and `pkg/model/release.blood` in the pull request. The latter supplies the product version embedded in DWG files. `just check` verifies they agree.
-2. After it merges, tag that commit `v` and the version, for example `v0.0.2`.
-3. The release workflow checks the tag against `VERSION`, builds on `ubuntu-22.04` (glibc 2.35) with Clang 18 and lld 18, and drafts the release.
-4. Review the draft, test the downloaded archive and publish it as a GitHub prerelease titled `Cadaver <version> Research Preview`.
+1. Run `just version 0.0.3` with the intended version. Include `VERSION` and `pkg/model/release.blood` in the pull request. The latter supplies the product version embedded in DWG files. `just check` verifies they agree.
+2. After it merges, tag that commit `v` and the version, for example `v0.0.3`.
+3. The release workflow checks the tag against `VERSION`, builds on `macos-15` (`macos-arm64`), `ubuntu-22.04` (`linux-x86_64`, glibc 2.35), and `ubuntu-22.04-arm` (`linux-arm64`, glibc 2.35) with Clang 18 / lld 18 on Linux, packages both the `cadaver` CLI and `libcadaver.a` + `cadaver.h` SDK staticlib, generates `cadaver.rb` and `checksums.txt`, and drafts the release.
+4. Review the draft, test the downloaded archives and publish as a GitHub prerelease titled `Cadaver <version> Research Preview`.
 
-The 0.0.1 Linux archive was built on `ubuntu-latest` and required a newer glibc than Ubuntu 22.04, Ubuntu 24.04 or Debian 13 ship. Building on `ubuntu-22.04` keeps the archive at glibc 2.35 or older, and `.github/package-linux.sh` enforces that ceiling.
+Linux archives are built on `ubuntu-22.04` and `.github/package.sh` enforces a `GLIBC_2.35` ceiling so binaries run cleanly on Debian 12/13 and Ubuntu 22.04/24.04.
 
-The draft includes the Linux x86-64 CLI archive and a SHA-256 file. The archive contains the executable, version, licence and third-party notices. The smoke test unpacks a clean copy, checks the version and glibc ceiling, converts a one-line DXF into an R2018 DWG and reopens it. Check the version, glibc ceiling and both attachments before publishing.
+Each draft includes CLI archives (`cadaver-<version>-<target>.tar.gz`), staticlib SDK archives (`libcadaver-<version>-<target>.tar.gz` containing `libcadaver.a` and `cadaver.h`), `.sha256` files, `checksums.txt`, and `cadaver.rb` for `homebrew-tap`. The packaging script unpacks each archive, checks the version and glibc ceiling, runs `convert`/`parity`/`audit`/`edit`, verifies `libcadaver.a` leaks no unprefixed `blood_*` symbols, and runs the Rust SDK test suite against the packaged archive.
 
-To reproduce the package from a checkout on Linux with Blood installed, run the following commands from the repository root.
+To reproduce a package locally with Blood installed, run from the repository root:
 
 ```sh
 blood pkg fetch
 out=$(mktemp -d)
-bash .github/package-linux.sh "$out"
+bash .github/package.sh "$out"
 (cd "$out" && sha256sum -c *.sha256)
 ```

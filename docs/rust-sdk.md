@@ -4,7 +4,7 @@ Cadaver ships a C-ABI static library (`pkg/ffi`) and a thin, safe Rust wrapper w
 
 ## Building the static library (`pkg/ffi`)
 
-From the repository root with Blood 0.0.24 installed:
+From the repository root with Blood 0.0.25 installed:
 
 ```sh
 blood build pkg/ffi --release \
@@ -35,7 +35,7 @@ cadaver-rs = { path = "../cadaver/sdk/rust/cadaver-rs" }
 `cadaver-sys/build.rs` works in two modes:
 
 - **Prebuilt staticlib**: set `CADAVER_LIB_DIR` to a directory containing `libcadaver.a` (or `cadaver.lib` on Windows). Blood does not need to be installed.
-- **Build from source**: leave `CADAVER_LIB_DIR` unset. `build.rs` finds `blood` via `BLOOD_BIN`, `~/.blood/toolchains/v0.0.24/blood`, or `PATH`, and invokes `blood build pkg/ffi --release --emit staticlib --rt-prefix cadaver_rt`.
+- **Build from source**: leave `CADAVER_LIB_DIR` unset. `build.rs` finds `blood` via `BLOOD_BIN`, `~/.blood/toolchains/v0.0.25/blood`, or `PATH`, and invokes `blood build pkg/ffi --release --emit staticlib --rt-prefix cadaver_rt`.
 
 ## Thread safety and Rayon
 
