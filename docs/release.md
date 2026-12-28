@@ -4,7 +4,7 @@ Cadaver reads and writes DWG and DXF in Blood. This preview is for experiments w
 
 ## Known limits
 
-These describe 0.0.3 (463 done, 12 partial, 13 skipped in [port.tsv](port.tsv)), adding the pure-Blood SDK (`pkg/sdk`), C-ABI staticlib (`pkg/ffi`), safe Rust SDK (`sdk/rust`), and multi-platform (`macos-arm64`, `linux-x86_64`, `linux-arm64`) release archives.
+These describe 0.0.4 (463 done, 12 partial, 13 skipped in [port.tsv](port.tsv)), adding 100-workload CPU/Pool/RSS optimizations (1.74x faster wall, -36.8% peak RSS), zero `blood lint` findings, direct R2010 (`AC1024`) and R2013 (`AC1027`) DWG writing, parallel DWG writing and SIMD DXF reading, the Python 3.14 SDK (`sdk/python`), and a leaner 6-folder root layout.
 
 Only early output files were ever audited, in AutoCAD 2027 before the 0.0.1 release. AutoCAD rejected modern text DXF then; it was repaired later, and nothing written since has been opened in AutoCAD.
 
@@ -43,8 +43,8 @@ See [drawing formats](files.md), [plotting](plot.md), [layer states](layer-state
 
 `VERSION` supplies the version number. Research preview tags are prereleases.
 
-1. Run `just version 0.0.3` with the intended version. Include `VERSION` and `pkg/model/release.blood` in the pull request. The latter supplies the product version embedded in DWG files. `just check` verifies they agree.
-2. After it merges, tag that commit `v` and the version, for example `v0.0.3`.
+1. Run `just version 0.0.4` with the intended version. Include `VERSION` and `pkg/model/release.blood` in the pull request. The latter supplies the product version embedded in DWG files. `just check` verifies they agree.
+2. After it merges, tag that commit `v` and the version, for example `v0.0.4`.
 3. The release workflow checks the tag against `VERSION`, builds on `macos-15` (`macos-arm64`), `ubuntu-22.04` (`linux-x86_64`, glibc 2.35), and `ubuntu-22.04-arm` (`linux-arm64`, glibc 2.35) with Clang 18 / lld 18 on Linux, packages both the `cadaver` CLI and `libcadaver.a` + `cadaver.h` SDK staticlib, generates `cadaver.rb` and `checksums.txt`, and drafts the release.
 4. Review the draft, test the downloaded archives and publish as a GitHub prerelease titled `Cadaver <version> Research Preview`.
 

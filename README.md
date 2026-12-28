@@ -9,7 +9,7 @@ cadaver render-png drawing.dwg preview.png
 cadaver edit drawing.dwg moved.dwg move 10 0 --kind LINE
 ```
 
-**[Cadaver 0.0.3 Research Preview](https://github.com/Archee-Studio/cadaver/releases/tag/v0.0.3)** is out for macOS and Linux. Expect bugs — work on copies and check outputs in a second reader. Or build from source with Blood 0.0.25 (`blood pkg fetch && blood build app --release -o cadaver`).
+**[Cadaver 0.0.4 Research Preview](https://github.com/Archee-Studio/cadaver/releases/tag/v0.0.4)** is out for macOS and Linux. Expect bugs — work on copies and check outputs in a second reader. Or build from source with Blood 0.0.25 (`blood pkg fetch && blood build app --release -o cadaver`).
 
 [Known limits](docs/release.md) · [Drawing formats](docs/files.md) · [Editing](docs/files.md#editing-from-the-command-line) · [Blood SDK](docs/sdk.md) · [Rust SDK](docs/rust-sdk.md) · [Python SDK](docs/python-sdk.md) · [Benchmarks](bench/README.md)
 
