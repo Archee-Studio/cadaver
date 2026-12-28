@@ -21,12 +21,19 @@ impl ThreadGuard {
     }
 
     #[inline]
-    fn ensure_ctx(&self) -> u64 {
+    fn ensure_entered(&self) {
         if !self.entered.get() {
             unsafe {
                 sys::cadaver_rt_thread_enter();
             }
             self.entered.set(true);
+        }
+    }
+
+    #[inline]
+    fn ensure_ctx(&self) -> u64 {
+        self.ensure_entered();
+        if self.ctx.get() == 0 {
             let ctx = unsafe { sys::cadaver_ctx_new() };
             self.ctx.set(ctx);
         }
@@ -122,7 +129,10 @@ fn read_last_error(ctx: u64) -> String {
     if rc != sys::CADAVER_OK && rc != sys::CADAVER_ERR_BUFFER_TOO_SMALL {
         return String::new();
     }
-    let mut buf = vec![0u8; needed as usize];
+    let Ok(len) = usize::try_from(needed) else {
+        return String::new();
+    };
+    let mut buf = vec![0u8; len];
     let rc2 = unsafe { sys::cadaver_ctx_last_error(ctx, buf.as_mut_ptr(), buf.len(), &mut needed) };
     if check_trap().is_err() || rc2 != sys::CADAVER_OK {
         return String::new();
@@ -162,7 +172,9 @@ where
         sys::CADAVER_ERR_BUFFER_TOO_SMALL => {}
         other => return Err(status_err(ctx, other)),
     }
-    let mut buf = vec![0u8; needed as usize];
+    let len = usize::try_from(needed)
+        .map_err(|_| CadaverError::Internal("response size exceeds addressable memory".into()))?;
+    let mut buf = vec![0u8; len];
     let rc2 = f(ctx, buf.as_mut_ptr(), buf.len(), &mut needed);
     check_trap()?;
     if rc2 != sys::CADAVER_OK {
@@ -208,6 +220,8 @@ pub enum DwgVersion {
     Ac1015,
     Ac1018,
     Ac1021,
+    Ac1024,
+    Ac1027,
     Ac1032,
 }
 
@@ -218,6 +232,8 @@ impl DwgVersion {
             Self::Ac1015 => "dwg-ac15",
             Self::Ac1018 => "dwg-ac18",
             Self::Ac1021 => "dwg-ac21",
+            Self::Ac1024 => "dwg-ac24",
+            Self::Ac1027 => "dwg-ac27",
             Self::Ac1032 => "dwg-ac32",
         }
     }
@@ -461,7 +477,7 @@ unsafe impl Send for CadDocument {}
 impl Drop for CadDocument {
     fn drop(&mut self) {
         if self.handle != 0 {
-            let _ = enter_ctx();
+            THREAD_GUARD.with(ThreadGuard::ensure_entered);
             unsafe {
                 sys::cadaver_doc_free(self.handle);
             }
@@ -471,7 +487,11 @@ impl Drop for CadDocument {
 }
 
 impl CadDocument {
-    fn open_raw(bytes: &[u8], password: &str) -> Result<Self> {
+    pub fn open_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::open_bytes_with_password(bytes, "")
+    }
+
+    pub fn open_bytes_with_password(bytes: &[u8], password: &str) -> Result<Self> {
         let ctx = enter_ctx();
         let (dp, dl) = slice_parts(bytes);
         let (pp, pl) = slice_parts(password.as_bytes());
@@ -548,7 +568,9 @@ impl CadDocument {
             sys::CADAVER_ERR_BUFFER_TOO_SMALL => {}
             other => return Err(status_err(ctx, other)),
         }
-        let mut buf = vec![0u64; needed as usize];
+        let len = usize::try_from(needed)
+            .map_err(|_| CadaverError::Internal("response size exceeds addressable memory".into()))?;
+        let mut buf = vec![0u64; len];
         let rc2 = unsafe {
             sys::cadaver_doc_query_bbox(
                 ctx,
@@ -689,11 +711,11 @@ pub struct DwgReader;
 
 impl DwgReader {
     pub fn from_bytes(bytes: &[u8]) -> Result<CadDocument> {
-        CadDocument::open_raw(bytes, "")
+        CadDocument::open_bytes(bytes)
     }
 
     pub fn from_bytes_with_password(bytes: &[u8], password: &str) -> Result<CadDocument> {
-        CadDocument::open_raw(bytes, password)
+        CadDocument::open_bytes_with_password(bytes, password)
     }
 }
 
@@ -701,7 +723,7 @@ pub struct DxfReader;
 
 impl DxfReader {
     pub fn from_bytes(bytes: &[u8]) -> Result<CadDocument> {
-        CadDocument::open_raw(bytes, "")
+        CadDocument::open_bytes(bytes)
     }
 }
 
@@ -834,7 +856,9 @@ pub fn thumbnail_bytes(bytes: &[u8]) -> Result<Thumbnail> {
         sys::CADAVER_ERR_BUFFER_TOO_SMALL => {}
         other => return Err(status_err(ctx, other)),
     }
-    let mut buf = vec![0u8; needed as usize];
+    let len = usize::try_from(needed)
+        .map_err(|_| CadaverError::Internal("response size exceeds addressable memory".into()))?;
+    let mut buf = vec![0u8; len];
     let rc2 = unsafe {
         sys::cadaver_thumbnail_bytes(
             ctx,

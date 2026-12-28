@@ -182,3 +182,90 @@ test "readers reject truncated and invalid headers" {
     }
     assert r12_failed
 }
+
+test "parallel DWG reader preserves attached hosts above shard threshold" {
+    let src: model.doc.CadDocument = model.doc.CadDocument.new()
+    let i: u64 = 0u64
+    let first_handle: u64 = 0u64
+    while i < 2050u64 {
+        let h: u64 = 0x100u64 + i
+        if i == 0u64 { first_handle = h }
+        let _ = model.doc.CadDocument.push_line(mut src, move model.entities.LineRow {
+            handle: h,
+            layer: 0u32,
+            color_aci: 1i16,
+            x1: i.to_f64(), y1: 0.0, z1: 0.0,
+            x2: i.to_f64() + 10.0, y2: 5.0, z2: 0.0,
+        })
+        i = i + 1u64
+    }
+    let app: model.xdata.AppXData = model.xdata.AppXData.new("ROAST_APP")
+    app.values.push(.Str("kept"))
+    let apps: Vec<model.xdata.AppXData> = Vec.new<model.xdata.AppXData>()
+    apps.push(move app)
+    src.attached.add(move model.attached.Item {
+        handle: first_handle,
+        entity: true,
+        apps: move apps,
+    })
+    let raw: Vec<u8> = dwg.write.encode(src, model.extended.Entities.new(), .AC1032)?
+    let serial: model.doc.CadDocument = dwg.read.bytes(raw.view_of())?
+    let parallel: model.doc.CadDocument = provide { std.tasks.PoolTasks } {
+        dwg.parallel.read(raw.view_of(), 4u64)?
+    }
+    assert serial.lines.len() == 2050u64
+    assert parallel.lines.len() == serial.lines.len()
+    assert parallel.handles_checksum() == serial.handles_checksum()
+    assert serial.attached.hosts.len() >= 1u64
+    assert parallel.attached.hosts.len() == serial.attached.hosts.len()
+}
+
+test "parallel DWG writer matches serial encode byte-for-byte" {
+    let doc: model.doc.CadDocument = model.doc.CadDocument.new()
+    doc.version = .AC1032
+    doc.handseed = 0x5000u64
+    let l1 = model.tables.Tables.upsert_layer(mut doc.tables, model.tables.Layer { handle: 0x60u64, name: "WALLS", color_aci: 1i16 })
+    let l2 = model.tables.Tables.upsert_layer(mut doc.tables, model.tables.Layer { handle: 0x61u64, name: "TEXTS", color_aci: 3i16 })
+    let i: u64 = 0u64
+    while i < 5000u64 {
+        let h: u64 = 0x100u64 + i
+        let x: f64 = (i % 100u64).to_f64() * 10.0
+        let y: f64 = (i / 100u64).to_f64() * 10.0
+        let k: u64 = i % 5u64
+        if k == 0u64 {
+            let _ = doc.push_line(model.entities.LineRow { handle: h, layer: 0u32, x1: x, y1: y, z1: 0.0, x2: x + 8.0, y2: y + 4.0, z2: 0.0 })
+        } else if k == 1u64 {
+            let _ = doc.push_circle(model.entities.CircleRow { handle: h, layer: l1.id, cx: x, cy: y, cz: 0.0, radius: 2.5 })
+        } else if k == 2u64 {
+            let _ = doc.push_arc(model.entities.ArcRow { handle: h, layer: l1.id, cx: x, cy: y, cz: 0.0, radius: 3.0, start_angle: 15.0, end_angle: 135.0 })
+        } else if k == 3u64 {
+            let vs = doc.lw_verts.len().to_u32()
+            doc.lw_verts.push(model.entities.LwVertex { x, y })
+            doc.lw_verts.push(model.entities.LwVertex { x: x + 5.0, y })
+            doc.lw_verts.push(model.entities.LwVertex { x: x + 5.0, y: y + 3.0, bulge: 0.25 })
+            let _ = doc.push_lwpolyline(model.entities.LwPolyline { handle: h, layer: l2.id, poly_flags: 1u16, vert_start: vs, vert_len: 3u32 })
+        } else {
+            let _ = doc.push_text(model.entities.TextRow { handle: h, layer: l2.id, x: x + 1.0, y: y + 1.0, z: 0.0, height: 2.0, style: "Standard", value: "PAR_TXT" })
+        }
+        i = i + 1u64
+    }
+    let ext = model.extended.Entities.new()
+    let serial: Vec<u8> = dwg.write.encode(doc, ext, .AC1032)?
+    let parallel: Vec<u8> = provide { std.tasks.PoolTasks } {
+        dwg.write.encode_parallel(doc, ext, .AC1032)?
+    }
+    let bs = dwg.headers.extract_limited(serial.view_of(), dwg.headers.Limits {})?
+    let bp = dwg.headers.extract_limited(parallel.view_of(), dwg.headers.Limits {})?
+    assert bp.objects.len() == bs.objects.len()
+    assert bp.handles.len() == bs.handles.len()
+    assert parallel.len() == serial.len()
+    let bi: u64 = 0u64
+    while bi < serial.len() {
+        assert parallel[bi] == serial[bi]
+        bi = bi + 1u64
+    }
+    let back_s = dwg.read.bytes(serial.view_of())?
+    let back_p = dwg.read.bytes(parallel.view_of())?
+    assert back_p.entity_count() == 5000u64
+    assert back_p.handles_checksum() == back_s.handles_checksum()
+}

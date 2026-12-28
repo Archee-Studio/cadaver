@@ -10,7 +10,7 @@ Only early output files were ever audited, in AutoCAD 2027 before the 0.0.1 rele
 
 **Saving**
 
-- `convert` writes DWG as R2018, R2007, R2004, R2000 or R12, not as R2010, R2013, R13 or R14. R10 and R11 are read only. `edit` can also change an R2010 or R2013 DWG in place.
+- `convert` writes DWG as R2018, R2013, R2010, R2007, R2004, R2000 or R12, not as R13 or R14. R10 and R11 are read only. `edit` changes R2004, R2010, R2013 and R2018 DWGs in place.
 - `not_written` in the JSON of `convert` counts, by type, what the output has no place for. It is also printed as a warning. The output is still written and the exit code is 0.
 - `converted` counts what was written as another kind, such as `MTEXT to TEXT`.
 - DWG output can leave out table styles, visual styles, multileader styles, section and detail view styles, and some extended data, records and fields of the source. They are counted.

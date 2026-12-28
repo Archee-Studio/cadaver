@@ -6,8 +6,8 @@ pub struct Error {
 }
 
 const DEG_PER_RAD: f64 = 57.2957795130823208768
-const MIN_PARALLEL_HANDLES: u64 = 2000u64
-const MIN_HANDLES_PER_SHARD: u64 = 1024u64
+const MIN_PARALLEL_HANDLES: u64 = 4096u64
+const MIN_HANDLES_PER_SHARD: u64 = 2048u64
 const MIN_PARALLEL_PAGES: u64 = 4u64
 
 const OBJ_TEXT: i16 = 1i16
@@ -124,6 +124,18 @@ struct ShardCatalog {
     raw_tcs: Vec<i16>
     res_tcs: Vec<i16>
     table_positions: Vec<u64>
+    n_lines: u64 = 0u64
+    n_circles: u64 = 0u64
+    n_arcs: u64 = 0u64
+    n_points: u64 = 0u64
+    n_lw: u64 = 0u64
+    n_texts: u64 = 0u64
+    n_mtexts: u64 = 0u64
+    n_inserts: u64 = 0u64
+    n_ellipses: u64 = 0u64
+    n_solids: u64 = 0u64
+    n_rays: u64 = 0u64
+    n_ents: u64 = 0u64
 }
 
 struct SharedDecodeInput {
@@ -142,6 +154,7 @@ struct SharedDecodeInput {
 
 pub struct ShardEntities {
     appearance: model.appearance.Bindings = model.appearance.Bindings {}
+    pub attached_hosts: Vec<u64> = Vec.new<u64>()
     pub shard_idx: u64
     pub lines: model.entities.LineRow.SoA
     pub circles: model.entities.CircleRow.SoA
@@ -160,23 +173,22 @@ pub struct ShardEntities {
     pub order_index: Vec<u32>
 }
 
-fn ShardEntities.with_capacity(shard_idx: u64, est: u64) -> ShardEntities {
-    let half: u64 = est / 2u64
-    let eighth: u64 = est / 8u64
+fn ShardEntities.from_catalog(shard_idx: u64, c: ShardCatalog) -> ShardEntities {
+    let est: u64 = if c.n_ents > 0u64 { c.n_ents } else { c.offsets.len() }
     ShardEntities {
         shard_idx: shard_idx,
-        lines: model.entities.LineRow.SoA.with_capacity(half),
-        circles: model.entities.CircleRow.SoA.with_capacity(eighth),
-        arcs: model.entities.ArcRow.SoA.with_capacity(eighth),
-        points: model.entities.PointRow.SoA.with_capacity(8u64),
-        lwpolylines: model.entities.LwPolyline.SoA.with_capacity(eighth),
-        lw_verts: model.entities.LwVertex.SoA.with_capacity(half),
-        texts: model.entities.TextRow.SoA.with_capacity(eighth),
-        mtexts: model.entities.MText.SoA.with_capacity(8u64),
-        inserts: model.entities.InsertRow.SoA.with_capacity(8u64),
-        ellipses: model.entities.EllipseRow.SoA.with_capacity(4u64),
-        solids: model.entities.SolidRow.SoA.with_capacity(4u64),
-        rays: model.entities.RayRow.SoA.with_capacity(4u64),
+        lines: model.entities.LineRow.SoA.with_capacity(c.n_lines),
+        circles: model.entities.CircleRow.SoA.with_capacity(c.n_circles),
+        arcs: model.entities.ArcRow.SoA.with_capacity(c.n_arcs),
+        points: model.entities.PointRow.SoA.with_capacity(c.n_points),
+        lwpolylines: model.entities.LwPolyline.SoA.with_capacity(c.n_lw),
+        lw_verts: model.entities.LwVertex.SoA.with_capacity(c.n_lw * 4u64),
+        texts: model.entities.TextRow.SoA.with_capacity(c.n_texts),
+        mtexts: model.entities.MText.SoA.with_capacity(c.n_mtexts),
+        inserts: model.entities.InsertRow.SoA.with_capacity(c.n_inserts),
+        ellipses: model.entities.EllipseRow.SoA.with_capacity(c.n_ellipses),
+        solids: model.entities.SolidRow.SoA.with_capacity(c.n_solids),
+        rays: model.entities.RayRow.SoA.with_capacity(c.n_rays),
         raw_entities: Vec.new<model.entities.RawEntity>(),
         order_kind: Vec.with_capacity<u8>(est),
         order_index: Vec.with_capacity<u32>(est),
@@ -363,8 +375,10 @@ fn extract_ac18_objects_parallel(
         let np: u64 = batch.len()
         while pi < np {
             dwg.headers.copy_page_into(mut result, total_size, batch[pi].dst_start, batch[pi].bytes.view_of())
+            batch[pi].bytes.clear()
             pi = pi + 1u64
         }
+        batches[bi].clear()
         bi = bi + 1u64
     }
     result
@@ -800,29 +814,36 @@ fn skip_bytes(mut r: bits.stream.BitCursor, data: [u8], count: u64) {
     }
 }
 
-fn skip_extended_data(mut mr: bits.stream.MergedCursor, data: [u8]) {
+fn skip_extended_data(mut mr: bits.stream.MergedCursor, data: [u8]) -> bool {
+    let found = false
     while !mr.main.has_error {
         let sz: i16 = bits.stream.MergedCursor.read_bs(mut mr, data)
         if sz < 0i16 {
             mr.main.has_error = true
-            return
+            return found
         }
         if sz == 0i16 {
-            return
+            return found
         }
+        found = true
         let _app_h: (u8, u64) = bits.stream.BitCursor.read_handle(mut mr.main, data)
         skip_bytes(mut mr.main, data, sz.to_u64())
     }
+    found
 }
 
-fn read_common_data(mut mr: bits.stream.MergedCursor, data: [u8], ver: model.types.DxfVersion) -> u64 {
+fn read_common_head(mut mr: bits.stream.MergedCursor, data: [u8], ver: model.types.DxfVersion) -> (u64, bool) {
     if is_r2000_plus(ver) && !is_r2007_plus(ver) {
         let _size_in_bits: i32 = bits.stream.MergedCursor.read_rl(mut mr, data)
     }
     let handle: u64 = bits.stream.BitCursor.read_handle(mut mr.main, data).1
     bits.stream.MergedCursor.set_reference(mut mr, handle)
-    skip_extended_data(mut mr, data)
-    handle
+    let extended = skip_extended_data(mut mr, data)
+    (handle, extended)
+}
+
+fn read_common_data(mut mr: bits.stream.MergedCursor, data: [u8], ver: model.types.DxfVersion) -> u64 {
+    read_common_head(mut mr, data, ver).0
 }
 
 @derive(Copy)
@@ -957,6 +978,7 @@ struct EntityCommon {
     preview_len: u64 = 0u64
     lt_scale: f64 = 1.0
     transparency: u32 = 0u32
+    attached: bool = false
 }
 
 fn read_common_entity_data(
@@ -964,7 +986,7 @@ fn read_common_entity_data(
     data: [u8],
     ver: model.types.DxfVersion,
 ) -> EntityCommon {
-    let handle: u64 = read_common_data(mut mr, data, ver)
+    let (handle, extended) = read_common_head(mut mr, data, ver)
 
     let preview_start = 0u64
     let preview_len = 0u64
@@ -1064,6 +1086,7 @@ fn read_common_entity_data(
         -1i32
     }
 
+    let attached = extended || reactor_count != 0u64 || extension_dict != 0u64
     if is_r13_14(ver) {
         let inv: bool = (bits.stream.MergedCursor.read_bs(mut mr, data) & 1i16) != 0i16
         let flags: u16 = if entity_mode == 1u8 { 1u16 } else { 0u16 }
@@ -1078,7 +1101,7 @@ fn read_common_entity_data(
             color_rgb: color_rgb,
             line_weight: -1i16,
             flags: flags,
-            lt_kind, lt_record, lt_scale, transparency, book_record, preview_start, preview_len,
+            lt_kind, lt_record, lt_scale, transparency, attached, book_record, preview_start, preview_len,
         }
     }
 
@@ -1135,7 +1158,7 @@ fn read_common_entity_data(
         color_rgb: color_rgb,
         line_weight: line_weight,
         flags: flags,
-        lt_kind, lt_record, lt_scale, transparency, book_record, plot_kind, plot_record, preview_start, preview_len,
+        lt_kind, lt_record, lt_scale, transparency, attached, book_record, plot_kind, plot_record, preview_start, preview_len,
     }
 }
 
@@ -1332,6 +1355,7 @@ fn decode_entity_into_shard(
     }
     let mr: bits.stream.MergedCursor = rec.mr
     let ec: EntityCommon = read_common_entity_data(mut mr, objects, ver)
+    if ec.attached { shard.attached_hosts.push(ec.handle) }
     if ec.binding.mode != 0u8 || ec.binding.shadow != 0u8 { shard.appearance.values.insert(ec.handle, ec.binding) }
     shard.appearance.set_stored(ec.handle, ec.lt_kind, ec.lt_record, ec.lt_scale, ec.transparency, ec.book_record, ec.plot_kind, ec.plot_record)
     if ec.preview_len >= 8u64 && ec.handle != 0u64 {
@@ -1904,6 +1928,18 @@ fn scan_catalog_shard(inp: SharedCatalogInput, start: u64, end: u64) -> ShardCat
     let raw_tcs: Vec<i16> = Vec.with_capacity<i16>(cap)
     let res_tcs: Vec<i16> = Vec.with_capacity<i16>(cap)
     let table_positions: Vec<u64> = Vec.new<u64>()
+    let n_lines: u64 = 0u64
+    let n_circles: u64 = 0u64
+    let n_arcs: u64 = 0u64
+    let n_points: u64 = 0u64
+    let n_lw: u64 = 0u64
+    let n_texts: u64 = 0u64
+    let n_mtexts: u64 = 0u64
+    let n_inserts: u64 = 0u64
+    let n_ellipses: u64 = 0u64
+    let n_solids: u64 = 0u64
+    let n_rays: u64 = 0u64
+    let n_ents: u64 = 0u64
     let i: u64 = start
     while i < end {
         let off: u64 = inp.offsets[i]
@@ -1921,6 +1957,41 @@ fn scan_catalog_shard(inp: SharedCatalogInput, start: u64, end: u64) -> ShardCat
             res_tcs.push(res_tc)
             if is_table_type(res_tc) {
                 table_positions.push(pos)
+            } else if res_tc == OBJ_LINE {
+                n_lines = n_lines + 1u64
+                n_ents = n_ents + 1u64
+            } else if res_tc == OBJ_CIRCLE {
+                n_circles = n_circles + 1u64
+                n_ents = n_ents + 1u64
+            } else if res_tc == OBJ_ARC {
+                n_arcs = n_arcs + 1u64
+                n_ents = n_ents + 1u64
+            } else if res_tc == OBJ_POINT {
+                n_points = n_points + 1u64
+                n_ents = n_ents + 1u64
+            } else if res_tc == OBJ_LWPOLYLINE {
+                n_lw = n_lw + 1u64
+                n_ents = n_ents + 1u64
+            } else if res_tc == OBJ_TEXT {
+                n_texts = n_texts + 1u64
+                n_ents = n_ents + 1u64
+            } else if res_tc == OBJ_MTEXT {
+                n_mtexts = n_mtexts + 1u64
+                n_ents = n_ents + 1u64
+            } else if res_tc == OBJ_INSERT || res_tc == OBJ_MINSERT {
+                n_inserts = n_inserts + 1u64
+                n_ents = n_ents + 1u64
+            } else if res_tc == OBJ_ELLIPSE {
+                n_ellipses = n_ellipses + 1u64
+                n_ents = n_ents + 1u64
+            } else if res_tc == OBJ_SOLID || res_tc == OBJ_3DFACE || res_tc == OBJ_TRACE {
+                n_solids = n_solids + 1u64
+                n_ents = n_ents + 1u64
+            } else if res_tc == OBJ_RAY || res_tc == OBJ_XLINE {
+                n_rays = n_rays + 1u64
+                n_ents = n_ents + 1u64
+            } else if is_standalone_entity_type(res_tc) || res_tc >= 500i16 {
+                n_ents = n_ents + 1u64
             }
         }
         i = i + 1u64
@@ -1930,13 +2001,25 @@ fn scan_catalog_shard(inp: SharedCatalogInput, start: u64, end: u64) -> ShardCat
         raw_tcs: raw_tcs,
         res_tcs: res_tcs,
         table_positions: table_positions,
+        n_lines: n_lines,
+        n_circles: n_circles,
+        n_arcs: n_arcs,
+        n_points: n_points,
+        n_lw: n_lw,
+        n_texts: n_texts,
+        n_mtexts: n_mtexts,
+        n_inserts: n_inserts,
+        n_ellipses: n_ellipses,
+        n_solids: n_solids,
+        n_rays: n_rays,
+        n_ents: n_ents,
     }
 }
 
 fn decode_entity_shard(inp: SharedDecodeInput, shard_idx: u64) -> ShardEntities {
     let catalog = inp.catalog[shard_idx]
     let end = catalog.offsets.len()
-    let shard = ShardEntities.with_capacity(shard_idx, end)
+    let shard = ShardEntities.from_catalog(shard_idx, catalog)
     let lw_scratch: LwScratch = LwScratch.new()
     let objects: [u8] = inp.objects.view_of()
     let class_ent_keys: [i16] = inp.class_ent_keys.view_of()
@@ -1976,6 +2059,7 @@ fn decode_entity_shard(inp: SharedDecodeInput, shard_idx: u64) -> ShardEntities 
 }
 
 fn merge_shard_into_doc(mut doc: model.doc.CadDocument, shard: ShardEntities) {
+    std.Vec.append_copy(mut doc.attached.hosts, shard.attached_hosts)
     doc.appearance.merge(shard.appearance)
     let base_line: u32 = doc.lines.len().to_u32()
     let base_circle: u32 = doc.circles.len().to_u32()

@@ -732,6 +732,16 @@ fn parse_single_sat_record(
     mut auto_index: i64,
     index_fields: bool,
 ) -> Option<AcisRecord> {
+    parse_sat_record_reuse(raw, version, mut auto_index, index_fields, Vec.with_capacity<AcisToken>(if index_fields { 4u64 } else { 16u64 }))
+}
+
+fn parse_sat_record_reuse(
+    raw: [u8],
+    version: i32,
+    mut auto_index: i64,
+    index_fields: bool,
+    move scratch_tokens: Vec<AcisToken>,
+) -> Option<AcisRecord> {
     let text: [u8] = trim_slice(raw)
     if text.len() == 0u64 {
         return .None
@@ -797,7 +807,8 @@ fn parse_single_sat_record(
     let refs: Vec<i64> = Vec.new<i64>()
     let nums: Vec<f64> = Vec.new<f64>()
     let strings: Vec<str> = Vec.new<str>()
-    let tokens = Vec.with_capacity<AcisToken>(if index_fields { 4u64 } else { 16u64 })
+    let tokens = move scratch_tokens
+    tokens.clear()
     let sense: bool = true
     let sidedness_single: bool = true
 
@@ -1094,7 +1105,7 @@ fn sab_read_f64(data: [u8], mut pos: u64) -> f64 fails { Error } {
     v
 }
 
-fn sab_read_len_str(data: [u8], mut pos: u64, prefix_len: u64) -> str fails { Error } {
+fn sab_read_len_span(data: [u8], mut pos: u64, prefix_len: u64) -> (u64, u64) fails { Error } {
     let pend: u64 = match add_checked(pos, prefix_len) {
         .Some(v) => v,
         .None => fail Error { msg: "SAB offset overflow reading string length" },
@@ -1119,9 +1130,13 @@ fn sab_read_len_str(data: [u8], mut pos: u64, prefix_len: u64) -> str fails { Er
     if end > data.len() {
         fail Error { msg: "SAB unexpected EOF reading string body" }
     }
-    let s: str = str_of_slice(data[pend..end])
     pos = end
-    s
+    (pend, end)
+}
+
+fn sab_read_len_str(data: [u8], mut pos: u64, prefix_len: u64) -> str fails { Error } {
+    let (pend, end) = sab_read_len_span(data, mut pos, prefix_len)?
+    str_of_slice(data[pend..end])
 }
 
 fn sab_read_tagged_string(data: [u8], mut pos: u64) -> str fails { Error } {
@@ -1193,6 +1208,24 @@ priv fn sab_field_string(data:[u8], mut pos:u64, mode:SabMode) -> str fails { Er
     text
 }
 
+priv fn sab_field_span(data: [u8], mut pos: u64, mode: SabMode) -> (u64, u64) fails { Error } {
+    let start = pos
+    let (pend, end) = sab_read_len_span(data, mut pos, 1u64)?
+    if mode is .Checked {
+        let text = str_of_slice(data[pend..end])
+        if text.len() != pos - start - 1u64 { fail Error { msg: "Invalid ASM text" } }
+    }
+    (pend, end)
+}
+
+priv fn join_spans(data: [u8], s0: u64, e0: u64, b0: u64, b1: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity((e0 - s0) + 1u64 + (b1 - b0))
+    out.push_bytes(data[s0..e0])
+    out.push_byte(45u8)
+    out.push_bytes(data[b0..b1])
+    out.to_str() ?? ""
+}
+
 priv fn sab_read_record(
     data: [u8],
     mut pos: u64,
@@ -1200,18 +1233,36 @@ priv fn sab_read_record(
     is_asm4: bool,
     mode: SabMode,
 ) -> AcisRecord fails { Error } {
+    let sub_count: u64 = 0u64
+    let first_s: u64 = 0u64
+    let first_e: u64 = 0u64
     let sub_parts: Vec<str> = Vec.new<str>()
     while pos < data.len() && data[pos] == SAB_TAG_SUBTYPE {
         pos = pos + 1u64
-        let sub: str = sab_field_string(data,mut pos,mode)?
-        sub_parts.push(sub)
+        let (sp, se) = sab_field_span(data, mut pos, mode)?
+        if sub_count == 0u64 {
+            first_s = sp
+            first_e = se
+        } else {
+            if sub_count == 1u64 {
+                sub_parts.push(str_of_slice(data[first_s..first_e]))
+            }
+            sub_parts.push(str_of_slice(data[sp..se]))
+        }
+        sub_count = sub_count + 1u64
     }
     if pos >= data.len() || data[pos] != SAB_TAG_ENTITY_TYPE {
         fail Error { msg: "SAB expected entity type tag" }
     }
     pos = pos + 1u64
-    let base: str = sab_field_string(data,mut pos,mode)?
-    let entity_type: str = join_entity_parts(sub_parts, base)
+    let (bp, be) = sab_field_span(data, mut pos, mode)?
+    let entity_type: str = if sub_count == 0u64 {
+        str_of_slice(data[bp..be])
+    } else if sub_count == 1u64 {
+        join_spans(data, first_s, first_e, bp, be)
+    } else {
+        join_entity_parts(sub_parts, str_of_slice(data[bp..be]))
+    }
 
     if entity_type == "End-of-ACIS-data" || entity_type == "End-of-ASM-data" {
         return AcisRecord {
@@ -1428,7 +1479,12 @@ priv fn read_sab(data: [u8], mode: SabMode) -> (AcisModel, u64) fails { Error } 
         .None
     }
 
-    let records: Vec<AcisRecord> = Vec.new<AcisRecord>()
+    let est_recs: u64 = if num_records_hdr > 0i32 && num_records_hdr.to_u64() <= data.len() / 8u64 {
+        num_records_hdr.to_u64()
+    } else {
+        data.len() / 80u64
+    }
+    let records: Vec<AcisRecord> = Vec.with_capacity<AcisRecord>(est_recs)
     let rec_id: i64 = 0i64
     let terminated = false
     while pos < data.len() {

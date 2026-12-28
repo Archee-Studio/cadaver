@@ -75,6 +75,8 @@ fn full_roundtrip_edit_diff_save_render() {
 
     for dwg_ver in [
         DwgVersion::Ac1032,
+        DwgVersion::Ac1027,
+        DwgVersion::Ac1024,
         DwgVersion::Ac1021,
         DwgVersion::Ac1018,
         DwgVersion::Ac1015,
@@ -82,6 +84,12 @@ fn full_roundtrip_edit_diff_save_render() {
     ] {
         let bytes = DwgWriter::to_bytes(&edited, dwg_ver).expect("save dwg");
         assert!(bytes.starts_with(b"AC"), "missing AC signature for {dwg_ver:?}");
+        match dwg_ver {
+            DwgVersion::Ac1024 => assert!(bytes.starts_with(b"AC1024")),
+            DwgVersion::Ac1027 => assert!(bytes.starts_with(b"AC1027")),
+            DwgVersion::Ac1032 => assert!(bytes.starts_with(b"AC1032")),
+            _ => {}
+        }
         let reopened = DwgReader::from_bytes(&bytes).expect("reopen dwg");
         assert_eq!(reopened.format(), DrawingFormat::Dwg);
         assert!(reopened.entity_count() >= 3, "lost entities for {dwg_ver:?}");
@@ -114,6 +122,17 @@ fn full_roundtrip_edit_diff_save_render() {
 
     let converted = convert_bytes(&raw, "", "dwg-ac32").expect("convert_bytes");
     assert!(converted.starts_with(b"AC1032"));
+    for (fmt, sig) in [
+        ("dwg-ac24", b"AC1024".as_slice()),
+        ("dwg-r2010", b"AC1024".as_slice()),
+        ("dwg-ac27", b"AC1027".as_slice()),
+        ("dwg-r2013", b"AC1027".as_slice()),
+    ] {
+        let conv = convert_bytes(&raw, "", fmt).expect("convert_bytes ac24/ac27");
+        assert!(conv.starts_with(sig), "bad signature for {fmt}");
+        let back = DwgReader::from_bytes(&conv).expect("reopen converted");
+        assert_eq!(back.entity_count(), 3, "lost entities for {fmt}");
+    }
 
     let (recovered, report) = Recover::from_bytes(&raw).expect("recover");
     assert_eq!(recovered.entity_count(), 3);
@@ -140,4 +159,49 @@ fn invalid_input_returns_error_not_trap() {
         !matches!(err, cadaver_rs::CadaverError::Trap { .. }),
         "expected structured error, got trap: {err}"
     );
+}
+
+#[test]
+fn open_bytes_and_edge_cases_and_cache() {
+    let raw = sample_dxf();
+    let doc = CadDocument::open_bytes(&raw).expect("open_bytes dxf");
+    assert_eq!(doc.format(), DrawingFormat::Dxf);
+    assert_eq!(doc.entity_count(), 3);
+
+    let dwg_bytes = DwgWriter::to_bytes(&doc, DwgVersion::Ac1032).expect("save dwg");
+    let dwg_doc = CadDocument::open_bytes(&dwg_bytes).expect("open_bytes dwg");
+    assert_eq!(dwg_doc.format(), DrawingFormat::Dwg);
+    assert_eq!(dwg_doc.entity_count(), 3);
+
+    assert_eq!(
+        doc.query_bbox([10.0, 0.0, -1.0], [0.0, 6.0, 1.0]).expect("inverted bbox").len(),
+        0
+    );
+    assert_eq!(
+        doc.query_bbox([f64::NAN, 0.0, -1.0], [10.0, 6.0, 1.0]).expect("nan bbox").len(),
+        0
+    );
+
+    let h1 = doc.query_bbox([0.0, 0.0, -1.0], [11.0, 6.0, 1.0]).expect("bbox 1");
+    let h2 = doc.query_bbox([0.0, 0.0, -1.0], [11.0, 6.0, 1.0]).expect("bbox 2");
+    assert_eq!(h1, h2);
+    assert_eq!(h1.len(), 3);
+
+    let a = doc.entities(Some("LINE"), Some("0"), 0, 10).expect("entities LINE/0");
+    let b = doc.entities(Some("LINE0"), Some(""), 0, 10).expect("entities LINE0/empty");
+    assert_eq!(a.total_matched, 1);
+    assert_eq!(b.total_matched, 0);
+
+    let _ = doc.audit(false).expect("audit 1");
+    let _ = doc.tables().expect("tables 1");
+    let a2 = doc.entities(Some("LINE"), Some("0"), 0, 10).expect("entities LINE/0 cached");
+    assert_eq!(a2.total_matched, 1);
+    assert_eq!(doc.audit(false).expect("audit 2").checked_entities, 3);
+
+    assert!(matches!(doc.diff(&dwg_doc, -1.0), Err(cadaver_rs::CadaverError::InvalidArg(_))));
+    assert!(matches!(doc.diff(&dwg_doc, f64::NAN), Err(cadaver_rs::CadaverError::InvalidArg(_))));
+    assert!(matches!(doc.render_pdf(0.0, 792.0), Err(cadaver_rs::CadaverError::InvalidArg(_))));
+    assert!(matches!(doc.render_pdf(f64::NAN, 792.0), Err(cadaver_rs::CadaverError::InvalidArg(_))));
+    assert!(matches!(doc.render_png(0, 100, 0xFFFF_FFFF), Err(cadaver_rs::CadaverError::InvalidArg(_))));
+    assert!(matches!(doc.render_svg(100, 0), Err(cadaver_rs::CadaverError::InvalidArg(_))));
 }
