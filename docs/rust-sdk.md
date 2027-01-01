@@ -16,7 +16,7 @@ blood build pkg/ffi --release \
 
 `--rt-prefix cadaver_rt` renames and hides internal Blood runtime symbols (`cadaver_rt_thread_enter`, etc.) so `libcadaver.a` can coexist with other Blood static libraries in the same host binary without symbol collisions.
 
-`pkg/ffi` is 100% pure Blood with zero `.c` or `.h` files. Each opened document handle (`uint64_t`) owns an independent 11-slot heap record allocated via `calloc`/`free` in `pkg/ffi/handles.blood`. Errors are stored per thread in an owned `@repr(C)` context handle (`cadaver_ctx_new`, `cadaver_ctx_free`, `cadaver_ctx_last_error`), passed as the first argument (`ctx: uint64_t`, or `0` to ignore error text). There are no global handle tables or shared locks.
+`pkg/ffi` is 100% pure Blood with zero `.c` or `.h` files. It contains no unsafe code. Each opened document handle (`uint64_t`) names a value kept in a `std.hot` box (`pkg/ffi/handles.blood`), so a freed, foreign or made-up handle returns `CADAVER_ERR_INVALID_ARG` instead of touching memory. At most 65,535 handles, contexts included, can be open at once. Errors are stored per thread in an owned context handle (`cadaver_ctx_new`, `cadaver_ctx_free`, `cadaver_ctx_last_error`), passed as the first argument (`ctx: uint64_t`, or `0` to ignore error text). A call holds a handle only while it copies data in or out; a second thread that uses the same handle waits briefly and then gets `CADAVER_ERR_INTERNAL`.
 
 All byte/JSON/handle output functions follow Blood's two-call buffer sizing pattern:
 
@@ -43,7 +43,7 @@ Blood requires every worker thread that enters a static library to register once
 
 `cadaver-rs` handles this automatically with a thread-local `ThreadGuard` initialized on the first FFI call on any Rust thread and dropped on thread exit. It also checks `cadaver_rt_last_trap_code()` immediately after every FFI call and converts any runtime trap into `CadaverError::Trap`.
 
-`CadDocument` implements `Send` (each handle owns an isolated heap allocation) and intentionally does not implement `Sync` because its single-slot read cache is mutated on sizing calls. Move handles freely across threads or open one per Rayon worker:
+`CadDocument` implements `Send` (each handle owns its own document) and intentionally does not implement `Sync` because sizing calls change its read cache. Move handles freely across threads or open one per Rayon worker:
 
 ```rust
 use rayon::prelude::*;
