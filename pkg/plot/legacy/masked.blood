@@ -1,0 +1,247 @@
+namespace plot.legacy
+
+priv struct Stroke {
+    from: model.types.Vec3
+    to: model.types.Vec3
+    radius: f64 = 0.0
+    start: f64 = 0.0
+    sweep: f64 = 0.0
+}
+
+@derive(Copy)
+priv struct Run {
+    low: f64
+    high: f64
+}
+
+priv fn side(a: model.types.Vec2, b: model.types.Vec2, x: f64, y: f64) -> f64 { (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x) }
+
+priv fn inside_face(face: plot.render.MaskFace, x: f64, y: f64) -> bool {
+    let p = side(face.corners[0u64], face.corners[1u64], x, y)
+    let q = side(face.corners[1u64], face.corners[2u64], x, y)
+    let r = side(face.corners[2u64], face.corners[0u64], x, y)
+    (p >= 0.0 && q >= 0.0 && r >= 0.0) || (p <= 0.0 && q <= 0.0 && r <= 0.0)
+}
+
+priv fn line_run(face: plot.render.MaskFace, s: Stroke) -> Option<Run> {
+    let low = 0.0
+    let high = 1.0
+    let turn = side(face.corners[0u64], face.corners[1u64], face.corners[2u64].x, face.corners[2u64].y)
+    if turn == 0.0 { return .None }
+    for k in [0u64, 1u64, 2u64] {
+        let a = face.corners[k]
+        let b = face.corners[(k + 1u64) % 3u64]
+        let p = side(a, b, s.from.x, s.from.y) * turn
+        let q = side(a, b, s.to.x, s.to.y) * turn
+        if p < 0.0 && q < 0.0 { return .None }
+        if p < 0.0 { low = std.f64.max(low, p / (p - q)) }
+        else if q < 0.0 { high = std.f64.min(high, p / (p - q)) }
+    }
+    if high - low > 0.000001 { .Some(Run { low, high }) } else { .None }
+}
+
+priv fn Stroke.point(s: Stroke, t: f64) -> model.types.Vec3 {
+    if s.radius == 0.0 { return v3(s.from.x + (s.to.x - s.from.x) * t, s.from.y + (s.to.y - s.from.y) * t, s.from.z + (s.to.z - s.from.z) * t) }
+    let (sn, cs) = std.f64.sin_cos(s.start + s.sweep * t)
+    v3(s.from.x + cs * s.radius, s.from.y + sn * s.radius, s.from.z)
+}
+
+priv fn covered_runs(faces: [plot.render.MaskFace], above: [u64], s: Stroke) -> Vec<Run> {
+    let found = Vec.new<Run>()
+    if s.radius == 0.0 {
+        for k in above { if line_run(faces[k], s) is .Some(run) { found.push(run) } }
+    } else {
+        let steps = std.num.max(std.f64.ceil(std.f64.abs(s.sweep) / TAU * 1440.0).to_u64(), 8u64)
+        for i in 0u64..steps {
+            let p = s.point((i.to_f64() + 0.5) / steps.to_f64())
+            for k in above {
+                if inside_face(faces[k], p.x, p.y) {
+                    found.push(Run { low: i.to_f64() / steps.to_f64(), high: (i + 1u64).to_f64() / steps.to_f64() })
+                    break
+                }
+            }
+        }
+    }
+    let merged = Vec.new<Run>()
+    let at = -1.0
+    while true {
+        let best: Option<Run> = .None
+        for run in found {
+            if run.high <= at || (best is .Some(b) && b.low <= run.low) { continue }
+            best = .Some(run)
+        }
+        let next = best ?? break
+        let last = merged.len()
+        if last > 0u64 && next.low <= merged[last - 1u64].high + 0.000001 { merged[last - 1u64].high = next.high }
+        else { merged.push(next) }
+        at = next.high
+    }
+    move merged
+}
+
+priv fn draw_part(mut s: State, mut d: model.doc.CadDocument, src: Source, stroke: Stroke, run: Run) {
+    if run.high - run.low <= 0.000001 { return }
+    if stroke.radius == 0.0 { line_row(mut s, mut d, src, stroke.point(run.low), stroke.point(run.high)); return }
+    let handle = s.handle()
+    let a = stroke.start + stroke.sweep * run.low
+    let b = stroke.start + stroke.sweep * run.high
+    let _ = d.push_arc(move model.entities.ArcRow {
+        handle, owner: src.owner, layer: src.layer, color_aci: src.aci, color_rgb: src.rgb, line_weight: src.weight, flags: src.flags,
+        cx: stroke.from.x, cy: stroke.from.y, cz: stroke.from.z, radius: stroke.radius,
+        start_angle: std.f64.min(a, b) / DEG, end_angle: std.f64.max(a, b) / DEG,
+    })
+}
+
+priv fn bulged(a: model.types.Vec3, b: model.types.Vec3, bulge: f64) -> Stroke {
+    if std.f64.abs(bulge) < 0.000000001 { return Stroke { from: a, to: b } }
+    let f = 0.25 * (1.0 / bulge - bulge)
+    let x = (a.x + b.x) * 0.5 - (b.y - a.y) * f
+    let y = (a.y + b.y) * 0.5 + (b.x - a.x) * f
+    Stroke { from: v3(x, y, a.z), to: b, radius: std.f64.hypot(a.x - x, a.y - y), start: std.f64.atan2(a.y - y, a.x - x), sweep: 4.0 * std.f64.atan(bulge) }
+}
+
+priv fn strokes_of(d: model.doc.CadDocument, kind: u8, i: u64) -> Option<(Source, Vec<Stroke>)> {
+    let out = Vec.new<Stroke>()
+    if kind == model.entities.KIND_LINE {
+        let v = d.lines.view_of()
+        out.push(Stroke { from: v3(v.x1[i], v.y1[i], v.z1[i]), to: v3(v.x2[i], v.y2[i], v.z2[i]) })
+        return .Some((Source { handle: v.handle[i], owner: v.owner[i], layer: v.layer[i], aci: v.color_aci[i], rgb: v.color_rgb[i], weight: v.line_weight[i], flags: v.flags[i] }, move out))
+    }
+    if kind == model.entities.KIND_CIRCLE {
+        let v = d.circles.view_of()
+        if v.nz[i] < 0.999999 || !(v.radius[i] > 0.0) { return .None }
+        let c = v3(v.cx[i], v.cy[i], v.cz[i])
+        out.push(Stroke { from: c, to: c, radius: v.radius[i], sweep: TAU })
+        return .Some((Source { handle: v.handle[i], owner: v.owner[i], layer: v.layer[i], aci: v.color_aci[i], rgb: v.color_rgb[i], weight: v.line_weight[i], flags: v.flags[i] }, move out))
+    }
+    if kind == model.entities.KIND_ARC {
+        let v = d.arcs.view_of()
+        if v.nz[i] < 0.999999 || !(v.radius[i] > 0.0) { return .None }
+        let sweep = (v.end_angle[i] - v.start_angle[i]) * DEG
+        sweep = sweep - TAU * std.f64.floor(sweep / TAU)
+        if sweep == 0.0 { sweep = TAU }
+        let c = v3(v.cx[i], v.cy[i], v.cz[i])
+        out.push(Stroke { from: c, to: c, radius: v.radius[i], start: v.start_angle[i] * DEG, sweep })
+        return .Some((Source { handle: v.handle[i], owner: v.owner[i], layer: v.layer[i], aci: v.color_aci[i], rgb: v.color_rgb[i], weight: v.line_weight[i], flags: v.flags[i] }, move out))
+    }
+    if kind == model.entities.KIND_LWPOLYLINE {
+        let v = d.lwpolylines.view_of()
+        if v.nz[i] < 0.999999 || v.const_width[i] != 0.0 { return .None }
+        let first = v.vert_start[i].to_u64()
+        let count = v.vert_len[i].to_u64()
+        if count < 2u64 || first + count > d.lw_verts.len() { return .None }
+        let p = d.lw_verts.view_of()
+        let end = if (v.poly_flags[i] & 1u16) != 0u16 { count } else { count - 1u64 }
+        for k in 0u64..end {
+            let a = first + k
+            let b = first + (k + 1u64) % count
+            if p.start_width[a] != 0.0 || p.end_width[a] != 0.0 { return .None }
+            out.push(bulged(v3(p.x[a], p.y[a], v.elevation[i]), v3(p.x[b], p.y[b], v.elevation[i]), p.bulge[a]))
+        }
+        return .Some((Source { handle: v.handle[i], owner: v.owner[i], layer: v.layer[i], aci: v.color_aci[i], rgb: v.color_rgb[i], weight: v.line_weight[i], flags: v.flags[i] }, move out))
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct Placed {
+    face: u64
+    space: u64
+    rank: u64
+}
+
+priv fn sheets(d: model.doc.CadDocument) -> Map<u64, bool> {
+    let found = Map.new<u64, bool>()
+    for i in 0u64..d.tables.block_records.len() {
+        let r = d.tables.block_records.get_view(model.tables.BlockId { id: i.to_u32() }) ?? continue
+        if r.handle != 0u64 && std.text.eq_ignore_ascii_case(r.name, "*Model_Space") { found.insert(r.handle, false) }
+        if r.handle != 0u64 && model.blocks.is_paper_name(r.name) { found.insert(r.handle, true) }
+    }
+    move found
+}
+
+priv fn space_of(d: model.doc.CadDocument, sheets: Map<u64, bool>, owner: u64, flags: u16) -> u64 {
+    if sheets.lookup(owner) is .Some(paper) { return if paper { owner } else { 0u64 } }
+    if owner == 0u64 && (flags & 1u16) != 0u16 { return d.tables.paper_space() }
+    owner
+}
+
+priv fn placed_faces(d: model.doc.CadDocument, e: model.extended.Entities, faces: [plot.render.MaskFace], sheets: Map<u64, bool>) -> Vec<Placed> {
+    let drawn = Map.new<u64, u64>()
+    let v = e.dimensions.view_of()
+    let names = Map.new<str, u64>()
+    for i in 0u64..e.dimensions.len() { names.insert(model.blocks.key(v.block_name[i]), i) }
+    for i in 0u64..d.tables.block_records.len() {
+        let r = d.tables.block_records.get_view(model.tables.BlockId { id: i.to_u32() }) ?? continue
+        if names.lookup(model.blocks.key(r.name)) is .Some(row) { drawn.insert(r.handle, row) }
+    }
+    let out = Vec.new<Placed>()
+    for k in 0u64..faces.len() {
+        out.push(Placed { face: k, space: space_of(d, sheets, faces[k].owner, faces[k].flags), rank: e.draw_order.lookup(faces[k].handle) ?? faces[k].handle })
+        if faces[k].owner != 0u64 && drawn.lookup(faces[k].owner) is .Some(row) {
+            out.push(Placed { face: k, space: space_of(d, sheets, v.owner[row], v.flags[row]), rank: e.draw_order.lookup(v.handle[row]) ?? v.handle[row] })
+        }
+    }
+    move out
+}
+
+fn cut_covered(mut s: State, mut d: model.doc.CadDocument, e: model.extended.Entities, mut report: Report) {
+    let faces = plot.render.mask_faces(d, e)
+    if faces.is_empty() { return }
+    let sheets = sheets(d)
+    let placed = placed_faces(d, e, faces.view_of(), sheets)
+    let layer = d.tables.intern_layer(UNPLOTTED_LAYER).id
+    let kinds = Vec.new<u8>()
+    let indices = Vec.new<u32>()
+    let work = 50000000u64
+    for ord in 0u64..d.order_kind.len() {
+        let kind = d.order_kind[ord]
+        let mark = d.order_kind.len()
+        let replaced = false
+        if strokes_of(d, kind, d.order_index[ord].to_u64()) is .Some(found) {
+            let (src, strokes) = found
+            let rank = e.draw_order.lookup(src.handle) ?? src.handle
+            let above = Vec.new<u64>()
+            let space = space_of(d, sheets, src.owner, src.flags)
+            for p in placed { if p.space == space && rank < p.rank { above.push(p.face) } }
+            let cost = above.len() * strokes.len() * 100u64
+            if !above.is_empty() && cost < work {
+                work = work - cost
+                let runs = Vec.new<Vec<Run>>()
+                for stroke in strokes {
+                    let covered = covered_runs(faces.view_of(), above.view_of(), stroke)
+                    if !covered.is_empty() { replaced = true }
+                    runs.push(move covered)
+                }
+                if replaced {
+                    let under = src
+                    under.layer = layer
+                    for k in 0u64..strokes.len() {
+                        let at = 0.0
+                        for run in runs[k] {
+                            draw_part(mut s, mut d, src, strokes[k], Run { low: at, high: run.low })
+                            draw_part(mut s, mut d, under, strokes[k], run)
+                            at = run.high
+                        }
+                        draw_part(mut s, mut d, src, strokes[k], Run { low: at, high: 1.0 })
+                    }
+                    for j in mark..d.order_kind.len() { style_like(mut d, e, src.handle, d.handle_at(j)) }
+                    report.converted.add("${model.entities.kind_name(kind)} UNDER MASK to PARTS")
+                }
+            }
+        }
+        if replaced {
+            for j in mark..d.order_kind.len() {
+                kinds.push(d.order_kind[j])
+                indices.push(d.order_index[j])
+            }
+            d.order_kind.truncate(mark)
+            d.order_index.truncate(mark)
+        } else {
+            kinds.push(kind)
+            indices.push(d.order_index[ord])
+        }
+    }
+    d.order_kind = move kinds
+    d.order_index = move indices
+}

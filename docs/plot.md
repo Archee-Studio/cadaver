@@ -37,7 +37,7 @@ A layout uses each viewport's saved render mode. Wireframe modes draw solid edge
 
 ## Wipeouts
 
-A wipeout hides the lines, fills and referenced images drawn before it and nothing drawn after it, in PNG, SVG and PDF. Draw order is the handle order, or the sort key of the drawing's sort table, level by level through block references. Its frame is not drawn. A wipeout on a layer that is off or frozen masks nothing. On a layout, a paper wipeout drawn after a viewport also hides what the viewport shows, and paper objects drawn before the viewport lie under it. The layout setting that plots paper space last puts every viewport first.
+A wipeout hides the lines, fills and referenced images drawn before it and nothing drawn after it, in PNG, SVG and PDF. Draw order is the handle order, or the sort key of the drawing's sort table, level by level through block references. Where strokes of one kind overlap, the one with the higher handle is on top, also in a DXF that lists them in another order. The frame of a wipeout is not drawn. A wipeout on a layer that is off or frozen masks nothing. On a layout, a paper wipeout drawn after a viewport also hides what the viewport shows, and paper objects drawn before the viewport lie under it. The layout setting that plots paper space last puts every viewport first.
 
 A rectangular viewport's frame is plotted after its content unless the viewport is invisible or its layer does not plot. A clipped viewport shows its clip object instead.
 
@@ -111,7 +111,7 @@ cadaver convert drawing.dxf drawing.dwg dwg-ac32 --shx panel.shx
 cadaver convert drawing.dxf view.svg svg --shx panel.shx
 ```
 
-`--shx` repeats and also takes UTF-8 shape source; `panel.shp` serves a style naming `panel.shx`. Files are matched to the STYLE by name and only named files are opened; if a DXF omits the STYLE, the first font holding the name wins. For svg, pdf and png, `--font-dir` also finds the shape files that STYLE records name. Conversion to R2018 DWG or modern DXF fails on a missing number or name, and a plot skips unresolved shapes. Files are limited to 8 MiB, numbers and record lengths to 16 bits. `plot.shx.load_font(bytes)` and `plot.shx.compile_shp(bytes)` (shapes 1.0, leading zero means hexadecimal, signed arc direction kept) load fonts, and `plot.render.bind_shapes(mut ext, style, font)` binds a parsed `plot.shx.Font` before plotting or saving. The low-level R2018 writer expects resolved numbers.
+`--shx` repeats and also takes UTF-8 shape source; `panel.shp` serves a style naming `panel.shx`. Files are matched to the STYLE by name and only named files are opened; if a DXF omits the STYLE, the first font holding the name wins. For svg, pdf and png, `--font-dir` also finds the shape files that STYLE records name. Without that file DXF output writes the number as the name, which reads back as the number. DWG output leaves out a shape whose name gives no number and counts it as not written, and a plot skips unresolved shapes. Files are limited to 8 MiB, numbers and record lengths to 16 bits. `plot.shx.load_font(bytes)` and `plot.shx.compile_shp(bytes)` (shapes 1.0, leading zero means hexadecimal, signed arc direction kept) load fonts, and `plot.render.bind_shapes(mut ext, style, font)` binds a parsed `plot.shx.Font` before plotting or saving. The low-level R2018 writer expects resolved numbers.
 
 ## External drawings
 

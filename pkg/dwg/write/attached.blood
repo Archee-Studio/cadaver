@@ -20,6 +20,9 @@ priv struct Carry {
     copied: Map<u64, bool> = Map.new<u64, bool>()
     casts: Map<u64, u64> = Map.new<u64, u64>()
     recasts: Vec<(dwg.dynamic.Encoded, Vec<u8>, u64)> = Vec.new<(dwg.dynamic.Encoded, Vec<u8>, u64)>()
+    foreign: Map<u64, u64> = Map.new<u64, u64>()
+    known: model.classes.Registry = model.classes.Registry {}
+    proxies: Vec<dwg.proxy.Record> = Vec.new<dwg.proxy.Record>()
     patches: Vec<Patch> = Vec.new<Patch>()
     patched: Map<u64, u64> = Map.new<u64, u64>()
     keep: Map<u64, bool> = Map.new<u64, bool>()
@@ -244,6 +247,35 @@ priv fn Carry.recast_all(mut c: Carry, a: model.attached.Attached, from: model.t
     }
 }
 
+priv fn core_class(known: model.classes.Registry, found: model.attached.Stored) -> bool {
+    if found.app_name == "ObjectDBX Classes" { return true }
+    let entry = known.by_name(found.dxf_name) ?? return false
+    entry.registration.app != "AcMeServices"
+}
+
+priv fn Carry.remap(mut c: Carry, a: model.attached.Attached, at: u64, from: model.types.DxfVersion) -> bool {
+    if a.items[at].body is .Stored(found) && found.class >= 500i16 && !core_class(c.known, found) {
+        let record = dwg.objects.as_proxy(found, a.items[at].handle, from) ?? return false
+        c.foreign.insert(a.items[at].handle, c.proxies.len())
+        c.proxies.push(move record)
+        return true
+    }
+    false
+}
+
+priv fn Carry.proxy_all(mut c: Carry, a: model.attached.Attached, from: model.types.DxfVersion) {
+    for item in a.items {
+        if c.casts.contains(item.handle) { continue }
+        if item.body is .Stored(found) {
+            if found.class != 499i16 && (c.raw || core_class(c.known, found)) { continue }
+            let record = dwg.objects.as_proxy(found, item.handle, from) ?? continue
+            c.foreign.insert(item.handle, c.proxies.len())
+            c.keep.insert(item.handle, true)
+            c.proxies.push(move record)
+        }
+    }
+}
+
 fn Carry.leave_broken_links(mut c: Carry, a: model.attached.Attached, from: model.types.DxfVersion, to: bits.version.Version) {
     for i in 0u64..a.items.len() {
         if a.items[i].body is .Stored(found) && found.cpp_name == "AcDbDimAssoc" && dwg.objects.recast(a, i, from, to) is .None { c.keep.insert(a.items[i].handle, false) }
@@ -334,7 +366,7 @@ priv fn Carry.claim(mut c: Carry, source: u64) -> u64 {
 priv fn Carry.adopt(mut c: Carry, a: model.attached.Attached, source: u64, owner: u64) -> u64 {
     if c.moved.contains(source) || !worth(a, source, mut c.keep, 0u64, c.raw) { return 0u64 }
     let at = a.find(source) ?? return 0u64
-    if a.items[at].body is .Stored(_) && c.slots.contains(source) { return 0u64 }
+    if a.items[at].body is .Stored(_) && !c.foreign.contains(source) && c.slots.contains(source) { return 0u64 }
     let h = c.claim(source)
     c.slots.insert(h, 0u64)
     c.moved.insert(source, h)
@@ -766,6 +798,8 @@ priv fn carry_items(
     let c = Carry { seed, raw: version >= .AC1018 && version == dwg.convert.to_bits(d.version) }
     if c.raw { c.leave_broken_links(a, d.version, version) }
     else if dwg.convert.to_bits(d.version) >= .AC1015 { c.recast_all(a, d.version, version) }
+    let _ = c.known.update_defaults()
+    if dwg.convert.to_bits(d.version) >= .AC1015 { c.proxy_all(a, d.version) }
     let i = 0u64
     while i < entries.len() {
         c.slots.insert(entries[i].handle, i)
@@ -906,9 +940,11 @@ priv fn carry_items(
             if dropped.contains(made.1) { continue }
             let item = a.items[made.0]
             let lost = dropped.contains(made.2)
-            if item.body is .Stored(found) {
+            if item.body is .Stored(found) && !c.foreign.contains(item.handle) {
                 for target in found.refs {
-                    if (c.moved.lookup(target) ?? 0u64) != target { lost = true }
+                    if (c.moved.lookup(target) ?? 0u64) == target { continue }
+                    if !c.raw || !c.remap(a, made.0, d.version) { lost = true }
+                    break
                 }
             }
             if !lost { continue }
@@ -964,7 +1000,7 @@ priv fn carry_items(
         let item = a.items[made.0]
         if item.body is .Stored(found) {
             let code = found.class
-            if code >= 500i16 {
+            if code >= 500i16 || c.foreign.contains(item.handle) {
                 let key = std.text.upper(found.dxf_name)
                 if numbers.lookup(key) is .Some(known) { code = known }
                 else {
@@ -977,6 +1013,12 @@ priv fn carry_items(
                         item_class: found.item_class,
                     })
                 }
+            }
+            if c.foreign.lookup(item.handle) is .Some(at) {
+                let targets = Vec.with_capacity<u64>(c.proxies[at].references.len())
+                for r in c.proxies[at].references { targets.push(c.moved.lookup(r.handle) ?? 0u64) }
+                emit_proxy_object(mut side, c.proxies[at], code.to_i32(), c.raw && found.class != 499i16, made.1, made.2, c.moved.lookup(item.extension) ?? 0u64, [], targets.view_of())
+                continue
             }
             if c.casts.lookup(item.handle) is .Some(at) {
                 let reactors = Vec.with_capacity<u64>(item.reactors.len())
