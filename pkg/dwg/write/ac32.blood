@@ -407,6 +407,14 @@ fn ObjectStream32.emit(mut os: ObjectStream32, obj_handle: u64, move b: ObjBuild
             }
         }
     }
+    if b.version == .AC1015 && b.color_start != 0u64 && b.color_rgb >= 0i32 {
+        let before = b.main.bit_position()
+        let lead = bits.stream.held_color(model.aci.indexed(b.color_aci, b.color_rgb), b.color_rgb)
+        b.main = lead_apps(move b.main, lead)
+        let added = b.main.bit_position() - before
+        if b.graphic_start != 0u64 { b.graphic_start = b.graphic_start + added }
+        for k in 0u64..b.raws.len() { b.raws[k] = b.raws[k] + added }
+    }
     if b.graphic_start != 0u64 && os.previews.len() != 0u64 {
         if os.previews.get_view(obj_handle) is .Some(preview) { b.insert_preview(preview.view_of()) }
     }
@@ -737,6 +745,7 @@ priv fn write_classes_ac32(
     if ext.meshes.len() > 0u64 { object_class(mut b, ids.mesh, "AcDbSubDMesh", "MESH", ext.meshes.len()) }
     if ext.tables.len() > 0u64 { object_class(mut b, ids.table, "AcDbTable", "ACAD_TABLE", ext.tables.len()) }
     if ext.multileaders.len() > 0u64 { object_class(mut b, ids.leader, "AcDbMLeader", "MULTILEADER", ext.multileaders.len()) }
+    if ids.mpolygon != 0i16 { object_class(mut b, ids.mpolygon, "AcDbMPolygon", "MPOLYGON", mpolygon_count(ext)) }
     if a.book_colors.len() > 0u64 { object_class(mut b, color_last, "AcDbColor", "DBCOLOR", a.book_colors.len()) }
     if a.raster_variables is .Some(_) { object_class(mut b,color_last + 1i16,"AcDbRasterVariables","RASTERVARIABLES",1u64) }
     emit_proxy_classes(mut b, foreign, base)
@@ -1370,6 +1379,19 @@ priv fn emit_layer(
     bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_PTR, pattern)
     if b.version >= .AC1027 { bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_PTR, 0u64) }
     ObjectStream32.emit(mut os, handle, move b)
+}
+
+priv fn emit_layer_color(mut os: ObjectStream32, h: u64, layer: u64, aci: i16, rgb: i32) {
+    emit_dict_1(mut os, h, layer, "ACAD_XREC_ROUNDTRIP", h + 1u64)
+    let record = model.objects.XRecord.new(h + 1u64, h)
+    record.entries.push((102i32, .Str("COLORACI")))
+    record.entries.push((70i32, .I16(model.aci.indexed(aci, rgb))))
+    record.entries.push((102i32, .Str("COLORTRUE")))
+    record.entries.push((90i32, .I32((0xC2000000u32 | rgb.to_u32()).to_i32())))
+    let b = os.builder()
+    ob_common_non_entity(mut b, 79i16, h + 1u64, h)
+    write_record(mut b, record, Map.new<u64, u64>())
+    os.emit(h + 1u64, move b)
 }
 
 priv fn hidden_mask(d: model.doc.CadDocument) -> u16 {
@@ -2690,6 +2712,13 @@ priv fn encode_geometry_prepare(
     let app_page: Option<u16> = if version < .AC1021 { .Some(page) } else { .None }
     let apps = prepare_apps(a, d.tables, ids, blocks, registered_names(d.tables)?, app_page)?
     add_app_names(mut apps.names, d.attached)
+    if has_older_gradients(ext, version) {
+        for app in GRADIENT_APPS {
+            let held = false
+            for name in apps.names { if std.text.eq_ignore_ascii_case(name, app) { held = true } }
+            if !held { apps.names.push(app.clone()) }
+        }
+    }
     let ent_count: u64 = d.order_kind.len()
     let os: ObjectStream32 = if pre is .Some(_) {
         let e = ObjectStream32 {
@@ -2909,7 +2938,7 @@ priv fn encode_geometry_prepare(
     let vx = if version == .AC1015 { vx_plan(d, ext, next_h) } else { VxPlan {} }
     next_h = next_h + vx.rows.len()
     geometry.vx = vx.viewports()
-    let modeler = append_geometry(mut map, mut geometry, ext, a, mut blocks, dimension_styles, text_styles, mut references, layer_handle_by_id, layer0_handle, mut owned_ent_handles, mut paper, mut next_h)?
+    let modeler = append_geometry(mut map, mut geometry, ext, a, classes.mpolygon, mut blocks, dimension_styles, text_styles, mut references, layer_handle_by_id, layer0_handle, mut owned_ent_handles, mut paper, mut next_h)?
     let mli = 0u64
     while mli < ext.mlines.len() {
         let layer = layer_handle_by_id.lookup(ext.mlines.view_of().layer[mli]) ?? layer0_handle
@@ -3175,6 +3204,14 @@ priv fn encode_geometry_prepare(
         extensions.insert(filter.insert,directory_first)
         directory_first = directory_first + filter_size(filter)
     }
+    let after_filters = directory_first
+    let layer_colors = Vec.with_capacity<u64>(layer_rgb.len())
+    for rgb in layer_rgb {
+        let held = version == .AC1015 && rgb >= 0i32
+        layer_colors.push(if held { directory_first } else { 0u64 })
+        if held { directory_first = directory_first + 2u64 }
+    }
+    let color_handles = directory_first - after_filters
     emit_block_control(mut os, block_first, blocks.records.len())
     let directories = style_directories(a, directory_first, aec_first, ids)
     let state_first = directory_first + directories.count + directories.extension_count
@@ -3367,7 +3404,7 @@ priv fn encode_geometry_prepare(
             layer_plot[i],
             line_types.pattern_handle(d.tables, i),
             layer_material(d.tables, i, material_ids),
-            layer_extension(map,d.tables,i,extensions),
+            if layer_colors[i] != 0u64 { layer_colors[i] } else { layer_extension(map,d.tables,i,extensions) },
             plot_of(d.appearance, if i < layer_sources.len() { layer_sources[i].0 } else { 0u64 }, if i < layer_sources.len() { layer_sources[i].1 } else { "" }, os.plot_handles),
             layer_xref(d.tables, i, blocks, block_first),
         )
@@ -3526,7 +3563,10 @@ priv fn encode_geometry_prepare(
     if after_catalog != asset_first { fail Error { msg: "Inconsistent material handle allocation" } }
     emit_assets(mut os,assets,ids)
     let after_blocks = emit_blocks(mut os, block_first, filter_first, blocks, a, inserts, layer0_handle, map, dynamic)
-    let after_directories = emit_directories(mut os, directories, after_blocks)
+    for i in 0u64..layer_colors.len() {
+        if layer_colors[i] != 0u64 { emit_layer_color(mut os, layer_colors[i], layer_handles[i], layer_aci[i], layer_rgb[i]) }
+    }
+    let after_directories = emit_directories(mut os, directories, after_blocks + color_handles)
     let after_states = emit_states(mut os,after_directories,a.layer_states,d.tables,layer_handle_by_id)
     let handseed = if ext.tables.len() > 0u64 && a.fields.len() > 0u64 {
         emit_fields(mut os,a,after_states,references,extensions,map,field_ids)
@@ -3604,7 +3644,7 @@ priv fn encode_geometry_prepare(
         let plan = relabeling(d, ord_handles.view_of(), os.origins.view_of(), os.handle_map.view_of(), handseed)
         if !plan.names.is_empty() { relabel_objects(mut os.data, mut os.handle_map, version, plan.names.view_of(), os.raws) }
         let records = moved(current, plan.names.view_of())
-        let seed = carry_attached(mut os.data, mut os.handle_map, d, version, os.page, ord_handles.view_of(), os.origins.view_of(), plan.names.view_of(), app_list.view_of(), app_first, layer_list(layer_names.view_of(), layer_handles.view_of()).view_of(), plan.seed, listed.view_of(), solid_histories(ext.solid3ds).view_of(), mut extra_classes)
+        let seed = carry_attached(mut os.data, mut os.handle_map, d, ext, version, os.page, ord_handles.view_of(), os.origins.view_of(), plan.names.view_of(), app_list.view_of(), app_first, layer_list(layer_names.view_of(), layer_handles.view_of()).view_of(), plan.seed, listed.view_of(), solid_histories(ext.solid3ds).view_of(), mut extra_classes)
         if !extra_classes.is_empty() { classes_sec = write_classes_ac32(lwpoly_count, a, ext, associations, version, foreign.rows.view_of(), extra_classes.view_of()) }
         if version == .AC1015 {
             os.chains.push(model_owned.clone())
@@ -3649,7 +3689,7 @@ priv fn encode_geometry_prepare(
             k = k + 1u64
         }
     }
-    let seed = carry_attached(mut os.data, mut os.handle_map, d, version, os.page, ord_handles.view_of(), os.origins.view_of(), plan.names.view_of(), app_list.view_of(), app_first, layer_list(layer_names.view_of(), layer_handles.view_of()).view_of(), plan.seed, listed.view_of(), solid_histories(ext.solid3ds).view_of(), mut extra_classes)
+    let seed = carry_attached(mut os.data, mut os.handle_map, d, ext, version, os.page, ord_handles.view_of(), os.origins.view_of(), plan.names.view_of(), app_list.view_of(), app_first, layer_list(layer_names.view_of(), layer_handles.view_of()).view_of(), plan.seed, listed.view_of(), solid_histories(ext.solid3ds).view_of(), mut extra_classes)
         if !extra_classes.is_empty() { classes_sec = write_classes_ac32(lwpoly_count, a, ext, associations, version, foreign.rows.view_of(), extra_classes.view_of()) }
     let dxf_ver: model.types.DxfVersion = dwg.convert.from_bits(version)
     let header_sec: Vec<u8> = write_header_ac32(version, d, blocks, block_first, seed, moved(current, plan.names.view_of()), bbox, plan.names.view_of())

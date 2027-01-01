@@ -60,7 +60,7 @@ let bytes = solid.brep.AcisModel.write_sab(body, false)?
 | `restorable` | new model with the limits, edge data and root order that R7 or later records need |
 | `prepare_sab` | removes non-geometry records except color attributes, in place |
 | `write_sat` | SAT text with counted strings and restored limits; input unchanged |
-| `for_version(mut body, target)` | converts in place for R2004, R2007 or R2010 (releases 208, 212, 215); fails before changing if the target cannot hold computed surfaces, parameter curves or tolerant topology |
+| `for_version(mut body, target)` | converts in place for R2000, R2004, R2007 or R2010 (releases 4, 208, 212, 215); fails before changing if the target cannot hold computed surfaces, parameter curves or tolerant topology |
 | `to_sab` | UTF-8 SAT to SAB, one record at a time |
 | `write_sab` | a parsed model, with a flag for ASM BinaryFile4 |
 
