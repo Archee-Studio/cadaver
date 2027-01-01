@@ -471,7 +471,7 @@ pub struct CadDocument {
     handle: u64,
 }
 
-// Each handle owns an independent heap-allocated CadaverDoc with no global locks or shared pointers.
+// Each handle names its own document, and the library claims it for the length of a copy.
 unsafe impl Send for CadDocument {}
 
 impl Drop for CadDocument {

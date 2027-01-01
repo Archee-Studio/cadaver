@@ -25,15 +25,8 @@ pub const CACHE_QUERY_BBOX: u64 = 10u64
 
 const MAX_CACHED_BYTES: u64 = 16777216u64
 const CACHE_SLOTS: u64 = 8u64
-const CACHE_STRIDE: u64 = 4u64
-const CACHE_BASE: u64 = 6u64
-const DOC_DATA_PTR: u64 = 0u64
-const DOC_DATA_LEN: u64 = 1u64
-const DOC_SUM_PTR: u64 = 2u64
-const DOC_SUM_LEN: u64 = 3u64
-const DOC_ENTITY_COUNT: u64 = 4u64
-const DOC_META: u64 = 5u64
-const DOC_SLOTS: u64 = 38u64
+const MAX_CLAIM_TRIES: u64 = 100000u64
+const MAX_CLAIM_PAUSE: u64 = 1024u64
 
 @derive(Show)
 pub struct Error {
@@ -41,406 +34,310 @@ pub struct Error {
     pub msg: str
 }
 
-@repr(C)
-@derive(Copy)
-pub struct CtxState {
-    pub err_ptr: u64 = 0u64
-    pub err_len: u64 = 0u64
+priv struct Context {
+    priv message: Vec<u8>
 }
 
-pub extern service Mem {
-    fn calloc(count: u64, size: u64) -> u64 = "calloc"
-    fn free(ptr: u64) = "free"
-    fn copy_in(to: u64, @ptr from: [u8], size: u64) = "memmove"
-    fn copy_out(@ptr mut to: [u8], from: u64, size: u64) = "memmove"
-    fn copy_raw(to: u64, from: u64, size: u64) = "memmove"
-    fn zero(to: u64, val: i32, size: u64) = "memset"
+priv struct CachedOutput {
+    priv k0: u64
+    priv k1: u64
+    priv bytes: Vec<u8>
 }
 
-priv fn pack_meta(format: u8, vcode: u8, next_slot: u8) -> u64 {
-    format.to_u64() | (vcode.to_u64() << 8u64) | (next_slot.to_u64() << 16u64)
+priv struct Document {
+    priv data: Vec<u8>
+    priv summary: Vec<u8>
+    priv format: u8
+    priv version_code: u8
+    priv entity_count: u64
+    priv cache: Vec<CachedOutput>
+    priv next_slot: u64
 }
 
-priv fn cache_slot_base(i: u64) -> u64 {
-    CACHE_BASE + i * CACHE_STRIDE
-}
+priv const CONTEXT_KEY: std.hot.BoxKey<Context> = std.hot.box_key<Context>()
+priv const DOCUMENT_KEY: std.hot.BoxKey<Document> = std.hot.box_key<Document>()
 
-priv fn slot_get(doc: u64, idx: u64) -> u64 needs { std.Unsafe } {
-    std.ffi.MutPtr.from_raw<u64>(doc).read_at(idx)
-}
-
-priv fn slot_set(doc: u64, idx: u64, val: u64) needs { std.Unsafe } {
-    std.ffi.MutPtr.from_raw<u64>(doc).write_at(idx, val)
-}
-
-priv fn free_ptr(ptr: u64) needs { Mem } {
-    if ptr != 0u64 { Mem.free(ptr) }
-}
-
-priv fn clear_cache(doc: u64) needs { Mem, std.Unsafe } {
+priv fn pause(rounds: u64) {
     let i = 0u64
-    while i < CACHE_SLOTS {
-        let base = cache_slot_base(i)
-        free_ptr(slot_get(doc, base + 2u64))
-        slot_set(doc, base, 0u64)
-        slot_set(doc, base + 1u64, 0u64)
-        slot_set(doc, base + 2u64, 0u64)
-        slot_set(doc, base + 3u64, 0u64)
+    while i < rounds {
+        let _ = std.u64.black_box(i)
         i = i + 1u64
     }
-    let meta = slot_get(doc, DOC_META)
-    slot_set(doc, DOC_META, meta & 0xFFFFu64)
 }
 
-priv fn dup_slice(src: [u8]) -> (u64, bool) needs { Mem } {
-    let n = src.len()
-    if n == 0u64 { return (0u64, true) }
-    let ptr = Mem.calloc(n, 1u64)
-    if ptr == 0u64 { return (0u64, false) }
-    Mem.copy_in(ptr, src, n)
-    (ptr, true)
-}
-
-priv fn dup_raw(src: u64, len: u64) -> (u64, bool) needs { Mem } {
-    if len == 0u64 { return (0u64, true) }
-    if src == 0u64 { return (0u64, false) }
-    let ptr = Mem.calloc(len, 1u64)
-    if ptr == 0u64 { return (0u64, false) }
-    Mem.copy_raw(ptr, src, len)
-    (ptr, true)
-}
-
-pub fn ctx_new() -> u64 needs { Mem, std.Unsafe } {
-    let ptr = Mem.calloc(1u64, std.mem.size_of<CtxState>())
-    if ptr == 0u64 { return 0u64 }
-    std.ffi.MutPtr.from_raw<CtxState>(ptr).write(CtxState {})
-    ptr
-}
-
-pub fn ctx_free(ctx: u64) needs { Mem, std.Unsafe } {
-    if ctx == 0u64 { return }
-    let state = std.ffi.MutPtr.from_raw<CtxState>(ctx).read()
-    free_ptr(state.err_ptr)
-    Mem.free(ctx)
-}
-
-pub fn ctx_set_err(ctx: u64, msg: str) needs { Mem, std.Unsafe } {
-    if ctx == 0u64 { return }
-    let p = std.ffi.MutPtr.from_raw<CtxState>(ctx)
-    let state = p.read()
-    free_ptr(state.err_ptr)
-    let bytes = std.bytes.of_str(msg)
-    let (ptr, ok) = dup_slice(bytes.view_of())
-    if !ok {
-        state.err_ptr = 0u64
-        state.err_len = 0u64
-    } else {
-        state.err_ptr = ptr
-        state.err_len = bytes.len()
+priv fn acquire<T: std.Storable + ?Discard>(handle: u64, key: std.hot.BoxKey<T>) -> std.hot.BoxClaim<std.hot.BoxTicket<T>> {
+    if handle == 0u64 { return .Invalid }
+    let tries = 0u64
+    let wait = 4u64
+    while tries < MAX_CLAIM_TRIES {
+        match std.hot.try_box_ticket<T>(handle, key) {
+            .Claimed(ticket) => { return .Claimed(move ticket) }
+            .Invalid => { return .Invalid }
+            .Busy => {
+                pause(wait)
+                if wait < MAX_CLAIM_PAUSE { wait = wait * 2u64 }
+                tries = tries + 1u64
+            }
+        }
     }
-    p.write(state)
+    .Busy
 }
 
-pub fn ctx_clear_err(ctx: u64) needs { Mem, std.Unsafe } {
-    if ctx == 0u64 { return }
-    let p = std.ffi.MutPtr.from_raw<CtxState>(ctx)
-    let state = p.read()
-    if state.err_len == 0u64 && state.err_ptr == 0u64 { return }
-    free_ptr(state.err_ptr)
-    state.err_ptr = 0u64
-    state.err_len = 0u64
-    p.write(state)
-}
-
-pub fn ctx_read_err(ctx: u64, mut out: [u8], mut needed: u64) -> i32 needs { Mem, std.Unsafe } {
-    if ctx == 0u64 {
-        needed = 0u64
-        return STATUS_OK
+priv fn claim_document(doc: u64) -> std.hot.BoxTicket<Document> fails { Error } {
+    match acquire<Document>(doc, DOCUMENT_KEY) {
+        .Claimed(ticket) => move ticket
+        .Invalid => fail Error { code: STATUS_INVALID_ARG, msg: "invalid document handle" }
+        .Busy => fail Error { code: STATUS_INTERNAL, msg: "document handle is in use by another thread" }
     }
-    let state = std.ffi.MutPtr.from_raw<CtxState>(ctx).read()
-    needed = state.err_len
-    if out.len() < state.err_len { return STATUS_BUFFER_TOO_SMALL }
-    if state.err_len > 0u64 && state.err_ptr != 0u64 {
-        Mem.copy_out(mut out, state.err_ptr, state.err_len)
-    }
-    STATUS_OK
 }
 
-pub fn fail_status(ctx: u64, err: Error) -> i32 needs { Mem, std.Unsafe } {
+priv fn copy_of(src: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(src.len())
+    out.push_bytes(src)
+    move out
+}
+
+pub fn ctx_new() -> u64 {
+    match std.hot.try_box_new_shared<Context>(Context { message: Vec.new<u8>() }) {
+        .Ok(handle) => handle
+        .Err(_) => 0u64
+    }
+}
+
+pub fn ctx_free(ctx: u64) {
+    let ticket = match acquire<Context>(ctx, CONTEXT_KEY) {
+        .Claimed(held) => move held
+        .Invalid | .Busy => return
+    }
+    let (lease, _) = std.hot.box_open<Context>(move ticket)
+    std.hot.box_retire<Context>(move lease)
+}
+
+priv fn set_message(ctx: u64, move message: Vec<u8>) {
+    let ticket = match acquire<Context>(ctx, CONTEXT_KEY) {
+        .Claimed(held) => move held
+        .Invalid | .Busy => return
+    }
+    let (lease, state) = std.hot.box_open<Context>(move ticket)
+    state.message = move message
+    std.hot.box_restore<Context>(move lease, move state)
+}
+
+pub fn ctx_set_err(ctx: u64, msg: str) {
+    set_message(ctx, std.bytes.of_str(msg))
+}
+
+pub fn ctx_clear_err(ctx: u64) {
+    set_message(ctx, Vec.new<u8>())
+}
+
+pub fn ctx_read_err(ctx: u64, mut out: [u8], mut needed: u64) -> i32 {
+    needed = 0u64
+    let ticket = match acquire<Context>(ctx, CONTEXT_KEY) {
+        .Claimed(held) => move held
+        .Invalid | .Busy => return STATUS_OK
+    }
+    let (lease, state) = std.hot.box_open<Context>(move ticket)
+    let rc = write_out(state.message.view_of(), mut out, mut needed)
+    std.hot.box_restore<Context>(move lease, move state)
+    rc
+}
+
+pub fn fail_status(ctx: u64, err: Error) -> i32 {
     ctx_set_err(ctx, err.msg)
     err.code
 }
 
-pub fn doc_new(
-    data: [u8],
-    summary: [u8],
-    format: u8,
-    version_code: u8,
-    entity_count: u64,
-) -> u64 needs { Mem, std.Unsafe } {
-    let ptr = Mem.calloc(DOC_SLOTS, std.mem.size_of<u64>())
-    if ptr == 0u64 { return 0u64 }
-    let (dp, dok) = dup_slice(data)
-    if !dok {
-        Mem.free(ptr)
-        return 0u64
+priv fn store_document(move document: Document) -> u64 {
+    match std.hot.try_box_new_shared<Document>(move document) {
+        .Ok(handle) => handle
+        .Err(_) => 0u64
     }
-    let (sp, sok) = dup_slice(summary)
-    if !sok {
-        free_ptr(dp)
-        Mem.free(ptr)
-        return 0u64
-    }
-    slot_set(ptr, DOC_DATA_PTR, dp)
-    slot_set(ptr, DOC_DATA_LEN, data.len())
-    slot_set(ptr, DOC_SUM_PTR, sp)
-    slot_set(ptr, DOC_SUM_LEN, summary.len())
-    slot_set(ptr, DOC_ENTITY_COUNT, entity_count)
-    slot_set(ptr, DOC_META, pack_meta(format, version_code, 0u8))
-    ptr
 }
 
-pub fn doc_free(doc: u64) needs { Mem, std.Unsafe } {
-    if doc == 0u64 { return }
-    clear_cache(doc)
-    free_ptr(slot_get(doc, DOC_SUM_PTR))
-    free_ptr(slot_get(doc, DOC_DATA_PTR))
-    Mem.free(doc)
-}
-
-pub fn doc_clone(doc: u64) -> u64 needs { Mem, std.Unsafe } {
-    if doc == 0u64 || doc_format(doc) == FMT_UNKNOWN { return 0u64 }
-    let ptr = Mem.calloc(DOC_SLOTS, std.mem.size_of<u64>())
-    if ptr == 0u64 { return 0u64 }
-    let dlen = slot_get(doc, DOC_DATA_LEN)
-    let slen = slot_get(doc, DOC_SUM_LEN)
-    let (dp, dok) = dup_raw(slot_get(doc, DOC_DATA_PTR), dlen)
-    if !dok {
-        Mem.free(ptr)
-        return 0u64
+priv fn document_of(data: [u8], summary: [u8], format: u8, version_code: u8, entity_count: u64) -> Document {
+    Document {
+        data: copy_of(data),
+        summary: copy_of(summary),
+        format,
+        version_code,
+        entity_count,
+        cache: Vec.new<CachedOutput>(),
+        next_slot: 0u64,
     }
-    let (sp, sok) = dup_raw(slot_get(doc, DOC_SUM_PTR), slen)
-    if !sok {
-        free_ptr(dp)
-        Mem.free(ptr)
-        return 0u64
+}
+
+pub fn doc_new(data: [u8], summary: [u8], format: u8, version_code: u8, entity_count: u64) -> u64 {
+    store_document(document_of(data, summary, format, version_code, entity_count))
+}
+
+pub fn doc_free(doc: u64) {
+    let ticket = match acquire<Document>(doc, DOCUMENT_KEY) {
+        .Claimed(held) => move held
+        .Invalid | .Busy => return
     }
-    slot_set(ptr, DOC_DATA_PTR, dp)
-    slot_set(ptr, DOC_DATA_LEN, dlen)
-    slot_set(ptr, DOC_SUM_PTR, sp)
-    slot_set(ptr, DOC_SUM_LEN, slen)
-    slot_set(ptr, DOC_ENTITY_COUNT, slot_get(doc, DOC_ENTITY_COUNT))
-    slot_set(ptr, DOC_META, slot_get(doc, DOC_META) & 0xFFFFu64)
-    ptr
+    let (lease, _) = std.hot.box_open<Document>(move ticket)
+    std.hot.box_retire<Document>(move lease)
 }
 
-pub fn doc_format(doc: u64) -> u8 needs { std.Unsafe } {
-    if doc == 0u64 { return FMT_UNKNOWN }
-    (slot_get(doc, DOC_META) & 0xFFu64).to_u8()
+pub fn doc_clone(doc: u64) -> u64 fails { Error } {
+    let ticket = claim_document(doc)?
+    let (lease, state) = std.hot.box_open<Document>(move ticket)
+    let copy = document_of(state.data.view_of(), state.summary.view_of(), state.format, state.version_code, state.entity_count)
+    std.hot.box_restore<Document>(move lease, move state)
+    store_document(move copy)
 }
 
-pub fn doc_entity_count(doc: u64) -> u64 needs { std.Unsafe } {
-    if doc == 0u64 { return 0u64 }
-    slot_get(doc, DOC_ENTITY_COUNT)
-}
-
-pub fn doc_copy_data(doc: u64, mut out: [u8], mut needed: u64) -> i32 needs { Mem, std.Unsafe } {
-    if doc == 0u64 || doc_format(doc) == FMT_UNKNOWN { return STATUS_INVALID_ARG }
-    let dlen = slot_get(doc, DOC_DATA_LEN)
-    let dptr = slot_get(doc, DOC_DATA_PTR)
-    needed = dlen
-    if out.len() < dlen { return STATUS_BUFFER_TOO_SMALL }
-    if dlen > 0u64 && dptr != 0u64 {
-        Mem.copy_out(mut out, dptr, dlen)
+pub fn doc_format(doc: u64) -> u8 {
+    let ticket = match acquire<Document>(doc, DOCUMENT_KEY) {
+        .Claimed(held) => move held
+        .Invalid | .Busy => return FMT_UNKNOWN
     }
-    STATUS_OK
+    let (lease, state) = std.hot.box_open<Document>(move ticket)
+    let format = state.format
+    std.hot.box_restore<Document>(move lease, move state)
+    format
 }
 
-pub fn doc_copy_summary(doc: u64, mut out: [u8], mut needed: u64) -> i32 needs { Mem, std.Unsafe } {
-    if doc == 0u64 || doc_format(doc) == FMT_UNKNOWN { return STATUS_INVALID_ARG }
-    let slen = slot_get(doc, DOC_SUM_LEN)
-    let sptr = slot_get(doc, DOC_SUM_PTR)
-    needed = slen
-    if out.len() < slen { return STATUS_BUFFER_TOO_SMALL }
-    if slen > 0u64 && sptr != 0u64 {
-        Mem.copy_out(mut out, sptr, slen)
+pub fn doc_entity_count(doc: u64) -> u64 {
+    let ticket = match acquire<Document>(doc, DOCUMENT_KEY) {
+        .Claimed(held) => move held
+        .Invalid | .Busy => return 0u64
     }
-    STATUS_OK
+    let (lease, state) = std.hot.box_open<Document>(move ticket)
+    let count = state.entity_count
+    std.hot.box_restore<Document>(move lease, move state)
+    count
 }
 
-pub fn doc_replace(
-    doc: u64,
-    data: [u8],
-    summary: [u8],
-    format: u8,
-    version_code: u8,
-    entity_count: u64,
-) -> bool needs { Mem, std.Unsafe } {
-    if doc == 0u64 { return false }
-    let (dp, dok) = dup_slice(data)
-    if !dok { return false }
-    let (sp, sok) = dup_slice(summary)
-    if !sok {
-        free_ptr(dp)
-        return false
-    }
-    clear_cache(doc)
-    free_ptr(slot_get(doc, DOC_SUM_PTR))
-    free_ptr(slot_get(doc, DOC_DATA_PTR))
-    slot_set(doc, DOC_DATA_PTR, dp)
-    slot_set(doc, DOC_DATA_LEN, data.len())
-    slot_set(doc, DOC_SUM_PTR, sp)
-    slot_set(doc, DOC_SUM_LEN, summary.len())
-    slot_set(doc, DOC_ENTITY_COUNT, entity_count)
-    slot_set(doc, DOC_META, pack_meta(format, version_code, 0u8))
-    true
+pub fn doc_copy_data(doc: u64, mut out: [u8], mut needed: u64) -> i32 fails { Error } {
+    let ticket = claim_document(doc)?
+    let (lease, state) = std.hot.box_open<Document>(move ticket)
+    let rc = write_out(state.data.view_of(), mut out, mut needed)
+    std.hot.box_restore<Document>(move lease, move state)
+    rc
+}
+
+pub fn doc_copy_summary(doc: u64, mut out: [u8], mut needed: u64) -> i32 fails { Error } {
+    let ticket = claim_document(doc)?
+    let (lease, state) = std.hot.box_open<Document>(move ticket)
+    let rc = write_out(state.summary.view_of(), mut out, mut needed)
+    std.hot.box_restore<Document>(move lease, move state)
+    rc
+}
+
+pub fn doc_replace(doc: u64, data: [u8], summary: [u8], format: u8, version_code: u8, entity_count: u64) fails { Error } {
+    let next = document_of(data, summary, format, version_code, entity_count)
+    let ticket = claim_document(doc)?
+    let (lease, _) = std.hot.box_open<Document>(move ticket)
+    std.hot.box_restore<Document>(move lease, move next)
 }
 
 pub fn write_out(src: [u8], mut out: [u8], mut needed: u64) -> i32 {
     needed = src.len()
-    if out.len() < src.len() {
-        return STATUS_BUFFER_TOO_SMALL
-    }
-    let i = 0u64
-    while i < src.len() {
-        out[i] = src[i]
-        i = i + 1u64
-    }
+    if out.len() < src.len() { return STATUS_BUFFER_TOO_SMALL }
+    let _ = out.copy_from(src)
     STATUS_OK
 }
 
-priv fn store_cache(doc: u64, k0: u64, k1: u64, src: [u8]) needs { Mem, std.Unsafe } {
-    if doc == 0u64 || k0 == 0u64 || src.len() > MAX_CACHED_BYTES { return }
+priv fn cached_at(document: Document, k0: u64, k1: u64) -> Option<u64> {
     let i = 0u64
-    while i < CACHE_SLOTS {
-        let base = cache_slot_base(i)
-        if slot_get(doc, base) == k0 && slot_get(doc, base + 1u64) == k1 {
-            let (cp, ok) = dup_slice(src)
-            if ok {
-                free_ptr(slot_get(doc, base + 2u64))
-                slot_set(doc, base + 2u64, cp)
-                slot_set(doc, base + 3u64, src.len())
-            }
-            return
-        }
+    while i < document.cache.len() {
+        if document.cache[i].k0 == k0 && document.cache[i].k1 == k1 { return .Some(i) }
         i = i + 1u64
     }
-    let (cp, ok) = dup_slice(src)
-    if !ok { return }
-    let meta = slot_get(doc, DOC_META)
-    let next = ((meta >> 16u64) & 0xFFu64) % CACHE_SLOTS
-    let base = cache_slot_base(next)
-    free_ptr(slot_get(doc, base + 2u64))
-    slot_set(doc, base, k0)
-    slot_set(doc, base + 1u64, k1)
-    slot_set(doc, base + 2u64, cp)
-    slot_set(doc, base + 3u64, src.len())
-    let new_next = (next + 1u64) % CACHE_SLOTS
-    slot_set(doc, DOC_META, (meta & 0xFFFFu64) | (new_next << 16u64))
+    .None
 }
 
-pub fn write_cached(doc: u64, k0: u64, k1: u64, src: [u8], mut out: [u8], mut needed: u64) -> i32 needs { Mem, std.Unsafe } {
+priv fn store_cache(doc: u64, k0: u64, k1: u64, src: [u8]) {
+    if src.len() > MAX_CACHED_BYTES { return }
+    let entry = CachedOutput { k0, k1, bytes: copy_of(src) }
+    let ticket = match acquire<Document>(doc, DOCUMENT_KEY) {
+        .Claimed(held) => move held
+        .Invalid | .Busy => return
+    }
+    let (lease, state) = std.hot.box_open<Document>(move ticket)
+    if cached_at(state, k0, k1) is .Some(i) {
+        state.cache[i] = move entry
+    } else if state.cache.len() < CACHE_SLOTS {
+        state.cache.push(move entry)
+    } else {
+        state.cache[state.next_slot] = move entry
+        state.next_slot = (state.next_slot + 1u64) % CACHE_SLOTS
+    }
+    std.hot.box_restore<Document>(move lease, move state)
+}
+
+pub fn write_cached(doc: u64, k0: u64, k1: u64, src: [u8], mut out: [u8], mut needed: u64) -> i32 {
     store_cache(doc, k0, k1, src)
     write_out(src, mut out, mut needed)
 }
 
-pub fn write_cached_u64(doc: u64, k0: u64, k1: u64, src: [u64], mut out: [u64], mut needed: u64) -> i32 needs { Mem, std.Unsafe } {
-    let n = src.len()
-    needed = n
-    let byte_len = n * 8u64
-    if byte_len <= MAX_CACHED_BYTES && doc != 0u64 {
-        let raw = Vec.with_capacity<u8>(byte_len)
-        let i = 0u64
-        while i < n {
-            let v = src[i]
-            raw.push((v & 0xFFu64).to_u8())
-            raw.push(((v >> 8u64) & 0xFFu64).to_u8())
-            raw.push(((v >> 16u64) & 0xFFu64).to_u8())
-            raw.push(((v >> 24u64) & 0xFFu64).to_u8())
-            raw.push(((v >> 32u64) & 0xFFu64).to_u8())
-            raw.push(((v >> 40u64) & 0xFFu64).to_u8())
-            raw.push(((v >> 48u64) & 0xFFu64).to_u8())
-            raw.push(((v >> 56u64) & 0xFFu64).to_u8())
-            i = i + 1u64
-        }
-        store_cache(doc, k0, k1, raw.view_of())
+pub fn try_serve_cached(doc: u64, k0: u64, k1: u64, mut out: [u8], mut needed: u64) -> Option<i32> {
+    let ticket = match acquire<Document>(doc, DOCUMENT_KEY) {
+        .Claimed(held) => move held
+        .Invalid | .Busy => return .None
     }
-    if out.len() < n { return STATUS_BUFFER_TOO_SMALL }
+    let (lease, state) = std.hot.box_open<Document>(move ticket)
+    let served: Option<i32> = match cached_at(state, k0, k1) {
+        .Some(i) => .Some(write_out(state.cache[i].bytes.view_of(), mut out, mut needed))
+        .None => .None
+    }
+    std.hot.box_restore<Document>(move lease, move state)
+    served
+}
+
+priv fn write_out_u64(src: [u8], mut out: [u64], mut needed: u64) -> i32 {
+    let count = src.len() / 8u64
+    needed = count
+    if out.len() < count { return STATUS_BUFFER_TOO_SMALL }
     let i = 0u64
-    while i < n {
-        out[i] = src[i]
+    while i < count {
+        let value = 0u64
+        let b = 0u64
+        while b < 8u64 {
+            value = value | (src[i * 8u64 + b].to_u64() << (b * 8u64))
+            b = b + 1u64
+        }
+        out[i] = value
         i = i + 1u64
     }
     STATUS_OK
 }
 
-pub fn try_serve_cached(doc: u64, k0: u64, k1: u64, mut out: [u8], mut needed: u64) -> Option<i32> needs { Mem, std.Unsafe } {
-    if doc == 0u64 || k0 == 0u64 { return .None }
-    let i = 0u64
-    while i < CACHE_SLOTS {
-        let base = cache_slot_base(i)
-        if slot_get(doc, base) == k0 && slot_get(doc, base + 1u64) == k1 {
-            let clen = slot_get(doc, base + 3u64)
-            let cptr = slot_get(doc, base + 2u64)
-            needed = clen
-            if out.len() < clen { return .Some(STATUS_BUFFER_TOO_SMALL) }
-            if clen > 0u64 && cptr != 0u64 {
-                Mem.copy_out(mut out, cptr, clen)
-            }
-            return .Some(STATUS_OK)
+pub fn write_cached_u64(doc: u64, k0: u64, k1: u64, src: [u64], mut out: [u64], mut needed: u64) -> i32 {
+    let raw = Vec.with_capacity<u8>(src.len() * 8u64)
+    for value in src {
+        let b = 0u64
+        while b < 8u64 {
+            raw.push(((value >> (b * 8u64)) & 0xFFu64).to_u8())
+            b = b + 1u64
         }
-        i = i + 1u64
     }
-    .None
+    store_cache(doc, k0, k1, raw.view_of())
+    write_out_u64(raw.view_of(), mut out, mut needed)
 }
 
-pub fn try_serve_cached_u64(doc: u64, k0: u64, k1: u64, mut out: [u64], mut needed: u64) -> Option<i32> needs { Mem, std.Unsafe } {
-    if doc == 0u64 || k0 == 0u64 { return .None }
-    let i = 0u64
-    while i < CACHE_SLOTS {
-        let base = cache_slot_base(i)
-        if slot_get(doc, base) == k0 && slot_get(doc, base + 1u64) == k1 {
-            let clen = slot_get(doc, base + 3u64)
-            let cptr = slot_get(doc, base + 2u64)
-            let count = clen / 8u64
-            needed = count
-            if out.len() < count { return .Some(STATUS_BUFFER_TOO_SMALL) }
-            if clen > 0u64 && cptr != 0u64 {
-                let raw = Vec.filled<u8>(clen, 0u8)
-                Mem.copy_out(mut raw.items.slice_mut(0u64, clen), cptr, clen)
-                let j = 0u64
-                while j < count {
-                    let o = j * 8u64
-                    let v = raw[o].to_u64()
-                        | (raw[o + 1u64].to_u64() << 8u64)
-                        | (raw[o + 2u64].to_u64() << 16u64)
-                        | (raw[o + 3u64].to_u64() << 24u64)
-                        | (raw[o + 4u64].to_u64() << 32u64)
-                        | (raw[o + 5u64].to_u64() << 40u64)
-                        | (raw[o + 6u64].to_u64() << 48u64)
-                        | (raw[o + 7u64].to_u64() << 56u64)
-                    out[j] = v
-                    j = j + 1u64
-                }
-            }
-            return .Some(STATUS_OK)
-        }
-        i = i + 1u64
+pub fn try_serve_cached_u64(doc: u64, k0: u64, k1: u64, mut out: [u64], mut needed: u64) -> Option<i32> {
+    let ticket = match acquire<Document>(doc, DOCUMENT_KEY) {
+        .Claimed(held) => move held
+        .Invalid | .Busy => return .None
     }
-    .None
+    let (lease, state) = std.hot.box_open<Document>(move ticket)
+    let served: Option<i32> = match cached_at(state, k0, k1) {
+        .Some(i) => .Some(write_out_u64(state.cache[i].bytes.view_of(), mut out, mut needed))
+        .None => .None
+    }
+    std.hot.box_restore<Document>(move lease, move state)
+    served
 }
 
-pub fn read_doc_data(doc: u64) -> Vec<u8> needs { Mem, std.Unsafe } fails { Error } {
-    if doc == 0u64 || doc_format(doc) == FMT_UNKNOWN {
-        fail Error { code: STATUS_INVALID_ARG, msg: "invalid document handle" }
-    }
-    let dlen = slot_get(doc, DOC_DATA_LEN)
-    let dptr = slot_get(doc, DOC_DATA_PTR)
-    let buf = Vec.filled<u8>(dlen, 0u8)
-    if dlen > 0u64 && dptr != 0u64 {
-        Mem.copy_out(mut buf.items.slice_mut(0u64, dlen), dptr, dlen)
-    }
-    move buf
+pub fn read_doc_data(doc: u64) -> Vec<u8> fails { Error } {
+    let ticket = claim_document(doc)?
+    let (lease, state) = std.hot.box_open<Document>(move ticket)
+    let copy = copy_of(state.data.view_of())
+    std.hot.box_restore<Document>(move lease, move state)
+    move copy
 }
 
 pub fn hash_mix(seed: u64, v: u64) -> u64 {
