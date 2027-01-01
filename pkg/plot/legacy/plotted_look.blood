@@ -1,0 +1,130 @@
+namespace plot.legacy
+
+const UNPLOTTED_LAYER: str = "DEFPOINTS"
+
+@derive(Copy)
+priv struct LayerLook {
+    aci: i16
+    rgb: i32
+    layer: u32
+}
+
+priv fn unplotted_layers(t: model.tables.Tables) -> Map<u32, LayerLook> {
+    let out = Map.new<u32, LayerLook>()
+    for i in 0u64..t.layers.len() {
+        let row = t.layers.get_view(model.tables.LayerId { id: i.to_u32() }) ?? continue
+        if row.is_plottable || !row.is_on || (row.flags & 1u16) != 0u16 { continue }
+        if std.text.eq_ignore_ascii_case(row.name, UNPLOTTED_LAYER) { continue }
+        out.insert(i.to_u32(), LayerLook { aci: row.color_aci, rgb: row.color_rgb, layer: i.to_u32() })
+    }
+    move out
+}
+
+priv fn layer_linetype(t: model.tables.Tables, layer: u32) -> str {
+    let row = t.layers.get_view(model.tables.LayerId { id: layer }) ?? return "Continuous"
+    row.line_type.clone()
+}
+
+priv fn inherits_linetype(held: model.appearance.Bindings, handle: u64) -> bool {
+    held.style(handle).linetype == model.appearance.BYLAYER
+}
+
+fn leave_unplotted(
+    mut d: model.doc.CadDocument, mut e: model.extended.Entities, targets: Map<u64, model.extended.Target>, mut report: Report,
+) {
+    let looks = unplotted_layers(d.tables)
+    if looks.len() == 0u64 { return }
+    let layer = d.tables.intern_layer(UNPLOTTED_LAYER).id
+    for ord in 0u64..d.order_kind.len() {
+        let kind = d.order_kind[ord]
+        let i = d.order_index[ord].to_u64()
+        let look = looks.lookup(model.entities.layer_of(d, kind, i)) ?? continue
+        let handle = d.handle_at(ord)
+        let name = layer_linetype(d.tables, look.layer)
+        if kind == model.entities.KIND_RAW {
+            if targets.lookup(handle) is .Some(t) {
+                e.pin_color(t, look.aci, look.rgb)
+                e.set_layer(t, layer)
+            }
+        }
+        if inherits_linetype(d.appearance, handle) && inherits_linetype(e.appearance, handle) {
+            if e.appearance.styles.contains(handle) { e.appearance.set_linetype(handle, name) }
+            else { d.appearance.set_linetype(handle, name) }
+        }
+        model.entities.pin_color(mut d, kind, i, look.aci, look.rgb)
+        model.entities.assign_layer(mut d, kind, i, layer)
+        report.converted.add("NO PLOT LAYER to $UNPLOTTED_LAYER")
+    }
+    for i in 0u64..e.attribs.len() {
+        let look = looks.lookup(e.attribs.view_of().layer[i]) ?? continue
+        let target = model.extended.Target { kind: model.extended.KIND_ATTRIB, row: i }
+        e.pin_color(target, look.aci, look.rgb)
+        e.set_layer(target, layer)
+        report.converted.add("NO PLOT LAYER to $UNPLOTTED_LAYER")
+    }
+}
+
+priv struct ScaledTypes {
+    rows: Map<str, u32> = Map.new<str, u32>()
+    made: Map<str, str> = Map.new<str, str>()
+    names: Map<str, bool> = Map.new<str, bool>()
+    next: u64
+}
+
+priv fn ScaledTypes.of(t: model.tables.Tables, next: u64) -> ScaledTypes {
+    let out = ScaledTypes { next }
+    for i in 0u64..t.line_types.len() {
+        let row = t.line_types.get_view(model.tables.LineTypeId { id: i.to_u32() }) ?? continue
+        out.names.insert(r12_key(row.name), true)
+        if row.elements.len() > 0u64 { out.rows.insert(model.blocks.key(row.name), i.to_u32()) }
+    }
+    move out
+}
+
+priv fn ScaledTypes.scaled(mut s: ScaledTypes, mut t: model.tables.Tables, name: str, scale: f64) -> Option<str> {
+    let key = model.blocks.key(name)
+    let id = s.rows.lookup(key) ?? return .None
+    let wanted = "$key|$scale"
+    if s.made.get_cloned(wanted) is .Some(held) { return .Some(held) }
+    if t.line_types.len() >= MAX_LINETYPES { return .None }
+    let elements = Vec.new<model.tables.LineElement>()
+    let description = ""
+    if t.line_types.get_view(model.tables.LineTypeId { id }) is .Some(row) {
+        description = row.description.clone()
+        for part in row.elements {
+            elements.push(model.tables.LineElement {
+                length: part.length * scale, flags: part.flags, shape: part.shape, style: part.style,
+                scale: part.scale * scale, rotation: part.rotation, x: part.x * scale, y: part.y * scale, text: part.text.clone(),
+            })
+        }
+    }
+    let serial = 1u64
+    let fresh = numbered(r12_key(name), serial)
+    while s.names.contains(fresh) {
+        serial = serial + 1u64
+        fresh = numbered(r12_key(name), serial)
+    }
+    s.names.insert(fresh.clone(), true)
+    s.made.insert(wanted, fresh.clone())
+    let _ = t.line_types.alloc(move model.tables.LineType { name: fresh.clone(), description, elements: move elements, handle: s.next })
+    s.next = s.next + 1u64
+    .Some(fresh)
+}
+
+fn bake_linetype_scales(mut d: model.doc.CadDocument, mut e: model.extended.Entities, next: u64, mut report: Report) -> u64 {
+    let types = ScaledTypes.of(d.tables, next)
+    for ord in 0u64..d.order_kind.len() {
+        let handle = d.handle_at(ord)
+        let typed = d.appearance.styles.contains(handle)
+        let style = if typed { d.appearance.style(handle) } else { e.appearance.style(handle) }
+        if style.scale == 1.0 || style.linetype == model.appearance.BYBLOCK || style.linetype == model.appearance.CONTINUOUS { continue }
+        let name = if style.linetype == model.appearance.BYLAYER {
+            layer_linetype(d.tables, model.entities.layer_of(d, d.order_kind[ord], d.order_index[ord].to_u64()))
+        } else if typed { d.appearance.linetype_name(style) } else { e.appearance.linetype_name(style) }
+        if types.scaled(mut d.tables, name, style.scale) is .Some(fresh) {
+            d.appearance.set_linetype(handle, fresh)
+            report.converted.add("LINETYPE SCALE to LINETYPE")
+        }
+    }
+    types.next
+}
