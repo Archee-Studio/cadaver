@@ -69,7 +69,7 @@ A text DXF written from a text DXF keeps each entity's extended data and extensi
 
 An R2018 DWG written from an R2018 DWG with no solids keeps the data store section `AcDb:AcDsPrototype_1b` byte for byte. With solids, the section is built from them.
 
-R2018 output rebuilds dimension associations (`Entities.dimension_links`) and remaps them to the new handles. A missing dimension or target fails the write. See [records](entities.md#dimensions).
+R2018 output rebuilds dimension associations (`Entities.dimension_links`) and remaps them to the new handles. A link without its dimension or target, or with a number that is not finite, is left out and the drawing is still written. A snap on a line without length may hold no usable position along it; it is written as the start of the line. See [records](entities.md#dimensions).
 
 ## Properties an entity sets for itself
 
