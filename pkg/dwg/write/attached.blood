@@ -334,7 +334,7 @@ priv fn stored_dictionary(data: [u8], offset: u64, version: bits.version.Version
     .Some(move d)
 }
 
-priv fn write_attached_entry(mut raw: bits.stream.BitWriter, code: i32, value: model.objects.XRecordValue, version: bits.version.Version, page: u16) {
+priv fn write_versioned_entry(mut raw: bits.stream.BitWriter, code: i32, value: model.objects.XRecordValue, version: bits.version.Version, page: u16) {
     if version < .AC1021 && value is .Str(s) {
         let bytes = bits.legacy.encode(s, page)
         raw.write_rs(code.to_i16())
@@ -354,12 +354,12 @@ priv fn emit_attached_record(mut out: ObjectStream32, r: model.objects.XRecord, 
         let (code, value) = entry
         if value is .Handle(old) {
             let target = moved.lookup(old) ?? 0u64
-            write_attached_entry(mut raw, code, model.objects.XRecordValue.Handle(target), out.version, out.page)
+            write_versioned_entry(mut raw, code, model.objects.XRecordValue.Handle(target), out.version, out.page)
             if code >= 330i32 && code <= 369i32 {
                 let kind = if code < 340i32 { REF_SOFT_PTR } else if code < 350i32 { REF_HARD_PTR } else if code < 360i32 { REF_SOFT_OWN } else { REF_HARD_OWN }
                 b.handle.write_handle(kind, target)
             }
-        } else { write_attached_entry(mut raw, code, value, out.version, out.page) }
+        } else { write_versioned_entry(mut raw, code, value, out.version, out.page) }
     }
     let payload = raw.into_bytes()
     b.main.write_bl(payload.len().to_i32())
@@ -507,15 +507,32 @@ priv fn column_values(layout: model.entities.MTextColumns, heights: [f64]) -> Ve
     values
 }
 
-priv fn holds_columns(values: [model.xdata.Value]) -> bool {
+priv fn fill_values(fill: model.entities.MTextBackground) -> Vec<model.xdata.Value> {
+    let values = Vec.new<model.xdata.Value>()
+    values.push(.Str("ACAD_MTEXT_BBRT"))
+    values.push(.Int16(91i16))
+    values.push(.Int32(fill.flags & 3i32))
+    values.push(.Int16(46i16))
+    values.push(.Real(fill.scale))
+    values.push(.Int16(64i16))
+    values.push(.Int32(pack_color(fill.aci, fill.rgb).to_i32()))
+    values.push(.Int16(442i16))
+    values.push(.Int32(fill.transparency))
+    values.push(.Str("ACAD_MTEXT_BERT"))
+    values
+}
+
+priv fn holds_chunk(values: [model.xdata.Value], name: str) -> bool {
     for value in values {
-        if value is .Str(s) && s == "ACAD_MTEXT_COLUMN_INFO_BEGIN" { return true }
+        if value is .Str(s) && s == name { return true }
     }
     false
 }
 
-priv fn Carry.columns(mut c: Carry, d: model.doc.CadDocument, version: bits.version.Version, page: u16, ordinals: [u64], names: [u64]) {
-    if version < .AC1021 || version >= .AC1032 { return }
+priv fn Carry.paragraphs(mut c: Carry, d: model.doc.CadDocument, version: bits.version.Version, page: u16, ordinals: [u64], names: [u64]) {
+    let fills = version < .AC1018
+    if !fills && (version < .AC1021 || version >= .AC1032) { return }
+    let same = version == dwg.convert.to_bits(d.version)
     let v = d.mtexts.view_of()
     let i = 0u64
     while i < ordinals.len() {
@@ -523,17 +540,18 @@ priv fn Carry.columns(mut c: Carry, d: model.doc.CadDocument, version: bits.vers
         i = i + 1u64
         if ordinals[ord] == 0u64 || d.order_kind[ord] != model.entities.KIND_MTEXT { continue }
         let row = d.order_index[ord].to_u64()
-        if v.layout[row].column_type == 0i16 { continue }
+        if if fills { (v.background[row].flags & 1i32) == 0i32 } else { v.layout[row].column_type == 0i16 } { continue }
         let values = Vec.new<model.xdata.Value>()
         let source = d.handle_at(ord)
         if source != 0u64 && d.attached.find(source) is .Some(at) {
             for app in d.attached.items[at].apps {
-                if std.text.upper(app.app_name) != "ACAD" { continue }
+                if std.text.upper(app.app_name) != "ACAD" || (!same && proxy_round_trip(app)) { continue }
                 for value in app.values { values.push(value.clone()) }
             }
         }
-        if holds_columns(values.view_of()) { continue }
-        for value in column_values(v.layout[row], v.heights[row].view_of()) { values.push(value.clone()) }
+        if holds_chunk(values.view_of(), if fills { "ACAD_MTEXT_BBRT" } else { "ACAD_MTEXT_COLUMN_INFO_BEGIN" }) { continue }
+        let added = if fills { fill_values(v.background[row]) } else { column_values(v.layout[row], v.heights[row].view_of()) }
+        for value in added { values.push(value.clone()) }
         let app = model.xdata.AppXData { app_name: "ACAD", values: move values }
         let bytes = c.encoded(app, version, page) ?? continue
         let h = named(names, ordinals[ord])
@@ -713,7 +731,7 @@ priv fn carry_attached(
     mut extra: Vec<model.attached.Stored>,
 ) -> u64 {
     let a = d.attached
-    if a.items.is_empty() && (d.mtexts.len() == 0u64 || version < .AC1021 || version >= .AC1032) { return seed }
+    if a.items.is_empty() && (d.mtexts.len() == 0u64 || version == .AC1018 || version >= .AC1032) { return seed }
     let c = Carry { seed, raw: version >= .AC1018 && version == dwg.convert.to_bits(d.version) }
     if c.raw { c.leave_broken_links(a, d.version, version) }
     else if dwg.convert.to_bits(d.version) >= .AC1015 { c.recast_all(a, d.version, version) }
@@ -1007,7 +1025,7 @@ priv fn carry_attached(
         entries[merge.0].offset = data.len() + start
     }
 
-    c.columns(d, version, page, ordinals, names)
+    c.paragraphs(d, version, page, ordinals, names)
     for item in a.items {
         let h = c.moved.lookup(item.handle) ?? continue
         c.decorate(item, h, version, page, version == dwg.convert.to_bits(d.version))
