@@ -2,9 +2,9 @@ namespace plot.legacy
 
 const TAU: f64 = 6.283185307179586
 const DEG: f64 = 0.017453292519943295
+const MAX_LINETYPES: u64 = 255u64
 const HIDDEN_LAYER: str = "INVISIBLE"
 const MAX_BLOCKS: u64 = 30000u64
-const MAX_SOLID_WORK: u64 = 2000000u64
 
 @derive(Copy, Eq)
 pub enum Format {
@@ -95,34 +95,42 @@ struct Frame {
     across: f64 = 1000.0
 }
 
-priv fn frame_of(d: model.doc.CadDocument) -> Frame {
-    let b = model.doc.CadDocument.drawing_bbox(d)
+priv fn frame_of(d: model.doc.CadDocument, e: model.extended.Entities) -> Frame {
+    let rough = model.doc.CadDocument.typed_bbox(d)
+    let reach = if rough.valid { std.f64.max(rough.max_x - rough.min_x, rough.max_y - rough.min_y) } else { 1000.0 }
+    let scene = plot.render.Scene.new()
+    scene.model_only = true
+    plot.render.compile_extended(d, e, std.f64.max(reach / 10000.0, 0.000001), mut scene)
+    let b = scene.bounds
     if !b.valid { return Frame {} }
     let dx = b.max_x - b.min_x
     let dy = b.max_y - b.min_y
     let across = std.f64.sqrt(dx * dx + dy * dy)
     if !(across > 0.000000001) || !std.f64.is_finite(across) { return Frame {} }
-    let margin = across * 0.02
-    Frame { min_x: b.min_x - margin, min_y: b.min_y - margin, max_x: b.max_x + margin, max_y: b.max_y + margin, across }
+    Frame { min_x: b.min_x, min_y: b.min_y, max_x: b.max_x, max_y: b.max_y, across }
 }
 
 priv fn inside(frame: Frame, base: model.types.Vec3, unit: model.types.Vec3, both: bool) -> (f64, f64) {
-    let low = if both { -1.0e300 } else { 0.0 }
+    let start = if both { -1.0e300 } else { 0.0 }
+    let low = start
     let high = 1.0e300
-    if std.f64.abs(unit.x) > 0.000000001 {
-        let a = (frame.min_x - base.x) / unit.x
-        let b = (frame.max_x - base.x) / unit.x
-        low = std.f64.max(low, std.f64.min(a, b))
-        high = std.f64.min(high, std.f64.max(a, b))
+    let near = 1.0e300
+    let far = -1.0e300
+    for corner in [(frame.min_x, frame.min_y), (frame.max_x, frame.min_y), (frame.min_x, frame.max_y), (frame.max_x, frame.max_y)] {
+        let along = (corner.0 - base.x) * unit.x + (corner.1 - base.y) * unit.y
+        near = std.f64.min(near, along)
+        far = std.f64.max(far, along)
     }
-    if std.f64.abs(unit.y) > 0.000000001 {
-        let a = (frame.min_y - base.y) / unit.y
-        let b = (frame.max_y - base.y) / unit.y
-        low = std.f64.max(low, std.f64.min(a, b))
-        high = std.f64.min(high, std.f64.max(a, b))
+    for side in [(unit.x, frame.min_x - base.x, frame.max_x - base.x), (unit.y, frame.min_y - base.y, frame.max_y - base.y)] {
+        if std.f64.abs(side.0) > 0.000000001 {
+            low = std.f64.max(low, std.f64.min(side.1 / side.0, side.2 / side.0))
+            high = std.f64.min(high, std.f64.max(side.1 / side.0, side.2 / side.0))
+        } else if side.1 > 0.0 || side.2 < 0.0 { high = -1.0e300 }
     }
-    if high - low > frame.across * 0.05 && high - low < frame.across * 4.0 { return (low, high) }
-    (if both { 0.0 - frame.across } else { 0.0 }, frame.across)
+    if high > low { return (low, high) }
+    near = std.f64.max(near, start)
+    if far > near { return (near, far) }
+    (0.0, frame.across * 0.05)
 }
 
 priv fn style_like(mut d: model.doc.CadDocument, e: model.extended.Entities, from: u64, to: u64) {
@@ -346,6 +354,9 @@ priv fn adopt(mut s: State, mut d: model.doc.CadDocument, parts: model.doc.CadDo
                 line_weight: at.weight, flags: at.flags, nx: v.nx[k], ny: v.ny[k], nz: v.nz[k],
                 x1: v.x1[k], y1: v.y1[k], z1: v.z1[k], x2: v.x2[k], y2: v.y2[k], z2: v.z2[k],
             })
+        } else if kind == model.entities.KIND_POINT {
+            let v = parts.points.view_of()
+            line_row(mut s, mut d, at, v3(v.x[k], v.y[k], v.z[k]), v3(v.x[k], v.y[k], v.z[k]))
         } else if kind == model.entities.KIND_ARC {
             let v = parts.arcs.view_of()
             let h = s.handle()
@@ -426,14 +437,6 @@ priv fn lower_mtext(mut s: State, mut d: model.doc.CadDocument, src: Source, row
     .Replace
 }
 
-@derive(Copy)
-priv struct Edge {
-    a: model.types.Vec2
-    b: model.types.Vec2
-}
-
-priv fn crossing(e: Edge, y: f64) -> f64 { e.a.x + (e.b.x - e.a.x) * (y - e.a.y) / (e.b.y - e.a.y) }
-
 priv fn hatch_rings(e: model.extended.Entities, row: u64) -> Option<Vec<edit.hatch.Ring>> {
     let h = e.hatches.view_of()
     let i = h.path_start[row].to_u64()
@@ -464,79 +467,71 @@ priv fn hatch_outline(mut s: State, mut d: model.doc.CadDocument, e: model.exten
     }
 }
 
-priv fn hatch_fill(mut s: State, mut d: model.doc.CadDocument, e: model.extended.Entities, row: u64, at: Source, rings: Vec<edit.hatch.Ring>) -> bool {
-    let edges = Vec.new<Edge>()
-    let levels = Vec.new<f64>()
-    for ring in rings {
-        let n = ring.vertices.len()
-        for i in 0u64..n {
-            let a = ring.vertices[i]
-            let b = ring.vertices[if i + 1u64 == n { 0u64 } else { i + 1u64 }]
-            if !std.f64.is_finite(a.x) || !std.f64.is_finite(a.y) { return false }
-            levels.push(a.y)
-            if a.y != b.y { edges.push(Edge { a, b }) }
-        }
-    }
-    if levels.len() < 2u64 || edges.len() * levels.len() > MAX_SOLID_WORK { return false }
-    plot.patterns.sort_f64_asc(mut levels)
+priv fn same_corner(a: plot.patterns.Point2D, b: plot.patterns.Point2D) -> bool { a.x == b.x && a.y == b.y }
+
+priv fn hatch_fill(mut s: State, mut d: model.doc.CadDocument, e: model.extended.Entities, row: u64, at: Source) -> bool {
+    let corners = plot.render.hatch_triangles(e, row) ?? return false
     let h = e.hatches.view_of()
     let normal = v3(h.nx[row], h.ny[row], h.nz[row])
     let level = h.elevation[row]
-    let pieces = 0u64
-    let cuts = Vec.new<f64>()
-    let hits = Vec.new<Edge>()
-    for k in 1u64..levels.len() {
-        let y0 = levels[k - 1u64]
-        let y1 = levels[k]
-        if !(y1 > y0) { continue }
-        let mid = 0.5 * (y0 + y1)
-        cuts.clear()
-        hits.clear()
-        for edge in edges {
-            if (edge.a.y < mid) != (edge.b.y < mid) {
-                let x = crossing(edge, mid)
-                let at_x = cuts.len()
-                cuts.push(x)
-                hits.push(edge)
-                while at_x > 0u64 && cuts[at_x - 1u64] > x {
-                    cuts[at_x] = cuts[at_x - 1u64]
-                    hits[at_x] = hits[at_x - 1u64]
-                    at_x = at_x - 1u64
-                }
-                cuts[at_x] = x
-                hits[at_x] = edge
-            }
+    if corners.len() > 600000u64 { return false }
+    let k = 0u64
+    while k + 2u64 < corners.len() {
+        let a = corners[k]
+        let b = corners[k + 1u64]
+        let c = corners[k + 2u64]
+        let last = c
+        k = k + 3u64
+        if k + 2u64 < corners.len() && same_corner(corners[k], a) && same_corner(corners[k + 1u64], c) {
+            last = corners[k + 2u64]
+            k = k + 3u64
         }
-        let j = 0u64
-        while j + 1u64 < hits.len() {
-            if pieces >= 200000u64 { return false }
-            let handle = s.handle()
-            let _ = d.push_solid(move model.entities.SolidRow {
-                handle, owner: at.owner, layer: at.layer, color_aci: at.aci, color_rgb: at.rgb, line_weight: at.weight,
-                flags: at.flags, nx: normal.x, ny: normal.y, nz: normal.z,
-                x1: crossing(hits[j], y0), y1: y0, z1: level, x2: crossing(hits[j + 1u64], y0), y2: y0, z2: level,
-                x3: crossing(hits[j], y1), y3: y1, z3: level, x4: crossing(hits[j + 1u64], y1), y4: y1, z4: level,
-            })
-            pieces = pieces + 1u64
-            j = j + 2u64
-        }
+        let handle = s.handle()
+        let _ = d.push_solid(move model.entities.SolidRow {
+            handle, owner: at.owner, layer: at.layer, color_aci: at.aci, color_rgb: at.rgb, line_weight: at.weight,
+            flags: at.flags, nx: normal.x, ny: normal.y, nz: normal.z,
+            x1: a.x, y1: a.y, z1: level, x2: b.x, y2: b.y, z2: level,
+            x3: last.x, y3: last.y, z3: level, x4: c.x, y4: c.y, z4: level,
+        })
     }
-    pieces > 0u64
+    corners.len() > 0u64
+}
+
+priv fn dashed_layer(d: model.doc.CadDocument, layer: u32) -> bool {
+    let held = d.tables.layers.get_view(model.tables.LayerId { id: layer }) ?? return false
+    held.line_type != "" && !std.text.eq_ignore_ascii_case(held.line_type, "Continuous")
 }
 
 priv fn lower_hatch(mut s: State, mut d: model.doc.CadDocument, e: model.extended.Entities, src: Source, row: u64) -> Outcome {
     let h = e.hatches.view_of()
-    let solid = h.is_solid[row] || h.pattern_len[row] == 0u32
-    let pattern: Option<model.doc.CadDocument> = if solid { .None } else { edit.hatch.explode(e, row, std.num.min(s.limit, 200000u64)) }
+    let shaded = h.gradient[row] != 0u32 && e.hatch_gradients[h.gradient[row].to_u64() - 1u64].enabled
+    let solid = h.is_solid[row] || shaded || (h.pattern_name[row] == "SOLID" && (h.pattern_len[row] == 0u32 || h.is_mpolygon[row]))
     let (at, name) = grouped(mut s, mut d, src)
     let mark = d.order_kind.len()
-    if pattern is .Some(parts) {
-        if !parts.order_kind.is_empty() { adopt(mut s, mut d, parts, at, false) }
+    let line = at
+    if h.is_mpolygon[row] {
+        at.aci = h.fill_aci[row]
+        at.rgb = h.fill_rgb[row]
     }
-    if d.order_kind.len() == mark {
+    let outlined = h.is_mpolygon[row]
+    if solid { outlined = !hatch_fill(mut s, mut d, e, row, at) || outlined }
+    else if h.pattern_len[row] > 0u32 {
+        if edit.hatch.explode(e, row, std.num.min(s.limit, 200000u64)) is .Some(parts) { adopt(mut s, mut d, parts, at, false) }
+        else { outlined = true }
+    } else {
+        let scene = plot.render.named_pattern_lines(e, row)
+        scene_lines(mut s, mut d, scene, at)
+    }
+    if dashed_layer(d, at.layer) {
+        for j in mark..d.order_kind.len() { d.appearance.set_linetype(d.handle_at(j), "Continuous") }
+    }
+    if !outlined && d.order_kind.len() == mark {
+        line.layer = d.tables.intern_layer(UNPLOTTED_LAYER).id
+        outlined = true
+    }
+    if outlined {
         let rings = hatch_rings(e, row) ?? return .Drop("HATCH")
-        if rings.is_empty() { return .Drop("HATCH") }
-        if !solid || !hatch_fill(mut s, mut d, e, row, at, rings) { hatch_outline(mut s, mut d, e, row, at, rings) }
+        hatch_outline(mut s, mut d, e, row, line, rings)
     }
     if d.order_kind.len() == mark { return .Drop("HATCH") }
     close_group(mut s, mut d, src, name)
@@ -544,7 +539,7 @@ priv fn lower_hatch(mut s: State, mut d: model.doc.CadDocument, e: model.extende
 }
 
 priv fn lower_leader(mut s: State, mut d: model.doc.CadDocument, mut e: model.extended.Entities, src: Source, source: edit.leaders.Source, label: str) -> Outcome {
-    let parts = edit.leaders.explode(e, source, .Flatten, std.num.min(s.limit, 100000u64)) ?? return .Drop(label.clone())
+    let parts = edit.leaders.explode_styled(d.tables, e, source, .Flatten, std.num.min(s.limit, 100000u64)) ?? return .Drop(label.clone())
     let heads = plot.render.leader_parts(d, e, source, s.plan)
     let (at, name) = grouped(mut s, mut d, src)
     let mark = d.order_kind.len()
@@ -650,27 +645,24 @@ priv fn lower_mesh(mut s: State, mut d: model.doc.CadDocument, mut e: model.exte
     .Replace
 }
 
-priv fn lower_solid(mut s: State, mut d: model.doc.CadDocument, e: model.extended.Entities, src: Source, label: str) -> Outcome {
-    let record = e.modeler.get_view(src.handle) ?? return .Drop(label.clone())
-    let segments = 0u64
-    for wire in record.wires { if wire.points.len() > 1u64 { segments = segments + wire.points.len() - 1u64 } }
-    if segments == 0u64 || segments > 200000u64 { return .Drop(label.clone()) }
+priv fn lower_body(mut s: State, mut d: model.doc.CadDocument, e: model.extended.Entities, src: Source, row: u64, label: str) -> Outcome {
+    let reach = plot.render.drawn_body(d, e, row, 1.0).bounds
+    if !reach.valid { return .Drop(label.clone()) }
+    let size = std.f64.max(reach.max_x - reach.min_x, reach.max_y - reach.min_y)
+    let drawn = plot.render.drawn_body(d, e, row, std.f64.max(size / 10000.0, 0.000001))
+    if drawn.segment_count() == 0u64 || drawn.segment_count() > std.num.min(s.limit, 200000u64) { return .Drop(label.clone()) }
     let (at, name) = grouped(mut s, mut d, src)
-    for wire in record.wires {
-        let last = model.types.Vec3 {}
-        for i in 0u64..wire.points.len() {
-            let p = wire.points[i]
-            let q = if wire.transform {
-                v3(wire.x_axis.x * p.x + wire.y_axis.x * p.y + wire.z_axis.x * p.z + wire.translation.x,
-                    wire.x_axis.y * p.x + wire.y_axis.y * p.y + wire.z_axis.y * p.z + wire.translation.y,
-                    wire.x_axis.z * p.x + wire.y_axis.z * p.y + wire.z_axis.z * p.z + wire.translation.z)
-            } else { p }
-            if i > 0u64 && finite(last) && finite(q) { line_row(mut s, mut d, at, last, q) }
-            last = q
-        }
-    }
+    scene_lines(mut s, mut d, drawn, at)
     close_group(mut s, mut d, src, name)
     .Replace
+}
+
+priv fn scene_lines(mut s: State, mut d: model.doc.CadDocument, scene: plot.render.Scene, at: Source) {
+    for k in 0u64..scene.segment_count() {
+        let (x0, y0, x1, y1) = scene.segment(k)
+        let (z0, z1) = scene.segment_height(k)
+        line_row(mut s, mut d, at, v3(x0, y0, z0), v3(x1, y1, z1))
+    }
 }
 
 priv fn lower_table(mut s: State, mut d: model.doc.CadDocument, e: model.extended.Entities, src: Source, row: u64) -> Outcome {
@@ -752,6 +744,9 @@ priv fn source_of(d: model.doc.CadDocument, e: model.extended.Entities, raw: u64
         src.rgb = r.color_rgb[i]; src.weight = r.line_weight[i]; src.flags = r.flags[i]
     } else if t.kind == model.extended.KIND_VIEWPORT {
         src.flags = e.viewports.view_of().flags[i]
+    } else if t.kind == model.extended.KIND_SOLID3D {
+        let r = e.solid3ds.view_of()
+        src.rgb = r.color_rgb[i]; src.weight = r.line_weight[i]; src.flags = r.flags[i]
     } else if t.kind == model.extended.KIND_WIPEOUT {
         src.flags = e.wipeouts.view_of().flags[i]
     } else if t.kind == model.extended.KIND_TOLERANCE {
@@ -771,19 +766,13 @@ priv fn lower_raw(
         .None => {
             let start = d.raw_entities[raw].span_start
             if s.format == .R12Dxf && (d.legacy.contains(start) || d.version.is_pre_r13()) { return .Keep }
-            let src = Source { handle: d.raw_entities[raw].handle }
-            if label == "3DSOLID" || label == "REGION" || label == "BODY" || label.ends_with("SURFACE") {
-                src.owner = d.raw_entities[raw].owner
-                src.layer = d.raw_entities[raw].layer
-                src.aci = d.raw_entities[raw].color_aci
-                return lower_solid(mut s, mut d, e, src, label)
-            }
             return .Drop(label.clone())
         }
     }
     let src = source_of(d, e, raw, t)
     let i = t.row
     if t.kind == model.extended.KIND_MULTILEADER { return lower_leader(mut s, mut d, mut e, src, .MultiLeader(i), label) }
+    if t.kind == model.extended.KIND_SOLID3D { return lower_body(mut s, mut d, e, src, i, label) }
     if t.kind == model.extended.KIND_MESH { return lower_mesh(mut s, mut d, mut e, src, i) }
     if t.kind == model.extended.KIND_MLINE {
         let parts = edit.explode.mline(e, i, std.num.min(s.limit, 200000u64)) ?? return .Drop(label.clone())
@@ -830,6 +819,7 @@ priv fn lower_raw(
         let parts = edit.explode.wipeout(e, i, 100000u64) ?? return .Drop(label.clone())
         if parts.order_kind.is_empty() { return .Drop(label.clone()) }
         let (at, name) = grouped(mut s, mut d, src)
+        at.layer = d.tables.intern_layer(UNPLOTTED_LAYER).id
         adopt(mut s, mut d, parts, at, false)
         close_group(mut s, mut d, src, name)
         return .Replace
@@ -1070,13 +1060,14 @@ pub fn lower(mut d: model.doc.CadDocument, mut e: model.extended.Entities, forma
     let top = build_pictures(mut d, mut e, fresh)
     let s = State {
         format, limit, hidden: if d.entities_section_start == 0u32 { 2u16 } else { 1u16 },
-        plan: model.blocks.Plan.from_tables(d.tables), next: top + 4096u64, blocks: d.tables.block_records.len(), frame: if d.rays.len() > 0u64 { frame_of(d) } else { Frame {} },
+        plan: model.blocks.Plan.from_tables(d.tables), next: top + 4096u64, blocks: d.tables.block_records.len(), frame: if d.rays.len() > 0u64 { frame_of(d, e) } else { Frame {} },
     }
     for i in 0u64..d.tables.block_records.len() {
         let r = d.tables.block_records.get_view(model.tables.BlockId { id: i.to_u32() }) ?? continue
         s.names.insert(model.blocks.key(r.name), i)
     }
     s.stored = stored_graphics(e)
+    cut_covered(mut s, mut d, e, mut report)
     let count = d.order_kind.len()
     let kinds = Vec.with_capacity<u8>(count)
     let indices = Vec.with_capacity<u32>(count)
@@ -1155,7 +1146,8 @@ pub fn lower(mut d: model.doc.CadDocument, mut e: model.extended.Entities, forma
     d.handseed = s.next
     let after = targets_of(d, e)
     settle_layouts(mut s, mut d, mut e, mut report, after)
-    d.handseed = s.next
+    leave_unplotted(mut d, mut e, after, mut report)
+    d.handseed = bake_linetype_scales(mut d, mut e, s.next, mut report)
     let layer = 0u32
     for ord in 0u64..d.order_kind.len() {
         let flags_hidden = hidden_at(d, e, ord, s.hidden, after)
