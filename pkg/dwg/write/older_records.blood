@@ -2,8 +2,8 @@ namespace dwg.write
 
 priv const LINE_LIMIT: u64 = 250u64
 
-priv fn lines_record(h: u64, owner: u64, kind: i16, tag: str, m: model.entities.MText, value: str) -> model.objects.XRecord {
-    let record = model.objects.XRecord.new(h, owner)
+priv fn lines_record(kind: i16, tag: str, m: model.entities.MText, value: str) -> model.objects.XRecord {
+    let record = model.objects.XRecord.new(0u64, 0u64)
     record.entries.push((70i32, .I16(kind)))
     record.entries.push((70i32, .I16(0i16)))
     record.entries.push((70i32, .I16(0i16)))
@@ -43,7 +43,7 @@ priv fn lines_record(h: u64, owner: u64, kind: i16, tag: str, m: model.entities.
     record
 }
 
-priv fn attach_lines(mut a: model.attached.Attached, mut next: u64, host: u64, kind: i16, tag: str, m: model.entities.MText, value: str) {
+priv fn attach_record(mut a: model.attached.Attached, mut next: u64, host: u64, key: str, move record: model.objects.XRecord) {
     if host == 0u64 { return }
     if a.find(host) is .None { a.add(move model.attached.Item { handle: host, entity: true }) }
     let at = a.find(host) ?? return
@@ -58,14 +58,46 @@ priv fn attach_lines(mut a: model.attached.Attached, mut next: u64, host: u64, k
         .Dictionary(d) => d.clone(),
         _ => return,
     }
-    if grown.lookup("ACAD_MLATT") is .Some(_) { return }
-    grown.add_entry("ACAD_MLATT", next)
+    if grown.lookup(key) is .Some(_) { return }
+    grown.add_entry(key, next)
     a.items[held].body = .Dictionary(move grown)
-    a.add(move model.attached.Item { handle: next, class: "XRECORD", owner: directory, body: .Record(lines_record(next, directory, kind, tag, m, value)) })
+    record.handle = next
+    record.owner = directory
+    a.add(move model.attached.Item { handle: next, class: "XRECORD", owner: directory, body: .Record(move record) })
     next = next + 1u64
 }
 
-priv fn with_attribute_lines(d: model.doc.CadDocument, ext: model.extended.Entities, version: bits.version.Version, seed: u64) -> Option<model.attached.Attached> {
+priv const GRADIENT_APPS: [str; 2] = ["GradientColor1ACI", "GradientColor2ACI"]
+
+priv fn has_older_gradients(ext: model.extended.Entities, version: bits.version.Version) -> bool {
+    if version >= .AC1018 { return false }
+    for g in ext.hatch_gradients { if g.enabled { return true } }
+    false
+}
+
+priv fn gradient_index(g: model.extended.HatchGradient, last: bool) -> i16 {
+    if g.colors.is_empty() { return 7i16 }
+    let color = g.colors[if last { g.colors.len() - 1u64 } else { 0u64 }].color
+    if color.has_rgb { model.aci.indexed(color.index, (color.rgb & 0xFFFFFFu32).to_i32()) } else { color.index }
+}
+
+priv fn attach_gradient(mut a: model.attached.Attached, mut next: u64, host: u64, g: model.extended.HatchGradient) {
+    let record = model.objects.XRecord.new(0u64, 0u64)
+    record.entries.push((102i32, .Str("Gradient1")))
+    record.entries.push((1004i32, .Chunk(g.to_roundtrip())))
+    attach_record(mut a, mut next, host, "ACAD_XREC_ROUNDTRIP", move record)
+    let at = a.find(host) ?? return
+    for k in 0u64..2u64 {
+        let held = false
+        for app in a.items[at].apps { if std.text.eq_ignore_ascii_case(app.app_name, GRADIENT_APPS[k]) { held = true } }
+        if held { continue }
+        let data = model.xdata.AppXData.new(GRADIENT_APPS[k].clone())
+        data.values.push(.Int16(gradient_index(g, k == 1u64)))
+        a.items[at].apps.push(move data)
+    }
+}
+
+priv fn with_older_records(d: model.doc.CadDocument, ext: model.extended.Entities, version: bits.version.Version, seed: u64) -> Option<model.attached.Attached> {
     if version >= .AC1032 { return .None }
     let texts = ext.attribute_text.view_of()
     let defs = ext.attdefs.view_of()
@@ -73,19 +105,28 @@ priv fn with_attribute_lines(d: model.doc.CadDocument, ext: model.extended.Entit
     let held = false
     for index in defs.embedded_index { if index != 0u32 { held = true } }
     for index in rows.embedded_index { if index != 0u32 { held = true } }
-    if !held { return .None }
+    let fills = has_older_gradients(ext, version)
+    if !held && !fills { return .None }
     let a = d.attached.clone()
     let next = seed + 1u64
     for item in a.items { if item.handle >= next { next = item.handle + 1u64 } }
     for i in 0u64..ext.attdefs.len() {
         let index = defs.embedded_index[i].to_u64()
         if index == 0u64 || index > texts.len() { continue }
-        attach_lines(mut a, mut next, defs.handle[i], 4i16, defs.tag[i], texts[index - 1u64].mtext, defs.default_value[i])
+        attach_record(mut a, mut next, defs.handle[i], "ACAD_MLATT", lines_record(4i16, defs.tag[i], texts[index - 1u64].mtext, defs.default_value[i]))
     }
     for i in 0u64..ext.attribs.len() {
         let index = rows.embedded_index[i].to_u64()
         if index == 0u64 || index > texts.len() { continue }
-        attach_lines(mut a, mut next, rows.handle[i], 2i16, rows.tag[i], texts[index - 1u64].mtext, rows.value[i])
+        attach_record(mut a, mut next, rows.handle[i], "ACAD_MLATT", lines_record(2i16, rows.tag[i], texts[index - 1u64].mtext, rows.value[i]))
+    }
+    if fills {
+        let hatches = ext.hatches.view_of()
+        for i in 0u64..ext.hatches.len() {
+            let index = hatches.gradient[i].to_u64()
+            if index == 0u64 || index > ext.hatch_gradients.len() || !ext.hatch_gradients[index - 1u64].enabled { continue }
+            attach_gradient(mut a, mut next, hatches.handle[i], ext.hatch_gradients[index - 1u64])
+        }
     }
     .Some(move a)
 }
