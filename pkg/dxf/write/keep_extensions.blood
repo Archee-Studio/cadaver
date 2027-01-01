@@ -17,6 +17,7 @@ priv struct KeptRecord {
     handle: u64
     dictionary: u64
     owner: u64
+    reacting: bool
 }
 
 priv struct KeptFile {
@@ -32,6 +33,7 @@ priv struct Insertion {
     tail: u64
     tail_end: u64
     stop: u64
+    text: u64
 }
 
 priv fn kept_line(src: [u8], mut at: u64) -> (u64, u64) {
@@ -106,7 +108,7 @@ priv fn close_record(src: [u8], mut groups: Vec<KeptGroup>, mut records: Vec<Kep
         let name = groups[first + 1u64]
         area = if kept_is(src, name, "ENTITIES") || kept_is(src, name, "BLOCKS") { 1u8 } else if kept_is(src, name, "OBJECTS") { 2u8 } else if kept_is(src, name, "TABLES") { 3u8 } else { 0u8 }
     }
-    let record = KeptRecord { first: first, end: end, stop: stop, area: area, handle: 0u64, dictionary: 0u64, owner: 0u64 }
+    let record = KeptRecord { first: first, end: end, stop: stop, area: area, handle: 0u64, dictionary: 0u64, owner: 0u64, reacting: false }
     let braced = false
     let extension = false
     let data = false
@@ -117,6 +119,7 @@ priv fn close_record(src: [u8], mut groups: Vec<KeptGroup>, mut records: Vec<Kep
         if g.code == 102i64 {
             braced = g.from < g.to && src[g.from] == 123u8
             extension = braced && kept_is(src, g, "{ACAD_XDICTIONARY")
+            if braced && kept_is(src, g, "{ACAD_REACTORS") { record.reacting = true }
         } else if braced {
             if extension && g.code == 360i64 { record.dictionary = kept_hex(src, g.from, g.to) }
         } else if (g.code == 5i64 || g.code == 105i64) && record.handle == 0u64 {
@@ -127,7 +130,7 @@ priv fn close_record(src: [u8], mut groups: Vec<KeptGroup>, mut records: Vec<Kep
         k = k + 1u64
     }
     if section { record.handle = 0u64 }
-    if lean && area != 2u8 && !data && record.dictionary == 0u64 && !is_proxy(src, groups[first]) { groups.truncate(first) }
+    if lean && area != 2u8 && !data && record.dictionary == 0u64 && !record.reacting && !is_proxy(src, groups[first]) { groups.truncate(first) }
     else { records.push(record) }
 }
 
@@ -469,6 +472,56 @@ priv fn match_children(source: [u8], from: KeptFile, old: KeptRecord, written: [
     }
 }
 
+priv fn reactors_of(src: [u8], file: KeptFile, record: KeptRecord) -> (Vec<u64>, u64) {
+    let found = Vec.new<u64>()
+    if !record.reacting { return (found, 0u64) }
+    let inside = false
+    for k in record.first + 1u64..record.end {
+        let g = file.groups[k]
+        if g.code == 102i64 {
+            if inside { return (found, g.at) }
+            inside = kept_is(src, g, "{ACAD_REACTORS")
+        } else if inside && g.code == 330i64 { found.push(kept_hex(src, g.from, g.to)) }
+    }
+    (found, 0u64)
+}
+
+priv fn keep_reactors(
+    source: [u8], from: KeptFile, original: KeptRecord, written: [u8], into: KeptFile, record: KeptRecord,
+    used: Map<u64, u64>, renamed: Map<u64, u64>, mut texts: Vec<Vec<u8>>, mut edits: Vec<Insertion>,
+) {
+    let (present, end) = reactors_of(written, into, record)
+    if record.reacting && end == 0u64 { return }
+    let known = Map.new<u64, bool>()
+    for h in present { known.insert(h, true) }
+    let text = Vec.new<u8>()
+    for old in reactors_of(source, from, original).0 {
+        let target = renamed.lookup(old) ?? old
+        if target == 0u64 || known.contains(target) || !used.contains(target) { continue }
+        known.insert(target, true)
+        for c in std.bytes.of_str("330\n").view_of() { text.push(c) }
+        push_hex_line(mut text, target)
+        text.push(10u8)
+    }
+    if text.is_empty() { return }
+    let at = end
+    if at == 0u64 {
+        for k in record.first + 1u64..record.end {
+            let g = into.groups[k]
+            if g.code != 102i64 && g.code != 330i64 && g.code != 100i64 { continue }
+            at = g.at
+            break
+        }
+        if at == 0u64 { return }
+        let whole = std.bytes.of_str("102\n{ACAD_REACTORS\n")
+        for c in text { whole.push(c) }
+        for c in std.bytes.of_str("102\n}\n").view_of() { whole.push(c) }
+        text = move whole
+    }
+    texts.push(move text)
+    edits.push(Insertion { at, until: at, handle: 0u64, tail: 0u64, tail_end: 0u64, stop: 0u64, text: texts.len() })
+}
+
 priv fn class_numbers(from: [str], into: [str]) -> Map<i64, i64> {
     let places = Map.new<str, i64>()
     for i in 0u64..into.len() {
@@ -496,7 +549,7 @@ priv fn keep_data(source: [u8], from: KeptFile, original: KeptRecord, written: [
         if present.contains(model.blocks.key(std.bytes.to_str(source[name.from..name.to]) ?? "")) { continue }
         let stop = if k < original.end { from.groups[k].at } else { original.stop }
         if plain && !ascii(source[name.at..stop]) { continue }
-        trailing.push(Insertion { at: record.stop, until: record.stop, handle: 0u64, tail: first + 1u64, tail_end: k, stop })
+        trailing.push(Insertion { at: record.stop, until: record.stop, handle: 0u64, tail: first + 1u64, tail_end: k, stop, text: 0u64 })
     }
 }
 
@@ -564,10 +617,12 @@ pub fn keep_extensions(source: [u8], move written: Vec<u8>, narrow: bool) -> Vec
     }
     let tails = Map.new<u64, u64>()
     let proxies = Map.new<u64, u64>()
+    let reacting = Map.new<u64, u64>()
     let t = 0u64
     while t < from.records.len() {
         let record = from.records[t]
         if record.area == 1u8 && record.handle != 0u64 && proxy_class(source, from, record) is .Some(at) { proxies.insert(record.handle, at) }
+        if record.reacting && (record.area == 1u8 || record.area == 3u8) && record.handle != 0u64 { reacting.insert(record.handle, t) }
         if (record.area == 1u8 || record.area == 3u8) && record.handle != 0u64 && data_start(from, record) is .Some(_) { tails.insert(record.handle, t) }
         t = t + 1u64
     }
@@ -579,7 +634,7 @@ pub fn keep_extensions(source: [u8], move written: Vec<u8>, narrow: bool) -> Vec
             if name != "" { named.push(RootEntry { name_from: entry.name_from, name_to: entry.name_to, handle: entry.handle }) }
         }
     }
-    if wanted.len() == 0u64 && named.is_empty() && tails.len() == 0u64 && proxies.is_empty() { return written }
+    if wanted.len() == 0u64 && named.is_empty() && tails.len() == 0u64 && proxies.is_empty() && reacting.is_empty() { return written }
     let into = kept_file(written.view_of(), false)
     let used = Map.new<u64, u64>()
     i = 0u64
@@ -616,7 +671,7 @@ pub fn keep_extensions(source: [u8], move written: Vec<u8>, narrow: bool) -> Vec
         if proxies.lookup(original) is .Some(at) && proxy_class(written.view_of(), into, record) is .Some(k) {
             if class_name(source, from.groups[at], source_classes.view_of()) is .Some(name) { wanted_classes.insert(move name, true) }
             let until = if k + 1u64 < record.end { into.groups[k + 1u64].at } else { record.stop }
-            edits.push(Insertion { at: into.groups[k].at, until, handle: 0u64, tail: at + 1u64, tail_end: at + 1u64, stop: if from.groups[at].to + 1u64 < source.len() && source[from.groups[at].to] == 13u8 { from.groups[at].to + 2u64 } else { from.groups[at].to + 1u64 } })
+            edits.push(Insertion { at: into.groups[k].at, until, handle: 0u64, tail: at + 1u64, tail_end: at + 1u64, stop: if from.groups[at].to + 1u64 < source.len() && source[from.groups[at].to] == 13u8 { from.groups[at].to + 2u64 } else { from.groups[at].to + 1u64 }, text: 0u64 })
         }
         let dictionary = wanted.lookup(original) ?? continue
         if record.dictionary != 0u64 && record.dictionary != dictionary { continue }
@@ -639,7 +694,7 @@ pub fn keep_extensions(source: [u8], move written: Vec<u8>, narrow: bool) -> Vec
                 let g = into.groups[k]
                 if g.code == 102i64 { braced = g.from < g.to && written[g.from] == 123u8 }
                 if !braced && (g.code == 330i64 || g.code == 100i64) {
-                    edits.push(Insertion { at: g.at, until: g.at, handle: dictionary, tail: 0u64, tail_end: 0u64, stop: 0u64 })
+                    edits.push(Insertion { at: g.at, until: g.at, handle: dictionary, tail: 0u64, tail_end: 0u64, stop: 0u64, text: 0u64 })
                     break
                 }
                 k = k + 1u64
@@ -649,7 +704,7 @@ pub fn keep_extensions(source: [u8], move written: Vec<u8>, narrow: bool) -> Vec
             let k = record.first + 1u64
             while k + 2u64 < record.end {
                 if into.groups[k].code == 102i64 && kept_is(written.view_of(), into.groups[k], "{ACAD_XDICTIONARY") {
-                    edits.push(Insertion { at: into.groups[k].at, until: into.groups[k + 3u64].at, handle: 0u64, tail: 0u64, tail_end: 0u64, stop: 0u64 })
+                    edits.push(Insertion { at: into.groups[k].at, until: into.groups[k + 3u64].at, handle: 0u64, tail: 0u64, tail_end: 0u64, stop: 0u64, text: 0u64 })
                     break
                 }
                 k = k + 1u64
@@ -692,7 +747,7 @@ pub fn keep_extensions(source: [u8], move written: Vec<u8>, narrow: bool) -> Vec
                         if from.groups[k].from != item.name_from { continue }
                         let at = into.records[held].stop
                         let stop = if k + 2u64 < from.records[old].end { from.groups[k + 2u64].at } else { from.records[old].stop }
-                        edits.push(Insertion { at, until: at, handle: 0u64, tail: k + 1u64, tail_end: k + 2u64, stop })
+                        edits.push(Insertion { at, until: at, handle: 0u64, tail: k + 1u64, tail_end: k + 2u64, stop, text: 0u64 })
                     }
                 }
                 continue
@@ -714,7 +769,16 @@ pub fn keep_extensions(source: [u8], move written: Vec<u8>, narrow: bool) -> Vec
         }
         if !added.is_empty() {
             let at = target.stop
-            edits.push(Insertion { at: at, until: at, handle: 0u64, tail: 0u64, tail_end: 0u64, stop: 0u64 })
+            edits.push(Insertion { at: at, until: at, handle: 0u64, tail: 0u64, tail_end: 0u64, stop: 0u64, text: 0u64 })
+        }
+    }
+    let texts = Vec.new<Vec<u8>>()
+    if !reacting.is_empty() {
+        for record in into.records {
+            if record.area != 1u8 && record.area != 3u8 { continue }
+            let original = if record.area == 3u8 { sources.lookup(record.handle) ?? continue } else { record.handle }
+            let at = reacting.lookup(original) ?? continue
+            keep_reactors(source, from, from.records[at], written.view_of(), into, record, used, renamed, mut texts, mut edits)
         }
     }
     if edits.is_empty() && trailing.is_empty() && copied.is_empty() { return written }
@@ -732,13 +796,13 @@ pub fn keep_extensions(source: [u8], move written: Vec<u8>, narrow: bool) -> Vec
         if kept_is(written.view_of(), into.groups[k - 1u64], "$$HANDSEED") {
             let seed = into.groups[k]
             if kept_hex(written.view_of(), seed.from, seed.to) <= largest {
-                ordered.push(Insertion { at: seed.from, until: seed.to, handle: largest + 1u64, tail: 0u64, tail_end: 0u64, stop: 0u64 })
+                ordered.push(Insertion { at: seed.from, until: seed.to, handle: largest + 1u64, tail: 0u64, tail_end: 0u64, stop: 0u64, text: 0u64 })
             }
             break
         }
         k = k + 1u64
     }
-    edits.sort_by(|x, y| x.at.cmp(y.at))
+    edits.sort_by_key(|x| x.at * 2u64 + (if x.text == 0u64 { 1u64 } else { 0u64 }))
     let e = 0u64
     let r = 0u64
     while e < edits.len() || r < trailing.len() {
@@ -793,7 +857,9 @@ pub fn keep_extensions(source: [u8], move written: Vec<u8>, narrow: bool) -> Vec
             out.push(written[done])
             done = done + 1u64
         }
-        if edit.tail != 0u64 {
+        if edit.text != 0u64 {
+            for c in texts[edit.text - 1u64] { out.push(c) }
+        } else if edit.tail != 0u64 {
             push_kept(mut out, source, from, edit.tail - 1u64, edit.tail_end, edit.stop, renamed, numbers, true)
         } else if edit.until > edit.at && edit.handle != 0u64 {
             push_hex_line(mut out, edit.handle)
