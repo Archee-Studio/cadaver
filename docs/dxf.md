@@ -34,7 +34,7 @@ Each nonempty row in `bits/cjk_pages.blood` covers 256 codes. The first 64 bytes
 
 ## Text and columns
 
-The text value in memory contains actual line breaks. ASCII DXF uses caret escapes and binary DXF uses literal bytes. Long MTEXT values use group 3 continuations and a final group 1. Each part fits in 250 bytes, with complete UTF-8 characters and complete caret escapes.
+The text value in memory contains actual line breaks. ASCII DXF uses caret escapes and binary DXF uses literal bytes. Long MTEXT values use group 3 continuations and a final group 1. Each part fits in 250 bytes, with complete UTF-8 characters and complete caret escapes. Dimension override text uses the same caret escapes in group 1, including the R12 writer, so the stored value cannot split the following group-code lines. Leading and trailing spaces are kept (a single space suppresses dimension text).
 
 `TextRow.layout` holds thickness, generation flags and the extrusion normal. `MText.frame` holds the writing direction vector and normal. Its `layout` stores measured extents, line spacing and column settings. Its `background` holds fill, scale, colour and transparency. Manual column heights live in `MText.heights`. The direction vector takes precedence over group 50. Rotation in memory uses degrees.
 
