@@ -22,7 +22,7 @@ Only early output files were ever audited, in AutoCAD 2027 before the 0.0.1 rele
 
 - A cut-off DXF can open with what could be read and no warning. A damaged DWG can be refused. [`recover`](files.md#damaged-drawings) reports what it lost, and is newer than the 0.0.1 download.
 - `audit` on an opened DWG loads reachable attached objects (`read_attached(true)`), matching `acadrust` clean status on 31/37 public drawings; unreferenced records remain outside the reachable walk.
-- An entity type Cadaver does not read survives DXF to DXF. DWG and R12 output from that DXF leave it out and count it. Proxy and custom entities from a DWG can be left out too.
+- An entity type Cadaver does not read survives DXF to DXF. DWG and R12 output from that DXF leave it out and count it. A custom entity from a DWG, such as an AutoCAD Mechanical callout, is written to DXF as a proxy with its stored picture and data. It has not been opened in AutoCAD yet.
 - Constraints are stored data to Cadaver. It does not solve them or run dynamic block actions, so an edit does not move what a constraint ties to it. A DWG conversion can leave constraint groups and dynamic block data out, and counts them.
 - Extended block explode (`Explosion.insert_extended`) and dimension, hatch, leader, mesh, helix and table explosions work in DXF output. In-place DWG `explode` supports inserts, lightweight polylines, solids and 3D faces on R2004, R2010, R2013 and R2018.
 - Password protected R2004, R2010, R2013 and R2018 DWGs can be opened with `--password-file` (tested only with files Cadaver encrypted itself). Password protected R2007 drawings cannot be opened, and nothing is saved with a password.
