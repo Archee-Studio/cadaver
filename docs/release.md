@@ -35,7 +35,7 @@ Only early output files were ever audited, in AutoCAD 2027 before the 0.0.1 rele
 - Referenced raster images are drawn only from folders you name with `--image-dir`, beneath lines and fills.
 - Wipeouts mask lines, fills, referenced images and paper-space viewports drawn before them in PNG, SVG and PDF, but do not mask in a plot with `--xref`.
 - Without `--font-dir`, text is drawn in the built-in stroke font. With `--font-dir`, TrueType and OpenType fonts including CFF2 variable fonts (at default variation coordinates) are supported. Arrowhead blocks of approximated dimensions and annotation-scale leaders, complex annotation, clipped references and modeler surfaces can differ from the program that made the drawing.
-- The wgpu layer of `pkg/gpu` is tested with wgpu-native v29.0.1.1 on macOS and on x86_64 Linux with a software Vulkan driver. It has not run on a Linux graphics card or on Windows.
+- The wgpu layer of `pkg/gpu` is tested with wgpu-native v29.0.1.1 on macOS and on x86_64 Linux with a software Vulkan driver and on an AMD Radeon 780M. It has not run on Windows or on other Linux graphics cards.
 
 See [drawing formats](files.md), [plotting](plot.md), [layer states](layer-states.md), [dynamic blocks](dynamic-blocks.md), [Civil objects](civil.md), [Architecture](architecture.md) and [port progress](port.md). The port is in progress.
 
