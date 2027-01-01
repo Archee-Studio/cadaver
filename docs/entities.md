@@ -28,7 +28,7 @@ DIMSTYLE entries are in `tables.dim_styles` (scale, arrows, lines, text, toleran
 
 `edit.dimensions.build_blocks` builds pictures for linear, aligned, angular, radius and diameter dimensions from the document, extended entities, object store and handles. Angular and radial ones need the XY plane and closed or suppressed arrows; radial ones need matching arrows and reject negative center marks, horizontal labels above a landing and diameter lines through the center with DIMTOFL outside. Arrows can be closed, suppressed, oblique or architectural; ticks need a block and an XY dimension; text widths are estimated. The batch validates everything and reserves handles first: the document must support `edit.audit.reserve_extended`, and repeated handles, existing pictures, unsupported arrows and bad directions fail before any change. User-placed text stays.
 
-Associations: `Entities.dimension_links` rebuild extension dictionaries, DIMASSOC and reactors in R2018. Prepare links with `model.assoc.Dimension.empty`, `model.assoc.snap` and `retarget`; one association per dimension, up to four slots. Missing targets and invalid chains fail the write. DIMASSOC is read from DWG and DXF, and DXF export rebuilds links to core targets. Retargeting leaves the picture unchanged.
+Associations: `Entities.dimension_links` rebuild extension dictionaries, DIMASSOC and reactors in R2018. Prepare links with `model.assoc.Dimension.empty`, `model.assoc.snap` and `retarget`; one association per dimension, up to four slots. A link with a missing target or an invalid chain is left out. DIMASSOC is read from DWG and DXF, and DXF export rebuilds links to core targets. Retargeting leaves the picture unchanged.
 
 ## Lines, polylines and filled shapes
 
