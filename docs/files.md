@@ -46,13 +46,13 @@ A conversion that writes a drawing names what it left out. When a record of the 
 
 | Source | R2000 to R2007 DWG | R12 DWG and R12 DXF |
 | --- | --- | --- |
-| Multileader, multiline | block of lines, solids and text | block of lines, solids and text |
-| Mesh | polyface mesh, or a block of faces when it is too large | the same |
-| Helix | polyline | polyline |
+| Multileader, multiline | kept | block of lines, solids and text |
+| Mesh | kept | polyface mesh, or a block of faces when it is too large |
+| Helix | kept | polyline |
 | Lightweight polyline | kept | polyline with its bulges and widths |
 | Spline, ellipse | kept | polyline |
 | Ray, construction line | kept | line that ends near the drawing extents |
-| MTEXT | kept | one TEXT for each line |
+| MTEXT | kept, in R2000 with its background as extended data | one TEXT for each line |
 | Hatch, wipeout, leader | kept or counted as lost | block of lines and solids |
 | Solid, region, body, surface | counted as lost | block of the stored edges |
 | Table | counted as lost | its picture block, or lines and text |
