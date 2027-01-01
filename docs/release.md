@@ -43,7 +43,7 @@ See [drawing formats](files.md), [plotting](plot.md), [layer states](layer-state
 
 `VERSION` supplies the version number. Research preview tags are prereleases.
 
-1. Run `just version 0.0.4` with the intended version. Include `VERSION` and `pkg/model/release.blood` in the pull request. The latter supplies the product version embedded in DWG files. `just check` verifies they agree.
+1. Run `just version 0.0.4` with the intended version. Include `VERSION`, `pkg/model/release.blood` and every changed `package.blood` in the pull request. `release.blood` supplies the product version embedded in DWG files. `just check` verifies they agree.
 2. After it merges, tag that commit `v` and the version, for example `v0.0.4`.
 3. The release workflow checks the tag against `VERSION`, builds on `macos-15` (`macos-arm64`), `ubuntu-22.04` (`linux-x86_64`, glibc 2.35), and `ubuntu-22.04-arm` (`linux-arm64`, glibc 2.35) with Clang 18 / lld 18 on Linux, packages both the `cadaver` CLI and `libcadaver.a` + `cadaver.h` SDK staticlib, generates `cadaver.rb` and `checksums.txt`, and drafts the release.
 4. Review the draft, test the downloaded archives and publish as a GitHub prerelease titled `Cadaver <version> Research Preview`.
