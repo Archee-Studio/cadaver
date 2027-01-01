@@ -1,0 +1,241 @@
+namespace plot.legacy
+
+priv fn stored_graphics(e: model.extended.Entities) -> Map<u64, (bool, u64)> {
+    let out = Map.new<u64, (bool, u64)>()
+    for i in 0u64..e.cached_graphics.len() { out.insert(e.cached_graphics[i].handle, (false, i)) }
+    for i in 0u64..e.proxy_entities.len() { out.insert(e.proxy_entities[i].handle, (true, i)) }
+    let _ = out.remove(0u64)
+    out
+}
+
+priv fn lower_picture(mut s: State, mut d: model.doc.CadDocument, mut e: model.extended.Entities, handle: u64) -> bool {
+    let (proxy, i) = s.stored.lookup(handle) ?? return false
+    let paper = false
+    let invisible = false
+    let graphics = Vec.new<u8>()
+    let figure = Vec.new<Vec<model.types.Vec3>>()
+    let src = Source { handle }
+    if proxy {
+        let p = e.proxy_entities[i]
+        src.owner = p.owner; src.layer = p.layer; src.aci = p.color_aci; src.rgb = p.color_rgb; src.weight = p.line_weight
+        paper = p.paper; invisible = p.invisible
+        graphics = p.graphics.clone()
+    } else {
+        let c = e.cached_graphics[i]
+        src.owner = c.owner; src.layer = c.layer; src.aci = c.color_aci; src.rgb = c.color_rgb; src.weight = c.line_weight
+        paper = c.paper; invisible = c.invisible
+        if c.form is .Some(form) { figure = plot.render.figure_lines(form) }
+        graphics = c.graphics.clone()
+    }
+    if invisible { src.flags = s.hidden }
+    if paper && s.hidden == 2u16 { src.flags = src.flags | 1u16 }
+    let (at, name) = grouped(mut s, mut d, src)
+    let mark = d.order_kind.len()
+    if figure.is_empty() { draw_graphics(mut s, mut d, mut e, at, graphics.view_of()) }
+    for line in figure { draw_path(mut s, mut d, mut e, at, line.view_of(), model.transform.Mat4.identity(), false) }
+    if d.order_kind.len() == mark { return false }
+    close_group(mut s, mut d, src, name)
+    true
+}
+
+priv fn draw_graphics(mut s: State, mut d: model.doc.CadDocument, mut e: model.extended.Entities, base: Source, graphics: [u8]) {
+    if graphics.len() < 8u64 { return }
+    let at = base
+    let fill = false
+    let m = model.transform.Mat4.identity()
+    let stack = Vec.new<model.transform.Mat4>()
+    let ops = model.preview.Cursor.new(graphics)
+    while true {
+        let op = ops.next(graphics) ?? break
+        if op is .Polyline { points } { draw_path(mut s, mut d, mut e, at, points.view_of(), m, false) }
+        else if op is .PolylineWithNormal { vertices, normal: _ } { draw_path(mut s, mut d, mut e, at, vertices.view_of(), m, false) }
+        else if op is .LwPolyline { data } { draw_lightweight(mut s, mut d, at, data.view_of(), m) }
+        else if op is .Polygon { points } {
+            draw_path(mut s, mut d, mut e, at, points.view_of(), m, true)
+            if fill { draw_fill(mut s, mut d, at, points.view_of(), m) }
+        } else if op is .Fill { on } { fill = on }
+        else if op is .FillOff { fill = false }
+        else if op is .ColorIndex { color } {
+            at.aci = if color > 0u32 && color < 256u32 { color.to_i16() } else { base.aci }
+            at.rgb = if color > 0u32 && color < 256u32 { -1i32 } else { base.rgb }
+        } else if op is .Circle { center, radius, normal } {
+            draw_arc(mut s, mut d, mut e, at, center, radius, normal, normal.ocs_axes().0, TAU, m)
+        } else if op is .CircularArc { center, radius, normal, start_direction, sweep_angle, arc_type: _ } {
+            draw_arc(mut s, mut d, mut e, at, center, radius, normal, start_direction, sweep_angle, m)
+        } else if op is .UnicodeText { position, normal, direction, height, width_factor, oblique_angle, text } {
+            draw_text(mut s, mut d, at, position, normal, direction, height, width_factor, oblique_angle, text, m)
+        } else if op is .StyledUnicodeText { position, normal, direction, height, width_factor, oblique_angle, text } {
+            draw_text(mut s, mut d, at, position, normal, direction, height, width_factor, oblique_angle, text, m)
+        } else if op is .LegacyText { position, normal, direction, height, width_factor, oblique_angle, text, styled: _ } {
+            draw_text(mut s, mut d, at, position, normal, direction, height, width_factor, oblique_angle, std.text.from_utf8_slice(text.view_of()) ?? "", m)
+        } else if op is .PushTransform { matrix } {
+            stack.push(m.clone())
+            m = m.mul(model.transform.Mat4 {
+                m00: matrix[0], m01: matrix[1], m02: matrix[2], m03: matrix[3],
+                m10: matrix[4], m11: matrix[5], m12: matrix[6], m13: matrix[7],
+                m20: matrix[8], m21: matrix[9], m22: matrix[10], m23: matrix[11],
+                m30: matrix[12], m31: matrix[13], m32: matrix[14], m33: matrix[15],
+            })
+        } else if op is .PopTransform { m = stack.pop() ?? model.transform.Mat4.identity() }
+    }
+}
+
+priv fn draw_path(
+    mut s: State, mut d: model.doc.CadDocument, mut e: model.extended.Entities, at: Source,
+    points: [model.types.Vec3], m: model.transform.Mat4, closed: bool,
+) {
+    let placed = Vec.with_capacity<model.types.Vec3>(points.len() + 1u64)
+    for p in points {
+        let q = m.transform_point(p)
+        if finite(q) { placed.push(q) }
+    }
+    if placed.len() < 2u64 { return }
+    if closed && placed[0u64] != placed[placed.len() - 1u64] { placed.push(placed[0u64]) }
+    if placed.len() == 2u64 { line_row(mut s, mut d, at, placed[0u64], placed[1u64]) }
+    else { let _ = path(mut s, mut d, mut e, at, placed, model.types.Vec3.z_axis(), closed) }
+}
+
+priv fn draw_fill(mut s: State, mut d: model.doc.CadDocument, at: Source, points: [model.types.Vec3], m: model.transform.Mat4) {
+    let xs = Vec.new<f64>()
+    let ys = Vec.new<f64>()
+    for p in points {
+        let q = m.transform_point(p)
+        if !finite(q) { return }
+        xs.push(q.x)
+        ys.push(q.y)
+    }
+    if xs.len() < 3u64 { return }
+    let level = m.transform_point(points[0u64]).z
+    let sheet = plot.render.Scene.new()
+    plot.geom.triangulate_polygon(xs.view_of(), ys.view_of(), 0xFFFFFFFFu32, mut sheet)
+    let k = 0u64
+    while k + 2u64 < sheet.tri_idx.len() {
+        let a = sheet.vertex(sheet.tri_idx[k].to_u64())
+        let b = sheet.vertex(sheet.tri_idx[k + 1u64].to_u64())
+        let c = sheet.vertex(sheet.tri_idx[k + 2u64].to_u64())
+        let handle = s.handle()
+        let _ = d.push_solid(move model.entities.SolidRow {
+            handle, owner: at.owner, layer: at.layer, color_aci: at.aci, color_rgb: at.rgb, line_weight: at.weight, flags: at.flags,
+            x1: a.0, y1: a.1, z1: level, x2: b.0, y2: b.1, z2: level, x3: c.0, y3: c.1, z3: level, x4: c.0, y4: c.1, z4: level,
+        })
+        k = k + 3u64
+    }
+}
+
+priv fn draw_arc(
+    mut s: State, mut d: model.doc.CadDocument, mut e: model.extended.Entities, at: Source, center: model.types.Vec3, radius: f64,
+    normal: model.types.Vec3, direction: model.types.Vec3, sweep: f64, m: model.transform.Mat4,
+) {
+    if !(radius > 0.0) || !std.f64.is_finite(radius) || !std.f64.is_finite(sweep) || sweep == 0.0 { return }
+    let (x, y, _) = normal.ocs_axes()
+    let local = direction.to_ocs(normal)
+    let first = std.f64.atan2(local.y, local.x)
+    let u = m.transform_vector(x)
+    let v = m.transform_vector(y)
+    let c = m.transform_point(center)
+    let size = span(u, model.types.Vec3 {})
+    let even = std.f64.abs(span(v, model.types.Vec3 {}) - size) <= 1.0e-9 * size && std.f64.abs(dot(u, v)) <= 1.0e-9 * size * size
+    if !finite(c) || !finite(u) || !finite(v) { return }
+    if !even || !(size > 0.0) {
+        let turn = std.f64.max(0.0 - TAU, std.f64.min(TAU, sweep))
+        let count = std.num.clamp(std.f64.ceil(std.f64.abs(turn) / TAU * 96.0).to_u64(), 8u64, 96u64)
+        let points = Vec.with_capacity<model.types.Vec3>(count + 1u64)
+        for i in 0u64..count + 1u64 {
+            let (sn, cs) = std.f64.sin_cos(first + turn * i.to_f64() / count.to_f64())
+            points.push(v3(c.x + radius * (u.x * cs + v.x * sn), c.y + radius * (u.y * cs + v.y * sn), c.z + radius * (u.z * cs + v.z * sn)))
+        }
+        draw_path(mut s, mut d, mut e, at, points.view_of(), model.transform.Mat4.identity(), false)
+        return
+    }
+    let up = v3(u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x)
+    let (_, _, axis) = up.ocs_axes()
+    let middle = c.to_ocs(axis)
+    let handle = s.handle()
+    if std.f64.abs(sweep) >= TAU - 1.0e-9 {
+        let _ = d.push_circle(move model.entities.CircleRow {
+            handle, owner: at.owner, layer: at.layer, color_aci: at.aci, color_rgb: at.rgb, line_weight: at.weight, flags: at.flags,
+            cx: middle.x, cy: middle.y, cz: middle.z, radius: radius * size, nx: axis.x, ny: axis.y, nz: axis.z,
+        })
+        return
+    }
+    let (sn, cs) = std.f64.sin_cos(first)
+    let begin = v3(u.x * cs + v.x * sn, u.y * cs + v.y * sn, u.z * cs + v.z * sn).to_ocs(axis)
+    let from = std.f64.atan2(begin.y, begin.x)
+    let (low, high) = if sweep > 0.0 { (from, from + sweep) } else { (from + sweep, from) }
+    let _ = d.push_arc(move model.entities.ArcRow {
+        handle, owner: at.owner, layer: at.layer, color_aci: at.aci, color_rgb: at.rgb, line_weight: at.weight, flags: at.flags,
+        cx: middle.x, cy: middle.y, cz: middle.z, radius: radius * size, nx: axis.x, ny: axis.y, nz: axis.z,
+        start_angle: model.transform.normalize_angle(low) / DEG, end_angle: model.transform.normalize_angle(high) / DEG,
+    })
+}
+
+priv fn draw_lightweight(mut s: State, mut d: model.doc.CadDocument, at: Source, data: [u8], m: model.transform.Mat4) {
+    let path = model.preview.LwPath.decode(data) ?? return
+    if path.points.len() < 2u64 { return }
+    let (_, _, up) = (path.extrusion ?? model.types.Vec3.z_axis()).ocs_axes()
+    let wide = path.const_width ?? 0.0
+    let start = d.lw_verts.len()
+    for i in 0u64..path.points.len() {
+        let p = path.points[i]
+        let w = if i < path.widths.len() { path.widths[i] } else { model.types.Vec2 { x: wide, y: wide } }
+        d.lw_verts.push(move model.entities.LwVertex {
+            x: p.x, y: p.y, bulge: if i < path.bulges.len() { path.bulges[i] } else { 0.0 }, start_width: w.x, end_width: w.y,
+        })
+    }
+    let handle = s.handle()
+    let row = d.lwpolylines.len()
+    let _ = d.push_lwpolyline(move model.entities.LwPolyline {
+        handle, owner: at.owner, layer: at.layer, color_aci: at.aci, color_rgb: at.rgb, line_weight: at.weight, flags: at.flags,
+        poly_flags: if path.is_closed() { 1u16 } else { 0u16 }, elevation: path.elevation ?? 0.0, const_width: wide,
+        nx: up.x, ny: up.y, nz: up.z, vert_start: start.to_u32(), vert_len: path.points.len().to_u32(),
+    })
+    model.entities.apply_lwpolyline(mut d, row, m)
+}
+
+priv fn draw_text(
+    mut s: State, mut d: model.doc.CadDocument, at: Source, position: model.types.Vec3, normal: model.types.Vec3,
+    direction: model.types.Vec3, height: f64, width: f64, oblique: f64, text: str, m: model.transform.Mat4,
+) {
+    let (_, _, up) = normal.ocs_axes()
+    let along = m.transform_vector(direction)
+    let across = m.transform_vector(v3(up.y * direction.z - up.z * direction.y, up.z * direction.x - up.x * direction.z, up.x * direction.y - up.y * direction.x))
+    let length = span(direction, model.types.Vec3 {})
+    let tall = std.f64.abs(height) * span(across, model.types.Vec3 {}) / length
+    let stretch = span(along, model.types.Vec3 {}) / span(across, model.types.Vec3 {})
+    let p = m.transform_point(position)
+    if std.text.trim(text) == "" || !finite(p) || !(tall > 0.0) || !std.f64.is_finite(tall) || !std.f64.is_finite(oblique) { return }
+    let handle = s.handle()
+    let _ = d.push_text(move model.entities.TextRow {
+        handle, owner: at.owner, layer: at.layer, color_aci: at.aci, color_rgb: at.rgb, line_weight: at.weight, flags: at.flags,
+        x: p.x, y: p.y, z: p.z, ax: p.x, ay: p.y, az: p.z, height: tall, rotation: std.f64.atan2(along.y, along.x) / DEG,
+        width_factor: if std.f64.is_finite(width * stretch) && width > 0.0 { width * stretch } else { 1.0 }, oblique: oblique / DEG,
+        value: text.clone(), style: "Standard",
+    })
+}
+
+priv fn lower_tolerance(mut s: State, mut d: model.doc.CadDocument, e: model.extended.Entities, src: Source, row: u64) -> Outcome {
+    let (frame, labels) = plot.render.control_frame(d, e, row)
+    let t = e.tolerances.view_of()
+    let level = t.z[row]
+    let (at, name) = grouped(mut s, mut d, src)
+    let mark = d.order_kind.len()
+    for i in 0u64..frame.segment_count() {
+        let (x0, y0, x1, y1) = frame.segment(i)
+        let a = v3(x0, y0, level)
+        let b = v3(x1, y1, level)
+        if finite(a) && finite(b) { line_row(mut s, mut d, at, a, b) }
+    }
+    for label in labels {
+        if !finite(v3(label.x, label.y, label.height)) || !finite(v3(label.end_x, label.end_y, level)) { continue }
+        let handle = s.handle()
+        let _ = d.push_text(move model.entities.TextRow {
+            handle, owner: at.owner, layer: at.layer, color_aci: at.aci, color_rgb: at.rgb, line_weight: at.weight, flags: at.flags,
+            x: label.x, y: label.y, z: level, ax: label.end_x, ay: label.end_y, az: level, height: label.height,
+            rotation: std.f64.atan2(label.end_y - label.y, label.end_x - label.x) / DEG, halign: 5i16,
+            value: label.text.clone(), style: "Standard",
+        })
+    }
+    if d.order_kind.len() == mark { return .Drop("TOLERANCE") }
+    close_group(mut s, mut d, src, name)
+    .Replace
+}
