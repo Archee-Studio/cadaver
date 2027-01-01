@@ -73,7 +73,7 @@ Package {
 - `Drawing.export_model_parts(drw) -> Vec<plot.glb.PartExport> fails { Error }`
 - `Drawing.picture(drw, width, height, styled)`, `compile_into(drw, tol, mut scene)`, `sheet_picture(drw, block, width, height)`, `ctb_scene(drw, index, data)`
 - `Drawing.layout_names()`, `layout_block(name)`, `layout_window(block)`, `layout_scene(index)`
-- `Drawing.bind_shx(file, bytes)`, `shape_files()`, `bind_shape_style(index, bytes)`, `check_shape_numbers()`
+- `Drawing.bind_shx(file, bytes)`, `shape_files()`, `bind_shape_style(index, bytes)`, `number_shapes()`
 - `Drawing.bind_underlay(path, data)`, `bind_dwf(path, data)`
 
 Attach external references, fonts, linked images, or highlights through the `Drawing` fields `xref_files`, `fonts`, `image_files`, and `selection` before plotting.
