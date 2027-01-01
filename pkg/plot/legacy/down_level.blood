@@ -59,12 +59,14 @@ priv struct State {
     blocks: u64
     serial: u64 = 0u64
     frame: Frame
+    plan: model.blocks.Plan
     names: Map<str, u64> = Map.new<str, u64>()
     handles: Map<u64, bool> = Map.new<u64, bool>()
     held: Vec<u64> = Vec.new<u64>()
+    stored: Map<u64, (bool, u64)> = Map.new<u64, (bool, u64)>()
 }
 
-priv fn State.handle(mut s: State) -> u64 {
+fn State.handle(mut s: State) -> u64 {
     let h = s.next
     s.next = s.next + 1u64
     h
@@ -372,11 +374,18 @@ priv fn adopt(mut s: State, mut d: model.doc.CadDocument, parts: model.doc.CadDo
             })
         } else if kind == model.entities.KIND_MTEXT {
             let v = parts.mtexts.view_of()
+            if s.format != .Legacy && plot.mtext.explode(parts, k, s.limit) is .Some(lines) {
+                if !lines.order_kind.is_empty() {
+                    adopt(mut s, mut d, lines, at, true)
+                    continue
+                }
+            }
             let h = s.handle()
             let _ = d.push_mtext(move model.entities.MText {
                 handle: h, owner: at.owner, layer: v.layer[k], color_aci: v.color_aci[k], color_rgb: v.color_rgb[k],
                 line_weight: at.weight, flags: at.flags, x: v.x[k], y: v.y[k], z: v.z[k], height: v.height[k],
                 rect_width: v.rect_width[k], rotation: v.rotation[k], value: v.value[k].clone(), style: v.style[k].clone(),
+                attachment: v.attachment[k], frame: v.frame[k], layout: v.layout[k],
             })
         } else if kind == model.entities.KIND_SOLID || kind == model.entities.KIND_FACE3D {
             let v = parts.solids.view_of()
@@ -537,16 +546,42 @@ priv fn lower_hatch(mut s: State, mut d: model.doc.CadDocument, e: model.extende
 
 priv fn lower_leader(mut s: State, mut d: model.doc.CadDocument, mut e: model.extended.Entities, src: Source, source: edit.leaders.Source, label: str) -> Outcome {
     let parts = edit.leaders.explode(e, source, .Flatten, std.num.min(s.limit, 100000u64)) ?? return .Drop(label.clone())
-    if parts.doc.order_kind.is_empty() && parts.spline_positions.is_empty() { return .Drop(label.clone()) }
+    let heads = plot.render.leader_parts(d, e, source, s.plan)
     let (at, name) = grouped(mut s, mut d, src)
     let mark = d.order_kind.len()
     adopt(mut s, mut d, parts.doc, at, true)
     for i in 0u64..parts.geometry.splines.len() {
         let _ = path(mut s, mut d, mut e, at, spline_points(parts.geometry, i), model.types.Vec3.z_axis(), true)
     }
+    let pen = at
+    if parts.doc.lines.len() > 0u64 {
+        let lines = parts.doc.lines.view_of()
+        pen.aci = lines.color_aci[0u64]
+        pen.rgb = lines.color_rgb[0u64]
+    }
+    lower_leader_parts(mut s, mut d, pen, heads.view_of())
     if d.order_kind.len() == mark { return .Drop(label.clone()) }
     close_group(mut s, mut d, src, name)
     .Replace
+}
+
+priv fn lower_leader_parts(mut s: State, mut d: model.doc.CadDocument, at: Source, parts: [plot.render.LeaderPart]) {
+    for part in parts {
+        let handle = s.handle()
+        if part.block == "" {
+            let _ = d.push_solid(move model.entities.SolidRow {
+                handle, owner: at.owner, layer: at.layer, color_aci: at.aci, color_rgb: at.rgb, line_weight: at.weight, flags: at.flags,
+                x1: part.at.x, y1: part.at.y, z1: part.at.z, x2: part.left.x, y2: part.left.y, z2: part.at.z,
+                x3: part.right.x, y3: part.right.y, z3: part.at.z, x4: part.right.x, y4: part.right.y, z4: part.at.z,
+            })
+        } else {
+            let _ = d.push_insert(move model.entities.InsertRow {
+                handle, owner: at.owner, layer: at.layer, color_aci: at.aci, color_rgb: at.rgb, line_weight: at.weight, flags: at.flags,
+                block_name: part.block.clone(), x: part.at.x, y: part.at.y, z: part.at.z,
+                sx: part.scale.x, sy: part.scale.y, sz: part.scale.z, rotation: part.angle / DEG,
+            })
+        }
+    }
 }
 
 priv fn face_mesh(mut s: State, mut d: model.doc.CadDocument, mut e: model.extended.Entities, src: Source, row: u64) -> bool {
@@ -720,6 +755,9 @@ priv fn source_of(d: model.doc.CadDocument, e: model.extended.Entities, raw: u64
         src.flags = e.viewports.view_of().flags[i]
     } else if t.kind == model.extended.KIND_WIPEOUT {
         src.flags = e.wipeouts.view_of().flags[i]
+    } else if t.kind == model.extended.KIND_TOLERANCE {
+        let r = e.tolerances.view_of()
+        src.rgb = r.color_rgb[i]; src.weight = r.line_weight[i]; src.flags = r.flags[i]
     }
     src
 }
@@ -771,13 +809,22 @@ priv fn lower_raw(
         return .Drop(label.clone())
     }
     if t.kind == model.extended.KIND_HATCH { return lower_hatch(mut s, mut d, e, src, i) }
+    if t.kind == model.extended.KIND_TOLERANCE { return lower_tolerance(mut s, mut d, e, src, i) }
     if t.kind == model.extended.KIND_LEADER { return lower_leader(mut s, mut d, mut e, src, .Leader(i), label) }
     if t.kind == model.extended.KIND_TABLE { return lower_table(mut s, mut d, e, src, i) }
     if t.kind == model.extended.KIND_DIMENSION {
         let v = e.dimensions.view_of()
         let block = v.block_name[i].clone()
         let pictured = block != "" && s.names.contains(model.blocks.key(block))
-        if !pictured { return .Drop(label.clone()) }
+        if !pictured {
+            let parts = edit.dimensions.explode_plain(d.tables, e, i) ?? return .Drop(label.clone())
+            let (at, name) = grouped(mut s, mut d, src)
+            let mark = d.order_kind.len()
+            adopt(mut s, mut d, parts, at, true)
+            if d.order_kind.len() == mark { return .Drop(label.clone()) }
+            close_group(mut s, mut d, src, name)
+            return .Replace
+        }
         if v.dim_type[i] <= 6u8 { return .Keep }
         place_block(mut s, mut d, src, block, 0.0, 0.0, 0.0, 0.0)
         return .Replace
@@ -851,7 +898,8 @@ priv fn set_owner(
     let i = d.order_index[ord].to_u64()
     if kind == model.entities.KIND_RAW {
         let t = targets.lookup(d.raw_entities[i].handle) ?? return false
-        if t.kind != model.extended.KIND_POLYLINE && t.kind != model.extended.KIND_DIMENSION { return false }
+        if t.kind != model.extended.KIND_POLYLINE && t.kind != model.extended.KIND_DIMENSION
+            && t.kind != model.extended.KIND_ATTDEF && t.kind != model.extended.KIND_SHAPE { return false }
         e.set_owner(t, owner)
     }
     model.entities.assign_owner(mut d, kind, i, owner)
@@ -1029,12 +1077,13 @@ pub fn lower(mut d: model.doc.CadDocument, mut e: model.extended.Entities, forma
     if older { top = build_pictures(mut d, mut e, top) }
     let s = State {
         format, limit, hidden: if d.entities_section_start == 0u32 { 2u16 } else { 1u16 },
-        next: top + 4096u64, blocks: d.tables.block_records.len(), frame: if d.rays.len() > 0u64 { frame_of(d) } else { Frame {} },
+        plan: model.blocks.Plan.from_tables(d.tables), next: top + 4096u64, blocks: d.tables.block_records.len(), frame: if d.rays.len() > 0u64 { frame_of(d) } else { Frame {} },
     }
     for i in 0u64..d.tables.block_records.len() {
         let r = d.tables.block_records.get_view(model.tables.BlockId { id: i.to_u32() }) ?? continue
         s.names.insert(model.blocks.key(r.name), i)
     }
+    if older { s.stored = stored_graphics(e) }
     let count = d.order_kind.len()
     let kinds = Vec.with_capacity<u8>(count)
     let indices = Vec.with_capacity<u32>(count)
@@ -1050,6 +1099,7 @@ pub fn lower(mut d: model.doc.CadDocument, mut e: model.extended.Entities, forma
             label = d.raw_entities[idx].type_name.clone()
             origin = d.raw_entities[idx].handle
             outcome = lower_raw(mut s, mut d, mut e, idx, targets.lookup(origin))
+            if older && outcome is .Drop(_) && lower_picture(mut s, mut d, mut e, origin) { outcome = .Replace }
         } else if older && kind == model.entities.KIND_MTEXT {
             let v = d.mtexts.view_of()
             label = "MTEXT"
