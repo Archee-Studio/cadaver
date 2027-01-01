@@ -443,7 +443,7 @@ struct SurfacePatch {
     north: vec4<f32>,
 }
 
-@group(2) @binding(0)
+@group(1) @binding(0)
 var<storage, read> patches: array<SurfacePatch>;
 
 struct SurfaceOut {

@@ -29,6 +29,7 @@ Change the documentation in the same pull request when a decision changes.
 | `examples/headless-pipeline` | 100k-entity headless open, query, binary delta patch, diff, and plot showcase |
 | `examples/entity-atlas` | full CAD entity gallery matching acadrust's entity atlas |
 | `examples/gpu-plot` | a drawing drawn on the graphics card and saved as PNG, macOS only |
+| `examples/wgpu-plot` | the same through wgpu-native, and the only package that links it |
 | `docs` | how each part works |
 
 ## Read before you change
@@ -54,7 +55,7 @@ Change the documentation in the same pull request when a decision changes.
 
 ## Rules
 
-- All CAD core packages (`app`, `pkg/*`, `bench/*`, `examples/*`) are 100% pure Blood — zero C files, zero Rust in `pkg/`. Only `pkg/gpu` (system graphics library) and `pkg/ffi` (C-ABI staticlib export surface) declare `ffi`, and `app` does not depend on either. `sdk/rust` and `sdk/python` hold optional thin host bindings over `pkg/ffi`.
+- All CAD core packages (`app`, `pkg/*`, `bench/*`, `examples/*`) are 100% pure Blood — zero C files, zero Rust in `pkg/`. Only `pkg/gpu` (system graphics library), `examples/wgpu-plot` (links wgpu-native) and `pkg/ffi` (C-ABI staticlib export surface) declare `ffi`, and `app` does not depend on any of them. `sdk/rust` and `sdk/python` hold optional thin host bindings over `pkg/ffi`.
 - Only `app` can touch files in production. The benchmark reads its input before timing. Every package in `pkg` works on bytes it is given, so a bad drawing can do nothing else.
 - A drawing is untrusted. It can be wrong, huge or hostile, and it must never crash Cadaver.
 - What Cadaver does not understand, it keeps and writes back unchanged.

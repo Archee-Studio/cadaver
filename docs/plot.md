@@ -148,6 +148,17 @@ blood build gpu_plot.main --release -o gpu_plot
 ./gpu_plot plan.dwg plan.png 1600 1200
 ```
 
-The package is optional: `app` does not depend on it, so the `cadaver` command makes no foreign calls. Only macOS has a device layer, written for Metal. `shader.wgsl` is kept beside it for a layer on Linux and Windows, which is not written. The camera, instances, atlas and buffers need no device.
+The package is optional: `app` does not depend on it, so the `cadaver` command makes no foreign calls. `Device.Metal` draws on macOS. `Device.Wgpu` draws through the shared wgpu-native library v29.0.1.1, and its shader is `shader.wgsl`. Both call their library directly, without `std.Unsafe`. The camera, instances, atlas and buffers need no device.
+
+`pkg/gpu` names the wgpu functions but links no wgpu library, so a build or test that does not use `Device.Wgpu` does not need one. `examples/wgpu-plot` is the package that links it, on Linux and macOS. Download the [release](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1) for your computer, check its SHA-256 against the one on that page, and put its `lib` folder in `examples/wgpu-plot`, where git ignores it:
+
+```sh
+blood build wgpu_plot.main --release -o wgpu_plot
+LD_LIBRARY_PATH=examples/wgpu-plot/lib ./wgpu_plot plan.dwg plan.png 1600 1200
+```
+
+On macOS the variable is `DYLD_LIBRARY_PATH`. Linux also needs a Vulkan driver, and without one the program reports that there is no GPU device. An object the driver refuses for its size gives `TooLarge`, any other refusal gives `Refused` with the reason from wgpu, and neither ends the program.
+
+To use it in your own program, copy the `ffi` block of `examples/wgpu-plot/package.blood`, depend on `gpu` with `allow_ffi: true`, and provide `gpu.Wgpu`, `gpu.WgpuCallback`, `gpu.WgpuMemory` and then `gpu.Device.Wgpu`.
 
 The scene carries line segments and triangles, so circles, splines and text reach the card as segments at the chosen tolerance. `Batch` also takes arcs, NURBS, spheres, tori and glyph runs from a caller that has them. Picking, panning and a window belong to the caller.
