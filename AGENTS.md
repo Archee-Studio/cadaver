@@ -70,4 +70,4 @@ Change the documentation in the same pull request when a decision changes.
 
 ## Check
 
-`just check` needs [just](https://just.systems) and [Bun](https://bun.sh). Install Blood 0.0.25 and run `blood pkg fetch` first. The check covers layout, links, source comments, compilation, lint and release tests. Linux CI runs the suite. Windows CI checks the repository layout and source files. GitHub runs it after the merge, and before that only for a pull request from a fork, once one of us starts it.
+`just check` needs [just](https://just.systems) and [Bun](https://bun.sh). Install Blood 0.0.30 and run `blood pkg fetch` first. The check covers layout, links, source comments, compilation, lint and release tests. Linux CI runs the suite. Windows CI checks the repository layout and source files. GitHub runs it after the merge, and before that only for a pull request from a fork, once one of us starts it.

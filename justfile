@@ -21,23 +21,23 @@ install-blood:
     arch=$(uname -m)
     case "$os-$arch" in
       Linux-x86_64)
-        pkg="blood-0.0.25-linux-x86_64.tar.gz"
-        sha="0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
+        pkg="blood-0.0.30-linux-x86_64.tar.gz"
+        sha="634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
         ;;
       Linux-aarch64|Linux-arm64)
-        pkg="blood-0.0.25-linux-arm64.tar.gz"
-        sha="68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249"
+        pkg="blood-0.0.30-linux-arm64.tar.gz"
+        sha="db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387"
         ;;
       Darwin-arm64)
-        pkg="blood-0.0.25-macos-arm64.tar.gz"
-        sha="d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566"
+        pkg="blood-0.0.30-macos-arm64.tar.gz"
+        sha="302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed"
         ;;
       *)
         echo "unsupported host: $os-$arch" >&2
         exit 1
         ;;
     esac
-    curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v0.0.25/$pkg"
+    curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v0.0.30/$pkg"
     if command -v sha256sum >/dev/null 2>&1; then
       printf '%s  %s\n' "$sha" "$RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
     else
