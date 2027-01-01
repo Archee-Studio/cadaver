@@ -65,7 +65,7 @@ R2000 layouts do not list their viewports. R13 and R14 paper viewports take thei
 
 `dxf-binary` writes binary DXF. Extended entity serialization covers the fields in the model; complex leader contexts, table styles, mesh property overrides and multiline formatting can hold more.
 
-A text DXF written from a text DXF keeps the extended data and the extension dictionary of each entity and table record, with the dictionaries, records and draw order it owns. References follow a table record or named object that takes a new handle, and a proxy keeps its class. A reference that cannot be kept is removed, so no entity names a missing dictionary. Entries of the named object dictionary are kept when they hold only dictionaries, records, styles, proxies, and image or underlay definitions.
+A text DXF written from a text DXF keeps the extended data and the extension dictionary of each entity and table record, with the dictionaries, records and draw order it owns. References follow a table record or named object that takes a new handle, and a proxy keeps its class. Persistent reactors, such as the group, hatch, leader or dimension link that follows an entity, stay when their target is written. A reference that cannot be kept is removed, so no entity names a missing dictionary. Entries of the named object dictionary are kept when they hold only dictionaries, records, styles, proxies, and image or underlay definitions.
 
 An R2018 DWG written from an R2018 DWG with no solids keeps the data store section `AcDb:AcDsPrototype_1b` byte for byte. With solids, the section is built from them.
 
