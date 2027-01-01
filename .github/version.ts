@@ -1,16 +1,27 @@
-import { writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+const root = join(import.meta.dir, "..");
+
 export const source = "pkg/model/release.blood";
+
+export const manifests = ["app/package.blood", ...readdirSync(join(root, "pkg")).sort().map((name) => `pkg/${name}/package.blood`)];
 
 export function versionSource(value: string) {
   if (!/^\d+\.\d+\.\d+$/.test(value)) throw new Error("Use a version such as 0.0.1");
   return `namespace model.release\n\npub const VERSION: str = "${value}"\n`;
 }
 
+export function versionedManifest(text: string, value: string) {
+  const bare = text.replace(/^    version: "[^"]*"\n/m, "");
+  return bare.replace(/^(    name: "[^"]+"\n)/m, `$1    version: "${value}"\n`);
+}
+
 if (import.meta.main) {
-  const root = join(import.meta.dir, "..");
   const value = process.argv[2] ?? "";
   writeFileSync(join(root, source), versionSource(value));
   writeFileSync(join(root, "VERSION"), value + "\n");
+  for (const path of manifests) {
+    writeFileSync(join(root, path), versionedManifest(readFileSync(join(root, path), "utf8"), value));
+  }
 }

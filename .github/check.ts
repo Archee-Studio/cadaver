@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { problems as portProblems } from "./progress";
-import { source, versionSource } from "./version";
+import { manifests, source, versionedManifest, versionSource } from "./version";
 
 const root = join(import.meta.dir, "..");
 const read = (path: string) => readFileSync(join(root, path), "utf8");
@@ -23,6 +23,10 @@ for (const name of new Set(files.map((path) => path.split("/")[0] ?? path))) {
 
 const version = read("VERSION").trim();
 if (read(source) !== versionSource(version)) problems.push(`Run just version ${version} to sync the DWG product version`);
+for (const path of manifests) {
+  const text = read(path);
+  if (!text.includes(`    version: "${version}"\n`) || versionedManifest(text, version) !== text) problems.push(`${path} is not at ${version}; run just version ${version}`);
+}
 
 for (const path of files.filter((name) => name.endsWith(".md"))) {
   for (const [, link = ""] of read(path).matchAll(/(?:\]\(|(?:src|srcset|href)=")([^)"\s]+)/g)) {
