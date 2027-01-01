@@ -1,6 +1,7 @@
 namespace dxf.write
 
 priv struct Keeping {
+    spaces: Map<u64, u64> = Map.new<u64, u64>()
     moved: Map<u64, u64> = Map.new<u64, u64>()
     held: Map<u64, bool> = Map.new<u64, bool>()
     queue: Vec<(u64, u64, u64)> = Vec.new<(u64, u64, u64)>()
@@ -20,6 +21,7 @@ priv struct Spot {
 priv struct Survey {
     found: Map<u64, Spot> = Map.new<u64, Spot>()
     missing: Map<u64, bool> = Map.new<u64, bool>()
+    spaces: Map<str, u64> = Map.new<str, u64>()
     classes: Map<str, bool> = Map.new<str, bool>()
     seed_from: u64 = 0u64
     seed_to: u64 = 0u64
@@ -45,6 +47,10 @@ priv fn section_at(src: [u8], name: str, from: u64, back: bool) -> Option<u64> {
         } else { i = i + 1u64 }
     }
     .None
+}
+
+priv fn is_space(name: str) -> bool {
+    name == "*MODEL_SPACE" || name == "*PAPER_SPACE"
 }
 
 priv fn Survey.scan(mut s: Survey, src: [u8], from: u64, stop: u64) {
@@ -103,7 +109,10 @@ priv fn Survey.scan(mut s: Survey, src: [u8], from: u64, stop: u64) {
             owner = kept_hex(src, x, y)
             if section == "OBJECTS" && kind == "DICTIONARY" && owner == 0u64 && s.root == 0u64 { top = true }
         } else if code == 100i64 { if spot == 0u64 { spot = start } }
-        else if top && code == 3i64 {
+        else if kind == "BLOCK_RECORD" && code == 2i64 && handle != 0u64 {
+            let name = model.blocks.key(std.bytes.to_str(src[x..y]) ?? "")
+            if is_space(name) { s.spaces.insert(move name, handle) }
+        } else if top && code == 3i64 {
             s.names.insert(model.blocks.key(std.bytes.to_str(src[x..y]) ?? ""), true)
         }
     }
@@ -148,6 +157,7 @@ priv fn Keeping.adopt(mut k: Keeping, a: model.attached.Attached, used: Map<u64,
 
 priv fn Keeping.target(k: Keeping, used: Map<u64, Spot>, source: u64) -> u64 {
     if k.moved.lookup(source) is .Some(h) { return h }
+    if k.spaces.lookup(source) is .Some(h) { return h }
     if used.contains(source) { source } else { 0u64 }
 }
 
@@ -259,12 +269,7 @@ priv fn Keeping.emit(k: Keeping, a: model.attached.Attached, used: Map<u64, Spot
         }
         .Order(table) => {
             push_str(mut out, 100i64, "AcDbSortentsTable")
-            let block = 0u64
-            for row in table.entries {
-                let found = used.lookup(row.1) ?? continue
-                block = found.owner
-                break
-            }
+            let block = k.target(used, table.block_owner_handle)
             push_hex(mut out, 330i64, if block != 0u64 { block } else { table.block_owner_handle })
             for row in table.entries {
                 if !used.contains(row.1) { continue }
@@ -308,6 +313,45 @@ priv fn missing_classes(mut known: Map<str, bool>, wanted: [(str, str, i64)], mu
     }
 }
 
+priv fn push_lines(mut out: Vec<u8>, src: [u8], from: u64, stop: u64) {
+    for at in from..stop { if src[at] != 13u8 { out.push(src[at]) } }
+}
+
+fn keep_stored_data(source: [u8], move written: Vec<u8>) -> Vec<u8> {
+    let plain = Vec.with_capacity<u8>(source.len())
+    push_lines(mut plain, source, 0u64, source.len())
+    let src = plain.view_of()
+    let start = section_at(src, "ACDSDATA", 0u64, true) ?? return written
+    if section_at(written.view_of(), "ACDSDATA", 0u64, true) is .Some(_) { return written }
+    let end = written.len()
+    if end < 6u64 || !model.types.is_same(written[end - 6u64..end], "0\nEOF\n") { return written }
+    let s = Survey {}
+    s.scan(written.view_of(), 0u64, end)
+    let out = Vec.with_capacity<u8>(end + src.len() - start)
+    out.push_bytes(written[0u64..end - 6u64])
+    let at = start
+    let record = start
+    let orphan = false
+    while at < src.len() {
+        let here = at
+        let (a, b) = kept_line(src, mut at)
+        if at >= src.len() { return written }
+        let code = kept_code(src, a, b)
+        let (x, y) = kept_line(src, mut at)
+        if code == 0i64 {
+            if !orphan { out.push_bytes(src[record..here]) }
+            record = here
+            orphan = false
+            if model.types.is_same(src[x..y], "ENDSEC") {
+                out.push_bytes(src[here..at])
+                out.push_bytes(written[end - 6u64..end])
+                return move out
+            }
+        } else if code == 320i64 && !s.found.contains(kept_hex(src, x, y)) { orphan = true }
+    }
+    written
+}
+
 fn keep_objects(d: model.doc.CadDocument, move written: Vec<u8>) -> Vec<u8> {
     let a = d.attached
     let top = a.find(a.root) ?? return written
@@ -330,6 +374,10 @@ fn keep_objects(d: model.doc.CadDocument, move written: Vec<u8>) -> Vec<u8> {
     k.next = std.num.max(kept_hex(src, s.seed_from, s.seed_to), 1u64)
     for item in a.items { k.next = std.num.max(k.next, item.handle + 1u64) }
     let used = s.found.clone()
+    for block in d.tables.block_records.values_view() {
+        let key = model.blocks.key(block.name)
+        if block.handle != 0u64 && is_space(key) && s.spaces.lookup(key) is .Some(h) { k.spaces.insert(block.handle, h) }
+    }
 
     let named = std.bytes.Bytes.new()
     if a.items[top].body is .Dictionary(found) {
@@ -345,9 +393,10 @@ fn keep_objects(d: model.doc.CadDocument, move written: Vec<u8>) -> Vec<u8> {
     let hosts = Vec.new<(u64, u64)>()
     for i in 0u64..a.items.len() {
         if !(a.items[i].body is .Host) { continue }
-        let spot = used.lookup(a.items[i].handle) ?? continue
+        let host = k.target(used, a.items[i].handle)
+        let spot = used.lookup(host) ?? continue
         if spot.area == 2u8 || spot.at == 0u64 { continue }
-        let extension = if spot.extended { 0u64 } else { k.adopt(a, used, a.items[i].extension, a.items[i].handle) }
+        let extension = if spot.extended { 0u64 } else { k.adopt(a, used, a.items[i].extension, host) }
         hosts.push((i, extension))
     }
     let n = 0u64
@@ -386,7 +435,7 @@ fn keep_objects(d: model.doc.CadDocument, move written: Vec<u8>) -> Vec<u8> {
         }
     }
     for (i, extension) in hosts {
-        let spot = used.lookup(a.items[i].handle) ?? continue
+        let spot = used.lookup(k.target(used, a.items[i].handle)) ?? continue
         let reactors = Vec.new<u64>()
         for r in a.items[i].reactors {
             let target = k.target(used, r)
