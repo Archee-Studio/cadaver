@@ -53,13 +53,13 @@ A conversion that writes a drawing names what it left out. When a record of the 
 | Helix | kept | polyline |
 | Lightweight polyline | kept | polyline with its bulges and widths |
 | Spline, ellipse | kept | polyline |
-| Ray, construction line | kept | line that ends near the drawing extents |
+| Ray, construction line | kept | line that ends at the edge of the drawing |
 | MTEXT | kept, in R2000 with its background as extended data | one TEXT for each line |
 | Hatch, wipeout, leader | kept or counted as lost | block of lines and solids, and the arrow block of a leader |
-| Solid, region, body, surface | counted as lost | block of the stored edges |
+| Solid, region, body, surface | counted as lost | block of its edges |
 | Table | counted as lost | its picture block, or lines and text |
 
-R12 holds 2D and 3D polylines, meshes, polyface meshes, dimensions with a picture block, viewports, attributes, attribute definitions and the linetype of an entity. It has no linetype scale, lineweight, transparency or true color. It has one paper space: entities of any other layout move to a block named `LAYOUT_n`, and their viewports are counted as lost. An invisible entity moves to the layer `INVISIBLE`, which is off. Block names that R12 would make equal get a number. A dimension without a picture gets one. When none can be built it becomes a block of lines and text. A custom entity without a stored picture, and a multileader with no line or text, are counted as lost. R12 has no mark for a layer that does not plot, so such a layer plots. R12 DWG and R12 DXF compare the entity count of the written file with the source and report any shortfall as `ENTITY`.
+R12 holds 2D and 3D polylines, meshes, polyface meshes, dimensions with a picture block, viewports, attributes, attribute definitions and the linetype of an entity. It has no lineweight, transparency or true color, and a picture is counted as lost. A linetype scale becomes a linetype of its own with scaled dashes. It has one paper space: entities of any other layout move to a block named `LAYOUT_n`, and their viewports are counted as lost. An invisible entity moves to the layer `INVISIBLE`, which is off. Block names that R12 would make equal get a number. A dimension without a picture gets one. When none can be built it becomes a block of lines and text. A custom entity without a stored picture, and a multileader with no line or text, are counted as lost. R12 has no mark for a layer that does not plot, but it never plots `DEFPOINTS`, so entities of such a layer move there and keep their color and linetype. R12 cannot mask either: the parts of lines, arcs, circles and lightweight polylines under a wipeout or a text background move to `DEFPOINTS` too. The contents of a block insert under a mask stay visible. R12 DWG and R12 DXF compare the entity count of the written file with the source and report any shortfall as `ENTITY`.
 
 A table in a drawing older than R2004 is read as an insert of its picture block, with the same handle. Its cells are not read. R2000 layouts do not list their viewports. R13 and R14 DWG paper viewports take their view from the same `ACAD/MVIEW` data. Frozen layers, snap and grid spacing and the circle sides of such a view are not carried.
 
