@@ -1,5 +1,7 @@
 <img alt="The headless AutoCAD agents love. A Space Shuttle main engine, half drawn in lines and half real." src=".github/assets/banner.png">
 
+[![Awesome Blood](https://img.shields.io/badge/Awesome-Blood-7a1f2b)](https://ngmisl.github.io/awesome-blood/)
+
 ## Why do you need a window to open a drawing?
 
 ```sh
