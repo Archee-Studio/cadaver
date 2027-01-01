@@ -7,6 +7,12 @@ export const source = "pkg/model/release.blood";
 
 export const manifests = ["app/package.blood", ...readdirSync(join(root, "pkg")).sort().map((name) => `pkg/${name}/package.blood`)];
 
+export const bindings = ["sdk/rust/cadaver-sys/Cargo.toml", "sdk/rust/cadaver-rs/Cargo.toml", "sdk/python/Cargo.toml", "sdk/python/pyproject.toml"];
+
+export function versionedBinding(text: string, value: string) {
+  return text.replace(/^version = "[^"]*"$/m, `version = "${value}"`);
+}
+
 export function versionSource(value: string) {
   if (!/^\d+\.\d+\.\d+$/.test(value)) throw new Error("Use a version such as 0.0.1");
   return `namespace model.release\n\npub const VERSION: str = "${value}"\n`;
@@ -23,5 +29,8 @@ if (import.meta.main) {
   writeFileSync(join(root, "VERSION"), value + "\n");
   for (const path of manifests) {
     writeFileSync(join(root, path), versionedManifest(readFileSync(join(root, path), "utf8"), value));
+  }
+  for (const path of bindings) {
+    writeFileSync(join(root, path), versionedBinding(readFileSync(join(root, path), "utf8"), value));
   }
 }

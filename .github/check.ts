@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { problems as portProblems } from "./progress";
-import { manifests, source, versionedManifest, versionSource } from "./version";
+import { bindings, manifests, source, versionedBinding, versionedManifest, versionSource } from "./version";
 
 const root = join(import.meta.dir, "..");
 const read = (path: string) => readFileSync(join(root, path), "utf8");
@@ -26,6 +26,10 @@ if (read(source) !== versionSource(version)) problems.push(`Run just version ${v
 for (const path of manifests) {
   const text = read(path);
   if (!text.includes(`    version: "${version}"\n`) || versionedManifest(text, version) !== text) problems.push(`${path} is not at ${version}; run just version ${version}`);
+}
+for (const path of bindings) {
+  const text = read(path);
+  if (!text.includes(`\nversion = "${version}"\n`) || versionedBinding(text, version) !== text) problems.push(`${path} is not at ${version}; run just version ${version}`);
 }
 
 for (const path of files.filter((name) => name.endsWith(".md"))) {
