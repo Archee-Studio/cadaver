@@ -24,7 +24,7 @@ For a drawing with decomposed annotations, even a full save uses the original st
 
 ## Character encodings
 
-DXF from R2007 onward uses UTF-8. Earlier drawings declare their encoding in `$DWGCODEPAGE`, with ANSI_1252 as the default. The ASCII and binary readers check both header variables in either order. Legacy pages use the scalar reader so that entity offsets still refer to the original bytes. MTEXT continuation groups are joined before decoding, even when a character crosses a group boundary.
+DXF from R2007 onward uses UTF-8. Earlier drawings declare their encoding in `$DWGCODEPAGE`, with ANSI_1252 as the default. Every DXF that Cadaver writes carries the variable; from R2007 it names the page of the drawing, not the encoding of the file. The ASCII and binary readers check both header variables in either order. Legacy pages use the scalar reader so that entity offsets still refer to the original bytes. MTEXT continuation groups are joined before decoding, even when a character crosses a group boundary.
 
 `dxf.codepage` shares the encoding tables in `bits.legacy` with the DWG readers and writers. Single-byte pages use an upper-half table with a separate Arabic percent sign for DOS864. `bits.cjk` handles Shift JIS, GBK, Big5, Korean and Johab. Johab reuses the Korean table for KS rows. An invalid unit becomes U+FFFD.
 

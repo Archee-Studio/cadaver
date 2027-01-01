@@ -16,7 +16,7 @@ The graph follows owner links through dictionaries. Child indices follow the sto
 
 ## Legacy MTEXT
 
-Some older drawings store a compatible rendering in the entity and the original contents in an extension dictionary. The reader follows the MTEXT dictionary to ACAD_MTEXT_2008_RT. It checks the sum of the legacy UTF-16 code units multiplied by their one-based positions before joining the saved chunks or substituting cached FIELD values. This runs before column assembly. A stale checksum, missing child or malformed index leaves the legacy text in place.
+Some older drawings store a compatible rendering in the entity and the original contents in an extension dictionary. The reader follows the MTEXT dictionary to ACAD_MTEXT_2008_RT. It checks the sum of the legacy UTF-16 code units multiplied by their one-based positions before joining the saved chunks or substituting cached FIELD values. This runs before column assembly. A stale checksum, missing child or malformed index leaves the legacy text in place. DXF written from a DWG holds the record together with the compatible text, unless the text was edited.
 
 FIELD and TABLE share the typed value representation in model.objects.CellValue. The DWG reader also retains field evaluation settings, error information, display strings and named child values.
 
