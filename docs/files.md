@@ -75,7 +75,7 @@ R2018 output rebuilds dimension associations (`Entities.dimension_links`) and re
 
 ## Properties an entity sets for itself
 
-An entity can override its linetype, linetype scale, colour book name and transparency. `CadDocument.appearance.styles` and `Entities.appearance.styles` hold only these exceptions, by handle, and an entity without a handle keeps none. Line weight, thickness, colour and visibility stay in the entity rows.
+An entity can override its linetype, linetype scale, colour book name and transparency. `CadDocument.appearance.styles` and `Entities.appearance.styles` hold only these exceptions, by handle, and an entity without a handle keeps none. An R12 DXF entity without a handle gets one on import and keeps its overrides, except an attribute of a block insert. Line weight, thickness, colour and visibility stay in the entity rows.
 
 The DWG readers from R2000 on, the R10 to R12 reader for linetypes, and both DXF readers fill them.
 
