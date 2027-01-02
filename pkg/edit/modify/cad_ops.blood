@@ -491,7 +491,58 @@ priv fn possible(d: model.doc.CadDocument, lo: u64, hi: u64) -> bool {
         || overlaps(d.rays.view_of().handle, lo, hi)
 }
 
+priv fn collect_unique_ords_fast(doc: model.doc.CadDocument, handles: [u64]) -> Option<Vec<u64>> {
+    let n = doc.order_kind.len()
+    if n == 0u64 || doc.handle_index.len() == 0u64 { return .None }
+    let out = Vec.with_capacity<u64>(handles.len())
+    let seen = Vec.new<u64>()
+    let use_seen = false
+    let last_ord = 0u64
+    let i = 0u64
+    while i < handles.len() {
+        let h = handles[i]
+        i = i + 1u64
+        if h == 0u64 { continue }
+        let id = match doc.handle_index.lookup(h) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let ord = id.to_u64()
+        if ord >= n || doc.handle_at(ord) != h { return .None }
+        if !use_seen {
+            if out.len() > 0u64 && ord <= last_ord {
+                let words = (n + 63u64) >> 6u64
+                let w = 0u64
+                while w < words {
+                    seen.push(0u64)
+                    w = w + 1u64
+                }
+                let p = 0u64
+                while p < out.len() {
+                    let prev = out[p]
+                    let wi = prev >> 6u64
+                    seen[wi] = seen[wi] | (1u64 << (prev & 63u64))
+                    p = p + 1u64
+                }
+                use_seen = true
+            } else {
+                last_ord = ord
+                out.push(ord)
+                continue
+            }
+        }
+        let wi = ord >> 6u64
+        let bit = 1u64 << (ord & 63u64)
+        if (seen[wi] & bit) == 0u64 {
+            seen[wi] = seen[wi] | bit
+            out.push(ord)
+        }
+    }
+    .Some(move out)
+}
+
 fn collect_unique_ords(doc: model.doc.CadDocument, handles: [u64]) -> Vec<u64> {
+    if collect_unique_ords_fast(doc, handles) is .Some(fast) { return move fast }
     let n = doc.order_kind.len()
     let positions = Map.with_capacity<u64, u64>(handles.len())
     let out = Vec.with_capacity<u64>(handles.len())
@@ -575,7 +626,8 @@ pub fn mirror(
     let out: Vec<u64> = Vec.new<u64>()
     let dx: f64 = lx2 - lx1
     let dy: f64 = ly2 - ly1
-    if dx * dx + dy * dy <= DENOM_EPS * DENOM_EPS {
+    let len_sq: f64 = dx * dx + dy * dy
+    if len_sq <= DENOM_EPS * DENOM_EPS {
         return out
     }
     let m: model.transform.Mat4 = model.transform.Mat4.mirror_line(
@@ -590,6 +642,22 @@ pub fn mirror(
         if !doc.apply_accepts(ords[check], m) { return out }
         check = check + 1u64
     }
+    let len: f64 = std.f64.sqrt(len_sq)
+    let line_valid = std.f64.is_finite(len) && len > 0.0 && std.f64.is_finite(lx1) && std.f64.is_finite(ly1)
+    let ux: f64 = if line_valid { dx / len } else { 0.0 }
+    let uy: f64 = if line_valid { dy / len } else { 0.0 }
+    let c: f64 = ux * ux - uy * uy
+    let s: f64 = 2.0 * ux * uy
+    let line = model.entities.PlanarMirror {
+        lx1: lx1,
+        ly1: ly1,
+        c: c,
+        s: s,
+        axis2_deg: if line_valid { std.f64.atan2(s, c) * RAD_TO_DEG } else { 0.0 },
+        is_vertical: line_valid && dx == 0.0,
+        is_horizontal: line_valid && dy == 0.0,
+    }
+    let out_res = Vec.with_capacity<u64>(n)
     if !erase_source {
         sync_handseed(mut doc)
     }
@@ -598,20 +666,32 @@ pub fn mirror(
         let ord: u64 = ords[i]
         if erase_source {
             let h: u64 = doc.handle_at(ord)
-            if doc.apply_mirror(ord, m, options) { out.push(h) }
+            if line_valid && doc.apply_mirror_2d(ord, line, options) {
+                out_res.push(h)
+            } else if doc.apply_mirror(ord, m, options) {
+                out_res.push(h)
+            }
         } else {
             let new_h: u64 = reserve_handle(mut doc)
+            if line_valid {
+                if doc.clone_mirror_2d(ord, new_h, line, options) is .Some(new_ord) {
+                    register_handle_if_indexed(mut doc, new_h, new_ord)
+                    out_res.push(new_h)
+                    i = i + 1u64
+                    continue
+                }
+            }
             match clone_entity_with_handle(mut doc, ord, new_h) {
                 .Some(new_ord) => {
                     let _ = doc.apply_mirror(new_ord.to_u64(), m, options)
-                    out.push(new_h)
+                    out_res.push(new_h)
                 }
                 .None => {}
             }
         }
         i = i + 1u64
     }
-    out
+    out_res
 }
 
 priv fn line_line_infinite_intersect(

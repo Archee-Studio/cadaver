@@ -470,3 +470,475 @@ pub fn mirror_mtext(mut d: model.doc.CadDocument, i: u64, m: model.transform.Mat
         d.mtexts.attachment[i] = if reverse { row * 3i16 + 3i16 - col } else { (2i16 - row) * 3i16 + col + 1i16 }
     }
 }
+
+priv fn wrap_deg180(deg: f64) -> f64 {
+    if deg > 180.0 { deg - 360.0 } else if deg <= -180.0 { deg + 360.0 } else { deg }
+}
+
+priv fn wrap_deg180_rem(deg: f64) -> f64 {
+    std.f64.rem_euclid(deg + 180.0, 360.0) - 180.0
+}
+
+@derive(Copy)
+pub struct PlanarMirror {
+    pub lx1: f64
+    pub ly1: f64
+    pub c: f64
+    pub s: f64
+    pub axis2_deg: f64
+    pub is_vertical: bool
+    pub is_horizontal: bool
+}
+
+priv fn reflect_xy(line: PlanarMirror, x: f64, y: f64) -> (f64, f64) {
+    if line.is_vertical { return (2.0 * line.lx1 - x, y) }
+    if line.is_horizontal { return (x, 2.0 * line.ly1 - y) }
+    let rx = x - line.lx1
+    let ry = y - line.ly1
+    (line.lx1 + line.c * rx + line.s * ry, line.ly1 + line.s * rx - line.c * ry)
+}
+
+priv fn measured_text_width_2d(value: str, height: f64, factor: f64, options: MirrorOptions) -> f64 {
+    if options.text_width is .Some(w) {
+        if std.f64.is_finite(w) && w >= 0.0 { return w }
+    }
+    model.geometry.text_columns(value) * height * std.f64.abs(factor)
+}
+
+priv fn reflect_text_2d(
+    mut doc: model.doc.CadDocument,
+    i: u64,
+    line: PlanarMirror,
+    options: MirrorOptions,
+) {
+    let layout = doc.texts.layout[i]
+    let (px, py) = reflect_xy(line, doc.texts.x[i], doc.texts.y[i])
+    let ax = doc.texts.ax[i]
+    let ay = doc.texts.ay[i]
+    let h = doc.texts.halign[i]
+    let v = doc.texts.valign[i]
+    let aligned = h != 0i16 || v != 0i16
+    if aligned {
+        let (nax, nay) = reflect_xy(line, ax, ay)
+        ax = nax
+        ay = nay
+    }
+    let rot_deg = doc.texts.rotation[i]
+    let angle: f64 = 0.0
+    let reverse = false
+    if line.is_vertical && rot_deg == 0.0 {
+        reverse = !options.mirror_text
+        angle = 0.0
+    } else {
+        let orig_rad = rot_deg * DEG
+        let orig_x = std.f64.cos(orig_rad)
+        let orig_y = std.f64.sin(orig_rad)
+        let rx = line.c * orig_x + line.s * orig_y
+        let ry = line.s * orig_x - line.c * orig_y
+        angle = if rx != 0.0 || ry != 0.0 { std.f64.atan2(ry, rx) } else { orig_rad }
+        reverse = !options.mirror_text && orig_x * std.f64.cos(angle) < 0.0
+        if options.mirror_text || reverse { angle = angle + PI }
+        angle = std.f64.rem_euclid(angle, TAU)
+    }
+    if options.mirror_text {
+        layout.generation = layout.generation ^ 2i16
+    } else if reverse && (h == 3i16 || h == 5i16) {
+        let sx = px
+        let sy = py
+        px = ax
+        py = ay
+        ax = sx
+        ay = sy
+    } else if reverse {
+        let width = measured_text_width_2d(doc.texts.value[i], doc.texts.height[i], doc.texts.width_factor[i], options)
+        let sign = if (layout.generation & 2i16) == 0i16 { 1.0 } else { -1.0 }
+        let dx = if angle == 0.0 { width * sign } else { std.f64.cos(angle) * (width * sign) }
+        let dy = if angle == 0.0 { 0.0 } else { std.f64.sin(angle) * (width * sign) }
+        px = px - dx
+        py = py - dy
+        if h == 2i16 { ax = ax + dx; ay = ay + dy }
+    } else {
+        let vertical = if v == 3i16 { -1.0 } else if v == 2i16 || h == 4i16 { 0.0 } else { 1.0 }
+        let sign: f64 = if (layout.generation & 4i16) == 0i16 { 1.0 } else { -1.0 }
+        let offset = vertical * doc.texts.height[i] * sign
+        let dx = std.f64.sin(angle) * offset
+        let dy = std.f64.cos(angle) * offset
+        px = px + dx
+        py = py - dy
+        if aligned { ax = ax + dx; ay = ay - dy }
+    }
+    doc.texts.x[i] = px
+    doc.texts.y[i] = py
+    doc.texts.ax[i] = ax
+    doc.texts.ay[i] = ay
+    doc.texts.layout[i] = layout
+    doc.texts.rotation[i] = angle * RAD
+}
+
+pub fn apply_rotate_z_row(
+    mut d: model.doc.CadDocument,
+    kind: u8,
+    idx: u64,
+    ox: f64,
+    oy: f64,
+    zero_origin: bool,
+    c: f64,
+    s: f64,
+    deg: f64,
+) -> bool {
+    if kind == model.kind.LINE {
+        if d.lines.nx[idx] == 0.0 && d.lines.ny[idx] == 0.0 && d.lines.nz[idx] == 1.0 {
+            let x1 = d.lines.x1[idx]
+            let y1 = d.lines.y1[idx]
+            let x2 = d.lines.x2[idx]
+            let y2 = d.lines.y2[idx]
+            if zero_origin {
+                d.lines.x1[idx] = x1 * c - y1 * s
+                d.lines.y1[idx] = x1 * s + y1 * c
+                d.lines.x2[idx] = x2 * c - y2 * s
+                d.lines.y2[idx] = x2 * s + y2 * c
+            } else {
+                let dx1 = x1 - ox
+                let dy1 = y1 - oy
+                let dx2 = x2 - ox
+                let dy2 = y2 - oy
+                d.lines.x1[idx] = ox + dx1 * c - dy1 * s
+                d.lines.y1[idx] = oy + dx1 * s + dy1 * c
+                d.lines.x2[idx] = ox + dx2 * c - dy2 * s
+                d.lines.y2[idx] = oy + dx2 * s + dy2 * c
+            }
+            return true
+        }
+    } else if kind == model.kind.CIRCLE {
+        if d.circles.nx[idx] == 0.0 && d.circles.ny[idx] == 0.0 && d.circles.nz[idx] == 1.0 {
+            let x = d.circles.cx[idx]
+            let y = d.circles.cy[idx]
+            if zero_origin {
+                d.circles.cx[idx] = x * c - y * s
+                d.circles.cy[idx] = x * s + y * c
+            } else {
+                let dx = x - ox
+                let dy = y - oy
+                d.circles.cx[idx] = ox + dx * c - dy * s
+                d.circles.cy[idx] = oy + dx * s + dy * c
+            }
+            return true
+        }
+    } else if kind == model.kind.ARC {
+        if d.arcs.nx[idx] == 0.0 && d.arcs.ny[idx] == 0.0 && d.arcs.nz[idx] == 1.0 {
+            let x = d.arcs.cx[idx]
+            let y = d.arcs.cy[idx]
+            if zero_origin {
+                d.arcs.cx[idx] = x * c - y * s
+                d.arcs.cy[idx] = x * s + y * c
+            } else {
+                let dx = x - ox
+                let dy = y - oy
+                d.arcs.cx[idx] = ox + dx * c - dy * s
+                d.arcs.cy[idx] = oy + dx * s + dy * c
+            }
+            d.arcs.start_angle[idx] = wrap_deg180(d.arcs.start_angle[idx] + deg)
+            d.arcs.end_angle[idx] = wrap_deg180(d.arcs.end_angle[idx] + deg)
+            return true
+        }
+    } else if kind == model.kind.POINT {
+        if d.points.nx[idx] == 0.0 && d.points.ny[idx] == 0.0 && d.points.nz[idx] == 1.0 {
+            let x = d.points.x[idx]
+            let y = d.points.y[idx]
+            if zero_origin {
+                d.points.x[idx] = x * c - y * s
+                d.points.y[idx] = x * s + y * c
+            } else {
+                let dx = x - ox
+                let dy = y - oy
+                d.points.x[idx] = ox + dx * c - dy * s
+                d.points.y[idx] = oy + dx * s + dy * c
+            }
+            d.points.x_axis_angle[idx] = wrap_deg180(d.points.x_axis_angle[idx] + deg)
+            return true
+        }
+    } else if kind == model.kind.LWPOLYLINE {
+        if d.lwpolylines.nx[idx] == 0.0 && d.lwpolylines.ny[idx] == 0.0 && d.lwpolylines.nz[idx] == 1.0 {
+            let start = d.lwpolylines.vert_start[idx].to_u64()
+            let count = d.lwpolylines.vert_len[idx].to_u64()
+            let stop = start + count
+            if stop <= d.lw_verts.len() {
+                let has_bulge = false
+                let k = start
+                while k < stop {
+                    let vx = d.lw_verts.x[k]
+                    let vy = d.lw_verts.y[k]
+                    let nx = if zero_origin { vx * c - vy * s } else { ox + (vx - ox) * c - (vy - oy) * s }
+                    let ny = if zero_origin { vx * s + vy * c } else { oy + (vx - ox) * s + (vy - oy) * c }
+                    d.lw_verts.x[k] = nx
+                    d.lw_verts.y[k] = ny
+                    if d.lw_verts.bulge[k] != 0.0 { has_bulge = true }
+                    k = k + 1u64
+                }
+                if has_bulge || count == 0u64 {
+                    LwPolyline.SoA.refresh_bounds(mut d.lwpolylines, d.lw_verts, idx)
+                } else {
+                    let min_x = d.lw_verts.x[start]
+                    let max_x = min_x
+                    let min_y = d.lw_verts.y[start]
+                    let max_y = min_y
+                    k = start + 1u64
+                    while k < stop {
+                        let vx = d.lw_verts.x[k]
+                        let vy = d.lw_verts.y[k]
+                        if vx < min_x { min_x = vx }
+                        if vx > max_x { max_x = vx }
+                        if vy < min_y { min_y = vy }
+                        if vy > max_y { max_y = vy }
+                        k = k + 1u64
+                    }
+                    d.lwpolylines.min_x[idx] = min_x
+                    d.lwpolylines.max_x[idx] = max_x
+                    d.lwpolylines.min_y[idx] = min_y
+                    d.lwpolylines.max_y[idx] = max_y
+                }
+                return true
+            }
+        }
+    } else if kind == model.kind.TEXT {
+        let layout = d.texts.layout[idx]
+        if layout.nx == 0.0 && layout.ny == 0.0 && layout.nz == 1.0 {
+            let x = d.texts.x[idx]
+            let y = d.texts.y[idx]
+            if zero_origin {
+                d.texts.x[idx] = x * c - y * s
+                d.texts.y[idx] = x * s + y * c
+            } else {
+                let dx = x - ox
+                let dy = y - oy
+                d.texts.x[idx] = ox + dx * c - dy * s
+                d.texts.y[idx] = oy + dx * s + dy * c
+            }
+            if d.texts.halign[idx] != 0i16 || d.texts.valign[idx] != 0i16
+                || d.texts.ax[idx] != 0.0 || d.texts.ay[idx] != 0.0 || d.texts.az[idx] != 0.0 {
+                let ax = d.texts.ax[idx]
+                let ay = d.texts.ay[idx]
+                if zero_origin {
+                    d.texts.ax[idx] = ax * c - ay * s
+                    d.texts.ay[idx] = ax * s + ay * c
+                } else {
+                    let dax = ax - ox
+                    let day = ay - oy
+                    d.texts.ax[idx] = ox + dax * c - day * s
+                    d.texts.ay[idx] = oy + dax * s + day * c
+                }
+            }
+            d.texts.rotation[idx] = wrap_deg180(d.texts.rotation[idx] + deg)
+            return true
+        }
+    }
+    false
+}
+
+pub fn apply_mirror_2d_row(
+    mut d: model.doc.CadDocument,
+    kind: u8,
+    idx: u64,
+    line: PlanarMirror,
+    options: MirrorOptions,
+) -> bool {
+    if kind == model.kind.LINE {
+        if d.lines.nx[idx] == 0.0 && d.lines.ny[idx] == 0.0 && d.lines.nz[idx] == 1.0 {
+            let (x1, y1) = reflect_xy(line, d.lines.x1[idx], d.lines.y1[idx])
+            let (x2, y2) = reflect_xy(line, d.lines.x2[idx], d.lines.y2[idx])
+            d.lines.x1[idx] = x1
+            d.lines.y1[idx] = y1
+            d.lines.x2[idx] = x2
+            d.lines.y2[idx] = y2
+            return true
+        }
+    } else if kind == model.kind.CIRCLE {
+        if d.circles.nx[idx] == 0.0 && d.circles.ny[idx] == 0.0 && d.circles.nz[idx] == 1.0 {
+            let (cx, cy) = reflect_xy(line, d.circles.cx[idx], d.circles.cy[idx])
+            d.circles.cx[idx] = cx
+            d.circles.cy[idx] = cy
+            return true
+        }
+    } else if kind == model.kind.ARC {
+        if d.arcs.nx[idx] == 0.0 && d.arcs.ny[idx] == 0.0 && d.arcs.nz[idx] == 1.0 {
+            let (cx, cy) = reflect_xy(line, d.arcs.cx[idx], d.arcs.cy[idx])
+            let start = d.arcs.start_angle[idx]
+            let end = d.arcs.end_angle[idx]
+            d.arcs.cx[idx] = cx
+            d.arcs.cy[idx] = cy
+            d.arcs.start_angle[idx] = wrap_deg180_rem(line.axis2_deg - end)
+            d.arcs.end_angle[idx] = wrap_deg180_rem(line.axis2_deg - start)
+            return true
+        }
+    } else if kind == model.kind.POINT {
+        if d.points.nx[idx] == 0.0 && d.points.ny[idx] == 0.0 && d.points.nz[idx] == 1.0 {
+            let (px, py) = reflect_xy(line, d.points.x[idx], d.points.y[idx])
+            d.points.x[idx] = px
+            d.points.y[idx] = py
+            d.points.x_axis_angle[idx] = wrap_deg180_rem(line.axis2_deg - d.points.x_axis_angle[idx])
+            return true
+        }
+    } else if kind == model.kind.LWPOLYLINE {
+        if d.lwpolylines.nx[idx] == 0.0 && d.lwpolylines.ny[idx] == 0.0 && d.lwpolylines.nz[idx] == 1.0 {
+            let start = d.lwpolylines.vert_start[idx].to_u64()
+            let count = d.lwpolylines.vert_len[idx].to_u64()
+            let stop = start + count
+            if stop <= d.lw_verts.len() {
+                let k = start
+                while k < stop {
+                    let (nx, ny) = reflect_xy(line, d.lw_verts.x[k], d.lw_verts.y[k])
+                    d.lw_verts.x[k] = nx
+                    d.lw_verts.y[k] = ny
+                    d.lw_verts.bulge[k] = -d.lw_verts.bulge[k]
+                    k = k + 1u64
+                }
+                if line.is_vertical {
+                    let old_min = d.lwpolylines.min_x[idx]
+                    let old_max = d.lwpolylines.max_x[idx]
+                    d.lwpolylines.min_x[idx] = 2.0 * line.lx1 - old_max
+                    d.lwpolylines.max_x[idx] = 2.0 * line.lx1 - old_min
+                } else if line.is_horizontal {
+                    let old_min = d.lwpolylines.min_y[idx]
+                    let old_max = d.lwpolylines.max_y[idx]
+                    d.lwpolylines.min_y[idx] = 2.0 * line.ly1 - old_max
+                    d.lwpolylines.max_y[idx] = 2.0 * line.ly1 - old_min
+                } else {
+                    LwPolyline.SoA.refresh_bounds(mut d.lwpolylines, d.lw_verts, idx)
+                }
+                return true
+            }
+        }
+    } else if kind == model.kind.TEXT {
+        let layout = d.texts.layout[idx]
+        if layout.nx == 0.0 && layout.ny == 0.0 && layout.nz == 1.0 {
+            reflect_text_2d(mut d, idx, line, options)
+            return true
+        }
+    }
+    false
+}
+
+pub fn clone_mirror_2d_row(
+    mut d: model.doc.CadDocument,
+    kind: u8,
+    idx: u64,
+    new_h: u64,
+    line: PlanarMirror,
+    options: MirrorOptions,
+) -> Option<u32> {
+    if kind == model.kind.LINE && d.lines.nx[idx] == 0.0 && d.lines.ny[idx] == 0.0 && d.lines.nz[idx] == 1.0 {
+        let (x1, y1) = reflect_xy(line, d.lines.x1[idx], d.lines.y1[idx])
+        let (x2, y2) = reflect_xy(line, d.lines.x2[idx], d.lines.y2[idx])
+        return .Some(d.push_line(move LineRow {
+            handle: new_h, owner: d.lines.owner[idx], layer: d.lines.layer[idx],
+            color_aci: d.lines.color_aci[idx], color_rgb: d.lines.color_rgb[idx],
+            line_weight: d.lines.line_weight[idx], flags: d.lines.flags[idx],
+            thickness: d.lines.thickness[idx],
+            x1: x1, y1: y1, z1: d.lines.z1[idx],
+            x2: x2, y2: y2, z2: d.lines.z2[idx],
+            nx: 0.0, ny: 0.0, nz: 1.0,
+        }))
+    }
+    if kind == model.kind.CIRCLE && d.circles.nx[idx] == 0.0 && d.circles.ny[idx] == 0.0 && d.circles.nz[idx] == 1.0 {
+        let (cx, cy) = reflect_xy(line, d.circles.cx[idx], d.circles.cy[idx])
+        return .Some(d.push_circle(move CircleRow {
+            handle: new_h, owner: d.circles.owner[idx], layer: d.circles.layer[idx],
+            color_aci: d.circles.color_aci[idx], color_rgb: d.circles.color_rgb[idx],
+            line_weight: d.circles.line_weight[idx], flags: d.circles.flags[idx],
+            thickness: d.circles.thickness[idx],
+            cx: cx, cy: cy, cz: d.circles.cz[idx],
+            nx: 0.0, ny: 0.0, nz: 1.0,
+            radius: d.circles.radius[idx],
+        }))
+    }
+    if kind == model.kind.ARC && d.arcs.nx[idx] == 0.0 && d.arcs.ny[idx] == 0.0 && d.arcs.nz[idx] == 1.0 {
+        let (cx, cy) = reflect_xy(line, d.arcs.cx[idx], d.arcs.cy[idx])
+        let start = d.arcs.start_angle[idx]
+        let end = d.arcs.end_angle[idx]
+        return .Some(d.push_arc(move ArcRow {
+            handle: new_h, owner: d.arcs.owner[idx], layer: d.arcs.layer[idx],
+            color_aci: d.arcs.color_aci[idx], color_rgb: d.arcs.color_rgb[idx],
+            line_weight: d.arcs.line_weight[idx], flags: d.arcs.flags[idx],
+            thickness: d.arcs.thickness[idx],
+            cx: cx, cy: cy, cz: d.arcs.cz[idx],
+            nx: 0.0, ny: 0.0, nz: 1.0,
+            radius: d.arcs.radius[idx],
+            start_angle: wrap_deg180_rem(line.axis2_deg - end),
+            end_angle: wrap_deg180_rem(line.axis2_deg - start),
+        }))
+    }
+    if kind == model.kind.LWPOLYLINE && d.lwpolylines.nx[idx] == 0.0 && d.lwpolylines.ny[idx] == 0.0 && d.lwpolylines.nz[idx] == 1.0 {
+        let start = d.lwpolylines.vert_start[idx].to_u64()
+        let count = d.lwpolylines.vert_len[idx].to_u64()
+        if start <= d.lw_verts.len() && count <= d.lw_verts.len() - start {
+            let first = d.lw_verts.len().to_u32()
+            let stop = start + count
+            let k = start
+            while k < stop {
+                let (nx, ny) = reflect_xy(line, d.lw_verts.x[k], d.lw_verts.y[k])
+                d.lw_verts.push(move LwVertex {
+                    x: nx, y: ny,
+                    vertex_id: d.lw_verts.vertex_id[k],
+                    start_width: d.lw_verts.start_width[k],
+                    end_width: d.lw_verts.end_width[k],
+                    bulge: -d.lw_verts.bulge[k],
+                })
+                k = k + 1u64
+            }
+            let new_idx = d.lwpolylines.len()
+            let min_x = d.lwpolylines.min_x[idx]
+            let max_x = d.lwpolylines.max_x[idx]
+            let min_y = d.lwpolylines.min_y[idx]
+            let max_y = d.lwpolylines.max_y[idx]
+            if line.is_vertical {
+                let nmin = 2.0 * line.lx1 - max_x
+                max_x = 2.0 * line.lx1 - min_x
+                min_x = nmin
+            } else if line.is_horizontal {
+                let nmin = 2.0 * line.ly1 - max_y
+                max_y = 2.0 * line.ly1 - min_y
+                min_y = nmin
+            }
+            d.lwpolylines.push(move LwPolyline {
+                handle: new_h, owner: d.lwpolylines.owner[idx], layer: d.lwpolylines.layer[idx],
+                color_aci: d.lwpolylines.color_aci[idx], color_rgb: d.lwpolylines.color_rgb[idx],
+                line_weight: d.lwpolylines.line_weight[idx], flags: d.lwpolylines.flags[idx],
+                thickness: d.lwpolylines.thickness[idx],
+                nx: 0.0, ny: 0.0, nz: 1.0,
+                min_z: d.lwpolylines.min_z[idx], max_z: d.lwpolylines.max_z[idx],
+                poly_flags: d.lwpolylines.poly_flags[idx], elevation: d.lwpolylines.elevation[idx],
+                const_width: d.lwpolylines.const_width[idx],
+                vert_start: first, vert_len: d.lwpolylines.vert_len[idx],
+                min_x: min_x, min_y: min_y, max_x: max_x, max_y: max_y,
+            })
+            if !line.is_vertical && !line.is_horizontal {
+                LwPolyline.SoA.refresh_bounds(mut d.lwpolylines, d.lw_verts, new_idx)
+            }
+            let ord = d.order_kind.len().to_u32()
+            d.order_kind.push(model.kind.LWPOLYLINE)
+            d.order_index.push(new_idx.to_u32())
+            return .Some(ord)
+        }
+    }
+    if kind == model.kind.TEXT {
+        let layout = d.texts.layout[idx]
+        if layout.nx == 0.0 && layout.ny == 0.0 && layout.nz == 1.0 {
+            let new_idx = d.texts.len()
+            let ord = d.push_text(move TextRow {
+                layout: layout,
+                handle: new_h, owner: d.texts.owner[idx], layer: d.texts.layer[idx],
+                color_aci: d.texts.color_aci[idx], color_rgb: d.texts.color_rgb[idx],
+                line_weight: d.texts.line_weight[idx], flags: d.texts.flags[idx],
+                x: d.texts.x[idx], y: d.texts.y[idx], z: d.texts.z[idx],
+                ax: d.texts.ax[idx], ay: d.texts.ay[idx], az: d.texts.az[idx],
+                height: d.texts.height[idx], rotation: d.texts.rotation[idx],
+                width_factor: d.texts.width_factor[idx], oblique: d.texts.oblique[idx],
+                halign: d.texts.halign[idx], valign: d.texts.valign[idx],
+                style: d.texts.style[idx].clone(), value: d.texts.value[idx].clone(),
+            })
+            reflect_text_2d(mut d, new_idx, line, options)
+            return .Some(ord)
+        }
+    }
+    .None
+}
