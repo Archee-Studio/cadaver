@@ -199,7 +199,184 @@ priv fn step_is_ear(
     true
 }
 
-priv fn step_clip_robust(points: [model.types.Vec3], ids: [u64], scale: f64, mut faces: Vec<[u64; 3]>) -> bool {
+priv fn step_edge_key2(a: u64, b: u64) -> u64 {
+    (a << 32u64) | b
+}
+
+priv fn step_record_tri_edges(mut edge_map: Map<u64, u64>, tri: [u64; 3], ti: u64) {
+    edge_map.insert(step_edge_key2(tri[0u64], tri[1u64]), ti)
+    edge_map.insert(step_edge_key2(tri[1u64], tri[2u64]), ti)
+    edge_map.insert(step_edge_key2(tri[2u64], tri[0u64]), ti)
+}
+
+priv fn step_restore_skipped(mut faces: Vec<[u64; 3]>, skipped: [(u64, u64, u64)]) -> bool {
+    if skipped.is_empty() || faces.is_empty() { return true }
+    let edge_map = Map.new<u64, u64>()
+    for ti in 0u64..faces.len() {
+        step_record_tri_edges(mut edge_map, faces[ti], ti)
+    }
+    let idx = skipped.len()
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let (a, b, c) = skipped[idx]
+        if a == b || b == c || a == c { continue }
+        let key = step_edge_key2(a, c)
+        let ti = edge_map.lookup(key) ?? continue
+        let tri = faces[ti]
+        let opp = if tri[0u64] == a && tri[1u64] == c { tri[2u64] }
+            else if tri[1u64] == a && tri[2u64] == c { tri[0u64] }
+            else if tri[2u64] == a && tri[0u64] == c { tri[1u64] }
+            else { continue }
+        if opp == b { continue }
+        let t0 = [a, b, opp]
+        let t1 = [b, c, opp]
+        let new_ti = faces.len()
+        faces[ti] = t0
+        faces.push(t1)
+        let _ = edge_map.remove(key)
+        step_record_tri_edges(mut edge_map, t0, ti)
+        step_record_tri_edges(mut edge_map, t1, new_ti)
+    }
+    true
+}
+
+priv fn step_pt_on_chord2(p: model.types.Vec3, a: model.types.Vec3, b: model.types.Vec3, tol: f64) -> bool {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let l2 = dx * dx + dy * dy
+    if l2 <= 1.0e-30 { return false }
+    let dot = (p.x - a.x) * dx + (p.y - a.y) * dy
+    if dot < -tol * std.f64.sqrt(l2) || dot > l2 + tol * std.f64.sqrt(l2) { return false }
+    let cross = std.f64.abs((p.x - a.x) * dy - (p.y - a.y) * dx)
+    cross * cross <= tol * tol * l2
+}
+
+priv fn step_triangulate_collapse_collinear(points: [model.types.Vec3], starts: [u64], tol_rel: f64) -> Option<Vec<[u64; 3]>> {
+    if starts.is_empty() || starts[0u64] != 0u64 { return .None }
+    let min_x = points[0u64].x
+    let max_x = min_x
+    let min_y = points[0u64].y
+    let max_y = min_y
+    for p in points {
+        if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) { return .None }
+        if p.x < min_x { min_x = p.x }
+        if p.x > max_x { max_x = p.x }
+        if p.y < min_y { min_y = p.y }
+        if p.y > max_y { max_y = p.y }
+    }
+    let scale = std.num.max(1.0e-6, std.num.max(max_x - min_x, max_y - min_y))
+    let tol = scale * tol_rel
+    let red_pts = Vec.new<model.types.Vec3>()
+    let red_starts = Vec.new<u64>()
+    let red_to_orig = Vec.new<u64>()
+    let runs = Vec.new<(u64, u64, u64, u64, u64, u64)>()
+    let any_collapsed = false
+    for ri in 0u64..starts.len() {
+        let s0 = starts[ri]
+        let s1 = if ri + 1u64 < starts.len() { starts[ri + 1u64] } else { points.len() }
+        if s1 <= s0 || s1 - s0 < 3u64 { return .None }
+        let len = s1 - s0
+        let rot = 0u64
+        let best_cross = -1.0
+        for k in 0u64..len {
+            let pa = points[s0 + (k + len - 1u64) % len]
+            let pb = points[s0 + k]
+            let pc = points[s0 + (k + 1u64) % len]
+            let cr = std.f64.abs(step_orient2(pa, pb, pc))
+            if !step_pt_on_chord2(pb, pa, pc, tol) {
+                rot = k
+                break
+            }
+            if cr > best_cross { best_cross = cr; rot = k }
+        }
+        let ring = Vec.with_capacity<u64>(len)
+        for k in 0u64..len { ring.push(s0 + (rot + k) % len) }
+        let keep = Vec.new<u64>()
+        keep.push(0u64)
+        let i = 0u64
+        while i < len {
+            let j = i + 1u64
+            let start_i = i
+            while j < len {
+                let next_j = j + 1u64
+                if next_j == len && keep.len() < 3u64 { break }
+                let a = points[ring[start_i]]
+                let b = points[ring[next_j % len]]
+                let ok = for m in (start_i + 1u64)..next_j {
+                    if !step_pt_on_chord2(points[ring[m]], a, b, tol) { break false }
+                } else { true }
+                if ok { j = next_j } else { break }
+            }
+            if j > i + 1u64 {
+                runs.push((ring[i], ring[j % len], s0, (rot + i) % len, j - i, len))
+                any_collapsed = true
+            }
+            if j < len { keep.push(j) }
+            i = j
+        }
+        if keep.len() < 3u64 { return .None }
+        red_starts.push(red_pts.len())
+        for k in keep {
+            red_pts.push(points[ring[k]])
+            red_to_orig.push(ring[k])
+        }
+    }
+    if !any_collapsed { return .None }
+    let rtris = if model.tin.triangulate_xy(red_pts.view_of(), red_starts.view_of()) is .Some(t) {
+        t
+    } else if step_triangulate_inner(red_pts.view_of(), red_starts.view_of(), 0.0) is .Some(t) {
+        t
+    } else {
+        return .None
+    }
+    let tris = Vec.with_capacity<[u64; 3]>(rtris.len() + points.len())
+    for t in rtris {
+        tris.push([red_to_orig[t[0u64]], red_to_orig[t[1u64]], red_to_orig[t[2u64]]])
+    }
+    let edge_map = Map.new<u64, u64>()
+    for ti in 0u64..tris.len() {
+        step_record_tri_edges(mut edge_map, tris[ti], ti)
+    }
+    for run in runs {
+        let (a, c, s0, start_off, count, len) = run
+        let fwd_key = step_edge_key2(a, c)
+        let rev_key = step_edge_key2(c, a)
+        let (is_fwd, ti) = match edge_map.lookup(fwd_key) {
+            .Some(t) => (true, t),
+            .None => match edge_map.lookup(rev_key) {
+                .Some(t) => (false, t),
+                .None => return .None,
+            }
+        }
+        let tri = tris[ti]
+        let u = if is_fwd { a } else { c }
+        let v = if is_fwd { c } else { a }
+        let opp = if tri[0u64] == u && tri[1u64] == v { tri[2u64] }
+            else if tri[1u64] == u && tri[2u64] == v { tri[0u64] }
+            else if tri[2u64] == u && tri[0u64] == v { tri[1u64] }
+            else { return .None }
+        let _ = edge_map.remove(if is_fwd { fwd_key } else { rev_key })
+        for step in 0u64..count {
+            let p0 = if is_fwd { s0 + (start_off + step) % len } else { s0 + (start_off + count - step) % len }
+            let p1 = if is_fwd { s0 + (start_off + step + 1u64) % len } else { s0 + (start_off + count - step - 1u64) % len }
+            let nt = [p0, p1, opp]
+            if step == 0u64 {
+                tris[ti] = nt
+                step_record_tri_edges(mut edge_map, nt, ti)
+            } else {
+                let nti = tris.len()
+                tris.push(nt)
+                step_record_tri_edges(mut edge_map, nt, nti)
+            }
+        }
+    }
+    .Some(move tris)
+}
+
+priv fn step_clip_robust(
+    points: [model.types.Vec3], ids: [u64], scale: f64,
+    mut faces: Vec<[u64; 3]>, mut skipped: Vec<(u64, u64, u64)>,
+) -> bool {
     let n = ids.len()
     if n < 3u64 { return false }
     let prev = Vec.with_capacity<u64>(n)
@@ -231,17 +408,24 @@ priv fn step_clip_robust(points: [model.types.Vec3], ids: [u64], scale: f64, mut
         let ok = if stage == 0u64 {
             step_is_ear(points, ids, prev.view_of(), next.view_of(), cur, area_eps, 0.0)
         } else if stage == 1u64 {
-            step_is_ear(points, ids, prev.view_of(), next.view_of(), cur, 0.0, area_eps)
+            let orient = step_orient2(a, b, c)
+            let dx = c.x - a.x
+            let dy = c.y - a.y
+            let dot = (b.x - a.x) * dx + (b.y - a.y) * dy
+            let l2 = dx * dx + dy * dy
+            std.f64.abs(orient) <= area_eps && l2 > 0.0 && dot >= 0.0 && dot <= l2
         } else if stage == 2u64 {
-            step_orient2(a, b, c) >= -area_eps && step_is_ear(points, ids, prev.view_of(), next.view_of(), cur, -area_eps * 100.0, area_eps * 10.0)
+            step_is_ear(points, ids, prev.view_of(), next.view_of(), cur, 0.0, area_eps)
         } else {
             let orient = step_orient2(a, b, c)
             orient >= -(scale * scale * 1.0e-6)
         }
         if ok {
             let o = step_orient2(a, b, c)
-            if o > area_eps * 0.01 {
+            if o > area_eps {
                 faces.push([ids[p], ids[cur], ids[q]])
+            } else {
+                skipped.push((ids[p], ids[cur], ids[q]))
             }
             next[p] = q
             prev[q] = p
@@ -273,7 +457,9 @@ priv fn step_clip_robust(points: [model.types.Vec3], ids: [u64], scale: f64, mut
     !faces.is_empty()
 }
 
-priv fn step_strip_collinear_ids(points: [model.types.Vec3], ids: [u64], tol: f64) -> Vec<u64> {
+priv fn step_strip_collinear_ids(
+    points: [model.types.Vec3], ids: [u64], tol: f64, mut skipped: Vec<(u64, u64, u64)>,
+) -> Vec<u64> {
     let out = Vec.with_capacity<u64>(ids.len())
     for id in ids {
         if out.is_empty() || !step_pt_eq2(points[out[out.len() - 1u64]], points[id], tol) {
@@ -288,7 +474,13 @@ priv fn step_strip_collinear_ids(points: [model.types.Vec3], ids: [u64], tol: f6
         changed = false
         let keep = Vec.with_capacity<u64>(out.len())
         let n = out.len()
+        let dropped_prev = false
         for i in 0u64..n {
+            if dropped_prev {
+                keep.push(out[i])
+                dropped_prev = false
+                continue
+            }
             let a = points[out[(i + n - 1u64) % n]]
             let b = points[out[i]]
             let c = points[out[(i + 1u64) % n]]
@@ -298,7 +490,13 @@ priv fn step_strip_collinear_ids(points: [model.types.Vec3], ids: [u64], tol: f6
             let dot = (b.x - a.x) * dx + (b.y - a.y) * dy
             let l2 = dx * dx + dy * dy
             if d <= tol && dot >= 0.0 && dot <= l2 {
-                changed = true
+                if i + 1u64 == n && keep.len() < i {
+                    keep.push(out[i])
+                } else {
+                    skipped.push((out[(i + n - 1u64) % n], out[i], out[(i + 1u64) % n]))
+                    changed = true
+                    dropped_prev = true
+                }
             } else {
                 keep.push(out[i])
             }
@@ -325,6 +523,7 @@ priv fn step_triangulate_inner(points: [model.types.Vec3], starts: [u64], strip_
     let eps = 1.0e-12 * scale * scale
     let rings = Vec.with_capacity<Vec<u64>>(starts.len())
     let areas = Vec.with_capacity<f64>(starts.len())
+    let skipped = Vec.new<(u64, u64, u64)>()
     for i in 0u64..starts.len() {
         let p = starts[i]
         let end = if i + 1u64 < starts.len() { starts[i + 1u64] } else { points.len() }
@@ -332,7 +531,13 @@ priv fn step_triangulate_inner(points: [model.types.Vec3], starts: [u64], strip_
         let ids = Vec.with_capacity<u64>(end - p)
         for k in p..end { ids.push(k) }
         if strip_tol > 0.0 {
-            ids = step_strip_collinear_ids(points, ids.view_of(), strip_tol)
+            let local_skip = Vec.new<(u64, u64, u64)>()
+            ids = step_strip_collinear_ids(points, ids.view_of(), strip_tol, mut local_skip)
+            let a_chk = if ids.len() >= 3u64 { step_ring_area2(points, ids.view_of()) } else { 0.0 }
+            let want_rev = a_chk < 0.0 && starts.len() == 1u64
+            for sk in local_skip {
+                if want_rev { skipped.push((sk.2, sk.1, sk.0)) } else { skipped.push(sk) }
+            }
         }
         if ids.len() < 3u64 { continue }
         let a = step_ring_area2(points, ids.view_of())
@@ -345,7 +550,8 @@ priv fn step_triangulate_inner(points: [model.types.Vec3], starts: [u64], strip_
     if rings.len() == 1u64 {
         let ids = rings[0u64]
         if areas[0u64] < 0.0 { step_reverse_ids(mut ids) }
-        if step_clip_robust(points, ids.view_of(), scale, mut faces) {
+        if step_clip_robust(points, ids.view_of(), scale, mut faces, mut skipped) {
+            if !step_restore_skipped(mut faces, skipped.view_of()) { return .None }
             return .Some(move faces)
         }
         return .None
@@ -437,14 +643,21 @@ priv fn step_triangulate_inner(points: [model.types.Vec3], starts: [u64], strip_
             for k in op..merged.len() { joined.push(merged[k]) }
             merged = move joined
         }
-        if !step_clip_robust(points, merged.view_of(), scale, mut faces) {
+        if !step_clip_robust(points, merged.view_of(), scale, mut faces, mut skipped) {
             return .None
         }
     }
+    if !step_restore_skipped(mut faces, skipped.view_of()) { return .None }
     if faces.is_empty() { .None } else { .Some(move faces) }
 }
 
 priv fn step_triangulate_xy(points: [model.types.Vec3], starts: [u64]) -> Option<Vec<[u64; 3]>> {
+    if step_triangulate_collapse_collinear(points, starts, 1.0e-7) is .Some(t) {
+        return .Some(move t)
+    }
+    if step_triangulate_collapse_collinear(points, starts, 1.0e-10) is .Some(t) {
+        return .Some(move t)
+    }
     if model.tin.triangulate_xy(points, starts) is .Some(t) {
         return .Some(move t)
     }
@@ -572,6 +785,66 @@ priv fn step_fix_t_junctions(mut mesh: Mesh) {
         tris = move next_tris
     }
     mesh.groups[0u64].triangles = move tris
+}
+
+priv fn step_canonical_tri(a: u32, b: u32, c: u32) -> (u32, u32, u32, bool) {
+    if a <= b && a <= c {
+        if b <= c { (a, b, c, false) } else { (a, c, b, true) }
+    } else if b <= a && b <= c {
+        if c <= a { (b, c, a, false) } else { (b, a, c, true) }
+    } else {
+        if a <= b { (c, a, b, false) } else { (c, b, a, true) }
+    }
+}
+
+priv fn step_remove_canceling_tris(mut mesh: Mesh) {
+    if mesh.groups[0u64].triangles.is_empty() { return }
+    let tris = mesh.groups[0u64].triangles
+    let nt = tris.len() / 3u64
+    let key_map = Map.new<(u64, u64), Vec<u64>>()
+    let removed = Vec.filled<bool>(nt, false)
+    let any_removed = false
+    for ti in 0u64..nt {
+        let base = ti * 3u64
+        let a = tris[base]
+        let b = tris[base + 1u64]
+        let c = tris[base + 2u64]
+        let (x, y, z, parity) = step_canonical_tri(a, b, c)
+        let key = ((x.to_u64() << 32u64) | y.to_u64(), z.to_u64())
+        let tag = (ti << 1u64) | (if parity { 1u64 } else { 0u64 })
+        if key_map.lookup(key) is .Some(list) {
+            let matched = false
+            let keep = Vec.new<u64>()
+            for item in list {
+                let other_p = item & 1u64
+                if !matched && other_p != (tag & 1u64) {
+                    removed[item >> 1u64] = true
+                    removed[ti] = true
+                    matched = true
+                    any_removed = true
+                } else {
+                    keep.push(item)
+                }
+            }
+            if !matched { keep.push(tag) }
+            key_map.insert(key, move keep)
+        } else {
+            let list = Vec.new<u64>()
+            list.push(tag)
+            key_map.insert(key, move list)
+        }
+    }
+    if !any_removed { return }
+    let out = Vec.with_capacity<u32>(tris.len())
+    for ti in 0u64..nt {
+        if !removed[ti] {
+            let base = ti * 3u64
+            out.push(tris[base])
+            out.push(tris[base + 1u64])
+            out.push(tris[base + 2u64])
+        }
+    }
+    mesh.groups[0u64].triangles = move out
 }
 
 priv fn step_orient_closed_shells(mut mesh: Mesh) {

@@ -18,6 +18,14 @@ self.onmessage = async ({ data: { id, doc, name, args } }) => {
       value = { doc: id, names: Object.keys(drawing), handles };
     } else if (!doc && name === "geom2d") {
       value = engine.geom2d(args[0]);
+    } else if (!doc && name === "runLisp") {
+      const { doc: drawing, ...report } = engine.runLisp(args[0], args[1]);
+      if (drawing) {
+        drawings.set(id, drawing);
+        value = { doc: id, names: Object.keys(drawing), ...report };
+      } else {
+        value = { doc: null, names: [], ...report };
+      }
     } else if (!doc && name === "stats") {
       value = engine.stats();
     } else {
