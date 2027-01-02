@@ -1,0 +1,195 @@
+namespace civil.corridor
+
+priv fn push_unique_station(mut list: Vec<f64>, value: f64, lo: f64, hi: f64, tol: f64) {
+    if !std.f64.is_finite(value) || value < lo - tol || value > hi + tol { return }
+    let clamped = if value < lo { lo } else if value > hi { hi } else { value }
+    for existing in list {
+        if std.f64.abs(existing - clamped) <= tol { return }
+    }
+    let at = list.len()
+    list.push(clamped)
+    while at > 0u64 && list[at - 1u64] > clamped {
+        list[at] = list[at - 1u64]
+        at = at - 1u64
+    }
+    list[at] = clamped
+}
+
+pub fn station_frequencies(segments: [model.civil.SegmentRow], start: f64, zone: model.profile.Region) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    let span = zone.end - zone.start
+    if !std.f64.is_finite(span) || span <= 0.0 { return out }
+    let tol = 1e-7 * std.f64.max(1.0, span)
+    push_unique_station(mut out, zone.start, zone.start, zone.end, tol)
+    push_unique_station(mut out, zone.end, zone.start, zone.end, tol)
+    let at = start
+    for seg in segments {
+        let seg_end = at + seg.length
+        push_unique_station(mut out, at, zone.start, zone.end, tol)
+        push_unique_station(mut out, seg_end, zone.start, zone.end, tol)
+        let step = if seg.seg_kind == model.civil.SEG_ARC {
+            zone.frequency.curves
+        } else if seg.seg_kind == model.civil.SEG_SPIRAL {
+            zone.frequency.spirals
+        } else {
+            zone.frequency.tangents
+        }
+        if std.f64.is_finite(step) && step > 0.0 {
+            let s = at + step
+            let guard = 0u64
+            while s < seg_end - tol && guard < 10000u64 {
+                push_unique_station(mut out, s, zone.start, zone.end, tol)
+                s = s + step
+                guard = guard + 1u64
+            }
+        }
+        at = seg_end
+    }
+    out
+}
+
+priv fn eval_profile_elevation(runs: [model.profile.Run], station: f64) -> Option<f64> {
+    for run in runs {
+        if run.elevation(station) is .Some(z) { return .Some(z) }
+    }
+    .None
+}
+
+priv fn find_feature_index(mut features: Vec<model.profile.Feature>, code: str) -> u64 {
+    let i = 0u64
+    while i < features.len() {
+        if features[i].code == code { return i }
+        i = i + 1u64
+    }
+    features.push(model.profile.Feature { code: code.clone(), pieces: Vec.new<Vec<model.profile.StationPoint>>() })
+    features.len() - 1u64
+}
+
+pub fn evaluate_corridor_sections(
+    corridor: model.profile.CorridorHeader,
+    alignment_segments: [model.civil.SegmentRow],
+    alignment_start: f64,
+    profile: model.profile.Chain,
+    assemblies: [civil.assembly.Assembly],
+    subassemblies: [civil.assembly.Subassembly],
+) -> Option<model.profile.CorridorBuild> {
+    if corridor.baselines.len() == 0u64 || alignment_segments.len() == 0u64 { return .None }
+    let runs = profile.solve() ?? return .None
+    let asm_map = Map.new<u64, u64>()
+    let i = 0u64
+    while i < assemblies.len() { asm_map.insert(assemblies[i].handle, i); i = i + 1u64 }
+    let sub_map = Map.new<u64, u64>()
+    i = 0u64
+    while i < subassemblies.len() { sub_map.insert(subassemblies[i].handle, i); i = i + 1u64 }
+    let sections = Vec.new<Vec<model.profile.AppliedSection>>()
+    let lines = Vec.new<Vec<model.profile.Feature>>()
+    let bounds = model.types.BBox3.empty()
+    for baseline in corridor.baselines {
+        let features = Vec.new<model.profile.Feature>()
+        for zone in baseline.regions {
+            let asm_idx = asm_map.lookup(zone.assembly) ?? return .None
+            let asm = assemblies[asm_idx]
+            let stations = station_frequencies(alignment_segments, alignment_start, zone)
+            if stations.len() == 0u64 { return .None }
+            let samples = Vec.with_capacity<model.profile.AppliedSection>(stations.len())
+            let piece_map = Map.new<str, Vec<model.profile.StationPoint>>()
+            let piece_codes = Vec.new<str>()
+            for station in stations {
+                let (xy, tangent) = civil.alignment.point_tangent_at(alignment_segments, alignment_start, station) ?? return .None
+                let elev = eval_profile_elevation(runs.view_of(), station) ?? return .None
+                let right = model.types.Vec2 { x: tangent.y, y: -tangent.x }
+                let bodies = Vec.new<model.profile.Subassembly>()
+                let anchor_offsets = Map.new<u64, Vec<(f64, f64)>>()
+                for group in asm.groups {
+                    for node in group.nodes {
+                        let sub_idx = sub_map.lookup(node.handle) ?? return .None
+                        let part = subassemblies[sub_idx]
+                        let base_off = 0.0
+                        let base_elev = 0.0
+                        if node.parent != 0u64 {
+                            let parent_pts = anchor_offsets.lookup(node.parent) ?? return .None
+                            if node.point.to_u64() >= parent_pts.len() { return .None }
+                            let p = parent_pts[node.point.to_u64()]
+                            base_off = p.0
+                            base_elev = p.1
+                        }
+                        let shifted = Vec.with_capacity<model.profile.SectionPoint>(part.points.len())
+                        let local_offsets = Vec.with_capacity<(f64, f64)>(part.points.len())
+                        for pt in part.points {
+                            let wo = base_off + pt.offset
+                            let we = base_elev + pt.elevation
+                            local_offsets.push((wo, we))
+                            shifted.push(model.profile.SectionPoint {
+                                codes: pt.codes.clone(),
+                                station: 0.0,
+                                offset: wo,
+                                elevation: we,
+                            })
+                            let world = model.types.Vec3 {
+                                x: xy.x + right.x * wo,
+                                y: xy.y + right.y * wo,
+                                z: elev + we,
+                            }
+                            bounds.expand_point(world.x, world.y, world.z)
+                            for code in pt.codes {
+                                if code == "" { continue }
+                                if !piece_map.contains(code) {
+                                    piece_codes.push(code.clone())
+                                    piece_map.insert(code.clone(), Vec.new<model.profile.StationPoint>())
+                                }
+                                if piece_map.lookup(code) is .Some(arr) {
+                                    arr.push(model.profile.StationPoint { station, position: world })
+                                    piece_map.insert(code.clone(), move arr)
+                                }
+                            }
+                        }
+                        anchor_offsets.insert(node.handle, move local_offsets)
+                        bodies.push(model.profile.Subassembly {
+                            handle: node.handle,
+                            parent: node.parent,
+                            parent_point: node.point.to_u64(),
+                            points: move shifted,
+                            links: part.links.clone(),
+                            shapes: part.shapes.clone(),
+                        })
+                    }
+                }
+                samples.push(model.profile.AppliedSection { station, bodies: move bodies })
+            }
+            for code in piece_codes {
+                if piece_map.lookup(code) is .Some(piece) {
+                    let fi = find_feature_index(mut features, code)
+                    features[fi].pieces.push(move piece)
+                }
+            }
+            sections.push(move samples)
+        }
+        lines.push(move features)
+    }
+    if !bounds.valid { return .None }
+    .Some(model.profile.CorridorBuild { sections: move sections, lines: move lines, bounds })
+}
+
+pub fn rebuild_corridor(data: [u8], corridor_handle: u64) -> Vec<u8> fails { civil.record.Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail civil.record.Error { msg: "Corridor rebuild requires R2018" } }
+    let scan = civil.record.scan(data)?
+    let found: Option<model.profile.CorridorHeader> = .None
+    for c in scan.profiles.corridors {
+        if c.handle == corridor_handle { found = .Some(c.clone()); break }
+    }
+    let corridor = found ?? fail civil.record.Error { msg: "Missing corridor" }
+    if corridor.baselines.len() == 0u64 { fail civil.record.Error { msg: "Corridor has no baselines" } }
+    let baseline = corridor.baselines[0u64]
+    let (segments, start) = civil.alignment.alignment_segments(scan, baseline.alignment)
+        ?? fail civil.record.Error { msg: "Corridor alignment cannot be solved" }
+    let prof_opt: Option<model.profile.Chain> = .None
+    for p in scan.profiles.profiles {
+        if p.handle == baseline.profile { prof_opt = .Some(p.clone()); break }
+    }
+    let profile = prof_opt ?? fail civil.record.Error { msg: "Corridor profile is missing" }
+    let assemblies = corridor_parts(scan, corridor) ?? fail civil.record.Error { msg: "Corridor assemblies cannot be read" }
+    let parts = build_parts(scan, assemblies.view_of()) ?? fail civil.record.Error { msg: "Corridor subassemblies cannot be read" }
+    let build = evaluate_corridor_sections(corridor, segments.view_of(), start, profile, assemblies.view_of(), parts.view_of())
+        ?? fail civil.record.Error { msg: "Corridor cross-sections could not be evaluated" }
+    patch_build(data, corridor_handle, build)?
+}
