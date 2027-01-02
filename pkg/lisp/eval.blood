@@ -1,0 +1,1100 @@
+namespace lisp
+
+pub fn Runtime.eval_str(mut rt: Runtime, src: str) -> Val fails { Error } {
+    let forms = parse_all(mut rt.heap, src)?
+    let last: Val = .Nil
+    for form in forms {
+        last = rt.eval(form)?
+    }
+    last
+}
+
+priv fn step_guard(mut rt: Runtime) fails { Error } {
+    rt.steps = rt.steps + 1u64
+    if rt.steps > rt.max_steps {
+        fail Error { msg: "execution step limit exceeded" }
+    }
+}
+
+priv fn eval_args(mut rt: Runtime, raw_args: [Val]) -> Vec<Val> fails { Error } {
+    let out = Vec.with_capacity<Val>(raw_args.len())
+    for a in raw_args {
+        out.push(rt.eval(a)?)
+    }
+    out
+}
+
+priv fn call_user_func(mut rt: Runtime, fid: u32, args: [Val]) -> Val fails { Error } {
+    let idx = fid.to_u64()
+    if idx >= rt.heap.funcs.len() {
+        fail Error { msg: "invalid function reference" }
+    }
+    let params = rt.heap.funcs[idx].params.clone()
+    let locals = rt.heap.funcs[idx].locals.clone()
+    let body = rt.heap.funcs[idx].body.clone()
+
+    let saved_syms = Vec.new<u32>()
+    let saved_vals = Vec.new<Option<Val>>()
+
+    for p in params {
+        saved_syms.push(p)
+        saved_vals.push(rt.heap.globals.lookup(p))
+    }
+    for l in locals {
+        saved_syms.push(l)
+        saved_vals.push(rt.heap.globals.lookup(l))
+    }
+    for i in 0u64..params.len() {
+        let val = if i < args.len() { args[i] } else { Val.Nil }
+        rt.heap.globals.insert(params[i], val)
+    }
+    for l in locals {
+        rt.heap.globals.insert(l, .Nil)
+    }
+
+    let result: Val = .Nil
+    let failed = false
+    let err_msg = ""
+    for expr in body {
+        let ok = try {
+            result = rt.eval(expr)?
+            true
+        } catch {
+            Error { msg } => {
+                err_msg = msg
+                false
+            }
+        }
+        if !ok {
+            failed = true
+            break
+        }
+    }
+
+    let i = saved_syms.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let sym = saved_syms[i]
+        match saved_vals[i] {
+            .Some(v) => rt.heap.globals.insert(sym, v),
+            .None => { let _ = rt.heap.globals.remove(sym) },
+        }
+    }
+    if failed {
+        fail Error { msg: err_msg }
+    }
+    result
+}
+
+pub fn Runtime.apply_fn(mut rt: Runtime, fn_val: Val, args: [Val]) -> Val fails { Error } {
+    step_guard(mut rt)?
+    match fn_val {
+        .Func(fid) => {
+            call_user_func(mut rt, fid, args)?
+        }
+        .Sym(sid) => {
+            let name = rt.heap.sym_name(sid)
+            if rt.heap.globals.lookup(sid) is .Some(bound) {
+                if bound is .Func(fid) {
+                    return call_user_func(mut rt, fid, args)?
+                }
+            }
+            call_builtin(mut rt, name, args)?
+        }
+        .Cons(_) => {
+            let head = rt.heap.car(fn_val)
+            if head is .Sym(sid) && rt.heap.sym_name(sid) == "LAMBDA" {
+                let raw = rt.heap.list_items(rt.heap.cdr(fn_val))
+                if raw.is_empty() { fail Error { msg: "lambda expects parameter list" } }
+                let (params, locals) = parse_param_list(rt.heap, raw[0u64])
+                let body = Vec.new<Val>()
+                for i in 1u64..raw.len() { body.push(raw[i]) }
+                let fv = rt.heap.new_func(FuncDef {
+                    params: move params,
+                    locals: move locals,
+                    body: move body,
+                    is_lambda: true,
+                    name: "",
+                })
+                if fv is .Func(fid) {
+                    return call_user_func(mut rt, fid, args)?
+                }
+            }
+            fail Error { msg: "not a callable function: ${rt.heap.format(fn_val, true)}" }
+        }
+        _ => fail Error { msg: "not a callable function: ${rt.heap.format(fn_val, true)}" },
+    }
+}
+
+priv fn eval_special(mut rt: Runtime, name: str, raw: [Val]) -> Option<Val> fails { Error } {
+    if name == "QUOTE" {
+        if raw.is_empty() { return .Some(.Nil) }
+        return .Some(raw[0u64])
+    }
+    if name == "FUNCTION" {
+        if raw.is_empty() { return .Some(.Nil) }
+        return .Some(raw[0u64])
+    }
+    if name == "SETQ" {
+        let last: Val = .Nil
+        let i = 0u64
+        while i + 1u64 < raw.len() {
+            let sym_val = raw[i]
+            let val = rt.eval(raw[i + 1u64])?
+            match sym_val {
+                .Sym(sid) => rt.heap.globals.insert(sid, val),
+                _ => fail Error { msg: "setq expects a symbol" },
+            }
+            last = val
+            i = i + 2u64
+        }
+        return .Some(last)
+    }
+    if name == "IF" {
+        if raw.len() < 2u64 { return .Some(.Nil) }
+        let cond = rt.eval(raw[0u64])?
+        if is_truthy(cond) {
+            return .Some(rt.eval(raw[1u64])?)
+        }
+        if raw.len() >= 3u64 {
+            return .Some(rt.eval(raw[2u64])?)
+        }
+        return .Some(.Nil)
+    }
+    if name == "COND" {
+        for clause in raw {
+            let parts = rt.heap.list_items(clause)
+            if parts.is_empty() { continue }
+            let test_val = rt.eval(parts[0u64])?
+            if is_truthy(test_val) {
+                let res = test_val
+                for i in 1u64..parts.len() {
+                    res = rt.eval(parts[i])?
+                }
+                return .Some(res)
+            }
+        }
+        return .Some(.Nil)
+    }
+    if name == "PROGN" {
+        let last: Val = .Nil
+        for expr in raw {
+            last = rt.eval(expr)?
+        }
+        return .Some(last)
+    }
+    if name == "WHILE" {
+        if raw.is_empty() { return .Some(.Nil) }
+        let last: Val = .Nil
+        loop {
+            step_guard(mut rt)?
+            let test_val = rt.eval(raw[0u64])?
+            if !is_truthy(test_val) { break }
+            for i in 1u64..raw.len() {
+                last = rt.eval(raw[i])?
+            }
+        }
+        return .Some(last)
+    }
+    if name == "REPEAT" {
+        if raw.is_empty() { return .Some(.Nil) }
+        let count_val = rt.eval(raw[0u64])?
+        let count = as_i64(count_val) ?? 0i64
+        let last: Val = .Nil
+        let k = 0i64
+        while k < count {
+            step_guard(mut rt)?
+            for i in 1u64..raw.len() {
+                last = rt.eval(raw[i])?
+            }
+            k = k + 1i64
+        }
+        return .Some(last)
+    }
+    if name == "FOREACH" {
+        if raw.len() < 2u64 { return .Some(.Nil) }
+        let var_sym = match raw[0u64] {
+            .Sym(sid) => sid,
+            _ => fail Error { msg: "foreach expects a symbol" },
+        }
+        let lst = rt.eval(raw[1u64])?
+        let items = rt.heap.list_items(lst)
+        let saved = rt.heap.globals.lookup(var_sym)
+        let last: Val = .Nil
+        for item in items {
+            step_guard(mut rt)?
+            rt.heap.globals.insert(var_sym, item)
+            for i in 2u64..raw.len() {
+                last = rt.eval(raw[i])?
+            }
+        }
+        match saved {
+            .Some(v) => rt.heap.globals.insert(var_sym, v),
+            .None => { let _ = rt.heap.globals.remove(var_sym) },
+        }
+        return .Some(last)
+    }
+    if name == "AND" {
+        for expr in raw {
+            let v = rt.eval(expr)?
+            if !is_truthy(v) { return .Some(.Nil) }
+        }
+        return .Some(.T)
+    }
+    if name == "OR" {
+        for expr in raw {
+            let v = rt.eval(expr)?
+            if is_truthy(v) { return .Some(.T) }
+        }
+        return .Some(.Nil)
+    }
+    if name == "DEFUN" {
+        if raw.len() < 2u64 { fail Error { msg: "defun expects name and parameter list" } }
+        let fn_sym = match raw[0u64] {
+            .Sym(sid) => sid,
+            _ => fail Error { msg: "defun expects a symbol name" },
+        }
+        let fn_name = rt.heap.sym_name(fn_sym)
+        let (params, locals) = parse_param_list(rt.heap, raw[1u64])
+        let body = Vec.new<Val>()
+        for i in 2u64..raw.len() {
+            body.push(raw[i])
+        }
+        let fv = rt.heap.new_func(FuncDef {
+            params: move params,
+            locals: move locals,
+            body: move body,
+            is_lambda: false,
+            name: fn_name,
+        })
+        rt.heap.globals.insert(fn_sym, fv)
+        return .Some(.Sym(fn_sym))
+    }
+    if name == "LAMBDA" {
+        if raw.is_empty() { fail Error { msg: "lambda expects parameter list" } }
+        let (params, locals) = parse_param_list(rt.heap, raw[0u64])
+        let body = Vec.new<Val>()
+        for i in 1u64..raw.len() {
+            body.push(raw[i])
+        }
+        let fv = rt.heap.new_func(FuncDef {
+            params: move params,
+            locals: move locals,
+            body: move body,
+            is_lambda: true,
+            name: "",
+        })
+        return .Some(fv)
+    }
+    .None
+}
+
+priv fn parse_param_list(h: Heap, spec: Val) -> (Vec<u32>, Vec<u32>) {
+    let params = Vec.new<u32>()
+    let locals = Vec.new<u32>()
+    let items = h.list_items(spec)
+    let in_locals = false
+    for item in items {
+        match item {
+            .Sym(sid) => {
+                if h.sym_name(sid) == "/" {
+                    in_locals = true
+                } else if in_locals {
+                    locals.push(sid)
+                } else {
+                    params.push(sid)
+                }
+            }
+            _ => {}
+        }
+    }
+    (move params, move locals)
+}
+
+pub fn Runtime.eval(mut rt: Runtime, expr: Val) -> Val fails { Error } {
+    step_guard(mut rt)?
+    if rt.depth > 256u32 {
+        fail Error { msg: "maximum recursion depth exceeded" }
+    }
+    match expr {
+        .Nil => .Nil,
+        .T => .T,
+        .Int(n) => .Int(n),
+        .Real(r) => .Real(r),
+        .Str(id) => .Str(id),
+        .Ename(h) => .Ename(h),
+        .Sset(id) => .Sset(id),
+        .Func(id) => .Func(id),
+        .Builtin(id) => .Builtin(id),
+        .Sym(sid) => {
+            match rt.heap.globals.lookup(sid) {
+                .Some(v) => v,
+                .None => .Nil,
+            }
+        }
+        .Cons(_) => {
+            rt.depth = rt.depth + 1u32
+            let head = rt.heap.car(expr)
+            let raw_args = rt.heap.list_items(rt.heap.cdr(expr))
+            let outcome = try {
+                match head {
+                    .Sym(sid) => {
+                        let name = rt.heap.sym_name(sid)
+                        if eval_special(mut rt, name, raw_args.view_of())? is .Some(v) {
+                            v
+                        } else if rt.heap.globals.lookup(sid) is .Some(bound) && bound is .Func(fid) {
+                            let args = eval_args(mut rt, raw_args.view_of())?
+                            call_user_func(mut rt, fid, args.view_of())?
+                        } else {
+                            let args = eval_args(mut rt, raw_args.view_of())?
+                            call_builtin(mut rt, name, args.view_of())?
+                        }
+                    }
+                    _ => {
+                        let fn_val = rt.eval(head)?
+                        let args = eval_args(mut rt, raw_args.view_of())?
+                        rt.apply_fn(fn_val, args.view_of())?
+                    }
+                }
+            } catch {
+                Error { msg } => {
+                    rt.depth = rt.depth - 1u32
+                    fail Error { msg }
+                }
+            }
+            rt.depth = rt.depth - 1u32
+            outcome
+        }
+    }
+}
+
+priv fn all_ints(args: [Val]) -> bool {
+    for a in args {
+        if !(a is .Int(_)) { return false }
+    }
+    true
+}
+
+priv fn num_val_f64(v: Val) -> f64 fails { Error } {
+    as_f64(v) ?? fail Error { msg: "expected number" }
+}
+
+priv fn str_of(h: Heap, v: Val) -> str {
+    match v {
+        .Str(id) => h.str_val(id),
+        .Sym(id) => h.sym_name(id),
+        .Int(n) => "$n",
+        .Real(r) => format_real(r),
+        .Nil => "",
+        _ => h.format(v, false),
+    }
+}
+
+priv fn call_builtin(mut rt: Runtime, name: str, args: [Val]) -> Val fails { Error } {
+    if name == "+" {
+        if args.is_empty() { return .Int(0i64) }
+        if all_ints(args) {
+            let acc = 0i64
+            for a in args { if a is .Int(n) { acc = acc + n } }
+            return .Int(acc)
+        }
+        let acc = 0.0
+        for a in args { acc = acc + num_val_f64(a)? }
+        return .Real(acc)
+    }
+    if name == "-" {
+        if args.is_empty() { return .Int(0i64) }
+        if args.len() == 1u64 {
+            return match args[0u64] {
+                .Int(n) => .Int(-n),
+                .Real(r) => .Real(-r),
+                _ => fail Error { msg: "expected number" },
+            }
+        }
+        if all_ints(args) {
+            let acc = if args[0u64] is .Int(n) { n } else { 0i64 }
+            for i in 1u64..args.len() { if args[i] is .Int(n) { acc = acc - n } }
+            return .Int(acc)
+        }
+        let acc = num_val_f64(args[0u64])?
+        for i in 1u64..args.len() { acc = acc - num_val_f64(args[i])? }
+        return .Real(acc)
+    }
+    if name == "*" {
+        if args.is_empty() { return .Int(1i64) }
+        if all_ints(args) {
+            let acc = 1i64
+            for a in args { if a is .Int(n) { acc = acc * n } }
+            return .Int(acc)
+        }
+        let acc = 1.0
+        for a in args { acc = acc * num_val_f64(a)? }
+        return .Real(acc)
+    }
+    if name == "/" {
+        if args.is_empty() { return .Int(1i64) }
+        if args.len() == 1u64 {
+            let x = num_val_f64(args[0u64])?
+            if x == 0.0 { fail Error { msg: "division by zero" } }
+            return .Real(1.0 / x)
+        }
+        if all_ints(args) {
+            let acc = if args[0u64] is .Int(n) { n } else { 0i64 }
+            for i in 1u64..args.len() {
+                let d = if args[i] is .Int(n) { n } else { 1i64 }
+                if d == 0i64 { fail Error { msg: "division by zero" } }
+                acc = acc / d
+            }
+            return .Int(acc)
+        }
+        let acc = num_val_f64(args[0u64])?
+        for i in 1u64..args.len() {
+            let d = num_val_f64(args[i])?
+            if d == 0.0 { fail Error { msg: "division by zero" } }
+            acc = acc / d
+        }
+        return .Real(acc)
+    }
+    if name == "1+" {
+        if args.is_empty() { fail Error { msg: "1+ expects 1 argument" } }
+        return match args[0u64] {
+            .Int(n) => .Int(n + 1i64),
+            .Real(r) => .Real(r + 1.0),
+            _ => fail Error { msg: "expected number" },
+        }
+    }
+    if name == "1-" {
+        if args.is_empty() { fail Error { msg: "1- expects 1 argument" } }
+        return match args[0u64] {
+            .Int(n) => .Int(n - 1i64),
+            .Real(r) => .Real(r - 1.0),
+            _ => fail Error { msg: "expected number" },
+        }
+    }
+    if name == "ABS" {
+        if args.is_empty() { fail Error { msg: "abs expects 1 argument" } }
+        return match args[0u64] {
+            .Int(n) => .Int(if n < 0i64 { -n } else { n }),
+            .Real(r) => .Real(std.f64.abs(r)),
+            _ => fail Error { msg: "expected number" },
+        }
+    }
+    if name == "MIN" {
+        if args.is_empty() { return .Nil }
+        if all_ints(args) {
+            let m = if args[0u64] is .Int(n) { n } else { 0i64 }
+            for i in 1u64..args.len() { if args[i] is .Int(n) && n < m { m = n } }
+            return .Int(m)
+        }
+        let m = num_val_f64(args[0u64])?
+        for i in 1u64..args.len() {
+            let v = num_val_f64(args[i])?
+            if v < m { m = v }
+        }
+        return .Real(m)
+    }
+    if name == "MAX" {
+        if args.is_empty() { return .Nil }
+        if all_ints(args) {
+            let m = if args[0u64] is .Int(n) { n } else { 0i64 }
+            for i in 1u64..args.len() { if args[i] is .Int(n) && n > m { m = n } }
+            return .Int(m)
+        }
+        let m = num_val_f64(args[0u64])?
+        for i in 1u64..args.len() {
+            let v = num_val_f64(args[i])?
+            if v > m { m = v }
+        }
+        return .Real(m)
+    }
+    if name == "REM" {
+        if args.len() < 2u64 { fail Error { msg: "rem expects 2 arguments" } }
+        if all_ints(args) {
+            let a = if args[0u64] is .Int(n) { n } else { 0i64 }
+            let b = if args[1u64] is .Int(n) { n } else { 1i64 }
+            if b == 0i64 { fail Error { msg: "division by zero" } }
+            return .Int(a % b)
+        }
+        let a = num_val_f64(args[0u64])?
+        let b = num_val_f64(args[1u64])?
+        if b == 0.0 { fail Error { msg: "division by zero" } }
+        let q = std.f64.floor(a / b)
+        if (a < 0.0) != (b < 0.0) && a - q * b != 0.0 {
+            let aq = std.f64.abs(a) / std.f64.abs(b)
+            let trunc = std.f64.floor(aq)
+            let r = std.f64.abs(a) - trunc * std.f64.abs(b)
+            return .Real(if a < 0.0 { -r } else { r })
+        }
+        return .Real(a - q * b)
+    }
+    if name == "FIX" {
+        if args.is_empty() { fail Error { msg: "fix expects 1 argument" } }
+        return .Int(num_val_f64(args[0u64])?.to_i64())
+    }
+    if name == "FLOAT" {
+        if args.is_empty() { fail Error { msg: "float expects 1 argument" } }
+        return .Real(num_val_f64(args[0u64])?)
+    }
+    if name == "SIN" {
+        if args.is_empty() { fail Error { msg: "sin expects 1 argument" } }
+        return .Real(std.f64.sin(num_val_f64(args[0u64])?))
+    }
+    if name == "COS" {
+        if args.is_empty() { fail Error { msg: "cos expects 1 argument" } }
+        return .Real(std.f64.cos(num_val_f64(args[0u64])?))
+    }
+    if name == "ATAN" {
+        if args.is_empty() { fail Error { msg: "atan expects 1 or 2 arguments" } }
+        let y = num_val_f64(args[0u64])?
+        if args.len() >= 2u64 {
+            let x = num_val_f64(args[1u64])?
+            return .Real(std.f64.atan2(y, x))
+        }
+        return .Real(std.f64.atan(y))
+    }
+    if name == "SQRT" {
+        if args.is_empty() { fail Error { msg: "sqrt expects 1 argument" } }
+        return .Real(std.f64.sqrt(num_val_f64(args[0u64])?))
+    }
+    if name == "EXPT" {
+        if args.len() < 2u64 { fail Error { msg: "expt expects 2 arguments" } }
+        let b = num_val_f64(args[0u64])?
+        let e = num_val_f64(args[1u64])?
+        let r = std.f64.pow(b, e)
+        if all_ints(args) && e >= 0.0 { return .Int(std.f64.round(r).to_i64()) }
+        return .Real(r)
+    }
+    if name == "DISTANCE" {
+        if args.len() < 2u64 { fail Error { msg: "distance expects 2 points" } }
+        let p1 = rt.read_pt(args[0u64]) ?? fail Error { msg: "distance expects points" }
+        let p2 = rt.read_pt(args[1u64]) ?? fail Error { msg: "distance expects points" }
+        let dx = p2.0 - p1.0
+        let dy = p2.1 - p1.1
+        let dz = p2.2 - p1.2
+        return .Real(std.f64.sqrt(dx * dx + dy * dy + dz * dz))
+    }
+    if name == "ANGLE" {
+        if args.len() < 2u64 { fail Error { msg: "angle expects 2 points" } }
+        let p1 = rt.read_pt(args[0u64]) ?? fail Error { msg: "angle expects points" }
+        let p2 = rt.read_pt(args[1u64]) ?? fail Error { msg: "angle expects points" }
+        let a = std.f64.atan2(p2.1 - p1.1, p2.0 - p1.0)
+        if a < 0.0 { a = a + TWO_PI }
+        return .Real(a)
+    }
+    if name == "POLAR" {
+        if args.len() < 3u64 { fail Error { msg: "polar expects point, angle, distance" } }
+        let p = rt.read_pt(args[0u64]) ?? fail Error { msg: "polar expects point" }
+        let ang = num_val_f64(args[1u64])?
+        let dist = num_val_f64(args[2u64])?
+        return rt.pt_val(p.0 + dist * std.f64.cos(ang), p.1 + dist * std.f64.sin(ang), p.2)
+    }
+    if name == "CAR" { return if args.is_empty() { .Nil } else { rt.heap.car(args[0u64]) } }
+    if name == "CDR" { return if args.is_empty() { .Nil } else { rt.heap.cdr(args[0u64]) } }
+    if name == "CAAR" { return if args.is_empty() { .Nil } else { rt.heap.car(rt.heap.car(args[0u64])) } }
+    if name == "CADR" { return if args.is_empty() { .Nil } else { rt.heap.car(rt.heap.cdr(args[0u64])) } }
+    if name == "CDAR" { return if args.is_empty() { .Nil } else { rt.heap.cdr(rt.heap.car(args[0u64])) } }
+    if name == "CDDR" { return if args.is_empty() { .Nil } else { rt.heap.cdr(rt.heap.cdr(args[0u64])) } }
+    if name == "CADDR" { return if args.is_empty() { .Nil } else { rt.heap.car(rt.heap.cdr(rt.heap.cdr(args[0u64]))) } }
+    if name == "CADDDR" { return if args.is_empty() { .Nil } else { rt.heap.car(rt.heap.cdr(rt.heap.cdr(rt.heap.cdr(args[0u64])))) } }
+    if name == "CAADR" { return if args.is_empty() { .Nil } else { rt.heap.car(rt.heap.car(rt.heap.cdr(args[0u64]))) } }
+    if name == "CADAR" { return if args.is_empty() { .Nil } else { rt.heap.car(rt.heap.cdr(rt.heap.car(args[0u64]))) } }
+    if name == "CONS" {
+        if args.len() < 2u64 { return .Nil }
+        return rt.heap.cons(args[0u64], args[1u64])
+    }
+    if name == "LIST" { return rt.heap.make_list(args) }
+    if name == "NTH" {
+        if args.len() < 2u64 { return .Nil }
+        let n = as_i64(args[0u64]) ?? return .Nil
+        if n < 0i64 { return .Nil }
+        let items = rt.heap.list_items(args[1u64])
+        let idx = n.to_u64()
+        return if idx < items.len() { items[idx] } else { .Nil }
+    }
+    if name == "LAST" {
+        if args.is_empty() { return .Nil }
+        let items = rt.heap.list_items(args[0u64])
+        return if items.is_empty() { .Nil } else { items[items.len() - 1u64] }
+    }
+    if name == "LENGTH" {
+        if args.is_empty() { return .Int(0i64) }
+        return .Int(rt.heap.list_items(args[0u64]).len().to_i64())
+    }
+    if name == "REVERSE" {
+        if args.is_empty() { return .Nil }
+        let items = rt.heap.list_items(args[0u64])
+        items.reverse()
+        return rt.heap.make_list(items.view_of())
+    }
+    if name == "APPEND" {
+        let out = Vec.new<Val>()
+        for a in args {
+            for item in rt.heap.list_items(a) { out.push(item) }
+        }
+        return rt.heap.make_list(out.view_of())
+    }
+    if name == "ASSOC" {
+        if args.len() < 2u64 { return .Nil }
+        return rt.heap.assoc(args[0u64], args[1u64])
+    }
+    if name == "SUBST" {
+        if args.len() < 3u64 { return .Nil }
+        return rt.heap.subst(args[0u64], args[1u64], args[2u64], 0u32)
+    }
+    if name == "MEMBER" {
+        if args.len() < 2u64 { return .Nil }
+        let cur = args[1u64]
+        let guard = 0u64
+        while cur is .Cons(id) && guard < 100000u64 {
+            let idx = id.to_u64()
+            if idx >= rt.heap.conses.len() { break }
+            if rt.heap.val_equal(args[0u64], rt.heap.conses[idx].car, 0.0, 0u32) {
+                return cur
+            }
+            cur = rt.heap.conses[idx].cdr
+            guard = guard + 1u64
+        }
+        return .Nil
+    }
+    if name == "STRCAT" {
+        let out = std.bytes.Bytes.new()
+        for a in args { out.push_str(str_of(rt.heap, a)) }
+        return rt.heap.new_str(out.to_str() ?? "")
+    }
+    if name == "STRLEN" {
+        let total = 0i64
+        for a in args { total = total + str_of(rt.heap, a).len().to_i64() }
+        return .Int(total)
+    }
+    if name == "SUBSTR" {
+        if args.len() < 2u64 { return rt.heap.new_str("") }
+        let s = str_of(rt.heap, args[0u64])
+        let b = std.bytes.of_str(s)
+        let start1 = as_i64(args[1u64]) ?? 1i64
+        let start = if start1 <= 1i64 { 0u64 } else { (start1 - 1i64).to_u64() }
+        if start >= b.len() { return rt.heap.new_str("") }
+        let end = if args.len() >= 3u64 {
+            let len = as_i64(args[2u64]) ?? 0i64
+            if len <= 0i64 { return rt.heap.new_str("") }
+            std.num.min(start + len.to_u64(), b.len())
+        } else { b.len() }
+        let sub = (std.text.from_utf8_slice(b.view_of()[start..end]) ?? "").clone()
+        return rt.heap.new_str(sub)
+    }
+    if name == "STRCASE" {
+        if args.is_empty() { return rt.heap.new_str("") }
+        let s = str_of(rt.heap, args[0u64])
+        let lower = args.len() >= 2u64 && is_truthy(args[1u64])
+        return rt.heap.new_str(if lower { std.text.ascii_lower_str(s) } else { std.text.ascii_upper_str(s) })
+    }
+    if name == "RTOS" {
+        if args.is_empty() { return rt.heap.new_str("0") }
+        let x = num_val_f64(args[0u64])?
+        let prec = if args.len() >= 3u64 { as_i64(args[2u64]) ?? 4i64 } else { rt.drawing.doc.drafting.luprec.to_i64() }
+        return rt.heap.new_str(format_real_prec(x, prec))
+    }
+    if name == "ITOA" {
+        if args.is_empty() { return rt.heap.new_str("0") }
+        let n = as_i64(args[0u64]) ?? 0i64
+        return rt.heap.new_str("$n")
+    }
+    if name == "ATOI" {
+        if args.is_empty() { return .Int(0i64) }
+        let s = std.text.trim(str_of(rt.heap, args[0u64]))
+        return .Int(std.num.parse_i64(s) ?? 0i64)
+    }
+    if name == "ATOF" {
+        if args.is_empty() { return .Real(0.0) }
+        let s = std.text.trim(str_of(rt.heap, args[0u64]))
+        return .Real(std.num.parse_f64(s) ?? 0.0)
+    }
+    if name == "CHR" {
+        if args.is_empty() { return rt.heap.new_str("") }
+        let code = (as_i64(args[0u64]) ?? 0i64)
+        if code <= 0i64 || code > 127i64 { return rt.heap.new_str("") }
+        let out = std.bytes.Bytes.new()
+        out.push_byte(code.to_u8())
+        return rt.heap.new_str(out.to_str() ?? "")
+    }
+    if name == "ASCII" {
+        if args.is_empty() { return .Int(0i64) }
+        let s = str_of(rt.heap, args[0u64])
+        if s.len() == 0u64 { return .Int(0i64) }
+        return .Int(s.byte(0u64).to_i64())
+    }
+    if name == "VL-STRING-SEARCH" {
+        if args.len() < 2u64 { return .Nil }
+        let pat = str_of(rt.heap, args[0u64])
+        let s = str_of(rt.heap, args[1u64])
+        let start = if args.len() >= 3u64 { (as_i64(args[2u64]) ?? 0i64).to_u64() } else { 0u64 }
+        let sb = std.bytes.of_str(s)
+        if start > sb.len() { return .Nil }
+        let tail = std.text.from_utf8_slice(sb.view_of()[start..sb.len()]) ?? return .Nil
+        let found: Option<u64> = try { Option.Some(std.text.find(tail, pat)?) } catch { std.NotFound { .. } => Option.None }
+        return match found {
+            .Some(pos) => .Int((start + pos).to_i64()),
+            .None => .Nil,
+        }
+    }
+    if name == "VL-STRING-SUBST" {
+        if args.len() < 3u64 { return .Nil }
+        let new_s = str_of(rt.heap, args[0u64])
+        let old_s = str_of(rt.heap, args[1u64])
+        let s = str_of(rt.heap, args[2u64])
+        if old_s == "" { return rt.heap.new_str(s) }
+        let start = if args.len() >= 4u64 { (as_i64(args[3u64]) ?? 0i64).to_u64() } else { 0u64 }
+        let sb = std.bytes.of_str(s)
+        if start > sb.len() { return rt.heap.new_str(s) }
+        let head = (std.text.from_utf8_slice(sb.view_of()[0u64..start]) ?? "").clone()
+        let tail = (std.text.from_utf8_slice(sb.view_of()[start..sb.len()]) ?? "").clone()
+        let found: Option<u64> = try { Option.Some(std.text.find(tail, old_s)?) } catch { std.NotFound { .. } => Option.None }
+        match found {
+            .Some(pos) => {
+                let tb = std.bytes.of_str(tail)
+                let before = (std.text.from_utf8_slice(tb.view_of()[0u64..pos]) ?? "").clone()
+                let after = (std.text.from_utf8_slice(tb.view_of()[pos + old_s.len()..tb.len()]) ?? "").clone()
+                return rt.heap.new_str("$head$before$new_s$after")
+            }
+            .None => return rt.heap.new_str(s),
+        }
+    }
+    if name == "=" {
+        if args.len() < 2u64 { return .T }
+        for i in 1u64..args.len() {
+            if !rt.heap.val_equal(args[i - 1u64], args[i], 0.0, 0u32) { return .Nil }
+        }
+        return .T
+    }
+    if name == "/=" {
+        if args.len() < 2u64 { return .Nil }
+        return if rt.heap.val_equal(args[0u64], args[1u64], 0.0, 0u32) { .Nil } else { .T }
+    }
+    if name == "<" || name == "<=" || name == ">" || name == ">=" {
+        if args.len() < 2u64 { return .T }
+        for i in 1u64..args.len() {
+            let cmp = cmp_vals(rt.heap, args[i - 1u64], args[i]) ?? return .Nil
+            let ok = if name == "<" { cmp < 0i32 }
+                else if name == "<=" { cmp <= 0i32 }
+                else if name == ">" { cmp > 0i32 }
+                else { cmp >= 0i32 }
+            if !ok { return .Nil }
+        }
+        return .T
+    }
+    if name == "EQ" {
+        if args.len() < 2u64 { return .Nil }
+        return if rt.heap.val_eq(args[0u64], args[1u64]) { .T } else { .Nil }
+    }
+    if name == "EQUAL" {
+        if args.len() < 2u64 { return .Nil }
+        let fuzz = if args.len() >= 3u64 { as_f64(args[2u64]) ?? 0.0 } else { 0.0 }
+        return if rt.heap.val_equal(args[0u64], args[1u64], fuzz, 0u32) { .T } else { .Nil }
+    }
+    if name == "NOT" || name == "NULL" {
+        if args.is_empty() { return .T }
+        return if is_truthy(args[0u64]) { .Nil } else { .T }
+    }
+    if name == "NUMBERP" {
+        if args.is_empty() { return .Nil }
+        return if args[0u64] is .Int(_) || args[0u64] is .Real(_) { .T } else { .Nil }
+    }
+    if name == "STRINGP" {
+        if args.is_empty() { return .Nil }
+        return if args[0u64] is .Str(_) { .T } else { .Nil }
+    }
+    if name == "LISTP" {
+        if args.is_empty() { return .Nil }
+        return if args[0u64] is .Nil || args[0u64] is .Cons(_) { .T } else { .Nil }
+    }
+    if name == "ATOM" {
+        if args.is_empty() { return .T }
+        return if args[0u64] is .Cons(_) { .Nil } else { .T }
+    }
+    if name == "MINUSP" {
+        if args.is_empty() { return .Nil }
+        let v = as_f64(args[0u64]) ?? return .Nil
+        return if v < 0.0 { .T } else { .Nil }
+    }
+    if name == "ZEROP" {
+        if args.is_empty() { return .Nil }
+        let v = as_f64(args[0u64]) ?? return .Nil
+        return if v == 0.0 { .T } else { .Nil }
+    }
+    if name == "BOUNDP" {
+        if args.is_empty() { return .Nil }
+        return match args[0u64] {
+            .Sym(sid) => if rt.heap.globals.lookup(sid) is .Some(v) && is_truthy(v) { .T } else { .Nil },
+            _ => .Nil,
+        }
+    }
+    if name == "TYPE" {
+        if args.is_empty() { return .Nil }
+        let tname = match args[0u64] {
+            .Nil => return .Nil,
+            .T => "SYM",
+            .Int(_) => "INT",
+            .Real(_) => "REAL",
+            .Str(_) => "STR",
+            .Sym(_) => "SYM",
+            .Cons(_) => "LIST",
+            .Ename(_) => "ENAME",
+            .Sset(_) => "PICKSET",
+            .Func(_) => "USUBR",
+            .Builtin(_) => "SUBR",
+        }
+        return .Sym(rt.heap.intern(tname))
+    }
+    if name == "PRINC" {
+        if args.is_empty() { return .Nil }
+        rt.stdout.push_str(rt.heap.format(args[0u64], false))
+        return args[0u64]
+    }
+    if name == "PRIN1" {
+        if args.is_empty() { return .Nil }
+        rt.stdout.push_str(rt.heap.format(args[0u64], true))
+        return args[0u64]
+    }
+    if name == "PRINT" {
+        if args.is_empty() { return .Nil }
+        rt.stdout.push_byte(10u8)
+        rt.stdout.push_str(rt.heap.format(args[0u64], true))
+        rt.stdout.push_byte(32u8)
+        return args[0u64]
+    }
+    if name == "TERPRI" {
+        rt.stdout.push_byte(10u8)
+        return .Nil
+    }
+    if name == "PROMPT" {
+        if !args.is_empty() { rt.stdout.push_str(rt.heap.format(args[0u64], false)) }
+        return .Nil
+    }
+    if name == "EVAL" {
+        if args.is_empty() { return .Nil }
+        return rt.eval(args[0u64])?
+    }
+    if name == "APPLY" {
+        if args.len() < 2u64 { fail Error { msg: "apply expects function and arg list" } }
+        let list_args = rt.heap.list_items(args[1u64])
+        return rt.apply_fn(args[0u64], list_args.view_of())?
+    }
+    if name == "MAPCAR" {
+        if args.len() < 2u64 { return .Nil }
+        let fn_val = args[0u64]
+        let lists = Vec.new<Vec<Val>>()
+        let min_len = 1000000u64
+        for i in 1u64..args.len() {
+            let items = rt.heap.list_items(args[i])
+            if items.len() < min_len { min_len = items.len() }
+            lists.push(move items)
+        }
+        let results = Vec.with_capacity<Val>(min_len)
+        for k in 0u64..min_len {
+            let call_args = Vec.with_capacity<Val>(lists.len())
+            for lst in lists { call_args.push(lst[k]) }
+            results.push(rt.apply_fn(fn_val, call_args.view_of())?)
+        }
+        return rt.heap.make_list(results.view_of())
+    }
+    if name == "LOAD" {
+        if args.is_empty() { return .Nil }
+        let path = str_of(rt.heap, args[0u64])
+        let content: Option<str> = match rt.files.lookup(path) {
+            .Some(s) => Option.Some(s),
+            .None => rt.files.lookup(std.text.ascii_lower_str(path)),
+        }
+        if content is .Some(src) {
+            return rt.eval_str(src)?
+        }
+        fail Error { msg: "file not preloaded for load: $path" }
+    }
+    if name == "SSGET" {
+        let mode = "X"
+        let filter: Val = .Nil
+        if args.len() == 1u64 {
+            match args[0u64] {
+                .Str(id) => mode = rt.heap.str_val(id),
+                .Cons(_) => filter = args[0u64],
+                _ => {}
+            }
+        } else if args.len() >= 2u64 {
+            mode = str_of(rt.heap, args[0u64])
+            filter = args[1u64]
+        }
+        return rt.ssget(mode, filter)
+    }
+    if name == "SSLENGTH" {
+        if args.is_empty() { return .Int(0i64) }
+        return match args[0u64] {
+            .Sset(id) => {
+                let idx = id.to_u64()
+                if idx < rt.heap.ssets.len() { .Int(rt.heap.ssets[idx].len().to_i64()) } else { .Int(0i64) }
+            }
+            _ => .Int(0i64),
+        }
+    }
+    if name == "SSNAME" {
+        if args.len() < 2u64 { return .Nil }
+        let i = as_i64(args[1u64]) ?? return .Nil
+        if i < 0i64 { return .Nil }
+        return match args[0u64] {
+            .Sset(id) => {
+                let sidx = id.to_u64()
+                let eidx = i.to_u64()
+                if sidx < rt.heap.ssets.len() && eidx < rt.heap.ssets[sidx].len() {
+                    .Ename(rt.heap.ssets[sidx][eidx])
+                } else { .Nil }
+            }
+            _ => .Nil,
+        }
+    }
+    if name == "SSADD" {
+        if args.is_empty() {
+            return rt.heap.new_sset(Vec.new<u64>())
+        }
+        if args.len() == 1u64 {
+            return match args[0u64] {
+                .Ename(h) => {
+                    let v = Vec.new<u64>()
+                    v.push(h)
+                    rt.heap.new_sset(move v)
+                }
+                _ => rt.heap.new_sset(Vec.new<u64>()),
+            }
+        }
+        let h = match args[0u64] { .Ename(x) => x, _ => return args[1u64] }
+        return match args[1u64] {
+            .Sset(id) => {
+                let idx = id.to_u64()
+                if idx < rt.heap.ssets.len() && !rt.heap.ssets[idx].contains(h) {
+                    rt.heap.ssets[idx].push(h)
+                }
+                .Sset(id)
+            }
+            _ => {
+                let v = Vec.new<u64>()
+                v.push(h)
+                rt.heap.new_sset(move v)
+            }
+        }
+    }
+    if name == "SSDEL" {
+        if args.len() < 2u64 { return .Nil }
+        let h = match args[0u64] { .Ename(x) => x, _ => return .Nil }
+        return match args[1u64] {
+            .Sset(id) => {
+                let idx = id.to_u64()
+                if idx < rt.heap.ssets.len() {
+                    let kept = Vec.new<u64>()
+                    for x in rt.heap.ssets[idx] { if x != h { kept.push(x) } }
+                    rt.heap.ssets[idx] = move kept
+                }
+                .Sset(id)
+            }
+            _ => .Nil,
+        }
+    }
+    if name == "SSMEMB" {
+        if args.len() < 2u64 { return .Nil }
+        let h = match args[0u64] { .Ename(x) => x, _ => return .Nil }
+        return match args[1u64] {
+            .Sset(id) => {
+                let idx = id.to_u64()
+                if idx < rt.heap.ssets.len() && rt.heap.ssets[idx].contains(h) { .Ename(h) } else { .Nil }
+            }
+            _ => .Nil,
+        }
+    }
+    if name == "ENTGET" {
+        if args.is_empty() { return .Nil }
+        return match args[0u64] {
+            .Ename(h) => {
+                let ord = rt.find_ord_by_handle(h) ?? return .Nil
+                let e = rt.drawing.doc.entity(ord) ?? return .Nil
+                rt.dxf_from_entity(e)
+            }
+            _ => .Nil,
+        }
+    }
+    if name == "ENTMOD" {
+        if args.is_empty() { return .Nil }
+        return rt.entmod(args[0u64])
+    }
+    if name == "ENTDEL" {
+        if args.is_empty() { return .Nil }
+        return match args[0u64] {
+            .Ename(h) => rt.entdel(h),
+            _ => .Nil,
+        }
+    }
+    if name == "ENTMAKE" {
+        if args.is_empty() { return .Nil }
+        return rt.entmake(args[0u64])
+    }
+    if name == "ENTNEXT" {
+        let doc = rt.drawing.doc
+        if args.is_empty() || args[0u64] is .Nil {
+            if doc.order_kind.is_empty() { return .Nil }
+            return .Ename(doc.handle_at(0u64))
+        }
+        return match args[0u64] {
+            .Ename(h) => {
+                let ord = rt.find_ord_by_handle(h) ?? return .Nil
+                if ord + 1u64 < doc.order_kind.len() {
+                    .Ename(doc.handle_at(ord + 1u64))
+                } else { .Nil }
+            }
+            _ => .Nil,
+        }
+    }
+    if name == "ENTLAST" {
+        let doc = rt.drawing.doc
+        if doc.order_kind.is_empty() { return .Nil }
+        return .Ename(doc.handle_at(doc.order_kind.len() - 1u64))
+    }
+    if name == "TBLSEARCH" {
+        if args.len() < 2u64 { return .Nil }
+        return rt.tblsearch(str_of(rt.heap, args[0u64]), str_of(rt.heap, args[1u64]))
+    }
+    if name == "TBLNEXT" {
+        if args.is_empty() { return .Nil }
+        let rewind = args.len() >= 2u64 && is_truthy(args[1u64])
+        return rt.tblnext(str_of(rt.heap, args[0u64]), rewind)
+    }
+    if name == "GETVAR" {
+        if args.is_empty() { return .Nil }
+        return rt.getvar(str_of(rt.heap, args[0u64]))
+    }
+    if name == "SETVAR" {
+        if args.len() < 2u64 { return .Nil }
+        return rt.setvar(str_of(rt.heap, args[0u64]), args[1u64])
+    }
+    if name == "COMMAND" {
+        return rt.run_command(args)
+    }
+    if name == "VL-LOAD-COM" {
+        return .Nil
+    }
+    if name == "EXIT" || name == "QUIT" {
+        return .Nil
+    }
+    fail Error { msg: "unknown function: $name" }
+}
+
+priv fn cmp_vals(h: Heap, a: Val, b: Val) -> Option<i32> {
+    if as_f64(a) is .Some(x) {
+        if as_f64(b) is .Some(y) {
+            return .Some(if x < y { -1i32 } else if x > y { 1i32 } else { 0i32 })
+        }
+    }
+    if a is .Str(sx) {
+        if b is .Str(sy) {
+            return .Some(match std.text.cmp(h.str_val(sx), h.str_val(sy)) {
+                .Less => -1i32,
+                .Equal => 0i32,
+                .Greater => 1i32,
+            })
+        }
+    }
+    .None
+}
