@@ -227,41 +227,139 @@ priv fn Step.end(mut s: Step, data: [u8]) fails { solid.drawing.Error } {
     fail s.error()
 }
 
-priv fn Step.unit(mut s: Step, data: [u8]) -> f64 fails { solid.drawing.Error } {
-    if !s.take(data, "(")? { return 0.0 }
-    let length = false
+@derive(Copy)
+priv struct StepUnitEntry {
+    is_length: bool = false
+    is_angle: bool = false
+    si_scale: f64 = 0.0
+    conv_measure_id: u64 = 0u64
+}
+
+@derive(Copy)
+priv struct StepMeasureEntry {
+    factor: f64 = 0.0
+    base_id: u64 = 0u64
+}
+
+priv fn step_skip_paren(mut s: Step, data: [u8]) fails { solid.drawing.Error } {
+    s.need(data, "(")?
+    let depth = 1u64
+    while depth > 0u64 {
+        if s.at >= data.len() { fail s.error() }
+        if data[s.at] == 39u8 { let _ = s.name(data)?; continue }
+        if data[s.at] == 40u8 { depth = depth + 1u64 }
+        if data[s.at] == 41u8 { depth = depth - 1u64 }
+        s.at = s.at + 1u64
+    }
+}
+
+priv fn step_si_prefix(prefix: u64, data: [u8]) -> f64 fails { solid.drawing.Error } {
+    let p = Step { at: prefix }
+    if p.take(data, ".MILLI.")? { return 0.001 }
+    if p.take(data, "$")? { return 1.0 }
+    if p.take(data, ".CENTI.")? { return 0.01 }
+    if p.take(data, ".DECI.")? { return 0.1 }
+    if p.take(data, ".MICRO.")? { return 0.000001 }
+    if p.take(data, ".NANO.")? { return 0.000000001 }
+    if p.take(data, ".KILO.")? { return 1000.0 }
+    fail solid.drawing.Error { msg: "Unsupported STEP length prefix" }
+}
+
+priv fn Step.parse_unit_entity(mut s: Step, data: [u8]) -> StepUnitEntry fails { solid.drawing.Error } {
+    let entry = StepUnitEntry {}
+    if !s.take(data, "(")? { return entry }
     while !s.take(data, ")")? {
-        if s.take(data, "LENGTH_UNIT")? { length = true }
-        else if s.take(data, "SI_UNIT")? {
+        if s.take(data, "LENGTH_UNIT")? {
+            entry.is_length = true
+            step_skip_paren(mut s, data)?
+        } else if s.take(data, "PLANE_ANGLE_UNIT")? {
+            entry.is_angle = true
+            step_skip_paren(mut s, data)?
+        } else if s.take(data, "SI_UNIT")? {
             s.need(data, "(")?
             let prefix = s.at
             while s.at < data.len() && data[s.at] != 44u8 { s.at = s.at + 1u64 }
             s.need(data, ",")?
             if s.take(data, ".METRE.")? {
-                let p = Step { at: prefix }
-                if p.take(data, ".MILLI.")? { return 0.001 }
-                if p.take(data, "$")? { return 1.0 }
-                if p.take(data, ".CENTI.")? { return 0.01 }
-                if p.take(data, ".DECI.")? { return 0.1 }
-                if p.take(data, ".MICRO.")? { return 0.000001 }
-                if p.take(data, ".KILO.")? { return 1000.0 }
-                fail solid.drawing.Error { msg: "Unsupported STEP length prefix" }
+                entry.si_scale = step_si_prefix(prefix, data)?
+            } else if s.take(data, ".RADIAN.")? {
+                entry.si_scale = 1.0
             }
-            return 0.0
+            while s.at < data.len() && data[s.at] != 41u8 { s.at = s.at + 1u64 }
+            s.need(data, ")")?
+        } else if s.take(data, "CONVERSION_BASED_UNIT")? {
+            s.need(data, "(")?
+            let _ = s.name(data)?
+            s.need(data, ",")?
+            entry.conv_measure_id = s.ref(data)?
+            s.need(data, ")")?
         } else {
-            while s.at < data.len() && data[s.at] != 40u8 { s.at = s.at + 1u64 }
-        }
-        s.need(data, "(")?
-        let depth = 1u64
-        while depth > 0u64 {
-            if s.at >= data.len() { fail s.error() }
-            if data[s.at] == 39u8 { let _ = s.name(data)?; continue }
-            if data[s.at] == 40u8 { depth = depth + 1u64 }
-            if data[s.at] == 41u8 { depth = depth - 1u64 }
-            s.at = s.at + 1u64
+            while s.at < data.len() && data[s.at] != 40u8 && data[s.at] != 41u8 { s.at = s.at + 1u64 }
+            if s.at < data.len() && data[s.at] == 40u8 {
+                step_skip_paren(mut s, data)?
+            }
         }
     }
-    if length { fail solid.drawing.Error { msg: "STEP requires one SI length unit" } }
+    entry
+}
+
+priv fn Step.parse_measure_with_unit(mut s: Step, data: [u8]) -> Option<StepMeasureEntry> {
+    try {
+        let is_len = s.take(data, "LENGTH_MEASURE_WITH_UNIT")?
+        let is_ang = !is_len && s.take(data, "PLANE_ANGLE_MEASURE_WITH_UNIT")?
+        if !is_len && !is_ang { return .None }
+        s.need(data, "(")?
+        if is_len { s.need(data, "LENGTH_MEASURE")? } else { s.need(data, "PLANE_ANGLE_MEASURE")? }
+        s.need(data, "(")?
+        let factor = s.real(data)?
+        s.need(data, ")")?
+        s.need(data, ",")?
+        let base_id = s.ref(data)?
+        s.need(data, ")")?
+        if !(factor > 0.0 && std.f64.is_finite(factor)) { return .None }
+        .Some(StepMeasureEntry { factor, base_id })
+    } catch { solid.drawing.Error { .. } => .None }
+}
+
+priv fn Step.parse_context_units(mut s: Step, data: [u8]) -> Vec<u64> {
+    let found = Vec.new<u64>()
+    try {
+        if !s.take(data, "(")? { return found }
+        while !s.take(data, ")")? {
+            if s.take(data, "GLOBAL_UNIT_ASSIGNED_CONTEXT")? {
+                s.need(data, "(")?
+                s.need(data, "(")?
+                if !s.take(data, ")")? {
+                    loop {
+                        found.push(s.ref(data)?)
+                        if s.take(data, ")")? { break }
+                        s.need(data, ",")?
+                    }
+                }
+                s.need(data, ")")?
+            } else {
+                while s.at < data.len() && data[s.at] != 40u8 && data[s.at] != 41u8 { s.at = s.at + 1u64 }
+                if s.at < data.len() && data[s.at] == 40u8 {
+                    step_skip_paren(mut s, data)?
+                }
+            }
+        }
+        found
+    } catch { solid.drawing.Error { .. } => Vec.new<u64>() }
+}
+
+priv fn resolve_unit_scale(
+    id: u64, units: Map<u64, StepUnitEntry>, measures: Map<u64, StepMeasureEntry>, depth: u64,
+) -> f64 {
+    if depth > 8u64 { return 0.0 }
+    let entry = units.lookup(id) ?? return 0.0
+    if entry.si_scale > 0.0 { return entry.si_scale }
+    if entry.conv_measure_id != 0u64 {
+        if measures.lookup(entry.conv_measure_id) is .Some(m) {
+            let base = resolve_unit_scale(m.base_id, units, measures, depth + 1u64)
+            if base > 0.0 { return m.factor * base }
+        }
+    }
     0.0
 }
 
@@ -377,11 +475,16 @@ pub fn from_step(data: [u8]) -> Scene fails { solid.drawing.Error } {
     let bodies = Vec.new<Step>()
     let sdrs = Vec.new<Step>()
     let reps = Map.new<u64, Step>()
+    let srrs = Vec.new<Step>()
     let cdsrs = Vec.new<Step>()
     let has_nauo = false
     let budget = Surfaces {}
     let coordinates = 0u64
-    let unit = 0.0f64
+    let unit_defs = Map.new<u64, StepUnitEntry>()
+    let measure_defs = Map.new<u64, StepMeasureEntry>()
+    let context_units = Vec.new<u64>()
+    let length_unit_ids = Vec.new<u64>()
+    let angle_unit_ids = Vec.new<u64>()
     while !s.take(data, "ENDSEC;")? {
         let id = s.ref(data)?
         if parts.contains(id) { fail solid.drawing.Error { msg: "Duplicate STEP entity number" } }
@@ -400,6 +503,8 @@ pub fn from_step(data: [u8]) -> Scene fails { solid.drawing.Error } {
         } else if s.take(data, "FACETED_BREP")? || s.take(data, "MANIFOLD_SOLID_BREP")? || s.take(data, "EXTRUDED_FACE_SOLID")? || s.take(data, "SHELL_BASED_SURFACE_MODEL")? {
             if bodies.len() >= 200000u64 { fail solid.drawing.Error { msg: "STEP exceeds the node budget" } }
             bodies.push(start)
+        } else if s.take(data, "SHAPE_REPRESENTATION_RELATIONSHIP")? {
+            srrs.push(start)
         } else if s.take(data, "ADVANCED_BREP_SHAPE_REPRESENTATION")? || s.take(data, "SHAPE_REPRESENTATION")? || s.take(data, "MANIFOLD_SURFACE_SHAPE_REPRESENTATION")? {
             reps.insert(id, start)
         } else if s.take(data, "SHAPE_DEFINITION_REPRESENTATION")? {
@@ -413,21 +518,71 @@ pub fn from_step(data: [u8]) -> Scene fails { solid.drawing.Error } {
         }
         let record = start
         s.end(data)?
-        let scale = record.unit(data[0u64..s.at])?
-        if scale != 0.0 {
-            if unit != 0.0 && unit != scale { fail solid.drawing.Error { msg: "STEP has mixed length units" } }
-            unit = scale
+        let slice = data[0u64..s.at]
+        if record.take(slice, "(")? {
+            let rec2 = start
+            let entry = rec2.parse_unit_entity(slice)?
+            if entry.is_length || entry.is_angle {
+                if entry.is_length { length_unit_ids.push(id) }
+                if entry.is_angle { angle_unit_ids.push(id) }
+                unit_defs.insert(id, entry)
+            } else {
+                let rec3 = start
+                for uid in rec3.parse_context_units(slice) { context_units.push(uid) }
+            }
+        } else if record.parse_measure_with_unit(slice) is .Some(m) {
+            measure_defs.insert(id, m)
         }
     }
     s.need(data, "END-ISO-10303-21;")?
     s.space(data)?
     if s.at != data.len() { fail s.error() }
+    let unit = 0.0f64
+    let angle_unit = 1.0f64
+    if !context_units.is_empty() {
+        let found_ang = 0.0f64
+        for uid in context_units {
+            if unit_defs.lookup(uid) is .Some(entry) {
+                let scale = resolve_unit_scale(uid, unit_defs, measure_defs, 0u64)
+                if entry.is_length && scale > 0.0 {
+                    if unit != 0.0 && std.f64.abs(unit / scale - 1.0) > 1.0e-6 {
+                        fail solid.drawing.Error { msg: "STEP has mixed length units" }
+                    }
+                    unit = scale
+                } else if entry.is_angle && scale > 0.0 && found_ang == 0.0 {
+                    found_ang = scale
+                }
+            }
+        }
+        if found_ang > 0.0 { angle_unit = found_ang }
+    }
+    if unit == 0.0 {
+        for uid in length_unit_ids {
+            let scale = resolve_unit_scale(uid, unit_defs, measure_defs, 0u64)
+            if scale > 0.0 {
+                if unit != 0.0 && std.f64.abs(unit / scale - 1.0) > 1.0e-6 {
+                    fail solid.drawing.Error { msg: "STEP has mixed length units" }
+                }
+                unit = scale
+            } else if context_units.is_empty() {
+                fail solid.drawing.Error { msg: "STEP requires one SI length unit" }
+            }
+        }
+    }
+    if context_units.is_empty() {
+        for uid in angle_unit_ids {
+            let scale = resolve_unit_scale(uid, unit_defs, measure_defs, 0u64)
+            if scale > 0.0 { angle_unit = scale; break }
+        }
+    }
     let scene = Scene.new(if unit > 0.0 { unit } else { 0.001 }, true)
     if unit == 0.0 { scene.unit_source = "assumed" }
     let tessellated = !surfaces.is_empty()
     if !tessellated && (has_nauo || !cdsrs.is_empty()) {
         if cdsrs.is_empty() { fail solid.drawing.Error { msg: "STEP assemblies require resolved placements" } }
         let assy = StepAssembly { has_nauo }
+        let pd_to_reps = Map.new<u64, Vec<u64>>()
+        let rep_links = Map.new<u64, Vec<u64>>()
         for sdr_start in sdrs {
             let sdr = sdr_start
             if sdr.take(data, "SHAPE_DEFINITION_REPRESENTATION")? {
@@ -440,32 +595,47 @@ pub fn from_step(data: [u8]) -> Scene fails { solid.drawing.Error } {
                     let _ = pds.name(data)?
                     pds.need(data, ",")?
                     let pd_id = pds.ref(data)?
+                    if pd_to_reps.lookup(pd_id) is .Some(existing) {
+                        let next_list = Vec.with_capacity<u64>(existing.len() + 1u64)
+                        for r in existing { next_list.push(r) }
+                        next_list.push(rep_id)
+                        pd_to_reps.insert(pd_id, move next_list)
+                    } else {
+                        let next_list = Vec.new<u64>()
+                        next_list.push(rep_id)
+                        pd_to_reps.insert(pd_id, move next_list)
+                    }
                     let name = step_parse_pd_name(pd_id, data, parts)?
                     if name != "" { assy.rep_names.insert(rep_id, name) }
                 }
             }
         }
+        for srr_start in srrs {
+            let sr = srr_start
+            if step_parse_srr(mut sr, data) is .Some((a, b)) {
+                step_add_link(mut rep_links, a, b)
+                step_add_link(mut rep_links, b, a)
+            }
+        }
         for c_start in cdsrs {
             let c = c_start
-            if step_parse_cdsr(mut c, data, parts) is .Some(edge) {
+            if step_parse_cdsr(mut c, data, parts, pd_to_reps, rep_links) is .Some(edge) {
                 let _ = assy.has_parent.insert(edge.parent_rep)
                 let _ = assy.has_child.insert(edge.child_rep)
                 assy.edges.push(move edge)
             }
         }
         if assy.edges.is_empty() { fail solid.drawing.Error { msg: "STEP assemblies require resolved placements" } }
-        let cache = StepEdgeCache {}
+        let cache = StepEdgeCache { angle_scale: angle_unit }
         let rep_mesh_ids = Map.new<u64, Vec<i64>>()
         let needed_reps = Set.new<u64>()
+        let needed_list = Vec.new<u64>()
         for e in assy.edges {
-            let _ = needed_reps.insert(e.parent_rep)
-            let _ = needed_reps.insert(e.child_rep)
+            if needed_reps.insert(e.parent_rep) { needed_list.push(e.parent_rep) }
+            if needed_reps.insert(e.child_rep) { needed_list.push(e.child_rep) }
         }
-        for (rep_id, rep_start) in reps.entries() {
-            if !needed_reps.contains(rep_id) { continue }
-            let r = rep_start
-            let _ = r.take(data, "ADVANCED_BREP_SHAPE_REPRESENTATION")? || r.take(data, "MANIFOLD_SURFACE_SHAPE_REPRESENTATION")? || r.take(data, "SHAPE_REPRESENTATION")?
-            let items = step_parse_rep_items(mut r, data, parts)?
+        for rep_id in needed_list {
+            let items = step_collect_rep_bodies(rep_id, data, parts, reps, rep_links)?
             if items.is_empty() { continue }
             let list = Vec.new<i64>()
             for item_id in items {
@@ -479,7 +649,7 @@ pub fn from_step(data: [u8]) -> Scene fails { solid.drawing.Error } {
             if !list.is_empty() { rep_mesh_ids.insert(rep_id, move list) }
         }
         let roots = Vec.new<u64>()
-        for (rep_id, _) in reps.entries() {
+        for rep_id in needed_list {
             if assy.has_parent.contains(rep_id) && !assy.has_child.contains(rep_id) {
                 roots.push(rep_id)
             }
@@ -494,7 +664,7 @@ pub fn from_step(data: [u8]) -> Scene fails { solid.drawing.Error } {
         return move scene
     }
     let rows = if tessellated { surfaces.view_of() } else { bodies.view_of() }
-    let cache = StepEdgeCache {}
+    let cache = StepEdgeCache { angle_scale: angle_unit }
     for start in rows {
         let row = start
         let mesh = if tessellated { row.surface(data, mut budget)? } else { step_body_brep(mut row, data, parts, mut cache, mut budget)? }
