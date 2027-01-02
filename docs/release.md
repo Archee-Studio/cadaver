@@ -8,10 +8,18 @@ Choose a [published preview](https://github.com/Archee-Studio/cadaver/releases).
 | --- | --- |
 | Apple silicon, Linux x86-64 or arm64 | `brew install archee-studio/tap/cadaver` or unpack the CLI tarball |
 | Debian or Ubuntu | `sudo apt install ./archee-cadaver_0.0.5_amd64.deb` (replace `amd64` with `arm64` on Arm) |
-| Fedora | `sudo dnf install ./archee-cadaver-0.0.5-1.x86_64.rpm` (use `aarch64` on Arm) |
+| Fedora | Import the key below, then run `sudo dnf install ./archee-cadaver-0.0.5-1.x86_64.rpm` (use `aarch64` on Arm) |
 | Windows x64 | Unpack the ZIP or use `scoop bucket add archee https://github.com/Archee-Studio/scoop-bucket`, then `scoop install archee/cadaver` |
 | Python 3.14 | Run `python -m pip install` with the matching wheel path |
 | Browser or agent | Unpack the [Wasm bundle](sdk/blood.md#wasm) or run `npm install ./archee-studio-cadaver-0.0.5.tgz` |
+
+Each Fedora build has its own signing key. Download the matching `.asc` and RPM from the same release. Verify both against the release checksums before importing the key.
+
+```sh
+key=archee-cadaver-0.0.5-$(uname -m).asc
+sudo rpmkeys --import "$key"
+rpmkeys --checksig archee-cadaver-0.0.5-1.$(uname -m).rpm
+```
 
 The Linux packages conflict with the WebDAV client named `cadaver`. Use the tarball in a separate folder if you need both. The WinGet manifest is for local installation.
 

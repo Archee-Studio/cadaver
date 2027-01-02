@@ -12,7 +12,7 @@ The binary reader uses offsets into the binary input. When recomposition succeed
 
 ## Saving an edit
 
-Use `translate_entity` on the logical document. Translation updates the coordinates of the stored copies and their column and border records. The checked writers preserve the original section order, owners, handles and extended data for the annotations.
+Use `translate_entity` on the logical document. Translation updates the coordinates of the stored copies and their column and border records. The checked writers keep section order, handles and extended data. When a conversion assigns a new handle to model or paper space, dimensions follow that space. Reactor links and child attributes keep their own references.
 
 | Output | Checked writer |
 | --- | --- |
