@@ -119,3 +119,13 @@ fn process_drawing(raw: [u8]) -> (Vec<u8>, Vec<u8>, u64) fails { sdk.Error } {
 - [Drawing formats and CLI editing](files.md)
 - [Plotting and layout projection](plot.md)
 - [Release notes and known limits](release.md)
+
+### GPU rendering
+
+The existing `Drawing.plot_png` stays CPU-only. For automatic fallback, use `drawing.render_png(sdk.RasterOptions { width: 1600u32, height: 1200u32 })`. It needs `sdk.Accelerator` and can fail with `sdk.Error`. The options also take `background` (RGBA), `margin` in pixels and `renderer` (`.Auto`, `.Cpu` or `.Gpu`). For a compiled scene, `drawing.raster(scene, options)` returns the framebuffer in `frame` and the renderer name in `backend`.
+
+Provide `sdk.Accelerator.Offline` in an application without graphics libraries. A graphics host depends on `gpu` with `allow_ffi: true`. Follow the [Metal entry](../examples/gpu-plot/cli.blood) or [wgpu entry](../examples/wgpu-plot/cli.blood) and the [wgpu link settings](../examples/wgpu-plot/package.blood). The C, Rust and Python interfaces still use their existing CPU path.
+
+For repeated frames, provide `gpu.Device.Metal` or `gpu.Device.Wgpu` inside the corresponding native services. Create one `gpu.Renderer`, defer `gpu.Renderer.close(move renderer)` and call `renderer.prepare(drawing.doc, scene)` once. Call `renderer.render(target, view)` for a device texture or `renderer.image(view, width, height)` for CPU pixels. A camera change reuses the geometry. Equal image dimensions also reuse the depth and multisample textures.
+
+For edits that keep the same counts, `renderer.patch_geometry(first_stroke, first_vertex, first_surface, patch, bounds)` replaces only the ranges supplied in a `gpu.Batch`. Indices start at zero and count stroke instances, fill vertices and surface instances. Pass the updated bounds of the whole drawing. Out-of-range edits fail before writing any buffer. Reload with `prepare` or `load` when counts change or when updating glyphs or pictures.

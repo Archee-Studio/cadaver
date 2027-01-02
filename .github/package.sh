@@ -45,7 +45,7 @@ pack_tar() {
 
 cli_name="cadaver-$version-$target"
 mkdir "$work/$cli_name"
-blood build app --release -o "$work/$cli_name/cadaver"
+just build "$work/$cli_name/cadaver"
 cp VERSION LICENSE THIRD_PARTY_NOTICES.md "$work/$cli_name/"
 pack_tar "$cli_name" "$dest/$cli_name.tar.gz"
 
@@ -79,6 +79,10 @@ mkdir "$work/unpack"
 
   printf '%s\n' 0 SECTION 2 ENTITIES 0 LINE 5 100 8 0 10 1 20 2 11 4 21 6 0 ENDSEC 0 EOF > sample.dxf
   "$cli_name/cadaver" convert sample.dxf sample.dwg dwg-ac32
+  "$cli_name/cadaver" render-png sample.dwg auto.png 256 256
+  "$cli_name/cadaver" render-png sample.dwg cpu.png 256 256 --renderer cpu > renderer.json
+  grep -F '"renderer":"cpu"' renderer.json
+  test -s auto.png && test -s cpu.png
   "$cli_name/cadaver" parity sample.dwg > report.json
   grep -F '"version":"AC1032","entity_count":1,' report.json
   grep -F '"LINE":1' report.json
