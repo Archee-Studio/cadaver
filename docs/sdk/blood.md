@@ -56,7 +56,9 @@ Import `view` from `view.js`. `await view(drawing, device)` snapshots model XY l
 
 ## MCP
 
-Run `node dist/mcp.js drawing.dwg` or the installed `cadaver-mcp drawing.dwg` over stdio. The agent can call `summary`, `audit`, `entities`, `query` and `png`. It cannot open another file or save changes.
+Run `node dist/mcp.js drawing.dwg` or the installed `cadaver-mcp drawing.dwg` over stdio. The server reads one file at startup. Use `summary`, `audit`, `entities`, `query` or `png` to inspect it. For large selections pass `limit` (1–256) to `query`. Send `next` as the next `offset` until it is null. Without either option you get the original handle list.
+
+`preview` takes the same edit as `drawing.preview({op: "move", handles: ["20"], args: [3, 0]})`. It edits a temporary copy, returns changed handles and audit counts, then closes the copy. Allow two drawings in the Wasm budget. The server cannot save files. Use the [CLI](../io/files.md) to write a copy.
 
 ## GPU rendering
 

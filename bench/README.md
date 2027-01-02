@@ -19,6 +19,12 @@ The Rust reference was [acadrust 0.6.9](https://github.com/hakanaktt/acadrust/tr
 
 All runs returned 1,000,000 entities. In the Cadaver runs the FNV-1a hash over ordered little-endian 64-bit handles was `950D6CCB57D7B98D`, and at six decimal places the line endpoint coordinates summed to 7576005600.000000 and the circle centers and radii summed to 757930559.999561. See the [benchmarks overview](../docs/dev/benchmarks.md) for a concise summary, caveats, and CLI reproduction.
 
+## Layer costs
+
+For a text DXF with undeclared layers, vary both the number of entities and the number of distinct names. The [reader](../pkg/dxf/simd.blood) checks up to eight slots and indexes misses by name within each shard. For bounded names, resolving n references to k names takes expected O(n) time and O(k) extra space per shard. A full read must inspect Ω(n) references. Hash collisions can increase lookup time.
+
+The first shard transfers its columns. Later shards append in file order and only revisit layer IDs when the mapping changes. The parallel reader caps shards at the pool width and 12, targeting one per MiB with a floor of four when available. Set `BLOOD_THREADS` to compare 2, 4 and 8 workers. Small inputs and older encodings can take a serial path.
+
 ## Run it
 
 From the repository root on Linux with Blood 0.0.24 installed, use a fresh directory for the drawings.

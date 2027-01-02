@@ -77,7 +77,7 @@ const TBL_DIMSTYLE: u8 = 5u8
 const TBL_APPID: u8 = 6u8
 
 
-const LAYER_CACHE_SIZE: u64 = 128u64
+const PROBES: u64 = 8u64
 const LAYER_CACHE_MASK: u64 = 127u64
 const EOF_SENTINEL: u64 = 0xFFFFFFFFFFFFFFFFu64
 const PARALLEL_MIN_BYTES: u64 = 262144u64
@@ -456,6 +456,7 @@ priv struct LayerSlot {
 }
 
 priv struct LayerHashCache {
+    names: Map<str, u32> = Map.new<str, u32>()
     slots: [LayerSlot; 128]
 }
 
@@ -497,10 +498,10 @@ fn layer_cache_seed(src: [u8], mut cache: LayerHashCache, s: u64, e: u64, id: u3
     let h: u64 = hash_bytes(src, s, e)
     let idx: u64 = h & LAYER_CACHE_MASK
     let i: u64 = 0u64
-    while i < LAYER_CACHE_SIZE {
+    while i < PROBES {
         let slot_idx: u64 = (idx + i) & LAYER_CACHE_MASK
         let cur: LayerSlot = cache.slots[slot_idx]
-        if !cur.valid || (cur.hash == h && spans_eq(src, cur.start.to_u64(), cur.end.to_u64(), s, e)) {
+        if !cur.valid || i + 1u64 == PROBES || (cur.hash == h && spans_eq(src, cur.start.to_u64(), cur.end.to_u64(), s, e)) {
             cache.slots[slot_idx] = LayerSlot {
                 hash: h,
                 start: s.to_u32(),
@@ -523,8 +524,9 @@ fn layer_cache_lookup(src: [u8], cache: LayerHashCache, s: u64, e: u64) -> (bool
     if cur.valid && cur.hash == h && spans_eq(src, cur.start.to_u64(), cur.end.to_u64(), s, e) {
         return (true, cur.id)
     }
+    if !cur.valid { return (false, 0u32) }
     let i: u64 = 1u64
-    while i < 8u64 {
+    while i < PROBES {
         let slot_idx: u64 = (idx + i) & LAYER_CACHE_MASK
         let s2: LayerSlot = cache.slots[slot_idx]
         if !s2.valid { return (false, 0u32) }
@@ -602,17 +604,12 @@ fn resolve_layer_shard(
         return cid
     }
     let name: str = bits.cjk.decoded(move bytes_to_str(src[s..e]))
-    let n_extra: u64 = extra_layers.len()
-    let i: u64 = 0u64
-    while i < n_extra {
-        if extra_layers[i] == name {
-            let id: u32 = base_layer_count + i.to_u32()
-            layer_cache_seed(src, mut cache, s, e, id)
-            return id
-        }
-        i = i + 1u64
+    if cache.names.lookup(name) is .Some(id) {
+        layer_cache_seed(src, mut cache, s, e, id)
+        return id
     }
-    let id: u32 = base_layer_count + n_extra.to_u32()
+    let id = base_layer_count + extra_layers.len().to_u32()
+    cache.names.insert(name.clone(), id)
     extra_layers.push(move name)
     layer_cache_seed(src, mut cache, s, e, id)
     id
@@ -2315,23 +2312,6 @@ fn parse_blocks_shard(
     }
 }
 
-fn remap_extra_layers(mut doc: model.doc.CadDocument, extra: [str]) -> Vec<u32> {
-    let n: u64 = extra.len()
-    let map: Vec<u32> = Vec.with_capacity<u32>(n)
-    let i: u64 = 0u64
-    while i < n {
-        let id: u32 = model.tables.Tables.intern_layer(mut doc.tables, extra[i]).id
-        map.push(id)
-        i = i + 1u64
-    }
-    map
-}
-
-@inline
-fn map_layer_id(raw_id: u32, base_layers: u32, remap: [u32]) -> u32 {
-    if raw_id < base_layers { raw_id } else { remap[(raw_id - base_layers).to_u64()] }
-}
-
 fn move_shard_into_empty_doc(
     mut doc: model.doc.CadDocument,
     move shard: DxfShard,
@@ -2359,15 +2339,33 @@ fn merge_shard_into_doc(
     move shard: DxfShard,
     base_layers: u32,
 ) {
-    doc.appearance.merge(shard.appearance)
-    let has_extra: bool = shard.extra_layers.len() > 0u64
-    let remap: Vec<u32> = if has_extra {
-        remap_extra_layers(mut doc, shard.extra_layers.view_of())
-    } else {
-        Vec.new<u32>()
+    let first = doc.order_kind.len()
+    let map = Vec.with_capacity<u32>(shard.extra_layers.len())
+    let changed = false
+    for name in shard.extra_layers {
+        let id = model.tables.Tables.intern_layer(mut doc.tables, name).id
+        if id != base_layers + map.len().to_u32() { changed = true }
+        map.push(id)
     }
-    let rm: [u32] = remap.view_of()
+    append(mut doc, move shard)
+    if changed {
+        for ord in first..doc.order_kind.len() {
+            let kind = doc.order_kind[ord]
+            let idx = doc.order_index[ord].to_u64()
+            let id = model.entities.layer_of(doc, kind, idx)
+            if id >= base_layers {
+                model.entities.assign_layer(mut doc, kind, idx, map[(id - base_layers).to_u64()])
+            }
+        }
+    }
+}
 
+priv fn append(mut doc: model.doc.CadDocument, move shard: DxfShard) {
+    if doc.order_kind.is_empty() {
+        move_shard_into_empty_doc(mut doc, move shard)
+        return
+    }
+    doc.appearance.merge(shard.appearance)
     let line_base: u32 = doc.lines.len().to_u32()
     let circle_base: u32 = doc.circles.len().to_u32()
     let arc_base: u32 = doc.arcs.len().to_u32()
@@ -2382,157 +2380,22 @@ fn merge_shard_into_doc(
     let ray_base: u32 = doc.rays.len().to_u32()
     let raw_base: u32 = doc.raw_entities.len().to_u32()
 
-    if !has_extra {
-        model.entities.LineRow.SoA.append(mut doc.lines, shard.lines)
-        model.entities.CircleRow.SoA.append(mut doc.circles, shard.circles)
-        model.entities.ArcRow.SoA.append(mut doc.arcs, shard.arcs)
-        model.entities.PointRow.SoA.append(mut doc.points, shard.points)
-        model.entities.LwVertex.SoA.append(mut doc.lw_verts, shard.lw_verts)
-        model.entities.LwPolyline.SoA.append(mut doc.lwpolylines, shard.lwpolylines, vert_base)
-        model.entities.EllipseRow.SoA.append(mut doc.ellipses, shard.ellipses)
-        model.entities.SolidRow.SoA.append(mut doc.solids, shard.solids)
-        model.entities.RayRow.SoA.append(mut doc.rays, shard.rays)
-    } else {
-        let nl: u64 = shard.lines.len()
-        if nl > 0u64 {
-            let lv = shard.lines.view_of()
-            let i: u64 = 0u64
-            while i < nl {
-                doc.lines.push(model.entities.LineRow {
-                    handle: lv.handle[i], owner: lv.owner[i], layer: map_layer_id(lv.layer[i], base_layers, rm),
-                    color_aci: lv.color_aci[i], color_rgb: lv.color_rgb[i], line_weight: lv.line_weight[i],
-                    thickness: lv.thickness[i], nx: lv.nx[i], ny: lv.ny[i], nz: lv.nz[i], flags: lv.flags[i],
-                    x1: lv.x1[i], y1: lv.y1[i], z1: lv.z1[i], x2: lv.x2[i], y2: lv.y2[i], z2: lv.z2[i],
-                    span_start: lv.span_start[i], span_end: lv.span_end[i],
-                })
-                i = i + 1u64
-            }
-        }
-        let nc: u64 = shard.circles.len()
-        if nc > 0u64 {
-            let cv = shard.circles.view_of()
-            let i: u64 = 0u64
-            while i < nc {
-                doc.circles.push(model.entities.CircleRow {
-                    handle: cv.handle[i], owner: cv.owner[i], layer: map_layer_id(cv.layer[i], base_layers, rm),
-                    color_aci: cv.color_aci[i], color_rgb: cv.color_rgb[i], line_weight: cv.line_weight[i],
-                    thickness: cv.thickness[i], flags: cv.flags[i],
-                    cx: cv.cx[i], cy: cv.cy[i], cz: cv.cz[i], radius: cv.radius[i],
-                    nx: cv.nx[i], ny: cv.ny[i], nz: cv.nz[i],
-                    span_start: cv.span_start[i], span_end: cv.span_end[i],
-                })
-                i = i + 1u64
-            }
-        }
-        let na: u64 = shard.arcs.len()
-        if na > 0u64 {
-            let av = shard.arcs.view_of()
-            let i: u64 = 0u64
-            while i < na {
-                doc.arcs.push(model.entities.ArcRow {
-                    handle: av.handle[i], owner: av.owner[i], layer: map_layer_id(av.layer[i], base_layers, rm),
-                    color_aci: av.color_aci[i], color_rgb: av.color_rgb[i], line_weight: av.line_weight[i],
-                    thickness: av.thickness[i], flags: av.flags[i],
-                    cx: av.cx[i], cy: av.cy[i], cz: av.cz[i], radius: av.radius[i],
-                    start_angle: av.start_angle[i], end_angle: av.end_angle[i],
-                    nx: av.nx[i], ny: av.ny[i], nz: av.nz[i],
-                    span_start: av.span_start[i], span_end: av.span_end[i],
-                })
-                i = i + 1u64
-            }
-        }
-        let np: u64 = shard.points.len()
-        if np > 0u64 {
-            let pv = shard.points.view_of()
-            let i: u64 = 0u64
-            while i < np {
-                doc.points.push(model.entities.PointRow {
-                    handle: pv.handle[i], owner: pv.owner[i], layer: map_layer_id(pv.layer[i], base_layers, rm),
-                    color_aci: pv.color_aci[i], color_rgb: pv.color_rgb[i], line_weight: pv.line_weight[i],
-                    thickness: pv.thickness[i], nx: pv.nx[i], ny: pv.ny[i], nz: pv.nz[i],
-                    x_axis_angle: pv.x_axis_angle[i], flags: pv.flags[i],
-                    x: pv.x[i], y: pv.y[i], z: pv.z[i],
-                    span_start: pv.span_start[i], span_end: pv.span_end[i],
-                })
-                i = i + 1u64
-            }
-        }
-        model.entities.LwVertex.SoA.append(mut doc.lw_verts, shard.lw_verts)
-        let nlw: u64 = shard.lwpolylines.len()
-        if nlw > 0u64 {
-            let lwv = shard.lwpolylines.view_of()
-            let i: u64 = 0u64
-            while i < nlw {
-                doc.lwpolylines.push(model.entities.LwPolyline {
-                    extension_dict: lwv.extension_dict[i], handle: lwv.handle[i], owner: lwv.owner[i],
-                    layer: map_layer_id(lwv.layer[i], base_layers, rm),
-                    color_aci: lwv.color_aci[i], color_rgb: lwv.color_rgb[i], line_weight: lwv.line_weight[i],
-                    flags: lwv.flags[i], thickness: lwv.thickness[i], nx: lwv.nx[i], ny: lwv.ny[i], nz: lwv.nz[i],
-                    min_z: lwv.min_z[i], max_z: lwv.max_z[i], poly_flags: lwv.poly_flags[i],
-                    elevation: lwv.elevation[i], const_width: lwv.const_width[i],
-                    vert_start: lwv.vert_start[i] + vert_base, vert_len: lwv.vert_len[i],
-                    min_x: lwv.min_x[i], min_y: lwv.min_y[i], max_x: lwv.max_x[i], max_y: lwv.max_y[i],
-                    span_start: lwv.span_start[i], span_end: lwv.span_end[i],
-                })
-                i = i + 1u64
-            }
-        }
-        let ne: u64 = shard.ellipses.len()
-        if ne > 0u64 {
-            let ev = shard.ellipses.view_of()
-            let i: u64 = 0u64
-            while i < ne {
-                doc.ellipses.push(model.entities.EllipseRow {
-                    handle: ev.handle[i], owner: ev.owner[i], layer: map_layer_id(ev.layer[i], base_layers, rm),
-                    color_aci: ev.color_aci[i], color_rgb: ev.color_rgb[i], line_weight: ev.line_weight[i],
-                    flags: ev.flags[i], cx: ev.cx[i], cy: ev.cy[i], cz: ev.cz[i],
-                    mx: ev.mx[i], my: ev.my[i], mz: ev.mz[i], nx: ev.nx[i], ny: ev.ny[i], nz: ev.nz[i],
-                    ratio: ev.ratio[i], start_param: ev.start_param[i], end_param: ev.end_param[i],
-                    span_start: ev.span_start[i], span_end: ev.span_end[i],
-                })
-                i = i + 1u64
-            }
-        }
-        let ns: u64 = shard.solids.len()
-        if ns > 0u64 {
-            let sv = shard.solids.view_of()
-            let i: u64 = 0u64
-            while i < ns {
-                doc.solids.push(model.entities.SolidRow {
-                    handle: sv.handle[i], owner: sv.owner[i], layer: map_layer_id(sv.layer[i], base_layers, rm),
-                    color_aci: sv.color_aci[i], color_rgb: sv.color_rgb[i], line_weight: sv.line_weight[i],
-                    flags: sv.flags[i], is_trace: sv.is_trace[i], nx: sv.nx[i], ny: sv.ny[i], nz: sv.nz[i],
-                    thickness: sv.thickness[i], invisible_edges: sv.invisible_edges[i], is_face3d: sv.is_face3d[i],
-                    x1: sv.x1[i], y1: sv.y1[i], z1: sv.z1[i], x2: sv.x2[i], y2: sv.y2[i], z2: sv.z2[i],
-                    x3: sv.x3[i], y3: sv.y3[i], z3: sv.z3[i], x4: sv.x4[i], y4: sv.y4[i], z4: sv.z4[i],
-                    span_start: sv.span_start[i], span_end: sv.span_end[i],
-                })
-                i = i + 1u64
-            }
-        }
-        let nr: u64 = shard.rays.len()
-        if nr > 0u64 {
-            let rv = shard.rays.view_of()
-            let i: u64 = 0u64
-            while i < nr {
-                doc.rays.push(model.entities.RayRow {
-                    handle: rv.handle[i], owner: rv.owner[i], layer: map_layer_id(rv.layer[i], base_layers, rm),
-                    color_aci: rv.color_aci[i], color_rgb: rv.color_rgb[i], line_weight: rv.line_weight[i],
-                    flags: rv.flags[i], is_xline: rv.is_xline[i],
-                    bx: rv.bx[i], by: rv.by[i], bz: rv.bz[i], dx: rv.dx[i], dy: rv.dy[i], dz: rv.dz[i],
-                    span_start: rv.span_start[i], span_end: rv.span_end[i],
-                })
-                i = i + 1u64
-            }
-        }
-    }
+    model.entities.LineRow.SoA.append(mut doc.lines, shard.lines)
+    model.entities.CircleRow.SoA.append(mut doc.circles, shard.circles)
+    model.entities.ArcRow.SoA.append(mut doc.arcs, shard.arcs)
+    model.entities.PointRow.SoA.append(mut doc.points, shard.points)
+    model.entities.LwVertex.SoA.append(mut doc.lw_verts, shard.lw_verts)
+    model.entities.LwPolyline.SoA.append(mut doc.lwpolylines, shard.lwpolylines, vert_base)
+    model.entities.EllipseRow.SoA.append(mut doc.ellipses, shard.ellipses)
+    model.entities.SolidRow.SoA.append(mut doc.solids, shard.solids)
+    model.entities.RayRow.SoA.append(mut doc.rays, shard.rays)
 
     let nt: u64 = shard.texts.len()
     if nt > 0u64 {
         let tv = shard.texts.view_of()
         let i: u64 = 0u64
         while i < nt {
-            let lid: u32 = if has_extra { map_layer_id(tv.layer[i], base_layers, rm) } else { tv.layer[i] }
+            let lid = tv.layer[i]
             doc.texts.push(model.entities.TextRow {
                 handle: tv.handle[i], owner: tv.owner[i], layer: lid,
                 color_aci: tv.color_aci[i], color_rgb: tv.color_rgb[i], line_weight: tv.line_weight[i],
@@ -2552,7 +2415,7 @@ fn merge_shard_into_doc(
         let mtv = shard.mtexts.view_of()
         let i: u64 = 0u64
         while i < nmt {
-            let lid: u32 = if has_extra { map_layer_id(mtv.layer[i], base_layers, rm) } else { mtv.layer[i] }
+            let lid = mtv.layer[i]
             doc.mtexts.push(model.entities.MText {
                 extension_dict: mtv.extension_dict[i], handle: mtv.handle[i], owner: mtv.owner[i], layer: lid,
                 color_aci: mtv.color_aci[i], color_rgb: mtv.color_rgb[i], line_weight: mtv.line_weight[i],
@@ -2572,7 +2435,7 @@ fn merge_shard_into_doc(
         let iv = shard.inserts.view_of()
         let i: u64 = 0u64
         while i < ni {
-            let lid: u32 = if has_extra { map_layer_id(iv.layer[i], base_layers, rm) } else { iv.layer[i] }
+            let lid = iv.layer[i]
             doc.inserts.push(model.entities.InsertRow {
                 handle: iv.handle[i], owner: iv.owner[i], layer: lid,
                 color_aci: iv.color_aci[i], color_rgb: iv.color_rgb[i], line_weight: iv.line_weight[i],
@@ -2591,7 +2454,7 @@ fn merge_shard_into_doc(
         let i: u64 = 0u64
         while i < nraw {
             let rr = shard.raw_entities[i]
-            let lid: u32 = if has_extra { map_layer_id(rr.layer, base_layers, rm) } else { rr.layer }
+            let lid = rr.layer
             doc.raw_entities.push(model.entities.RawEntity {
                 type_name: rr.type_name.clone(), handle: rr.handle, owner: rr.owner, layer: lid,
                 color_aci: rr.color_aci, has_bbox: rr.has_bbox,
@@ -2810,9 +2673,10 @@ fn parse_prefix_and_find_entities(
                     } else if model.types.is_same(sname, KW_BLOCKS) {
                         let base_l: u32 = doc.tables.layers.len().to_u32()
                         let blk_shard: DxfShard = shard_empty()
-                        parse_blocks_shard(src, mut ls, mut blk_shard, mut lcache, base_l)
+                        let local = LayerHashCache { slots: lcache.slots }
+                        parse_blocks_shard(src, mut ls, mut blk_shard, mut local, base_l)
                         if blk_shard.order_kind.len() > 0u64 {
-                            merge_shard_into_doc(mut doc, blk_shard, base_l)
+                            merge_shard_into_doc(mut doc, move blk_shard, base_l)
                         }
                     } else if model.types.is_same(sname, KW_ENTITIES) {
                         ent_start = ls.at
@@ -2844,11 +2708,7 @@ pub fn read(src: [u8]) -> model.doc.CadDocument {
         let base_layers: u32 = doc.tables.layers.len().to_u32()
         let shard: DxfShard = shard_new(ent_start, ent_end)
         parse_entities_range(src, ent_start, ent_end, mut shard, base_layers, mut lcache)
-        if doc.order_kind.len() == 0u64 && shard.extra_layers.len() == 0u64 {
-            move_shard_into_empty_doc(mut doc, move shard)
-        } else {
-            merge_shard_into_doc(mut doc, move shard, base_layers)
-        }
+        merge_shard_into_doc(mut doc, move shard, base_layers)
     }
     dxf.read.restore_blocks(src, mut doc)
     dxf.read.ensure_active_vport(mut doc)
@@ -2877,15 +2737,12 @@ pub fn read_parallel(src: [u8]) -> model.doc.CadDocument needs { std.tasks.Tasks
     let base_layers: u32 = doc.tables.layers.len().to_u32()
     let span: u64 = ent_end - ent_start
     let width: u64 = std.tasks.Tasks.width()
-    let k: u64 = if width < 2u64 { 1u64 } else if width > 12u64 { 12u64 } else { width }
+    let budget = std.num.max(4u64, span / 1048576u64)
+    let k = std.num.min(width, std.num.min(12u64, budget))
     if k <= 1u64 || span < PARALLEL_MIN_BYTES {
         let shard: DxfShard = shard_new(ent_start, ent_end)
         parse_entities_range(src, ent_start, ent_end, mut shard, base_layers, mut lcache)
-        if doc.order_kind.len() == 0u64 && shard.extra_layers.len() == 0u64 {
-            move_shard_into_empty_doc(mut doc, move shard)
-        } else {
-            merge_shard_into_doc(mut doc, move shard, base_layers)
-        }
+        merge_shard_into_doc(mut doc, move shard, base_layers)
         dxf.read.restore_blocks(src, mut doc)
         dxf.read.ensure_active_vport(mut doc)
         dxf.read.recompose_annotations(src, mut doc)
@@ -2956,8 +2813,12 @@ pub fn read_parallel(src: [u8]) -> model.doc.CadDocument needs { std.tasks.Tasks
         si = si + 1u64
     }
 
-    let first: bool = doc.order_kind.len() == 0u64
-    if !first {
+    shards.reverse()
+    if doc.order_kind.is_empty() && !shards.is_empty() {
+        let first = try { shards.pop()? } catch { std.NotFound { .. } => shard_empty() }
+        merge_shard_into_doc(mut doc, move first, base_layers)
+    }
+    if !shards.is_empty() {
         if tot_l > doc.lines.len() { doc.lines.reserve(tot_l - doc.lines.len()) }
         if tot_c > doc.circles.len() { doc.circles.reserve(tot_c - doc.circles.len()) }
         if tot_a > doc.arcs.len() { doc.arcs.reserve(tot_a - doc.arcs.len()) }
@@ -2976,61 +2837,10 @@ pub fn read_parallel(src: [u8]) -> model.doc.CadDocument needs { std.tasks.Tasks
             doc.order_kind.reserve(spare)
             doc.order_index.reserve(spare)
         }
-    }
-
-    shards.reverse()
-    while !shards.is_empty() {
-        let s: DxfShard = try {
-            shards.pop()?
-        } catch {
-            std.NotFound { .. } => break
+        while !shards.is_empty() {
+            let shard = try { shards.pop()? } catch { std.NotFound { .. } => break }
+            merge_shard_into_doc(mut doc, move shard, base_layers)
         }
-        if first && s.extra_layers.len() == 0u64 {
-            move_shard_into_empty_doc(mut doc, move s)
-        } else {
-            if first {
-                if tot_l > doc.lines.len() { doc.lines.reserve(tot_l - doc.lines.len()) }
-                if tot_c > doc.circles.len() { doc.circles.reserve(tot_c - doc.circles.len()) }
-                if tot_a > doc.arcs.len() { doc.arcs.reserve(tot_a - doc.arcs.len()) }
-                if tot_p > doc.points.len() { doc.points.reserve(tot_p - doc.points.len()) }
-                if tot_lw > doc.lwpolylines.len() { doc.lwpolylines.reserve(tot_lw - doc.lwpolylines.len()) }
-                if tot_v > doc.lw_verts.len() { doc.lw_verts.reserve(tot_v - doc.lw_verts.len()) }
-                if tot_t > doc.texts.len() { doc.texts.reserve(tot_t - doc.texts.len()) }
-                if tot_mt > doc.mtexts.len() { doc.mtexts.reserve(tot_mt - doc.mtexts.len()) }
-                if tot_ins > doc.inserts.len() { doc.inserts.reserve(tot_ins - doc.inserts.len()) }
-                if tot_ell > doc.ellipses.len() { doc.ellipses.reserve(tot_ell - doc.ellipses.len()) }
-                if tot_sol > doc.solids.len() { doc.solids.reserve(tot_sol - doc.solids.len()) }
-                if tot_ray > doc.rays.len() { doc.rays.reserve(tot_ray - doc.rays.len()) }
-                if tot_raw > doc.raw_entities.len() { doc.raw_entities.reserve(tot_raw - doc.raw_entities.len()) }
-                if tot_ord > doc.order_kind.len() {
-                    let spare: u64 = tot_ord - doc.order_kind.len()
-                    doc.order_kind.reserve(spare)
-                    doc.order_index.reserve(spare)
-                }
-            }
-            merge_shard_into_doc(mut doc, move s, base_layers)
-        }
-        if first {
-            if tot_l > doc.lines.len() { doc.lines.reserve(tot_l - doc.lines.len()) }
-            if tot_c > doc.circles.len() { doc.circles.reserve(tot_c - doc.circles.len()) }
-            if tot_a > doc.arcs.len() { doc.arcs.reserve(tot_a - doc.arcs.len()) }
-            if tot_p > doc.points.len() { doc.points.reserve(tot_p - doc.points.len()) }
-            if tot_lw > doc.lwpolylines.len() { doc.lwpolylines.reserve(tot_lw - doc.lwpolylines.len()) }
-            if tot_v > doc.lw_verts.len() { doc.lw_verts.reserve(tot_v - doc.lw_verts.len()) }
-            if tot_t > doc.texts.len() { doc.texts.reserve(tot_t - doc.texts.len()) }
-            if tot_mt > doc.mtexts.len() { doc.mtexts.reserve(tot_mt - doc.mtexts.len()) }
-            if tot_ins > doc.inserts.len() { doc.inserts.reserve(tot_ins - doc.inserts.len()) }
-            if tot_ell > doc.ellipses.len() { doc.ellipses.reserve(tot_ell - doc.ellipses.len()) }
-            if tot_sol > doc.solids.len() { doc.solids.reserve(tot_sol - doc.solids.len()) }
-            if tot_ray > doc.rays.len() { doc.rays.reserve(tot_ray - doc.rays.len()) }
-            if tot_raw > doc.raw_entities.len() { doc.raw_entities.reserve(tot_raw - doc.raw_entities.len()) }
-            if tot_ord > doc.order_kind.len() {
-                let spare: u64 = tot_ord - doc.order_kind.len()
-                doc.order_kind.reserve(spare)
-                doc.order_index.reserve(spare)
-            }
-        }
-        first = false
     }
     dxf.read.restore_blocks(src, mut doc)
     dxf.read.ensure_active_vport(mut doc)
