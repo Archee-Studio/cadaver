@@ -112,6 +112,7 @@ class CadDocument:
         self, width: int = 1024, height: int = 768, bg_rgba: int = 0xFFFFFFFF
     ) -> bytes: ...
     def export_glb(self) -> bytes: ...
+    def solve_constraints(self, request_json: str | bytes) -> dict[str, Any]: ...
     bytes = raw_bytes
     query = query_bbox
     save = save_as
@@ -147,11 +148,15 @@ def patch_dwg_move(
     password: str | None = None,
 ) -> bytes: ...
 def thumbnail_bytes(data: bytes) -> bytes | None: ...
+def build_draft(spec_json: str | bytes) -> tuple[CadDocument, dict[str, Any]]: ...
+def geom2d(request_json: str | bytes) -> dict[str, Any]: ...
 
 __all__ = [
     "CadDocument",
     "CadaverError",
+    "build_draft",
     "convert_bytes",
+    "geom2d",
     "open",
     "open_bytes",
     "patch_dwg_move",
