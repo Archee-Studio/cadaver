@@ -46,22 +46,7 @@ priv fn is_word(src: [u8], line: Line, word: str) -> bool {
 }
 
 priv fn integer(src: [u8], line: Line) -> Option<i64> {
-    let t = trimmed(src, line)
-    let at = t.start
-    let sign = 1i64
-    if at < t.end && (src[at] == 45u8 || src[at] == 43u8) {
-        if src[at] == 45u8 { sign = -1i64 }
-        at = at + 1u64
-    }
-    if at >= t.end || t.end - at > 18u64 { return .None }
-    let value = 0i64
-    while at < t.end {
-        let b = src[at]
-        if b < 48u8 || b > 57u8 { return .None }
-        value = value * 10i64 + (b - 48u8).to_i64()
-        at = at + 1u64
-    }
-    .Some(sign * value)
+    dxf.binary.parse_strict_i64(src[line.start..line.end])
 }
 
 priv fn real(src: [u8], line: Line) -> bool {
@@ -117,17 +102,21 @@ priv fn code_line(src: [u8], line: Line) -> Option<i64> {
 }
 
 priv fn sound_value(src: [u8], code: i64, line: Line) -> bool {
-    let i = line.start
-    while i < line.end {
-        if src[i] == 0u8 { return false }
-        i = i + 1u64
-    }
     if (code >= 10i64 && code <= 59i64) || (code >= 110i64 && code <= 149i64) || (code >= 210i64 && code <= 239i64)
         || (code >= 460i64 && code <= 469i64) || (code >= 1010i64 && code <= 1059i64) { return real(src, line) }
     if (code >= 60i64 && code <= 99i64) || (code >= 160i64 && code <= 179i64) || (code >= 270i64 && code <= 289i64)
         || (code >= 370i64 && code <= 389i64) || (code >= 400i64 && code <= 409i64) || (code >= 420i64 && code <= 429i64)
         || (code >= 440i64 && code <= 459i64) || (code >= 1060i64 && code <= 1071i64) { return integer(src, line) is .Some(_) }
+    if code >= 290i64 && code <= 299i64 {
+        let flag = integer(src, line) ?? return false
+        return flag == 0i64 || flag == 1i64
+    }
     if code == 5i64 || code == 105i64 || (code >= 320i64 && code <= 369i64) || (code >= 390i64 && code <= 399i64) || (code >= 480i64 && code <= 481i64) { return hex(src, line) }
+    let i = line.start
+    while i < line.end {
+        if src[i] == 0u8 { return false }
+        i = i + 1u64
+    }
     true
 }
 
@@ -143,9 +132,9 @@ priv fn hex(src: [u8], line: Line) -> bool {
 }
 
 priv fn split_lines(src: [u8]) -> Vec<Line> {
-    let lines = Vec.with_capacity<Line>(src.len() / 8u64 + 1u64)
-    let start = 0u64
-    let i = 0u64
+    let lines = Vec.with_capacity<Line>(dxf.simd.count_newlines(src) + 1u64)
+    let start = dxf.read.text_offset(src)
+    let i = start
     while i < src.len() {
         if src[i] == 10u8 {
             let end = if i > start && src[i - 1u64] == 13u8 { i - 1u64 } else { i }
@@ -302,12 +291,26 @@ priv fn Writer.close_block(mut w: Writer, whole: bool, mut damage: model.damage.
     w.block.clear()
 }
 
-priv fn Writer.close_section(mut w: Writer, mut damage: model.damage.Damage) {
-    if w.in_section == "" { return }
+priv fn Writer.finish_table(mut w: Writer, mut damage: model.damage.Damage) {
+    if !w.in_table { return }
+    damage.problem("a missing table end")
+    damage.rebuild("table ends")
+    word(mut w.out, "0\nENDTAB\n")
+    w.in_table = false
+}
+
+priv fn Writer.close_section(mut w: Writer, explicit: bool, mut damage: model.damage.Damage) {
+    if w.in_section == "" {
+        if explicit { damage.problem("an unmatched section end") }
+        return
+    }
+    if !explicit {
+        damage.problem("a missing section end")
+        damage.rebuild("section ends")
+    }
     w.drop_chain(mut damage)
     w.close_block(false, mut damage)
-    if w.in_table { word(mut w.out, "0\nENDTAB\n") }
-    w.in_table = false
+    w.finish_table(mut damage)
     word(mut w.out, "0\nENDSEC\n")
     w.in_section = ""
 }
@@ -355,7 +358,7 @@ priv fn rebuild_text(src: [u8]) -> Repaired {
         let cut = last && !ended
         let whole = !r.bad && !cut && expected_vertices(src, lines.view_of(), r)
         if is_word(src, r.name, "SECTION") {
-            w.close_section(mut damage)
+            w.close_section(false, mut damage)
             let named = pair_value(src, lines.view_of(), r, 2i64)
             if !cut && named is .Some(n) && name_like(src, n) {
                 let t = trimmed(src, n)
@@ -371,7 +374,7 @@ priv fn rebuild_text(src: [u8]) -> Repaired {
             continue
         }
         if is_word(src, r.name, "ENDSEC") {
-            w.close_section(mut damage)
+            w.close_section(true, mut damage)
             continue
         }
         if !whole {
@@ -395,21 +398,24 @@ priv fn rebuild_text(src: [u8]) -> Repaired {
             damage.rebuild("section starts")
         }
         if w.in_section != "OBJECTS" && is_word(src, r.name, "DICTIONARY") {
-            w.close_section(mut damage)
+            w.close_section(false, mut damage)
             w.open("OBJECTS")
             damage.problem("a missing section start")
         }
         if w.in_section == "TABLES" && !table_word(src, r.name) {
-            w.close_section(mut damage)
+            w.close_section(false, mut damage)
             w.open("ENTITIES")
             damage.problem("a missing section start")
         }
         if w.in_section == "TABLES" {
             if is_word(src, r.name, "TABLE") {
-                if w.in_table { word(mut w.out, "0\nENDTAB\n") }
+                w.finish_table(mut damage)
                 w.in_table = true
             } else if is_word(src, r.name, "ENDTAB") {
-                if !w.in_table { continue }
+                if !w.in_table {
+                    damage.problem("an unmatched table end")
+                    continue
+                }
                 w.in_table = false
             } else if !w.in_table {
                 let t = trimmed(src, r.name)
@@ -417,6 +423,7 @@ priv fn rebuild_text(src: [u8]) -> Repaired {
                 word(mut w.out, std.text.from_utf8_slice(src[t.start..t.end]) ?? "LAYER")
                 word(mut w.out, "\n")
                 w.in_table = true
+                damage.problem("a missing table start")
                 damage.rebuild("table starts")
             }
         }
@@ -452,18 +459,18 @@ priv fn rebuild_text(src: [u8]) -> Repaired {
             damage.problem("damaged records")
             damage.lose("VERTEX", 1u64)
             continue
+        } else if w.in_block {
+            emit(mut w.block, src, lines.view_of(), r)
         } else {
-            let piece = Vec.new<u8>()
-            emit(mut piece, src, lines.view_of(), r)
-            w.target(piece.view_of())
+            emit(mut w.out, src, lines.view_of(), r)
         }
         w.kept = w.kept + 1u64
         if is_word(src, r.name, "ENDBLK") { w.close_block(true, mut damage) }
     }
-    w.close_section(mut damage)
+    w.close_section(false, mut damage)
     word(mut w.out, "0\nEOF\n")
     damage.objects_read = w.kept
-    let out = w.out.clone()
+    let out = move w.out
     if !damage.is_clean() && !utf8(src) && !mentions(out.view_of(), "$$DWGCODEPAGE") {
         let led = Vec.with_capacity<u8>(out.len() + 64u64)
         word(mut led, "0\nSECTION\n2\nHEADER\n9\n$$DWGCODEPAGE\n3\nANSI_1252\n0\nENDSEC\n")
