@@ -59,36 +59,225 @@ pub fn clone(data: [u8], style: u64, name: str, user: str, unix_seconds: f64) ->
     civil.record.Added { drawing: stamp_times(s.finish()?.view_of(), stamped.view_of(), unix_seconds)?, handle }
 }
 
-priv fn shared_rows(from: civil.record.Stored, into: civil.record.Stored) -> Vec<(u64, u64)> fails { civil.record.Error } {
+priv fn wrap_table(move b: dwg.write.ObjBuilder32) -> Vec<u8> {
+    let pair = b.finish_three_stream()
+    let at = pair.0.len() * 8u64 - pair.1
+    dwg.delta.wrap_body(move pair.0, at)
+}
+
+priv fn xref_flags(mut b: dwg.write.ObjBuilder32) {
+    b.main.write_bit(false)
+    b.main.write_bs(0i16)
+    b.main.write_bit(false)
+}
+
+priv fn layer_record(handle: u64, ctrl: u64, row: model.tables.Layer, pattern: u64) -> Vec<u8> {
+    let b = dwg.write.ObjBuilder32.new()
+    dwg.write.ob_common_non_entity(mut b, 51i16, handle, ctrl)
+    b.say(row.name)
+    xref_flags(mut b)
+    let vals = 29i16 << 5i16
+    if (row.flags & 1u16) != 0u16 { vals = vals | 0x01i16 }
+    if !row.is_on { vals = vals | 0x02i16 }
+    if (row.flags & 2u16) != 0u16 { vals = vals | 0x04i16 }
+    if (row.flags & 4u16) != 0u16 { vals = vals | 0x08i16 }
+    if row.is_plottable { vals = vals | 0x10i16 }
+    b.main.write_bs(vals)
+    let color = if row.color_rgb >= 0i32 {
+        bits.stream.CmColor { index: 0i16, rgb: 0xC2000000u32 | row.color_rgb.to_u32(), has_rgb: true }
+    } else {
+        let aci = if row.color_aci < 0i16 { -row.color_aci } else if row.color_aci == 0i16 { 7i16 } else { row.color_aci }
+        bits.stream.CmColor { index: aci }
+    }
+    b.main.write_cmc(color)
+    b.handle.write_handle(5u8, 0u64)
+    b.handle.write_handle(5u8, 0u64)
+    b.handle.write_handle(5u8, 0u64)
+    b.handle.write_handle(5u8, pattern)
+    b.handle.write_handle(5u8, 0u64)
+    wrap_table(move b)
+}
+
+priv fn ltype_record(handle: u64, ctrl: u64, row: model.tables.LineType) -> Option<Vec<u8>> {
+    if row.elements.len() > 255u64 { return .None }
+    let total = 0.0
+    for e in row.elements {
+        if (e.flags & 6i16) != 0i16 { return .None }
+        total = total + std.f64.abs(e.length)
+    }
+    if !std.f64.is_finite(total) { return .None }
+    let b = dwg.write.ObjBuilder32.new()
+    dwg.write.ob_common_non_entity(mut b, 57i16, handle, ctrl)
+    b.say(row.name)
+    xref_flags(mut b)
+    b.say(row.description)
+    b.main.write_bd(total)
+    b.main.write_byte(65u8)
+    b.main.write_byte(row.elements.len().to_u8())
+    b.handle.write_handle(5u8, 0u64)
+    for e in row.elements {
+        b.main.write_bd(e.length)
+        b.main.write_bs(e.shape)
+        b.main.write_rd(e.x)
+        b.main.write_rd(e.y)
+        b.main.write_bd(e.scale)
+        b.main.write_bd(e.rotation * 0.017453292519943295)
+        b.main.write_bs(e.flags)
+        b.handle.write_handle(5u8, 0u64)
+    }
+    .Some(wrap_table(move b))
+}
+
+priv fn text_style_record(handle: u64, ctrl: u64, row: model.tables.TextStyle) -> Vec<u8> {
+    let b = dwg.write.ObjBuilder32.new()
+    dwg.write.ob_common_non_entity(mut b, 53i16, handle, ctrl)
+    b.say(row.name)
+    xref_flags(mut b)
+    b.main.write_bit((row.flags & 1u16) != 0u16)
+    b.main.write_bit((row.flags & 4u16) != 0u16)
+    b.main.write_bd(row.height)
+    b.main.write_bd(row.width_factor)
+    b.main.write_bd(row.oblique_angle * 0.017453292519943295)
+    b.main.write_byte(row.generation)
+    b.main.write_bd(if row.last_height > 0.0 { row.last_height } else { row.height })
+    b.say(row.font)
+    b.say(row.big_font)
+    b.handle.write_handle(5u8, 0u64)
+    wrap_table(move b)
+}
+
+priv fn collect_refs(items: [dwg.write.Body], tree: civil.record.StyleTree, start: u64, mut seen: Map<u64, bool>, mut out: Vec<u64>, depth: u64) {
+    if depth > 8u64 { return }
+    let idx = tree.indices.lookup(start) ?? return
+    for h in items[idx].links() {
+        if h == 0u64 || seen.contains(h) { continue }
+        seen.insert(h, true)
+        out.push(h)
+        if tree.indices.contains(h) { collect_refs(items, tree, h, mut seen, mut out, depth + 1u64) }
+    }
+}
+
+priv fn ensure_linetype(
+    mut into: civil.record.Stored, a: model.doc.CadDocument, b: model.doc.CadDocument, name: str,
+    mut by_name: Map<str, u64>, mut remap: Map<u64, u64>,
+) -> Option<u64> {
+    let key = std.text.upper(name)
+    if by_name.lookup(key) is .Some(found) { return .Some(found) }
+    let i = 0u64
+    while i < a.tables.line_types.len() {
+        if a.tables.line_types.get_view(model.tables.LineTypeId { id: i.to_u32() }) is .Some(row) {
+            if model.objects.eq_ignore_ascii_case(row.name, name) {
+                let ctrl = into.control_handle(2u64)
+                if ctrl == 0u64 { return .None }
+                let handle = into.allocate()
+                let rec = ltype_record(handle, ctrl, row) ?? return .None
+                if !into.add_raw(handle, move rec) || !into.append_control(2u64, handle) { return .None }
+                by_name.insert(key, handle)
+                remap.insert(row.handle, handle)
+                return .Some(handle)
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn shared_rows(from: civil.record.Stored, mut into: civil.record.Stored, items: [dwg.write.Body], tree: civil.record.StyleTree, style: u64) -> Vec<(u64, u64)> fails { civil.record.Error } {
     let a = try { dwg.read.bytes(from.data.view_of())? }
     catch { dwg.read.Error { msg } => fail civil.record.Error { msg } }
     let b = try { dwg.read.bytes(into.data.view_of())? }
     catch { dwg.read.Error { msg } => fail civil.record.Error { msg } }
     let out = Vec.new<(u64, u64)>()
+    let mapped = Map.new<u64, u64>()
+    let target_layers = Map.new<str, u64>()
+    let target_ltypes = Map.new<str, u64>()
+    let target_styles = Map.new<str, u64>()
+    for i in 0u64..b.tables.layers.len() {
+        if b.tables.layers.get_view(model.tables.LayerId { id: i.to_u32() }) is .Some(to) {
+            target_layers.insert(std.text.upper(to.name), to.handle)
+        }
+    }
+    for i in 0u64..b.tables.line_types.len() {
+        if b.tables.line_types.get_view(model.tables.LineTypeId { id: i.to_u32() }) is .Some(to) {
+            target_ltypes.insert(std.text.upper(to.name), to.handle)
+        }
+    }
+    for i in 0u64..b.tables.text_styles.len() {
+        if b.tables.text_styles.get_view(model.tables.TextStyleId { id: i.to_u32() }) is .Some(to) {
+            target_styles.insert(std.text.upper(to.name), to.handle)
+        }
+    }
     for i in 0u64..a.tables.layers.len() {
         if a.tables.layers.get_view(model.tables.LayerId { id: i.to_u32() }) is .Some(row) {
-            for j in 0u64..b.tables.layers.len() {
-                if b.tables.layers.get_view(model.tables.LayerId { id: j.to_u32() }) is .Some(to) {
-                    if model.objects.eq_ignore_ascii_case(row.name, to.name) { out.push((row.handle, to.handle)) }
-                }
+            if target_layers.lookup(std.text.upper(row.name)) is .Some(to) {
+                mapped.insert(row.handle, to)
+                out.push((row.handle, to))
             }
         }
     }
     for i in 0u64..a.tables.line_types.len() {
         if a.tables.line_types.get_view(model.tables.LineTypeId { id: i.to_u32() }) is .Some(row) {
-            for j in 0u64..b.tables.line_types.len() {
-                if b.tables.line_types.get_view(model.tables.LineTypeId { id: j.to_u32() }) is .Some(to) {
-                    if model.objects.eq_ignore_ascii_case(row.name, to.name) { out.push((row.handle, to.handle)) }
-                }
+            if target_ltypes.lookup(std.text.upper(row.name)) is .Some(to) {
+                mapped.insert(row.handle, to)
+                out.push((row.handle, to))
             }
         }
     }
     for i in 0u64..a.tables.text_styles.len() {
         if a.tables.text_styles.get_view(model.tables.TextStyleId { id: i.to_u32() }) is .Some(row) {
-            for j in 0u64..b.tables.text_styles.len() {
-                if b.tables.text_styles.get_view(model.tables.TextStyleId { id: j.to_u32() }) is .Some(to) {
-                    if model.objects.eq_ignore_ascii_case(row.name, to.name) { out.push((row.handle, to.handle)) }
+            if target_styles.lookup(std.text.upper(row.name)) is .Some(to) {
+                mapped.insert(row.handle, to)
+                out.push((row.handle, to))
+            }
+        }
+    }
+    let seen = Map.new<u64, bool>()
+    let needed = Vec.new<u64>()
+    collect_refs(items, tree, style, mut seen, mut needed, 0u64)
+    for h in needed {
+        if mapped.contains(h) { continue }
+        for i in 0u64..a.tables.line_types.len() {
+            if a.tables.line_types.get_view(model.tables.LineTypeId { id: i.to_u32() }) is .Some(row) {
+                if row.handle != h { continue }
+                let to = ensure_linetype(mut into, a, b, row.name, mut target_ltypes, mut mapped)
+                    ?? fail civil.record.style_refused("A complex linetype the style uses is not in the target")
+                out.push((h, to))
+            }
+        }
+        if mapped.contains(h) { continue }
+        for i in 0u64..a.tables.layers.len() {
+            if a.tables.layers.get_view(model.tables.LayerId { id: i.to_u32() }) is .Some(row) {
+                if row.handle != h { continue }
+                if row.material_handle != 0u64 || row.plotstyle_handle != 0u64 {
+                    fail civil.record.style_refused("A layer the style uses has a material or plot style")
                 }
+                let pat = if row.line_type == "" { target_ltypes.lookup("CONTINUOUS") ?? 0u64 }
+                    else { ensure_linetype(mut into, a, b, row.line_type, mut target_ltypes, mut mapped)
+                        ?? fail civil.record.style_refused("A layer's linetype is not in the target") }
+                let ctrl = into.control_handle(1u64)
+                if ctrl == 0u64 { fail civil.record.style_refused("The target has no layer table control") }
+                let handle = into.allocate()
+                if !into.add_raw(handle, layer_record(handle, ctrl, row, pat)) || !into.append_control(1u64, handle) {
+                    fail civil.record.style_refused("A missing layer cannot be imported")
+                }
+                target_layers.insert(std.text.upper(row.name), handle)
+                mapped.insert(h, handle)
+                out.push((h, handle))
+            }
+        }
+        if mapped.contains(h) { continue }
+        for i in 0u64..a.tables.text_styles.len() {
+            if a.tables.text_styles.get_view(model.tables.TextStyleId { id: i.to_u32() }) is .Some(row) {
+                if row.handle != h { continue }
+                let ctrl = into.control_handle(3u64)
+                if ctrl == 0u64 { fail civil.record.style_refused("The target has no text style table control") }
+                let handle = into.allocate()
+                if !into.add_raw(handle, text_style_record(handle, ctrl, row)) || !into.append_control(3u64, handle) {
+                    fail civil.record.style_refused("A missing text style cannot be imported")
+                }
+                target_styles.insert(std.text.upper(row.name), handle)
+                mapped.insert(h, handle)
+                out.push((h, handle))
             }
         }
     }
@@ -109,8 +298,8 @@ pub fn import_style(data: [u8], source: [u8], style: u64) -> civil.record.Added 
     }
     let tree = civil.record.style_tree(items.view_of()) ?? fail civil.record.style_refused("The source's style tree cannot be read")
     let dest = civil.record.style_tree(target.view_of()) ?? fail civil.record.style_refused("The drawing has no style tree")
+    let known = shared_rows(from, mut s, items.view_of(), tree, style)?
     dest.base = s.next
-    let known = shared_rows(from, s)?
     let plan = stage_style(items.view_of(), tree, target.view_of(), dest, style, "", known.view_of())
         ?? fail civil.record.style_refused("The style cannot be copied into this drawing")
     let held = held_reactors(from, plan, items.view_of())

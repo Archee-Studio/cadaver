@@ -1,0 +1,243 @@
+namespace arch.record
+
+priv fn rebuild_wall_preview_record(
+    objects: [u8],
+    row: civil.record.DwgRecord,
+    profiles: [Vec<bits.version.Pt3>],
+    height: f64,
+    changes: [civil.record.Change],
+) -> Option<Vec<u8>> {
+    let rec = civil.record.read_object_record_at(objects, row.span_start.to_u64(), .AC1032)
+    if !rec.ok || rec.type_code != row.class_number || rec.span_end != row.span_end { return .None }
+    let base = rec.mr.main.base
+    let refs = rec.mr.handle.bit_position()
+    let raw = dwg.delta.clone_range(objects, base, rec.span_end.to_u64() - base)
+    let probe = civil.record.read_object_record_at(objects, row.span_start.to_u64(), .AC1032)
+    let _ = bits.stream.BitCursor.read_handle(mut probe.mr.main, objects)
+    bits.stream.MergedCursor.set_reference(mut probe.mr, row.handle)
+    civil.record.skip_extended_data(mut probe.mr, objects)
+    let flag_bit = probe.mr.main.bit_position()
+    if !probe.mr.main.read_bit(objects) { return .None }
+    let old_size = probe.mr.main.read_bll(objects)
+    if old_size < 0i64 || probe.mr.main.has_error { return .None }
+    let preview_end = probe.mr.main.bit_position() + old_size.to_u64() * 8u64
+    let bounds = model.types.BBox3.empty()
+    let new_preview = arch.opening.encode_profiles(mut bounds, profiles, height) ?? return .None
+    let w = bits.stream.BitWriter.new(.AC1032)
+    dwg.delta.copy_bit_range(mut w, raw.view_of(), 0u64, flag_bit)
+    w.write_bit(true)
+    w.write_bll(new_preview.len().to_i64())
+    w.write_bytes(new_preview.view_of())
+    let pos = preview_end
+    for c in changes {
+        if c.start < pos || c.end > refs { return .None }
+        dwg.delta.copy_bit_range(mut w, raw.view_of(), pos, c.start)
+        if c.end == c.start + 66u64 {
+            w.write_2bits(0u8)
+            w.write_rd(c.value)
+        } else if c.end == c.start + 2u64 { w.write_bd(c.value) }
+        else { return .None }
+        pos = c.end
+    }
+    dwg.delta.copy_bit_range(mut w, raw.view_of(), pos, refs)
+    let handle_start = w.bit_position()
+    dwg.delta.copy_bit_range(mut w, raw.view_of(), refs, raw.len() * 8u64)
+    .Some(dwg.delta.wrap_body(move w.into_bytes(), handle_start))
+}
+
+priv fn opening_changes(
+    objects: [u8],
+    row: civil.record.DwgRecord,
+    placement: arch.opening.HostedPlacement,
+    width: f64,
+    height: f64,
+    wall_width: f64,
+) -> Option<Vec<u8>> {
+    let kind = arch.opening.kind_of_dxf(row.dxf_name) ?? return .None
+    let rec = civil.record.read_object_record_at(objects, row.span_start.to_u64(), .AC1032)
+    if !rec.ok || rec.type_code != row.class_number || rec.span_end != row.span_end { return .None }
+    let preview = bits.stream.BitCursor.empty(.AC1032)
+    let actual = civil.record.skip_common_entity_data(mut rec.mr, objects, .AC1032, mut preview)
+    if actual != row.handle || rec.mr.main.has_error || rec.mr.handle.has_error || preview.end_bit == 0u64 { return .None }
+    let p = civil.record.placement(mut rec.mr, objects, row.handle) ?? return .None
+    let _ = rec.mr.read_resolved(objects)
+    if rec.mr.read_bs(objects) != p.marker || rec.mr.handle.has_error { return .None }
+    let changes = Vec.new<civil.record.Change>()
+    let frame = rec.mr.main
+    frame.seek(objects, p.frame_bit)
+    for vec in [placement.origin, placement.x_axis, placement.y_axis] {
+        let _ = changed(mut frame, objects, mut changes, vec.x)
+        let _ = changed(mut frame, objects, mut changes, vec.y)
+        let _ = changed(mut frame, objects, mut changes, vec.z)
+    }
+    if frame.has_error { return .None }
+    let _ = changed(mut rec.mr.main, objects, mut changes, width)
+    let _ = changed(mut rec.mr.main, objects, mut changes, height)
+    if rec.mr.main.has_error { return .None }
+    let ring = arch.opening.opening_preview_ring(placement, kind, width, wall_width) ?? return .None
+    rebuild_wall_preview_record(objects, row, [move ring], height, changes.view_of())
+}
+
+priv fn wall_edit_with_hosted(
+    scan: civil.record.DwgScan,
+    wall_index: u64,
+    edit: civil.record.ArchEdit,
+    by_handle: Map<u64, u64>,
+    mut ops: Vec<dwg.delta.PatchOp>,
+    mut records: Vec<Vec<u8>>,
+) -> bool {
+    let row = scan.records[wall_index]
+    let objects = scan.object_bytes.view_of()
+    let rec = civil.record.read_object_record_at(objects, row.span_start.to_u64(), .AC1032)
+    if !rec.ok || rec.type_code != row.class_number || rec.span_end != row.span_end { return false }
+    let preview = bits.stream.BitCursor.empty(.AC1032)
+    let actual = civil.record.skip_common_entity_data(mut rec.mr, objects, .AC1032, mut preview)
+    if actual != row.handle || rec.mr.main.has_error || rec.mr.handle.has_error || preview.end_bit == 0u64 { return false }
+    let p = civil.record.placement(mut rec.mr, objects, row.handle) ?? return false
+    if !p.rigid || std.f64.abs(p.z_axis.z - 1.0) > 1e-6 || std.f64.abs(p.x_axis.z) > 1e-6 { return false }
+    let _ = rec.mr.read_resolved(objects)
+    if rec.mr.read_bs(objects) != p.marker || rec.mr.handle.has_error { return false }
+    let frame = rec.mr.main
+    let wall = civil.record.straight_wall(mut rec.mr, objects, p, .AC1032) ?? return false
+    if wall.justification != -1.0 { return false }
+    let (a, b, width, height) = wall_target(edit, p, wall.length, wall.height, wall.width) ?? return false
+    if !civil.record.positive(width) || !civil.record.positive(height) { return false }
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let length = std.f64.sqrt(dx * dx + dy * dy)
+    if !civil.record.positive(length) { return false }
+    let k = 1.0 / length
+    let ux = dx * k
+    let uy = dy * k
+    let changes = Vec.new<civil.record.Change>()
+    frame.seek(objects, p.frame_bit)
+    for pair in [(a.x, a.y), (ux, uy), (-uy, ux)] {
+        let _ = changed(mut frame, objects, mut changes, pair.0)
+        let _ = changed(mut frame, objects, mut changes, pair.1)
+        let _ = frame.read_bd(objects)
+    }
+    if frame.has_error { return false }
+    let dims = wall.dimensions
+    let measure = wall.measure
+    let _ = changed(mut dims, objects, mut changes, height)
+    let _ = dims.read_bd(objects)
+    let _ = changed(mut dims, objects, mut changes, width)
+    let _ = changed(mut measure, objects, mut changes, length)
+    if dims.has_error || measure.has_error { return false }
+    let infos = arch.opening.hosted_openings(scan, row.handle)
+    let hosted = Vec.with_capacity<arch.opening.WallHostedOpening>(infos.len())
+    for info in infos {
+        hosted.push(arch.opening.WallHostedOpening {
+            handle: info.handle, anchor_handle: info.anchor_handle, wall_handle: row.handle,
+            kind: info.kind, station: info.station, offset: info.offset,
+            sill_height: info.sill_height, width: info.width, height: info.height,
+        })
+    }
+    let wall_rings = arch.opening.wall_preview_segments(a, b, width, p.origin.z, hosted.view_of()) ?? return false
+    if wall_rings.len() == 0u64 { return false }
+    let wall_record = rebuild_wall_preview_record(objects, row, wall_rings.view_of(), height, changes.view_of()) ?? return false
+    ops.push(dwg.delta.PatchOp { handle: row.handle })
+    records.push(move wall_record)
+    for item in hosted {
+        let placed = arch.opening.resolve_hosted(a, b, width, height, p.origin.z, item) ?? return false
+        let oidx = by_handle.lookup(item.handle) ?? return false
+        let orecord = opening_changes(objects, scan.records[oidx], placed, item.width, item.height, width) ?? return false
+        ops.push(dwg.delta.PatchOp { handle: item.handle })
+        records.push(move orecord)
+    }
+    true
+}
+
+priv fn rewrite_anchor_record(objects: [u8], row: civil.record.DwgRecord, station: f64, offset: f64, sill_height: f64, wall_handle: u64, opening_handle: u64) -> Option<Vec<u8>> {
+    let rec = civil.record.read_object_record_at(objects, row.span_start.to_u64(), .AC1032)
+    if !rec.ok || rec.type_code != row.class_number || rec.span_end != row.span_end { return .None }
+    let abody = dwg.write.Body.new("AEC_ANCHOR_OPENINGBASETOWALL", row.handle)
+    abody.owner = opening_handle
+    abody.main.write_bl(0x414E4348i32)
+    abody.main.write_bs(1i16)
+    abody.main.write_rd(station)
+    abody.main.write_rd(offset)
+    abody.main.write_rd(sill_height)
+    abody.references.write_handle(4u8, wall_handle)
+    abody.references.write_handle(4u8, opening_handle)
+    .Some(arch.opening.wrap_object_record(row.class_number, abody))
+}
+
+pub fn patch_hosted_opening(
+    data: [u8],
+    opening_handle: u64,
+    station: f64,
+    offset: f64,
+    sill_height: f64,
+    width: f64,
+    height: f64,
+) -> Vec<u8> fails { civil.record.Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail civil.record.Error { msg: "Architecture edits require R2018" } }
+    if !arch.style.positive(width) || !arch.style.positive(height) || !civil.record.pt3_finite(station, offset, sill_height) {
+        fail civil.record.Error { msg: "Invalid opening parameters" }
+    }
+    let scan = civil.record.scan(data)?
+    let by_handle = Map.new<u64, u64>()
+    let i = 0u64
+    while i < scan.records.len() {
+        by_handle.insert(scan.records[i].handle, i)
+        i = i + 1u64
+    }
+    let found_anchor = 0u64
+    let found_wall = 0u64
+    i = 0u64
+    while i < scan.records.len() {
+        if arch.opening.read_anchor(scan, i) is .Some((ah, oh, wh, _, _, _)) {
+            if oh == opening_handle {
+                found_anchor = ah
+                found_wall = wh
+                break
+            }
+        }
+        i = i + 1u64
+    }
+    if found_anchor == 0u64 || found_wall == 0u64 { fail civil.record.Error { msg: "Opening is not hosted on a wall" } }
+    let wall_idx = by_handle.lookup(found_wall) ?? fail civil.record.Error { msg: "Host wall is missing" }
+    let wall_geo = arch.wall.geometry(scan, wall_idx) ?? fail civil.record.Error { msg: "Host wall geometry cannot be read" }
+    let opening_idx = by_handle.lookup(opening_handle) ?? fail civil.record.Error { msg: "Opening handle is missing" }
+    let anchor_idx = by_handle.lookup(found_anchor) ?? fail civil.record.Error { msg: "Anchor handle is missing" }
+    let a = model.types.Vec2 { x: wall_geo.start.x, y: wall_geo.start.y }
+    let b = model.types.Vec2 { x: wall_geo.end.x, y: wall_geo.end.y }
+    let infos = arch.opening.hosted_openings(scan, found_wall)
+    let hosted = Vec.with_capacity<arch.opening.WallHostedOpening>(infos.len())
+    let target: Option<arch.opening.WallHostedOpening> = .None
+    for info in infos {
+        let next = if info.handle == opening_handle {
+            arch.opening.WallHostedOpening {
+                handle: info.handle, anchor_handle: info.anchor_handle, wall_handle: found_wall,
+                kind: info.kind, station, offset, sill_height, width, height,
+            }
+        } else {
+            arch.opening.WallHostedOpening {
+                handle: info.handle, anchor_handle: info.anchor_handle, wall_handle: found_wall,
+                kind: info.kind, station: info.station, offset: info.offset,
+                sill_height: info.sill_height, width: info.width, height: info.height,
+            }
+        }
+        if info.handle == opening_handle { target = .Some(next.clone()) }
+        hosted.push(move next)
+    }
+    let chosen = target ?? fail civil.record.Error { msg: "Opening is missing from host wall list" }
+    let placed = arch.opening.resolve_hosted(a, b, wall_geo.width, wall_geo.height, wall_geo.start.z, chosen) ?? fail civil.record.Error { msg: "Updated opening does not fit on the host wall" }
+    let wall_rings = arch.opening.wall_preview_segments(a, b, wall_geo.width, wall_geo.start.z, hosted.view_of()) ?? fail civil.record.Error { msg: "Updated openings overlap or exceed the wall" }
+    if wall_rings.len() == 0u64 { fail civil.record.Error { msg: "Wall preview has no solid segments" } }
+    let objects = scan.object_bytes.view_of()
+    let no_changes: [civil.record.Change] = []
+    let wall_record = rebuild_wall_preview_record(objects, scan.records[wall_idx], wall_rings.view_of(), wall_geo.height, no_changes) ?? fail civil.record.Error { msg: "Cannot rebuild host wall preview" }
+    let opening_record = opening_changes(objects, scan.records[opening_idx], placed, width, height, wall_geo.width) ?? fail civil.record.Error { msg: "Cannot rebuild opening record" }
+    let anchor_record = rewrite_anchor_record(objects, scan.records[anchor_idx], station, offset, sill_height, found_wall, opening_handle) ?? fail civil.record.Error { msg: "Cannot rebuild anchor record" }
+    try {
+        dwg.delta.patch_records(
+            data,
+            [dwg.delta.PatchOp { handle: found_wall }, dwg.delta.PatchOp { handle: opening_handle }, dwg.delta.PatchOp { handle: found_anchor }],
+            [move wall_record, move opening_record, move anchor_record],
+        )?
+    } catch {
+        dwg.delta.Error { msg: m } => fail civil.record.Error { msg: m }
+    }
+}

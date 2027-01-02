@@ -17,42 +17,369 @@ const numbers = (minItems, maxItems) => ({ type: "array", items: { type: "number
 const point = numbers(3, 3);
 const page = { offset: { type: "integer", minimum: 0 }, limit: { type: "integer", minimum: 1, maximum: 256 } };
 const dimension = { type: "integer", minimum: 1, maximum: 2048 };
+const hexHandle = { type: "string", pattern: "^[a-fA-F0-9]{1,16}$" };
+const ENTITY_FIELDS = [
+  "handle", "type", "layer", "owner_handle", "color_aci", "linetype", "invisible", "bounds",
+  "start", "end", "center", "radius", "start_angle", "end_angle", "location",
+  "closed", "const_width", "vertices", "insert", "align", "height", "width", "rotation",
+  "halign", "valign", "attachment", "drawing_dir", "style", "value", "block", "scale",
+  "major", "ratio", "start_param", "end_param", "c1", "c2", "c3", "c4", "base", "dir",
+];
+const COMPACT_FIELDS = ["handle", "type", "layer", "bounds"];
+const CONSTRAINT_KINDS = [
+  "coincident", "fixed", "horizontal", "vertical", "distance", "parallel",
+  "perpendicular", "equal_length", "angle", "point_on_line", "point_on_circle",
+  "concentric", "radius", "equal_radius", "tangent",
+];
+const CONSTRAINT_MODES = ["", "current", "x", "y", "deg", "external", "internal"];
+const DRAFT_OPS = [
+  "units", "paper_limits", "linetype", "layer", "style", "block", "end_block",
+  "point", "line", "circle", "arc", "text", "lwpolyline", "ellipse", "mtext",
+  "solid", "hatch", "dimension", "leader", "insert", "xdata",
+];
+const obj = (properties, required = []) => ({
+  type: "object", properties, required, additionalProperties: false,
+});
+const constraintSchema = obj({
+  kind: { type: "string", enum: CONSTRAINT_KINDS },
+  a: hexHandle,
+  b: hexHandle,
+  first: { type: "integer", minimum: 0, maximum: 1 },
+  second: { type: "integer", minimum: 0, maximum: 1 },
+  value: { type: "number" },
+  value2: { type: "number" },
+  signed: { type: "boolean" },
+  mode: { type: "string", enum: CONSTRAINT_MODES },
+}, ["kind", "a"]);
+const vertexSchema = obj({
+  x: { type: "number" },
+  y: { type: "number" },
+  bulge: { type: "number" },
+}, ["x", "y"]);
+const tagSchema = obj({
+  kind: { type: "string" },
+  text: { type: "string" },
+  real: { type: "number" },
+  int_val: { type: "integer" },
+}, ["kind"]);
+const draftOpSchema = obj({
+  op: { type: "string", enum: DRAFT_OPS },
+  name: { type: "string" },
+  description: { type: "string" },
+  text: { type: "string" },
+  style: { type: "string" },
+  font: { type: "string" },
+  layer: { type: "string" },
+  line_type: { type: "string" },
+  color_aci: { type: "integer" },
+  color_rgb: { type: "integer" },
+  line_weight: { type: "integer" },
+  plottable: { type: "boolean" },
+  invisible: { type: "boolean" },
+  owner: { type: "string" },
+  closed: { type: "boolean" },
+  is_solid: { type: "boolean" },
+  p1: numbers(0, 3),
+  p2: numbers(0, 3),
+  p3: numbers(0, 3),
+  p4: numbers(0, 3),
+  has_text_pos: { type: "boolean" },
+  radius: { type: "number" },
+  ratio: { type: "number" },
+  start: { type: "number" },
+  end: { type: "number" },
+  height: { type: "number" },
+  width: { type: "number" },
+  width_factor: { type: "number" },
+  scale: { type: "number" },
+  rotation: { type: "number" },
+  halign: { type: "integer" },
+  valign: { type: "integer" },
+  attachment: { type: "integer" },
+  drawing_dir: { type: "integer" },
+  insunits: { type: "integer" },
+  dim_kind: { type: "string", enum: ["linear", "rotated", "aligned", "diameter", "diametric", "radius", "radial", "angular"] },
+  vertices: { type: "array", items: vertexSchema, minItems: 0, maxItems: 1024 },
+  loops: { type: "array", items: { type: "array", items: vertexSchema, minItems: 0, maxItems: 1024 }, minItems: 0, maxItems: 64 },
+  points: { type: "array", items: numbers(2, 3), minItems: 0, maxItems: 1024 },
+  dashes: { type: "array", items: { type: "number" }, minItems: 0, maxItems: 64 },
+  tags: { type: "array", items: tagSchema, minItems: 0, maxItems: 64 },
+  target_index: { type: "integer", minimum: -1 },
+  target_handle: { type: "string" },
+}, ["op"]);
 function tool(name, description, properties = {}, required = []) {
-  return { name, description, inputSchema: { type: "object", properties, required, additionalProperties: false },
+  return { name, description, inputSchema: obj(properties, required),
     annotations: { readOnlyHint: true, openWorldHint: false } };
 }
 const tools = [
   tool("summary", "Drawing version, extents and entity counts"),
   tool("audit", "Check the drawing for inconsistencies"),
-  tool("entities", "Page through entities with hexadecimal handles", {
-    kind: { type: "string" }, layer: { type: "string" }, ...page,
+  tool("entities", "Page through entities with hexadecimal handles. Use fields or compact for smaller output.", {
+    kind: { type: "string" },
+    layer: { type: "string" },
+    fields: { type: "array", items: { type: "string", enum: ENTITY_FIELDS }, minItems: 1, maxItems: ENTITY_FIELDS.length },
+    compact: { type: "boolean" },
+    ...page,
   }),
-  tool("query", "Hex handles in an XYZ box. Set limit for a page with total and next offset.", { min: point, max: point, ...page }, ["min", "max"]),
-  tool("preview", "Test one edit without saving. Return changes, audit counts and the input revision for CLI edit.", {
+  tool("query", "Hex handles in an XYZ box. Set limit, compact or count_only for smaller responses.", {
+    min: point,
+    max: point,
+    compact: { type: "boolean" },
+    count_only: { type: "boolean" },
+    ...page,
+  }, ["min", "max"]),
+  tool("preview", "Test one edit without saving. Use diff or compact for bbox delta and change counts.", {
     revision: { type: "string" },
     op: { type: "string", enum: ["move", "copy", "rotate", "rotate3d", "mirror", "scale", "explode", "delete"] },
-    handles: { type: "array", items: { type: "string", pattern: "^[a-fA-F0-9]{1,16}$" }, minItems: 1, maxItems: 256 },
+    handles: { type: "array", items: hexHandle, minItems: 1, maxItems: 256 },
     args: { ...numbers(0, 7), description: "move/copy dx dy [dz], rotate cx cy degrees, rotate3d x1 y1 z1 x2 y2 z2 degrees, mirror x1 y1 x2 y2, scale cx cy [cz] factor" },
+    diff: { type: "boolean" },
+    compact: { type: "boolean" },
+    tolerance: { type: "number", minimum: 0 },
   }, ["op", "handles"]),
   tool("png", "Plot the drawing", { width: dimension, height: dimension }),
+  tool("solve_constraints", "Solve 2D geometric constraints without modifying the drawing. Returns convergence, DOF, residual and proposed coordinates.", {
+    constraints: { type: "array", items: constraintSchema, minItems: 1, maxItems: 512 },
+    max_iterations: { type: "integer", minimum: 1, maximum: 1000 },
+    tolerance: { type: "number", exclusiveMinimum: 0 },
+    changed_only: { type: "boolean" },
+  }, ["constraints"]),
+  tool("draft_preview", "Build a drawing spec in memory, inspect summary/audit and optionally render a PNG preview without writing files.", {
+    spec: { type: "array", items: draftOpSchema, minItems: 1, maxItems: 512 },
+    png: { type: "boolean" },
+    width: dimension,
+    height: dimension,
+    include_handles: { type: "boolean" },
+    include_audit_issues: { type: "boolean" },
+  }, ["spec"]),
 ];
 
 function valid(rule, value) {
-  if (rule.type === "integer") return Number.isSafeInteger(value) && value >= rule.minimum && value <= (rule.maximum ?? Number.MAX_SAFE_INTEGER);
-  if (rule.type === "number") return Number.isFinite(value);
-  if (rule.type === "array") return Array.isArray(value) && value.length >= rule.minItems && value.length <= rule.maxItems &&
+  if (rule.type === "boolean") return typeof value === "boolean";
+  if (rule.type === "integer") return Number.isSafeInteger(value) && value >= (rule.minimum ?? Number.MIN_SAFE_INTEGER) && value <= (rule.maximum ?? Number.MAX_SAFE_INTEGER);
+  if (rule.type === "number") return typeof value === "number" && Number.isFinite(value) &&
+    (rule.minimum === undefined || value >= rule.minimum) &&
+    (rule.exclusiveMinimum === undefined || value > rule.exclusiveMinimum) &&
+    (rule.maximum === undefined || value <= rule.maximum);
+  if (rule.type === "array") return Array.isArray(value) &&
+    value.length >= (rule.minItems ?? 0) &&
+    value.length <= (rule.maxItems ?? Number.MAX_SAFE_INTEGER) &&
     value.every(item => valid(rule.items, item));
+  if (rule.type === "object") {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+    const keys = Object.keys(value);
+    if (rule.additionalProperties === false && keys.some(k => !Object.hasOwn(rule.properties, k))) return false;
+    if ((rule.required ?? []).some(k => !Object.hasOwn(value, k))) return false;
+    return keys.every(k => !Object.hasOwn(rule.properties, k) || valid(rule.properties[k], value[k]));
+  }
   return typeof value === "string" && (!rule.enum || rule.enum.includes(value)) && (!rule.pattern || new RegExp(rule.pattern).test(value));
 }
 
-function query({ min, max, offset, limit }) {
+function boundsOf(pts) {
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (const p of pts) {
+    const x = p[0] ?? 0, y = p[1] ?? 0, z = p[2] ?? 0;
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (z < minZ) minZ = z;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+    if (z > maxZ) maxZ = z;
+  }
+  return Number.isFinite(minX) ? [minX, minY, minZ, maxX, maxY, maxZ] : null;
+}
+
+function entityBounds(e) {
+  if (e.start && e.end) return boundsOf([e.start, e.end]);
+  if (e.center && typeof e.radius === "number") {
+    const [cx, cy, cz] = e.center;
+    const r = Math.abs(e.radius);
+    return [cx - r, cy - r, cz, cx + r, cy + r, cz];
+  }
+  if (e.center && e.major) {
+    const [cx, cy, cz] = e.center;
+    const [mx, my, mz] = e.major;
+    const r = Math.abs(e.ratio ?? 1);
+    const dx = Math.hypot(mx, my * r);
+    const dy = Math.hypot(my, mx * r);
+    const dz = Math.abs(mz);
+    return [cx - dx, cy - dy, cz - dz, cx + dx, cy + dy, cz + dz];
+  }
+  if (e.location) return boundsOf([e.location]);
+  if (Array.isArray(e.vertices) && e.vertices.length) return boundsOf(e.vertices.map(v => [v[0], v[1], 0]));
+  if (e.c1 && e.c2 && e.c3 && e.c4) return boundsOf([e.c1, e.c2, e.c3, e.c4]);
+  if (e.insert) return boundsOf([e.insert]);
+  if (e.base) return boundsOf([e.base]);
+  return null;
+}
+
+function projectEntity(entity, fields) {
+  const out = {};
+  for (const field of fields) {
+    if (field === "bounds") out.bounds = entityBounds(entity);
+    else if (Object.hasOwn(entity, field)) out[field] = entity[field];
+  }
+  return out;
+}
+
+function entities({ kind, layer, offset, limit, fields, compact }) {
+  const result = doc.entities(kind, layer, offset, limit ?? 32);
+  const selected = fields ?? (compact ? COMPACT_FIELDS : null);
+  if (!selected) return result;
+  return { ...result, entities: result.entities.map(e => projectEntity(e, selected)) };
+}
+
+function query({ min, max, offset, limit, compact, count_only }) {
   const hits = doc.query(min, max);
+  if (count_only) return { revision, total: hits.length };
   const hex = h => h.toString(16).toUpperCase();
-  if (offset === undefined && limit === undefined) return Array.from(hits, hex);
+  if (offset === undefined && limit === undefined && !compact) return Array.from(hits, hex);
   const start = offset ?? 0;
-  const end = start + (limit ?? 32);
+  const pageSize = limit ?? (compact ? 16 : 32);
+  const end = start + pageSize;
   const handles = Array.from(hits.subarray(start, end), hex);
   return { revision, total: hits.length, handles, next: end < hits.length ? end : null };
+}
+
+function preview({ diff, compact, tolerance, ...op }) {
+  const withDiff = Boolean(diff || compact);
+  const report = doc.preview(op, withDiff ? { diff: true, tolerance } : undefined);
+  if (!compact) return { ...report, revision };
+  return {
+    revision,
+    format: report.format,
+    operation: report.operation,
+    selected: report.selected,
+    checked_entities: report.checked_entities,
+    errors: report.errors,
+    warnings: report.warnings,
+    before_extents: report.before_extents,
+    after_extents: report.after_extents,
+    extents_delta: report.extents_delta,
+    diff: report.diff,
+  };
+}
+
+let baseline = null;
+const loadedKinds = new Set();
+function baselineEntity(handle, kind) {
+  if (!baseline) baseline = new Map();
+  if (!loadedKinds.has(kind)) {
+    loadedKinds.add(kind);
+    const limit = 256;
+    for (let offset = 0; ; offset += limit) {
+      const batch = doc.entities(kind, "", offset, limit);
+      for (const e of batch.entities) baseline.set(e.handle.toUpperCase(), e);
+      if (batch.returned < limit || offset + batch.returned >= batch.total_matched) break;
+    }
+  }
+  return baseline.get(handle.toUpperCase()) ?? null;
+}
+
+function differs(a, b, eps) {
+  return Math.abs((a ?? 0) - (b ?? 0)) > eps;
+}
+
+function entityChanged(orig, solved, eps) {
+  if (!orig) return true;
+  if (solved.kind === "LINE") {
+    return differs(orig.start?.[0], solved.x1, eps) || differs(orig.start?.[1], solved.y1, eps) ||
+      differs(orig.start?.[2], solved.z1, eps) || differs(orig.end?.[0], solved.x2, eps) ||
+      differs(orig.end?.[1], solved.y2, eps) || differs(orig.end?.[2], solved.z2, eps);
+  }
+  if (solved.kind === "CIRCLE" || solved.kind === "ARC") {
+    return differs(orig.center?.[0], solved.cx, eps) || differs(orig.center?.[1], solved.cy, eps) ||
+      differs(orig.center?.[2], solved.cz, eps) || differs(orig.radius, solved.radius, eps);
+  }
+  if (solved.kind === "POINT") {
+    return differs(orig.location?.[0], solved.x1, eps) || differs(orig.location?.[1], solved.y1, eps) ||
+      differs(orig.location?.[2], solved.z1, eps);
+  }
+  return true;
+}
+
+function compactSolvedEntity(ent) {
+  if (ent.kind === "LINE") {
+    const out = { handle: ent.handle, kind: ent.kind, x1: ent.x1, y1: ent.y1, x2: ent.x2, y2: ent.y2 };
+    if (ent.z1) out.z1 = ent.z1;
+    if (ent.z2) out.z2 = ent.z2;
+    return out;
+  }
+  if (ent.kind === "CIRCLE" || ent.kind === "ARC") {
+    const out = { handle: ent.handle, kind: ent.kind, cx: ent.cx, cy: ent.cy, radius: ent.radius };
+    if (ent.cz) out.cz = ent.cz;
+    return out;
+  }
+  if (ent.kind === "POINT") {
+    const out = { handle: ent.handle, kind: ent.kind, x1: ent.x1, y1: ent.y1 };
+    if (ent.z1) out.z1 = ent.z1;
+    return out;
+  }
+  return ent;
+}
+
+function solveConstraints({ constraints, max_iterations, tolerance, changed_only = true }) {
+  const request = { constraints };
+  if (max_iterations !== undefined) request.max_iterations = max_iterations;
+  if (tolerance !== undefined) request.tolerance = tolerance;
+  const res = doc.solveConstraints(request);
+  const eps = Math.max(tolerance ?? 1e-10, 1e-12);
+  const selected = changed_only
+    ? res.entities.filter(e => entityChanged(baselineEntity(e.handle, e.kind), e, eps))
+    : res.entities;
+  return {
+    revision,
+    status: res.status,
+    converged: res.converged,
+    iterations: res.iterations,
+    max_residual: res.max_residual,
+    variables: res.variables,
+    equations: res.equations,
+    rank: res.rank,
+    dof: res.dof,
+    components: res.components,
+    over_constrained: res.over_constrained,
+    entity_count: res.entities.length,
+    changed_count: selected.length,
+    entities: selected.map(compactSolvedEntity),
+  };
+}
+
+function draftPreview({ spec, png = false, width = 800, height = 600, include_handles = true, include_audit_issues = false }) {
+  const { doc: draft, handles } = engine.draft(spec);
+  try {
+    const summary = draft.summary();
+    const rawAudit = draft.audit();
+    const report = {
+      summary: {
+        entity_count: summary.entity_count,
+        layer_count: summary.layer_count,
+        block_count: summary.block_count,
+        counts: summary.counts,
+        extents: summary.extents,
+        insunits: summary.insunits,
+        plimmax: summary.plimmax,
+      },
+      audit: include_audit_issues
+        ? rawAudit
+        : {
+            checked_entities: rawAudit.checked_entities,
+            errors: rawAudit.errors,
+            warnings: rawAudit.warnings,
+            clean: rawAudit.clean,
+          },
+    };
+    if (include_handles) report.handles = handles;
+    const content = [{ type: "text", text: JSON.stringify(report) }];
+    if (png) {
+      const image = draft.png(width, height);
+      content.push({ type: "image", data: Buffer.from(image).toString("base64"), mimeType: "image/png" });
+    }
+    return { content };
+  } finally {
+    draft.close();
+  }
 }
 
 function invoke(name, args = {}) {
@@ -67,9 +394,12 @@ function invoke(name, args = {}) {
     const png = doc.png(args.width ?? 800, args.height ?? 600);
     return { content: [{ type: "image", data: Buffer.from(png).toString("base64"), mimeType: "image/png" }] };
   }
+  if (name === "draft_preview") return draftPreview(args);
   const output = name === "query" ? query(args)
-    : name === "preview" ? { ...doc.preview(args), revision }
-    : name === "entities" ? doc.entities(args.kind, args.layer, args.offset, args.limit ?? 32) : doc[name]();
+    : name === "preview" ? preview(args)
+    : name === "entities" ? entities(args)
+    : name === "solve_constraints" ? solveConstraints(args)
+    : doc[name]();
   return { content: [{ type: "text", text: JSON.stringify(output) }] };
 }
 
