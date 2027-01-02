@@ -1,0 +1,184 @@
+namespace civil.profile
+
+priv fn push_sorted_station(mut stations: Vec<f64>, value: f64, tol: f64) {
+    if !std.f64.is_finite(value) { return }
+    for existing in stations {
+        if std.f64.abs(existing - value) <= tol { return }
+    }
+    let at = stations.len()
+    stations.push(value)
+    while at > 0u64 && stations[at - 1u64] > value {
+        stations[at] = stations[at - 1u64]
+        at = at - 1u64
+    }
+    stations[at] = value
+}
+
+priv fn edge_crossing_t(p0: model.types.Vec2, p1: model.types.Vec2, a: model.types.Vec2, b: model.types.Vec2) -> Option<f64> {
+    let rx = p1.x - p0.x
+    let ry = p1.y - p0.y
+    let sx = b.x - a.x
+    let sy = b.y - a.y
+    let denom = rx * sy - ry * sx
+    if std.f64.abs(denom) <= 1e-12 { return .None }
+    let dx = a.x - p0.x
+    let dy = a.y - p0.y
+    let t = (dx * sy - dy * sx) / denom
+    let u = (dx * ry - dy * rx) / denom
+    if t > 1e-9 && t < 1.0 - 1e-9 && u >= -1e-9 && u <= 1.0 + 1e-9 { .Some(t) } else { .None }
+}
+
+priv fn collect_tin_crossings(
+    segments: [model.civil.SegmentRow],
+    start: f64,
+    surface: model.civil.Store,
+    surf_idx: u64,
+    mut stations: Vec<f64>,
+    tol: f64,
+) {
+    if surf_idx >= surface.tin_surfaces.len() { return }
+    let surfs = surface.tin_surfaces.view_of()
+    let verts = surface.tin_verts.view_of()
+    let tris = surface.tin_tris.view_of()
+    let vstart = surfs.vert_start[surf_idx].to_u64()
+    let vlen = surfs.vert_len[surf_idx].to_u64()
+    let tstart = surfs.tri_start[surf_idx].to_u64()
+    let tlen = surfs.tri_len[surf_idx].to_u64()
+    let total_v = surface.tin_verts.len()
+    let total_t = surface.tin_tris.len()
+    if vlen < 3u64 || tlen == 0u64 || vstart + vlen > total_v || tstart + tlen > total_t { return }
+    let at = start
+    for seg in segments {
+        if seg.seg_kind == model.civil.SEG_LINE && seg.length > 0.0 {
+            let p0 = model.types.Vec2 { x: seg.x1, y: seg.y1 }
+            let p1 = model.types.Vec2 { x: seg.x2, y: seg.y2 }
+            let t = 0u64
+            while t < tlen {
+                let ti = tstart + t
+                if (tris.flags[ti] & 5i32) != 0i32 { t = t + 1u64; continue }
+                let li0 = tris.i0[ti].to_u64()
+                let li1 = tris.i1[ti].to_u64()
+                let li2 = tris.i2[ti].to_u64()
+                if li0 < vlen && li1 < vlen && li2 < vlen {
+                    let a = model.types.Vec2 { x: verts.x[vstart + li0], y: verts.y[vstart + li0] }
+                    let b = model.types.Vec2 { x: verts.x[vstart + li1], y: verts.y[vstart + li1] }
+                    let c = model.types.Vec2 { x: verts.x[vstart + li2], y: verts.y[vstart + li2] }
+                    if edge_crossing_t(p0, p1, a, b) is .Some(u) { push_sorted_station(mut stations, at + u * seg.length, tol) }
+                    if edge_crossing_t(p0, p1, b, c) is .Some(u) { push_sorted_station(mut stations, at + u * seg.length, tol) }
+                    if edge_crossing_t(p0, p1, c, a) is .Some(u) { push_sorted_station(mut stations, at + u * seg.length, tol) }
+                }
+                t = t + 1u64
+            }
+        }
+        at = at + seg.length
+    }
+}
+
+pub fn sample_surface_along_alignment(
+    segments: [model.civil.SegmentRow],
+    start: f64,
+    surface: model.civil.Store,
+    surf_idx: u64,
+    interval: f64,
+) -> Option<Vec<model.types.Vec2>> {
+    if segments.len() == 0u64 || !std.f64.is_finite(interval) || interval <= 0.0 || !std.f64.is_finite(start) { return .None }
+    let total = civil.alignment.total_length(segments)
+    if total <= 0.0 { return .None }
+    let end = start + total
+    let tol = 1e-7 * std.f64.max(1.0, total)
+    let stations = Vec.new<f64>()
+    let s = start
+    let steps = 0u64
+    while s < end - tol && steps < 100000u64 {
+        push_sorted_station(mut stations, s, tol)
+        s = s + interval
+        steps = steps + 1u64
+    }
+    push_sorted_station(mut stations, end, tol)
+    let at = start
+    for seg in segments {
+        at = at + seg.length
+        push_sorted_station(mut stations, at, tol)
+    }
+    collect_tin_crossings(segments, start, surface, surf_idx, mut stations, tol)
+    let points = Vec.new<model.types.Vec2>()
+    for st in stations {
+        if civil.alignment.point_tangent_at(segments, start, st) is .Some((xy, _)) {
+            if surface.visible_elevation(surf_idx, xy.x, xy.y) is .Some(z) {
+                if std.f64.is_finite(z) {
+                    points.push(model.types.Vec2 { x: st, y: z })
+                }
+            }
+        }
+    }
+    if points.len() < 2u64 { return .None }
+    .Some(move points)
+}
+
+pub fn rebuild_sampled_profile(
+    handle: u64,
+    surface_handle: u64,
+    segments: [model.civil.SegmentRow],
+    start: f64,
+    surface: model.civil.Store,
+    surf_idx: u64,
+    interval: f64,
+    offset: f64,
+) -> Option<model.profile.Chain> {
+    let points = sample_surface_along_alignment(segments, start, surface, surf_idx, interval) ?? return .None
+    model.profile.Chain.sampled(handle, surface_handle, points.view_of(), offset, true)
+}
+
+priv fn rewritten_sampled_record(data: [u8], row: civil.record.DwgRecord, next: model.profile.Chain) -> Option<Vec<u8>> {
+    let rec = civil.record.read_object_record_at(data, row.span_start.to_u64(), .AC1032)
+    let refs = rec.mr.handle.bit_position()
+    let text = rec.mr.text.bit_position()
+    if !rec.ok || rec.type_code != row.class_number || rec.span_end != row.span_end || !civil.record.native_start(mut rec.mr, data, row, .AC1032) { return .None }
+    let raw = data[rec.mr.main.base..row.span_end.to_u64()]
+    let r = rec.mr.main
+    for expected in [80i32, 0i32, 80i32, 80i32, 0i32] { if r.read_bl(data) != expected { return .None } }
+    let span = ChainSpan {}
+    let _ = chain(mut r, data, row.handle, mut span) ?? return .None
+    if span.end > text { return .None }
+    let b = dwg.write.ObjBuilder32.new()
+    dwg.delta.copy_bit_range(mut b.main, raw, 0u64, span.count)
+    b.main.write_bl(next.elements.len().to_i32())
+    for e in next.elements { if !civil.corridor.write_element(mut b.main, e) { return .None } }
+    dwg.delta.copy_bit_range(mut b.main, raw, span.end, text)
+    dwg.delta.copy_bit_range(mut b.text, raw, text, refs)
+    dwg.delta.copy_bit_range(mut b.handle, raw, refs, raw.len() * 8u64)
+    let (payload, tail) = b.finish_three_stream()
+    let start_bit = payload.len() * 8u64 - tail
+    .Some(dwg.delta.wrap_body(move payload, start_bit))
+}
+
+pub fn rebuild_sampled_profile_in_drawing(data: [u8], profile_handle: u64, interval: f64) -> Vec<u8> fails { civil.record.Error } {
+    if dwg.headers.detect_version(data) != .AC1032 { fail civil.record.Error { msg: "Profile edits require R2018" } }
+    if !std.f64.is_finite(interval) || interval <= 0.0 { fail civil.record.Error { msg: "Sample interval must be positive and finite" } }
+    let scan = civil.record.scan(data)?
+    let index = civil.record.record_index(scan, profile_handle) ?? fail civil.record.Error { msg: "Missing profile" }
+    if scan.records[index].dxf_name != "AECC_PROFILE" { fail civil.record.Error { msg: "Not a profile" } }
+    let found: Option<model.profile.Chain> = .None
+    for p in scan.profiles.profiles {
+        if p.handle == profile_handle { found = .Some(p.clone()); break }
+    }
+    let old = found ?? fail civil.record.Error { msg: "Profile could not be decoded" }
+    if old.alignment == 0u64 || old.surface == 0u64 { fail civil.record.Error { msg: "Profile is not linked to both an alignment and a surface" } }
+    let (segments, start) = civil.alignment.alignment_segments(scan, old.alignment) ?? fail civil.record.Error { msg: "Parent alignment geometry cannot be solved" }
+    let surf_idx = scan.civil.tin_surfaces.len()
+    let i = 0u64
+    while i < scan.civil.tin_surfaces.len() {
+        if scan.civil.tin_surfaces.view_of().handle[i] == old.surface {
+            surf_idx = i
+            break
+        }
+        i = i + 1u64
+    }
+    if surf_idx == scan.civil.tin_surfaces.len() { fail civil.record.Error { msg: "Source TIN surface is missing" } }
+    let next = rebuild_sampled_profile(profile_handle, old.surface, segments.view_of(), start, scan.civil, surf_idx, interval, old.sample_offset)
+        ?? fail civil.record.Error { msg: "Alignment does not cover the source TIN surface" }
+    let record = rewritten_sampled_record(scan.object_bytes.view_of(), scan.records[index], next)
+        ?? fail civil.record.Error { msg: "Sampled profile record cannot be rewritten" }
+    try { dwg.delta.patch_records(data, [dwg.delta.PatchOp { handle: profile_handle }], [move record])? }
+    catch { dwg.delta.Error { msg: m } => fail civil.record.Error { msg: m } }
+}
