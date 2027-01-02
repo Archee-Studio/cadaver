@@ -150,3 +150,145 @@ pub fn seal_class_object(
         item_class: spec.item_class,
     }
 }
+
+priv fn dgn_cpp_name(dxf: str) -> str {
+    if dxf == "LSDEFINITION" { return "AcDbLSDefinition" }
+    if dxf == "LSSYMBOLCOMPONENT" { return "AcDbLSSymbolComponent" }
+    if dxf == "LSCOMPOUNDCOMPONENT" { return "AcDbLSCompoundComponent" }
+    if dxf == "LSSTROKEPATTERNCOMPONENT" { return "AcDbLSStrokePatternComponent" }
+    if dxf == "LSPOINTCOMPONENT" { return "AcDbLSPointComponent" }
+    "AcDbLSInternalComponent"
+}
+
+priv fn dgn_scalar(mut w: bits.stream.BitWriter, value: f64) fails { Error } {
+    if !std.f64.is_finite(value) { fail Error { msg: "Non-finite DGN line style number" } }
+    w.write_bd(value)
+}
+
+priv fn write_dgn_pattern(mut w: bits.stream.BitWriter, p: model.dgn.Pattern) fails { Error } {
+    if p.phase_mode > 3u8 || p.strokes.len() > 2147483647u64 { fail Error { msg: "Invalid stroke pattern" } }
+    w.write_bit(p.has_limit)
+    w.write_bit(p.single_segment)
+    w.write_bl(p.limit)
+    if !std.f64.is_finite(p.auto_phase) || p.auto_phase < -2147483648.0 || p.auto_phase > 2147483647.0 {
+        fail Error { msg: "Invalid automatic stroke phase" }
+    }
+    let rounded = if p.auto_phase < 0.0 { -std.f64.floor(-p.auto_phase + 0.5) } else { std.f64.floor(p.auto_phase + 0.5) }
+    w.write_bl(rounded.to_i32())
+    dgn_scalar(mut w, p.phase)?
+    w.write_2bits(p.phase_mode)
+    w.write_bl(p.strokes.len().to_i32())
+    for s in p.strokes {
+        w.write_bit(s.dash)
+        w.write_bit(s.bypass_corner)
+        w.write_bit(s.scalable)
+        w.write_bit(s.invert_origin)
+        w.write_bit(s.invert_end)
+        dgn_scalar(mut w, s.length)?
+        dgn_scalar(mut w, s.start_width)?
+        dgn_scalar(mut w, s.end_width)?
+        w.write_bl(s.width_mode)
+        w.write_bl(s.cap_mode)
+    }
+}
+
+pub fn seal_dgn_line_style(
+    style: model.dgn.Style,
+    class_code: i16,
+    handle: u64,
+    owner: u64,
+    version: bits.version.Version,
+) -> model.attached.Stored fails { Error } {
+    if version < .AC1015 { fail Error { msg: "DGN line styles require AC1015 or newer" } }
+    let dxf = style.class_name()
+    let refs = Vec.new<u64>()
+    if owner != 0u64 { refs.push(owner) }
+    let b = ObjBuilder32.versioned(version)
+    ob_common_non_entity(mut b, class_code, handle, owner)
+    b.main.write_bl(style.version)
+    b.main.write_bl(style.body.kind())
+    match style.body {
+        .OpaqueDefinition(_, _, _) => fail Error { msg: "Cannot author an opaque DGN line style definition" }
+        .Definition(d) => {
+            if style.scale != 1.0 || style.flags != 0u8 { fail Error { msg: "DGN definition cannot contain component metadata" } }
+            dgn_scalar(mut b.main, d.unit_scale)?
+            b.main.write_bl(d.units_type)
+            b.main.write_bit(d.continuous)
+            dgn_scalar(mut b.main, d.unit_definition)?
+            b.main.write_bit(d.element)
+            b.main.write_bit(d.physical)
+            b.main.write_bit(d.scale_independent)
+            b.main.write_bit(d.snappable)
+            b.say(style.description)
+            b.main.write_bytes(style.uid)
+            link(mut b.handle, mut refs, REF_HARD_PTR, d.root)
+        }
+        other => {
+            b.say(style.description)
+            b.main.write_bytes(style.uid)
+            dgn_scalar(mut b.main, style.scale)?
+            b.main.write_byte(style.flags)
+            match other {
+                .Definition(_) | .OpaqueDefinition(_, _, _) => {}
+                .Symbol(s) => {
+                    dgn_scalar(mut b.main, s.stored_unit_scale)?
+                    dgn_scalar(mut b.main, s.unit_scale)?
+                    b.main.write_bit(s.has_unit_scale)
+                    b.main.write_bit(s.is_3d)
+                    link(mut b.handle, mut refs, REF_HARD_PTR, s.block)
+                }
+                .Compound(entries) => {
+                    b.main.write_bl(entries.len().to_i32())
+                    for entry in entries { dgn_scalar(mut b.main, entry.1)? }
+                    for entry in entries { link(mut b.handle, mut refs, REF_HARD_PTR, entry.0) }
+                }
+                .Stroke(p) => write_dgn_pattern(mut b.main, p)?
+                .Point(stroke, symbols) => {
+                    b.main.write_bl(symbols.len().to_i32())
+                    for s in symbols {
+                        b.main.write_bit(s.partial_strokes)
+                        b.main.write_bit(s.clip_partial)
+                        b.main.write_bit(s.allow_stretch)
+                        b.main.write_bit(s.partial_projected)
+                        b.main.write_bit(s.symbol_color)
+                        b.main.write_bit(s.symbol_weight)
+                        b.main.write_bl(s.justify)
+                        b.main.write_bl(s.rotation_type)
+                        b.main.write_bl(s.vertex_mask)
+                        dgn_scalar(mut b.main, s.x)?
+                        dgn_scalar(mut b.main, s.y)?
+                        dgn_scalar(mut b.main, s.angle)?
+                        b.main.write_bl(s.stroke_number)
+                    }
+                    link(mut b.handle, mut refs, REF_HARD_PTR, stroke)
+                    for s in symbols { link(mut b.handle, mut refs, REF_HARD_PTR, s.symbol) }
+                }
+                .Internal(p, ver, hardware, enabled, code) => {
+                    write_dgn_pattern(mut b.main, p)?
+                    b.main.write_bl(ver)
+                    b.main.write_bl(hardware)
+                    b.main.write_bit(enabled)
+                    b.main.write_bl(code)
+                }
+            }
+        }
+    }
+    let side = ObjectStream32 { data: Vec.new<u8>(), handle_map: Vec.new<dwg.sections.HandleEntry>() }
+    side.version = version
+    side.emit(handle, move b)
+    let bounds = record_bounds(side.data.view_of(), 0u64, version >= .AC1024)
+    if bounds.1 == 0u64 || bounds.0 + bounds.1 > side.data.len() {
+        fail Error { msg: "Invalid DGN line style record bounds" }
+    }
+    model.attached.Stored {
+        class: class_code,
+        bytes: side.data[bounds.0..bounds.0 + bounds.1].to_vec(),
+        handle_bits: bounds.2,
+        refs: move refs,
+        proxy_flags: 0i16,
+        app_name: "DgnLS",
+        cpp_name: dgn_cpp_name(dxf),
+        dxf_name: dxf,
+        item_class: 499i16,
+    }
+}
