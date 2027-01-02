@@ -51,6 +51,9 @@ install-blood:
 version value:
     bun run .github/version.ts {{quote(value)}}
 
+web command='build':
+    cd web && bun install --frozen-lockfile && bun run {{quote(command)}}
+
 wasm out='dist':
     mkdir -p {{quote(out)}}
     blood build pkg/ffi --target wasm32-unknown-unknown --wasm-stack-size 8388608 --release --emit cdylib -o {{quote(out)}}/cadaver.wasm

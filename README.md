@@ -23,6 +23,8 @@ cadaver edit drawing.dwg moved.dxf move 10 0 --kind LINE
 cadaver audit moved.dxf
 ```
 
+Or [open a drawing in your browser](https://cadaver.archee.studio). It is not uploaded.
+
 [Downloads](https://github.com/Archee-Studio/cadaver/releases) include the CLI and SDKs. See [installation](docs/release.md#install) for each platform. This is a research preview. Keep the original and check the copy in a second reader. A successful conversion can still list omissions under `not_written`.
 
 To build this branch, install Blood 0.0.30 and just, then run `blood pkg fetch && just build` and use `./cadaver`. [GPU options](docs/io/plot.md#on-the-graphics-card) apply to the source build.
