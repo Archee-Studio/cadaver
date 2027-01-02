@@ -12,6 +12,10 @@ self.onmessage = async ({ data: { id, doc, name, args } }) => {
       const drawing = engine.open(args[0]);
       drawings.set(id, drawing);
       value = { doc: id, names: Object.keys(drawing) };
+    } else if (!doc && name === "draft") {
+      const { doc: drawing, handles } = engine.draft(args[0]);
+      drawings.set(id, drawing);
+      value = { doc: id, names: Object.keys(drawing), handles };
     } else if (!doc && name === "stats") {
       value = engine.stats();
     } else {

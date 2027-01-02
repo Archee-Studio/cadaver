@@ -78,6 +78,60 @@ export async function cadaver(bytes, { maxInput = 0xffffffff, maxPixels = 0xffff
     return bind(doc);
   }
 
+  function draft(spec) {
+    if (live.size >= maxDrawings) throw new RangeError("Drawing budget exceeded");
+    if (!Array.isArray(spec)) throw new TypeError("Expected draft spec array");
+    const encoded = encoder.encode(JSON.stringify(spec));
+    if (encoded.length > maxInput) throw new RangeError("Input budget exceeded");
+    const { handle, handles } = run(({ alloc, input, slot, read, check }) => {
+      const outDoc = slot();
+      const n = slot();
+      const specArg = input(encoded);
+      const rc = api.cadaver_build_draft_json(ctx, ...specArg, outDoc, 0, 0, n);
+      if (rc !== 1) check(rc);
+      const count = Number(read(n));
+      const p = alloc(count);
+      if (rc) check(api.cadaver_build_draft_json(ctx, ...specArg, outDoc, p, count, n));
+      const used = Number(read(n));
+      const docHandle = read(outDoc);
+      if (used > count) {
+        if (docHandle) api.cadaver_doc_free(docHandle);
+        throw new RangeError("Output changed size");
+      }
+      try {
+        const parsed = JSON.parse(decoder.decode(new Uint8Array(api.memory.buffer, p, used)));
+        return { handle: docHandle, handles: parsed.handles };
+      } catch (error) {
+        if (docHandle) api.cadaver_doc_free(docHandle);
+        throw error;
+      }
+    });
+    return { doc: bind(handle), handles };
+  }
+
+  function diffDocs(docA, docB, tolerance = 1e-6) {
+    if (!Number.isFinite(tolerance) || tolerance < 0) throw new RangeError("Invalid tolerance");
+    return run(({ alloc, slot, read, check }) => {
+      const n = slot();
+      const rc = api.cadaver_doc_diff_json(ctx, docA, docB, tolerance, 0, 0, n);
+      if (rc !== 1) check(rc);
+      const count = Number(read(n));
+      const p = alloc(count);
+      if (rc) check(api.cadaver_doc_diff_json(ctx, docA, docB, tolerance, p, count, n));
+      const used = Number(read(n));
+      if (used > count) throw new RangeError("Output changed size");
+      return JSON.parse(decoder.decode(new Uint8Array(api.memory.buffer, p, used)));
+    });
+  }
+
+  function extentsDelta(before, after) {
+    if (!before || !after) return null;
+    return {
+      min: after.min.map((v, i) => v - before.min[i]),
+      max: after.max.map((v, i) => v - before.max[i]),
+    };
+  }
+
   function bind(doc) {
     live.add(doc);
     let disposed = false;
@@ -121,18 +175,43 @@ export async function cadaver(bytes, { maxInput = 0xffffffff, maxPixels = 0xffff
       },
       audit: () => json("audit_json", 0),
       edit: op => json("apply_edit", JSON.stringify(op)),
-      preview(op) {
+      preview(op, { diff = false, tolerance = 1e-6 } = {}) {
         if (disposed || !live.has(doc)) throw new Error("Drawing is closed");
+        if (diff && (!Number.isFinite(tolerance) || tolerance < 0)) throw new RangeError("Invalid tolerance");
         if (live.size >= maxDrawings) throw new RangeError("Drawing budget exceeded");
-        const copy = bind(run(({ slot, check, read }) => {
+        const copyHandle = run(({ slot, check, read }) => {
           const handle = slot();
           check(api.cadaver_doc_clone(ctx, doc, handle));
           return read(handle);
-        }));
+        });
+        const copy = bind(copyHandle);
         try {
+          const beforeExtents = diff ? json("summary_json").extents : null;
           const report = copy.edit(op);
           const { checked_entities, errors, warnings } = copy.audit();
-          return { ...report, checked_entities, errors, warnings };
+          if (!diff) return { ...report, checked_entities, errors, warnings };
+          const afterExtents = copy.summary().extents;
+          const fullDiff = diffDocs(doc, copyHandle, tolerance);
+          let max_delta = 0;
+          for (const entry of fullDiff.entries) {
+            if (entry.max_delta > max_delta) max_delta = entry.max_delta;
+          }
+          return {
+            ...report,
+            checked_entities,
+            errors,
+            warnings,
+            before_extents: beforeExtents,
+            after_extents: afterExtents,
+            extents_delta: extentsDelta(beforeExtents, afterExtents),
+            diff: {
+              added: fullDiff.added,
+              removed: fullDiff.removed,
+              modified: fullDiff.modified,
+              unchanged: fullDiff.unchanged,
+              max_delta,
+            },
+          };
         } finally {
           copy.close();
         }
@@ -167,6 +246,7 @@ export async function cadaver(bytes, { maxInput = 0xffffffff, maxPixels = 0xffff
   }
   return {
     open,
+    draft,
     stats() {
       if (!api) throw new Error("Cadaver is closed");
       return { bytes: api.memory.buffer.byteLength, drawings: live.size };
@@ -219,8 +299,7 @@ export async function worker(bytes, options) {
     throw error;
   }
 
-  async function open(data) {
-    const { doc, names } = await send(0, "open", data);
+  function wrapDoc(doc, names) {
     let closing;
     function dispose() {
       return closing ??= closed ? Promise.resolve() : send(doc, "close");
@@ -233,11 +312,21 @@ export async function worker(bytes, options) {
     return drawing;
   }
 
+  async function open(data) {
+    const { doc, names } = await send(0, "open", data);
+    return wrapDoc(doc, names);
+  }
+
+  async function draft(spec) {
+    const { doc, names, handles } = await send(0, "draft", spec);
+    return { doc: wrapDoc(doc, names), handles };
+  }
+
   async function close() {
     stop(new Error("Cadaver is closed"));
   }
 
-  return { open, get closed() { return closed; }, stats: () => send(0, "stats"), close, [Symbol.asyncDispose]: close };
+  return { open, draft, get closed() { return closed; }, stats: () => send(0, "stats"), close, [Symbol.asyncDispose]: close };
 }
 
 export async function pool(bytes, { size = 2, maxInput = 64 << 20, maxPixels = 16 << 20 } = {}) {

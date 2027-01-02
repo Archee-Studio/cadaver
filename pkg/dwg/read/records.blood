@@ -143,15 +143,6 @@ fn read_f64_le(data: [u8], pos: u64) -> f64 {
     std.f64.from_bits(read_u64_le(data, pos))
 }
 
-@inline
-fn u8_to_signed_i16(b: u8) -> i16 {
-    if b >= 128u8 {
-        b.to_i16() - 256i16
-    } else {
-        b.to_i16()
-    }
-}
-
 fn cur_take(mut c: Cursor, n: u64) -> u64 fails { Error } {
     if n > c.end - c.pos {
         fail Error { msg: "truncated R12 entity record" }
@@ -686,7 +677,7 @@ fn read_record_header(
     }
 
     let color_aci: i16 = if (flag & 1u8) != 0u8 {
-        u8_to_signed_i16(cur_u8(data, mut c)?)
+        cur_u8(data, mut c)?.to_i16()
     } else {
         256i16
     }
@@ -1385,8 +1376,62 @@ fn jump_target(raw: u32, spans: [Cursor; 3], blocks: bool) -> (u64, u64) fails {
     (pos, spans[section].end)
 }
 
+priv fn rename_anonymous_blocks(
+    data: [u8],
+    offsets: [u64],
+    block_span: Cursor,
+    is_r10: bool,
+    mut tables: R12Tables,
+    mut doc: model.doc.CadDocument,
+) {
+    if is_r10 { return }
+    let by_handle = Map.new<u64, u64>()
+    for bi in 0u64..doc.tables.block_records.len() {
+        let id = model.tables.BlockId { id: bi.to_u32() }
+        if doc.tables.block_records.get_view(id) is .Some(r) {
+            if r.handle != 0u64 { by_handle.insert(r.handle, bi) }
+        }
+    }
+    let page = if data.len() >= 0x3FBu64 { legacy_page(data) } else { 30u16 }
+    let oi = 0u64
+    while oi < offsets.len() {
+        let pos = offsets[oi]
+        oi = oi + 1u64
+        if pos < block_span.pos || pos >= block_span.end { continue }
+        if (data[pos] & 128u8) != 0u8 || (data[pos] & 127u8) != 12u8 { continue }
+        let size = read_u16_le(data, pos + 2u64).to_u64()
+        if size < 6u64 { continue }
+        let stop = pos + size - 2u64
+        let hdr = try { read_record_header(data, pos, stop, false)? } catch { Error { .. } => continue }
+        if (hdr.options & 4u16) == 0u16 || (hdr.options & 3u16) != 0u16 { continue }
+        let c = hdr.cursor
+        if c.pos + 18u64 > c.end { continue }
+        c.pos = c.pos + 16u64
+        let name_len = read_u16_le(data, c.pos).to_u64()
+        c.pos = c.pos + 2u64
+        if name_len == 0u64 || name_len > c.end - c.pos { continue }
+        let name = decode_cstr_fixed(page, data[c.pos..(c.pos + name_len)])
+        if name == "" { continue }
+        if tables.block_owners.lookup(pos - block_span.pos) is .Some(handle) {
+            let base = tables.handle_base + 114u64
+            if handle >= base {
+                let ri = handle - base
+                if ri < tables.block_names.len() { tables.block_names[ri] = name.clone() }
+            }
+            if by_handle.lookup(handle) is .Some(bi) {
+                let id = model.tables.BlockId { id: bi.to_u32() }
+                let next = Vec.new<model.tables.BlockRecord>()
+                if doc.tables.block_records.get_view(id) is .Some(r) {
+                    next.push(r.renamed(name, r.base_point))
+                }
+                for row in move next { doc.tables.block_records.set_at(id, move row) }
+            }
+        }
+    }
+}
+
 fn decode_streams(
-    data: [u8], spans: [Cursor; 3], tables: R12Tables, styles: TableLocator, is_r10: bool,
+    data: [u8], spans: [Cursor; 3], mut tables: R12Tables, styles: TableLocator, is_r10: bool,
     mut doc: model.doc.CadDocument, mut ext: model.extended.Entities,
 ) fails { Error } {
     let i_span = 0u64
@@ -1450,6 +1495,7 @@ fn decode_streams(
         }
         si = si + 1u64
     }
+    rename_anonymous_blocks(data, offsets.view_of(), spans[0u64], is_r10, mut tables, mut doc)
     let i = 0u64
     while i < offsets.len() {
         let pos = offsets[i]
@@ -1665,7 +1711,7 @@ priv fn read_r12_into(data: [u8], mut ext: model.extended.Entities) -> model.doc
         Cursor { pos: ent_start, end: ent_end },
         Cursor { pos: ext_start, end: ext_end },
     ]
-    decode_streams(data, spans, tables, locators[TBL_STYLE], is_r10, mut doc, mut ext)?
+    decode_streams(data, spans, mut tables, locators[TBL_STYLE], is_r10, mut doc, mut ext)?
     bind_frozen(mut doc, mut ext)
     if !is_r10 { bind_vx(data, locators[TBL_VX], mut doc, mut ext) }
     add_layout_defaults(mut doc)
