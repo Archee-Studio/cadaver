@@ -110,7 +110,7 @@ ManifestVersion: 1.9.0
 writeFileSync(join(folder, "ArcheeStudio.Cadaver.yaml"), winget);
 
 const archives = readdirSync(folder)
-  .filter((name) => /\.(tar\.gz|zip|whl|deb|rpm|tgz|yaml|json|rb)$/.test(name))
+  .filter((name) => /\.(tar\.gz|zip|whl|deb|rpm|asc|tgz|yaml|json|rb)$/.test(name))
   .sort();
 const lines = archives.map((name) => `${sum(name)}  ${name}`).join("\n") + "\n";
 writeFileSync(join(folder, "checksums.txt"), lines);
