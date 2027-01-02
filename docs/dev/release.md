@@ -44,12 +44,13 @@ Keep the original. Use another reader to check the copy. The last AutoCAD audit 
 **Reading and editing**
 
 - A cut-off DXF can open with what could be read and no warning. A damaged DWG can be refused. [`recover`](../io/files.md#damaged-drawings) reports what it lost.
-- `audit` on an opened DWG loads reachable attached objects (`read_attached(true)`), matching `acadrust` clean status on 31/37 public drawings; unreferenced records remain outside the reachable walk.
+- `audit` on an opened DWG loads all DWG object records and attached entity extension dictionaries/reactors (`collect_attached_all`), matching `acadrust 0.7.0` `(errors, warnings)` identically on 33/48 public sample drawings; the remaining 15 differ only for documented reasons in [port.md](port.md#audit-divergences).
 - An entity type Cadaver does not read survives DXF to DXF. DWG and R12 output from that DXF leave it out and count it. A custom entity from a DWG, such as an AutoCAD Mechanical callout, is written to DXF as a proxy with its stored picture and data. It has not been opened in AutoCAD yet.
 - Edits do not evaluate stored constraints or dynamic block actions. The [endpoint solver](../sdk/blood.md#constraints) takes explicit ties and returns proposed positions. A DWG conversion can leave constraint groups and dynamic block data out, and counts them.
 - Extended block explode (`Explosion.insert_extended`) and dimension, hatch, leader, mesh, helix and table explosions work in DXF output. In-place DWG `explode` supports inserts, lightweight polylines, solids and 3D faces where the release can encode their parts.
 - Password protected R2004, R2010, R2013 and R2018 DWGs can be opened with `--password-file` (tested only with files Cadaver encrypted itself). Password protected R2007 drawings cannot be opened, and nothing is saved with a password.
-- Civil 3D and Architecture support varies by object and version. Connected grading edits, changes to existing sites, some style trees and rare fixtures remain partial (`just progress partial`).
+- Civil 3D and Architecture support varies by object and version. Connected grading edits, changes to existing sites, some style trees and rare fixtures remain partial.
+- Embedded raster Group 4 encoding/decompression is verified on synthetic inputs, but no real-world Raster Design DWG sample has been compared yet.
 - An audit checks the records Cadaver understands. It cannot show that every record survived a conversion.
 
 **Plots**
@@ -58,7 +59,7 @@ Keep the original. Use another reader to check the copy. The last AutoCAD audit 
 - Referenced raster images are drawn only from folders you name with `--image-dir`, beneath lines and fills.
 - Wipeouts mask lines, fills, referenced images and paper-space viewports drawn before them in PNG, SVG and PDF, but do not mask in a plot with `--xref`.
 - Without `--font-dir`, text is drawn in the built-in stroke font. With `--font-dir`, TrueType and OpenType fonts including CFF2 variable fonts (at default variation coordinates) are supported. Arrowhead blocks of approximated dimensions and annotation-scale leaders, complex annotation, clipped references and modeler surfaces can differ from the program that made the drawing.
-- The wgpu layer of `pkg/gpu` is tested with wgpu-native v29.0.1.1 on macOS and on x86_64 Linux with a software Vulkan driver and on an AMD Radeon 780M. It has not run on Windows or on other Linux graphics cards.
+- The wgpu layer of `pkg/gpu` is tested with wgpu-native v29.0.1.1 on macOS (Apple M5, including 32774 by 14 and 14 by 32774 textured plots) and on x86_64 Linux with a software Vulkan driver and an AMD Radeon 780M. Physical NVIDIA and Intel devices and Windows `wgpu` remain unverified.
 
 See [drawing formats](../io/files.md), [plotting](../io/plot.md), [layer states](../model/layers.md), [dynamic blocks](../model/blocks.md), [Civil objects](../aec/civil.md), [Architecture](../aec/architecture.md) and [port progress](port.md).
 

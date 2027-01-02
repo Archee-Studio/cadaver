@@ -174,6 +174,118 @@ priv fn classes(version: bits.version.Version) fails { Error } {
     }
 }
 
+test "R2000 document writer preserves stored class object records" {
+    let d = model.doc.CadDocument.new()
+    d.version = .AC1015
+    let spec = ClassSpec { dxf_name: "SOLID_BACKGROUND", cpp_name: "AcDbSolidBackground" }
+    let bg: dwg.objects.Registered = .SolidBackground(model.objects.SolidBackground {
+        class_version: 1i32, color: 0x0A0B0Cu32,
+    })
+    let stored = seal_class_object(spec, 500i16, 0x920u64, H_NOD, bg, .AC1015)?
+    let root = model.objects.Dictionary.new(H_NOD, 0u64)
+    root.add_entry("TEST_BG", 0x920u64)
+    d.attached.add(model.attached.Item { handle: H_NOD, class: "Dictionary", body: .Dictionary(move root) })
+    d.attached.add(model.attached.Item { handle: 0x920u64, class: "SOLID_BACKGROUND", owner: H_NOD, body: .Stored(move stored) })
+    d.attached.root = H_NOD
+    let bytes = encode(d, model.extended.Entities.new(), .AC1015)?
+    let obj = try { dwg.objects.read(bytes.view_of())? }
+        catch { dwg.objects.Error { msg } => fail Error { msg } }
+    let found = 0u64
+    for c in obj.classes {
+        if c.dxf_name == "SOLID_BACKGROUND" { found = found + 1u64 }
+    }
+    assert found == 1u64
+    let dict = obj.store.dictionary(obj.named_objects_dict_handle) ?? return assert false
+    let target = dict.lookup("TEST_BG") ?? return assert false
+    let decoded = obj.decode(target) ?? return assert false
+    match decoded {
+        .Registered(.SolidBackground(v)) => assert v.class_version == 1i32 && v.color == 0x0A0B0Cu32
+        _ => assert false
+    }
+}
+
+priv fn roundtrip_dgn(style: model.dgn.Style, version: bits.version.Version) -> model.dgn.Style fails { Error } {
+    let dxf = style.class_name()
+    let stored = seal_dgn_line_style(style, 500i16, 0x100u64, 0x0Cu64, version)?
+    let framed = Vec.with_capacity<u8>(stored.bytes.len() + 16u64)
+    push_modular_short(mut framed, stored.bytes.len())
+    if version >= .AC1024 { push_modular_char_unsigned(mut framed, stored.handle_bits) }
+    for b in stored.bytes { framed.push(b) }
+    framed.push(0u8)
+    framed.push(0u8)
+    let ver = dwg.convert.from_bits(version)
+    let rec = dwg.objects.read_object_record_at(framed.view_of(), 0u64, ver)
+    assert rec.ok
+    let _ = dwg.objects.read_common_non_entity_data(mut rec.mr, framed.view_of(), ver)
+    dwg.dgn.read(mut rec.mr, framed.view_of(), dxf) ?? fail Error { msg: "DGN line style decode failed: $dxf" }
+}
+
+test "fresh DGN line style objects round-trip through binary encoder and reader" {
+    let uid = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+    let stroke = model.dgn.Stroke {
+        dash: true, bypass_corner: false, scalable: true, invert_origin: false, invert_end: false,
+        length: 2.5, start_width: 0.1, end_width: 0.2, width_mode: 1i32, cap_mode: 2i32,
+    }
+    let pat = model.dgn.Pattern {
+        has_limit: true, single_segment: false, limit: 3i32, auto_phase: 1.0, phase: 0.5, phase_mode: 1u8,
+        strokes: [stroke].to_vec(),
+    }
+    let placement = model.dgn.Placement {
+        symbol: 0x55u64, partial_strokes: true, clip_partial: false, allow_stretch: true,
+        partial_projected: false, symbol_color: true, symbol_weight: false,
+        justify: 1i32, rotation_type: 2i32, vertex_mask: 3i32, x: 1.0, y: 2.0, angle: 0.5, stroke_number: 0i32,
+    }
+    for version in [bits.version.Version.AC1015, .AC1018, .AC1021, .AC1024, .AC1032] {
+        let def = model.dgn.Style {
+            version: 1i32, description: "Center", uid,
+            body: .Definition(model.dgn.Definition {
+                number: 7i32, root: 0x40u64, unit_scale: 1.5, units_type: 2i32, continuous: true,
+                unit_definition: 0.25, element: false, physical: true, scale_independent: false, snappable: true,
+            }),
+        }
+        match roundtrip_dgn(def, version)? {
+            model.dgn.Style { version: v, description, body: .Definition(d), .. } => {
+                assert v == 1i32 && description == "Center" && d.number == 7i32 && d.root == 0x40u64 && d.unit_scale == 1.5 && d.snappable
+            }
+            _ => assert false
+        }
+        let sym = model.dgn.Style {
+            version: 1i32, description: "Sym", uid, scale: 2.0, flags: 3u8,
+            body: .Symbol(model.dgn.Symbol { stored_unit_scale: 1.0, unit_scale: 2.0, has_unit_scale: true, is_3d: false, block: 0x41u64 }),
+        }
+        match roundtrip_dgn(sym, version)? {
+            model.dgn.Style { scale, flags, body: .Symbol(s), .. } => assert scale == 2.0 && flags == 3u8 && s.block == 0x41u64
+            _ => assert false
+        }
+        let cmp_entries = Vec.new<(u64, f64)>()
+        cmp_entries.push((0x42u64, 0.25))
+        cmp_entries.push((0x43u64, 0.75))
+        let cmp = model.dgn.Style {
+            version: 1i32, description: "Cmp", uid, scale: 1.0, flags: 0u8,
+            body: .Compound(move cmp_entries),
+        }
+        match roundtrip_dgn(cmp, version)? {
+            model.dgn.Style { body: .Compound(entries), .. } => assert entries.len() == 2u64 && entries[0u64].0 == 0x42u64 && entries[1u64].1 == 0.75
+            _ => assert false
+        }
+        let sp = model.dgn.Style { version: 1i32, description: "Stroke", uid, body: .Stroke(pat.clone()) }
+        match roundtrip_dgn(sp, version)? {
+            model.dgn.Style { body: .Stroke(p), .. } => assert p.strokes.len() == 1u64 && p.strokes[0u64].length == 2.5
+            _ => assert false
+        }
+        let pt = model.dgn.Style { version: 1i32, description: "Pt", uid, body: .Point(0x44u64, [placement].to_vec()) }
+        match roundtrip_dgn(pt, version)? {
+            model.dgn.Style { body: .Point(h, items), .. } => assert h == 0x44u64 && items.len() == 1u64 && items[0u64].symbol == 0x55u64
+            _ => assert false
+        }
+        let intl = model.dgn.Style { version: 1i32, description: "Int", uid, body: .Internal(pat.clone(), 2i32, 3i32, true, 9i32) }
+        match roundtrip_dgn(intl, version)? {
+            model.dgn.Style { body: .Internal(p, ver, hw, en, code), .. } => assert p.strokes.len() == 1u64 && ver == 2i32 && hw == 3i32 && en && code == 9i32
+            _ => assert false
+        }
+    }
+}
+
 test "view sources and drawing views retain links in file order" {
     let guid = model.objects.Guid { first: 2i32, second: 3i16, third: 4i16, tail: [5u8; 8] }
     let matrix = [1.0f64, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
