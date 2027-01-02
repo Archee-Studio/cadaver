@@ -6,7 +6,13 @@ For read-only tools on one drawing, skip to [MCP](#mcp).
 
 ## Install
 
-Each plugin loads the same [skill](../../plugin/skills/cadaver/SKILL.md). Run one row. Review the [plugin](../../plugin) before using Grok’s `--trust`, which skips confirmation.
+Install the [skill](../../plugin/skills/cadaver/SKILL.md) with [skills.sh](https://skills.sh/docs) or choose one plugin below. Both use the same instructions.
+
+```sh
+npx skills add Archee-Studio/cadaver --skill cadaver
+```
+
+Review the [plugin](../../plugin) before using Grok’s `--trust`, which skips confirmation.
 
 | Agent | Install |
 | --- | --- |
