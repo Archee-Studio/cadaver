@@ -15,6 +15,7 @@ priv struct Spot {
     owner: u64
     reacting: u64
     extended: bool
+    ext_handle: u64
     stop: u64
 }
 
@@ -34,19 +35,25 @@ priv struct Survey {
 }
 
 priv fn section_at(src: [u8], name: str, from: u64, back: bool) -> Option<u64> {
-    let mark = "\n2\n$name\n"
-    let want = std.bytes.of_str(mark).view_of()
-    if src.len() < want.len() { return .None }
-    let last = src.len() - want.len()
-    let i = if back { last } else { from }
-    while i <= last {
-        if src[i] == 10u8 && model.types.is_same(src[i..i + want.len()], mark) && i >= 9u64 && model.types.is_same(src[i - 9u64..i], "0\nSECTION") { return .Some(i - 9u64) }
-        if back {
-            if i <= from { break }
-            i = i - 1u64
-        } else { i = i + 1u64 }
+    let at = from
+    let found = Option<u64>.None
+    while at < src.len() {
+        let here = at
+        let (a, b) = kept_line(src, mut at)
+        if at >= src.len() { break }
+        let code = kept_code(src, a, b)
+        let (x, y) = kept_line(src, mut at)
+        if code == 0i64 && model.types.is_same(model.types.trim_ascii(src[x..y]), "SECTION") {
+            let (c1, c2) = kept_line(src, mut at)
+            if at >= src.len() { break }
+            let (v1, v2) = kept_line(src, mut at)
+            if kept_code(src, c1, c2) == 2i64 && model.types.is_same(model.types.trim_ascii(src[v1..v2]), name) {
+                if !back { return .Some(here) }
+                found = .Some(here)
+            }
+        }
     }
-    .None
+    found
 }
 
 priv fn is_space(name: str) -> bool {
@@ -63,6 +70,8 @@ priv fn Survey.scan(mut s: Survey, src: [u8], from: u64, stop: u64) {
     let braced = false
     let reacting = 0u64
     let extended = false
+    let reading_ext = false
+    let ext_handle = 0u64
     let top = false
     while at < stop {
         let start = at
@@ -72,7 +81,7 @@ priv fn Survey.scan(mut s: Survey, src: [u8], from: u64, stop: u64) {
         let (x, y) = kept_line(src, mut at)
         if code == 0i64 {
             if handle != 0u64 {
-                s.found.insert(handle, Spot { area: if section == "OBJECTS" { 2u8 } else if section == "TABLES" { 1u8 } else { 0u8 }, at: spot, owner, reacting, extended, stop: start })
+                s.found.insert(handle, Spot { area: if section == "OBJECTS" { 2u8 } else if section == "TABLES" { 1u8 } else { 0u8 }, at: spot, owner, reacting, extended, ext_handle, stop: start })
                 let _ = s.missing.remove(handle)
             }
             if top { s.root = handle; s.root_end = start; top = false }
@@ -83,6 +92,8 @@ priv fn Survey.scan(mut s: Survey, src: [u8], from: u64, stop: u64) {
             braced = false
             reacting = 0u64
             extended = false
+            reading_ext = false
+            ext_handle = 0u64
             if kind == "ENDSEC" {
                 if section == "CLASSES" { s.declare = start }
                 if section == "OBJECTS" { s.end = start }
@@ -101,8 +112,12 @@ priv fn Survey.scan(mut s: Survey, src: [u8], from: u64, stop: u64) {
             if spot == 0u64 { spot = start }
             braced = x < y && src[x] == 123u8
             if braced && model.types.is_same(src[x..y], "{ACAD_REACTORS") { reacting = at }
-            if braced && model.types.is_same(src[x..y], "{ACAD_XDICTIONARY") { extended = true }
-        } else if braced { continue }
+            if braced && model.types.is_same(src[x..y], "{ACAD_XDICTIONARY") { extended = true; reading_ext = true }
+            if !braced { reading_ext = false }
+        } else if braced {
+            if reading_ext && code == 360i64 && ext_handle == 0u64 { ext_handle = kept_hex(src, x, y) }
+            continue
+        }
         else if (code == 5i64 || code == 105i64) && handle == 0u64 && section != "HEADER" { handle = kept_hex(src, x, y) }
         else if code == 330i64 && owner == 0u64 {
             if spot == 0u64 { spot = start }
@@ -282,6 +297,18 @@ priv fn Keeping.emit(k: Keeping, a: model.attached.Attached, used: Map<u64, Spot
     for app in item.apps { app.write_dxf(mut out) }
 }
 
+priv fn dictionary_keys(src: [u8], from: u64, stop: u64) -> Map<str, bool> {
+    let found = Map.new<str, bool>()
+    let at = from
+    while at < stop {
+        let (a, b) = kept_line(src, mut at)
+        if at >= stop { break }
+        let (x, y) = kept_line(src, mut at)
+        if kept_code(src, a, b) == 3i64 { found.insert(model.blocks.key(std.bytes.to_str(src[x..y]) ?? ""), true) }
+    }
+    found
+}
+
 priv fn applications(src: [u8], from: u64, stop: u64) -> Map<str, bool> {
     let found = Map.new<str, bool>()
     let at = from
@@ -342,7 +369,7 @@ fn keep_stored_data(source: [u8], move written: Vec<u8>) -> Vec<u8> {
             if !orphan { out.push_bytes(src[record..here]) }
             record = here
             orphan = false
-            if model.types.is_same(src[x..y], "ENDSEC") {
+            if model.types.is_same(model.types.trim_ascii(src[x..y]), "ENDSEC") {
                 out.push_bytes(src[here..at])
                 out.push_bytes(written[end - 6u64..end])
                 return move out
@@ -413,13 +440,36 @@ fn keep_objects(d: model.doc.CadDocument, move written: Vec<u8>) -> Vec<u8> {
         }
     }
 
+    let merged_dicts = Vec.new<(u64, Vec<u8>)>()
     let hosts = Vec.new<(u64, u64)>()
     for i in 0u64..a.items.len() {
-        if !(a.items[i].body is .Host) { continue }
+        let wants_object_ext = a.items[i].extension != 0u64 && !(a.items[i].body is .Host)
+        if !(a.items[i].body is .Host) && !wants_object_ext { continue }
         let host = k.target(used, a.items[i].handle)
         let spot = used.lookup(host) ?? continue
-        if spot.area == 2u8 || spot.at == 0u64 { continue }
-        let extension = if spot.extended { 0u64 } else { k.adopt(a, used, a.items[i].extension, host) }
+        if spot.at == 0u64 { continue }
+        if spot.area == 2u8 && (!wants_object_ext || k.moved.contains(a.items[i].handle)) { continue }
+        let extension = 0u64
+        if !spot.extended {
+            extension = k.adopt(a, used, a.items[i].extension, host)
+        } else if spot.ext_handle != 0u64 && a.items[i].extension != 0u64 {
+            if used.lookup(spot.ext_handle) is .Some(ext_spot) {
+                if a.find(a.items[i].extension) is .Some(src_ext) {
+                    if a.items[src_ext].body is .Dictionary(ext_dict) {
+                        let existing = dictionary_keys(src, ext_spot.at, ext_spot.stop)
+                        let added = std.bytes.Bytes.new()
+                        for e in ext_dict.entries {
+                            if existing.contains(model.blocks.key(e.0)) { continue }
+                            let target = k.adopt(a, used, e.1, spot.ext_handle)
+                            if target == 0u64 { continue }
+                            push_str(mut added, 3i64, e.0)
+                            push_hex(mut added, if ext_dict.hard_owner { 360i64 } else { 350i64 }, target)
+                        }
+                        if added.len() > 0u64 { merged_dicts.push((ext_spot.stop, added.into_vec())) }
+                    }
+                }
+            }
+        }
         hosts.push((i, extension))
     }
     let n = 0u64
@@ -459,15 +509,17 @@ fn keep_objects(d: model.doc.CadDocument, move written: Vec<u8>) -> Vec<u8> {
     }
     for (i, extension) in hosts {
         let spot = used.lookup(k.target(used, a.items[i].handle)) ?? continue
-        let reactors = Vec.new<u64>()
-        for r in a.items[i].reactors {
-            let target = k.target(used, r)
-            if target != 0u64 { reactors.push(target) }
-        }
         let text = std.bytes.Bytes.new()
-        if !reactors.is_empty() {
-            if spot.reacting == 0u64 { braces(mut text, "{ACAD_REACTORS", 330i64, reactors.view_of()) }
-            else { merge_reactors(src, spot, reactors.view_of(), mut splices) }
+        if spot.area != 2u8 {
+            let reactors = Vec.new<u64>()
+            for r in a.items[i].reactors {
+                let target = k.target(used, r)
+                if target != 0u64 { reactors.push(target) }
+            }
+            if !reactors.is_empty() {
+                if spot.reacting == 0u64 { braces(mut text, "{ACAD_REACTORS", 330i64, reactors.view_of()) }
+                else { merge_reactors(src, spot, reactors.view_of(), mut splices) }
+            }
         }
         if extension != 0u64 { braces(mut text, "{ACAD_XDICTIONARY", 360i64, [extension]) }
         if text.len() > 0u64 { splices.push(Splice { at: spot.at, until: spot.at, text: text.into_vec() }) }
@@ -481,6 +533,10 @@ fn keep_objects(d: model.doc.CadDocument, move written: Vec<u8>) -> Vec<u8> {
         }
     }
     if named.len() > 0u64 { splices.push(Splice { at: s.root_end, until: s.root_end, text: encode_document(d, move named, .Ascii) }) }
+    while !merged_dicts.is_empty() {
+        let (stop_at, added) = try { merged_dicts.pop()? } catch { std.NotFound { .. } => break }
+        splices.push(Splice { at: stop_at, until: stop_at, text: encode_document(d, std.bytes.Bytes.from_vec(move added), .Ascii) })
+    }
     if objects.len() > 0u64 { splices.push(Splice { at: s.end, until: s.end, text: encode_document(d, move objects, .Ascii) }) }
     if splices.is_empty() { return written }
     splices.sort_by(|x, y| x.at.cmp(y.at))
