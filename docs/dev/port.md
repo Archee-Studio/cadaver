@@ -122,3 +122,5 @@ TrueType and OpenType CFF2 variable fonts are decoded at their default variation
 Extra vendor tags inside `TABLECONTENT` are preserved verbatim through DXF rewrites, where acadrust drops unknown group codes while reading. Table control and dictionary handles belong to the written file and are not carried across conversions.
 
 In-place grading removals preserve the stored class `instance_count` while members remain, where acadrust recounts it on full rewrite. Duplicated or imported assembly styles assign deterministic handle-derived GUIDs to copied roadway marker styles, where acadrust generates random GUIDs.
+
+Semantic inventory compares against Cadaver's own class catalog (which varies by upstream release), and Cadaver excludes erased entities from live counts where acadrust retains them.
