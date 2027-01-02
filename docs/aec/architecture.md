@@ -6,7 +6,15 @@
 
 ## Creating
 
-`arch.style.standard` installs Standard materials and styles once per drawing from seven consecutive source handles; `default_layer` adds missing layers. Pass `model.arch.WallRow`, `DoorRow` or `WindowRow` to the styles' `wall`, `door` or `window`, append to `NamedObjects.aec` and call `objects`. Each part needs its own handle; `scan.placements` shows them after remapping. Walls have horizontal centerlines; doors and windows stand alone (wall-hosted openings are refused), rotate in degrees and preview with plan outlines (door width plus 100 and depth width plus 120; window depth 50).
+`arch.style.standard` installs Standard materials and styles once per drawing from seven consecutive source handles; `default_layer` adds missing layers. Pass `model.arch.WallRow`, `DoorRow` or `WindowRow` to the styles' `wall`, `door` or `window`, append to `NamedObjects.aec` and call `objects`. Each part needs its own handle; `scan.placements` shows them after remapping. Walls have horizontal centerlines; standalone doors and windows rotate in degrees and preview with plan outlines (door width plus 100 and depth width plus 120; window depth 50).
+
+## Wall-hosted openings
+
+`arch.opening.create_hosted_wall(start, end, width, height, openings, layer)` writes an R2018 wall with parametric `WallHostedOpening` children (door, window or opening at `station`, `offset`, `sill_height`, `width` and `height` along the wall centerline). Each opening rotates to the wall angle, links through an `AEC_ANCHOR_OPENINGBASETOWALL` object (`scan.anchored_to` and `arch.opening.hosted_openings` read it back), and clips the wall's plan preview into non-overlapping solid rectangular profiles (`wall_preview_segments`). Overlapping spans or out-of-bounds heights fail atomically.
+
+## Schedules
+
+`arch.schedule.ScheduleTable` decodes positioned UTF-16LE tag-36 labels from `scan.arch.schedules` into row/column grids (`arch.schedule.read`). `add_to_drawing` registers and writes an `AEC_SCHEDULE_TABLE` entity in an R2018 drawing; `set_cell` and `set_cells` edit cells and rewrite the preview label stream atomically. `from_properties` and `sync_from_properties` populate and refresh schedule rows from attached property sets.
 
 ## Continuous walls
 
@@ -25,11 +33,11 @@
 | `Opening(width, height)` | door, window or opening size and preview |
 | `Member(length)` | both stored lengths and preview corners of a rectangular member |
 
-`scan.graphics(index)` (R2007 or newer) reads preview `profiles`, `points` and `labels`; `graphics.reshape(points)` returns a `Translate` only if all points move together. `patch_continuous` edits a whole chain at its elevation. Dependent objects and drawing extents are not regenerated.
+`scan.graphics(index)` (R2007 or newer) reads preview `profiles`, `points` and `labels`; `graphics.reshape(points)` returns a `Translate` only if all points move together. `patch_continuous` edits a whole chain at its elevation. When an edited wall hosts anchored openings, `arch.record.patch` automatically repositions and rotates every hosted opening, validates that each still fits, and regenerates both the wall's clipped multi-profile preview and every opening's preview in one transaction. `arch.record.patch_hosted_opening` slides or resizes a hosted opening, updates its anchor record, and re-clips the host wall preview. Drawing extents are not regenerated.
 
 ## Property sets
 
-`scan.properties` holds definitions and sets; kinds 0 to 4 are integer, real, text, boolean and auto-increment (you assign the number). On `model.property.Store`, add `Definition.new(handle, name, class)` (class like `AecDbWall`), and use `add`, `remove`, `attach`, `update` (validates all targets first) and `detach`. `arch.property.put` writes them with a free handle for R2018, on manual scalar properties; automatic ones are read with scalar defaults, and formula, list and classified records stay raw.
+`scan.properties` holds definitions and sets; kinds 0 to 4 are integer, real, text, boolean and auto-increment (you assign the number). On `model.property.Store`, add `Definition.new(handle, name, class)` (class like `AecDbWall`), and use `add`, `remove`, `attach`, `update` (validates all targets first) and `detach`. `arch.property.put` writes them with a free handle for R2018, on manual scalar properties; automatic ones are read with scalar defaults, and formula, list and classified records stay raw. `arch.property.set_values` accepts both finished property sets written by `put` and unfinished sets written by `attach`.
 
 ## Native records
 
