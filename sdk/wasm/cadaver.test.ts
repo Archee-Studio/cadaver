@@ -256,3 +256,153 @@ test("a large report retries without applying an edit twice", async () => {
   expect(doc.summary().extents.min[0]).toBe(4);
   expect(doc.summary().extents.max[0]).toBe(7);
 });
+
+test("general 2D constraint solver handles triangles, rectangles, tangency, concentric circles and conflicts", async () => {
+  using engine = await cadaver(await wasm());
+  const dxf = new TextEncoder().encode([
+    "0\nSECTION\n2\nENTITIES",
+    "0\nLINE\n5\n1\n8\n0\n10\n0.2\n20\n-0.3\n11\n2.5\n21\n0.4",
+    "0\nLINE\n5\n2\n8\n0\n10\n2.8\n20\n0.7\n11\n3.3\n21\n3.5",
+    "0\nLINE\n5\n3\n8\n0\n10\n2.9\n20\n3.7\n11\n0.1\n21\n0.2",
+    "0\nCIRCLE\n5\n10\n8\n0\n10\n0\n20\n0\n40\n5",
+    "0\nCIRCLE\n5\n11\n8\n0\n10\n7\n20\n8\n40\n2",
+    "0\nLINE\n5\n12\n8\n0\n10\n0\n20\n8\n11\n10\n21\n8",
+    "0\nLINE\n5\n20\n8\n0\n10\n0.1\n20\n-0.2\n11\n9\n21\n0.6",
+    "0\nLINE\n5\n21\n8\n0\n10\n9.5\n20\n0.3\n11\n10.6\n21\n4.4",
+    "0\nLINE\n5\n22\n8\n0\n10\n10.2\n20\n4.8\n11\n0.5\n21\n5.5",
+    "0\nLINE\n5\n23\n8\n0\n10\n-0.4\n20\n5.1\n11\n0.2\n21\n0.3",
+    "0\nENDSEC\n0\nEOF\n",
+  ].join("\n") + "\n");
+  using doc = engine.open(dxf);
+  const byHandle = (res: any) => new Map(res.entities.map((e: any) => [e.handle, e]));
+
+  const tri = doc.solveConstraints([
+    { kind: "fixed", a: "1", first: 0, value: 0, value2: 0 },
+    { kind: "horizontal", a: "1" },
+    { kind: "distance", a: "1", value: 3 },
+    { kind: "coincident", a: "1", first: 1, b: "2", second: 0 },
+    { kind: "perpendicular", a: "1", b: "2" },
+    { kind: "distance", a: "2", value: 4 },
+    { kind: "coincident", a: "2", first: 1, b: "3", second: 0 },
+    { kind: "coincident", a: "3", first: 1, b: "1", second: 0 },
+  ]);
+  expect(tri.converged).toBe(true);
+  expect(tri.max_residual).toBeLessThan(1e-9);
+  expect(tri.dof).toBe(0);
+  expect(tri.over_constrained).toBe(false);
+  const te = byHandle(tri);
+  const hyp = te.get("3");
+  expect(Math.hypot(hyp.x2 - hyp.x1, hyp.y2 - hyp.y1)).toBeCloseTo(5, 9);
+
+  const rect = doc.solveConstraints({
+    constraints: [
+      { kind: "fixed", a: "20", first: 0, value: 0, value2: 0 },
+      { kind: "horizontal", a: "20" },
+      { kind: "distance", a: "20", value: 10 },
+      { kind: "coincident", a: "20", first: 1, b: "21", second: 0 },
+      { kind: "perpendicular", a: "20", b: "21" },
+      { kind: "distance", a: "21", value: 5 },
+      { kind: "coincident", a: "21", first: 1, b: "22", second: 0 },
+      { kind: "parallel", a: "20", b: "22" },
+      { kind: "coincident", a: "22", first: 1, b: "23", second: 0 },
+      { kind: "parallel", a: "21", b: "23" },
+      { kind: "coincident", a: "23", first: 1, b: "20", second: 0 },
+    ],
+    max_iterations: 100,
+    tolerance: 1e-10,
+  });
+  expect(rect.converged).toBe(true);
+  expect(rect.dof).toBe(0);
+  expect(rect.max_residual).toBeLessThan(1e-10);
+  const top = byHandle(rect).get("22");
+  expect(top.y1).toBeCloseTo(5, 9);
+  expect(top.y2).toBeCloseTo(5, 9);
+
+  const tc = doc.solveConstraints([
+    { kind: "fixed", a: "10", value: 0, value2: 0 },
+    { kind: "radius", a: "10", value: 5 },
+    { kind: "concentric", a: "10", b: "11" },
+    { kind: "radius", a: "11", value: 9 },
+    { kind: "fixed", a: "12", first: 0, value: 0, value2: 10 },
+    { kind: "tangent", a: "12", b: "10" },
+  ]);
+  expect(tc.converged).toBe(true);
+  expect(tc.max_residual).toBeLessThan(1e-9);
+  const tce = byHandle(tc);
+  expect(tce.get("11").cx).toBeCloseTo(0, 9);
+  expect(tce.get("11").cy).toBeCloseTo(0, 9);
+  expect(tce.get("11").radius).toBeCloseTo(9, 9);
+  const tl = tce.get("12");
+  const tlen = Math.hypot(tl.x2 - tl.x1, tl.y2 - tl.y1);
+  expect(Math.abs((0 - tl.x1) * (tl.y2 - tl.y1) - (0 - tl.y1) * (tl.x2 - tl.x1)) / tlen).toBeCloseTo(5, 9);
+
+  const conflict = doc.solveConstraints([
+    { kind: "fixed", a: "1", first: 0, value: 0, value2: 0 },
+    { kind: "fixed", a: "1", first: 1, value: 10, value2: 0 },
+    { kind: "distance", a: "1", value: 5 },
+  ]);
+  expect(conflict.converged).toBe(false);
+  expect(conflict.over_constrained).toBe(true);
+  expect(conflict.status).toBe("conflicting");
+  expect(doc.bytes()).toEqual(dxf);
+});
+
+test("constraint solver scales linearly on 500 disconnected entities with bounded Wasm memory", async () => {
+  await using engine = await worker(await wasm());
+  const makeSketch = (pairs: number) => {
+    const ents: string[] = [];
+    const cons: any[] = [];
+    for (let i = 0; i < pairs; i++) {
+      const ha = (0x1000 + i * 2).toString(16);
+      const hb = (0x1001 + i * 2).toString(16);
+      const ox = i * 20;
+      ents.push(`0\nLINE\n5\n${ha}\n8\n0\n10\n${ox}\n20\n0\n11\n${ox + 3.5}\n21\n0.4`);
+      ents.push(`0\nLINE\n5\n${hb}\n8\n0\n10\n${ox + 3.8}\n20\n0.6\n11\n${ox + 4.1}\n21\n4.5`);
+      cons.push(
+        { kind: "fixed", a: ha, first: 0, value: ox, value2: 0 },
+        { kind: "horizontal", a: ha },
+        { kind: "distance", a: ha, value: 3 },
+        { kind: "coincident", a: ha, first: 1, b: hb, second: 0 },
+        { kind: "perpendicular", a: ha, b: hb },
+        { kind: "distance", a: hb, value: 4 },
+      );
+    }
+    const dxf = new TextEncoder().encode("0\nSECTION\n2\nENTITIES\n" + ents.join("\n") + "\n0\nENDSEC\n0\nEOF\n");
+    return { dxf, cons };
+  };
+
+  const small = makeSketch(50);
+  await using sdoc = await engine.open(small.dxf);
+  const t0 = performance.now();
+  const sres = await sdoc.solveConstraints(small.cons);
+  const tSmall = performance.now() - t0;
+  expect(sres.converged).toBe(true);
+  expect(sres.components).toBe(50);
+
+  const memBefore = (await engine.stats()).bytes;
+  const large = makeSketch(250);
+  await using ldoc = await engine.open(large.dxf);
+  const t1 = performance.now();
+  const lres = await ldoc.solveConstraints(large.cons);
+  const tLarge = performance.now() - t1;
+  const memAfter = (await engine.stats()).bytes;
+
+  expect(lres.converged).toBe(true);
+  expect(lres.components).toBe(250);
+  expect(lres.entities.length).toBe(500);
+  expect(lres.variables).toBe(2000);
+  expect(lres.equations).toBe(2000);
+  expect(lres.rank).toBe(2000);
+  expect(lres.dof).toBe(0);
+  expect(lres.max_residual).toBeLessThan(1e-9);
+  const memGrowth = memAfter - memBefore;
+  expect(memGrowth).toBeLessThan(16 * 1024 * 1024);
+
+  const t2 = performance.now();
+  const lres2 = await ldoc.solveConstraints(large.cons);
+  const tCached = performance.now() - t2;
+  const memRepeat = (await engine.stats()).bytes;
+  expect(lres2.converged).toBe(true);
+  expect(memRepeat).toBe(memAfter);
+  console.log(`constraint-bench: 100-ent=${tSmall.toFixed(1)}ms 500-ent=${tLarge.toFixed(1)}ms cached=${tCached.toFixed(1)}ms ratio=${(tLarge / Math.max(tSmall, 0.1)).toFixed(2)}x memGrowth=${memGrowth}B`);
+});

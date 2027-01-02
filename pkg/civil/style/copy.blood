@@ -97,7 +97,60 @@ priv fn existing_member(items: [dwg.write.Body], tree: civil.record.StyleTree, t
     .None
 }
 
-priv fn owned_copies(items: [dwg.write.Body], tree: civil.record.StyleTree, target: [dwg.write.Body], dest: civil.record.StyleTree, source: dwg.write.Body, name: str, mut plan: civil.record.StyleCopy) -> bool {
+priv fn collection_body(target: [dwg.write.Body], plan: civil.record.StyleCopy, to: u64) -> dwg.write.Body {
+    if plan.owner == to { return plan.parent.clone() }
+    for extra in plan.extra_parents {
+        if extra.0 == to { return extra.1.clone() }
+    }
+    target[to].clone()
+}
+
+priv fn store_collection_body(mut plan: civil.record.StyleCopy, to: u64, move body: dwg.write.Body) {
+    if plan.owner == to { plan.parent = move body; return }
+    for i in 0u64..plan.extra_parents.len() {
+        if plan.extra_parents[i].0 == to { plan.extra_parents[i].1 = move body; return }
+    }
+    plan.extra_parents.push((to, move body))
+}
+
+priv fn import_nested(items: [dwg.write.Body], tree: civil.record.StyleTree, target: [dwg.write.Body], dest: civil.record.StyleTree, style: u64, mut plan: civil.record.StyleCopy, depth: u64) -> Option<u64> {
+    if depth > 8u64 { return .None }
+    let index = tree.indices.lookup(style) ?? return .None
+    let source = items[index]
+    if source.dxf_name.starts_with("AECC_LABEL_") { return .None }
+    if source.dxf_name.ends_with("_BAND_STYLE_SET") && source.dxf_name != "AECC_PROFILE_VIEW_BAND_STYLE_SET" { return .None }
+    if !civil.record.sibling_kind(source.dxf_name) { return .None }
+    let owner = tree.indices.lookup(source.owner) ?? return .None
+    let c = civil.record.collection(items[owner]) ?? return .None
+    let key = civil.record.style_id(source) ?? return .None
+    if c.find(key.to_i32()) != .Some(style) || key < 0x80000000u32 { return .None }
+    let text = for item in c.children {
+        if item.handle == style { break item.name.clone() }
+    } else { return .None }
+    let to = staged_collection(target, dest, c.key.to_u32(), source.dxf_name) ?? return .None
+    if plan.marker_index == to && plan.markers is .Some(_) { return .None }
+    let parent = collection_body(target, plan, to)
+    let members = civil.record.collection(parent) ?? return .None
+    if members.key != c.key { return .None }
+    for item in members.children {
+        if model.objects.eq_ignore_ascii_case(item.name, text) { return .Some(item.handle) }
+    }
+    if plan.records.len() >= 32u64 { return .None }
+    let id = member_key(members, key, true) ?? return .None
+    let handle = slot(plan, plan.records.len())
+    let copy = civil.record.renamed(source, handle, parent.handle, id, text) ?? return .None
+    if source.dxf_name == "AECC_PROFILE_VIEW_BAND_STYLE_SET" {
+        if !civil.record.clear_band_set_ids(mut copy) { return .None }
+    }
+    if !members.add(move civil.record.Member { key: id.to_i32(), handle, name: text.clone() }) || !members.store(mut parent, false) { return .None }
+    store_collection_body(mut plan, to, move parent)
+    plan.remap.insert(style, handle)
+    plan.records.push(move copy)
+    if !owned_copies(items, tree, target, dest, source, text, mut plan, depth + 1u64) { return .None }
+    .Some(handle)
+}
+
+priv fn owned_copies(items: [dwg.write.Body], tree: civil.record.StyleTree, target: [dwg.write.Body], dest: civil.record.StyleTree, source: dwg.write.Body, name: str, mut plan: civil.record.StyleCopy, depth: u64) -> bool {
     let raw = source.references.buffer.view_of()
     for pass in 0u64..2u64 {
     let r = bits.stream.BitCursor.slice(0u64, raw.len(), .AC1032)
@@ -127,7 +180,10 @@ priv fn owned_copies(items: [dwg.write.Body], tree: civil.record.StyleTree, targ
             let h = clone_marker(target, dest, items[i], name, mut plan) ?? return false
             plan.remap.insert(id, h)
         } else if plan.importing {
-            let h = existing_member(items, tree, target, dest, items[i]) ?? return false
+            let h = match existing_member(items, tree, target, dest, items[i]) {
+                .Some(found) => found,
+                .None => import_nested(items, tree, target, dest, id, mut plan, depth) ?? return false,
+            }
             plan.remap.insert(id, h)
         }
     }
@@ -144,7 +200,6 @@ priv fn stage_style(items: [dwg.write.Body], tree: civil.record.StyleTree, targe
     let key = civil.record.style_id(source) ?? return .None
     if c.find(key.to_i32()) != .Some(style) { return .None }
     let importing = name == ""
-    if importing && source.dxf_name == "AECC_PROFILE_VIEW_BAND_STYLE_SET" { return .None }
     let label = source.dxf_name == "AECC_LABEL_COLLECTOR_STYLE"
     let text = if importing {
         if label || key < 0x80000000u32 { return .None }
@@ -160,12 +215,15 @@ priv fn stage_style(items: [dwg.write.Body], tree: civil.record.StyleTree, targe
     let lead = if importing { 0u64 } else { lead_of(items, tree, source) }
     let handle = dest.base + lead
     let copy = civil.record.renamed(source, handle, parent.handle, id, text) ?? return .None
+    if importing && source.dxf_name == "AECC_PROFILE_VIEW_BAND_STYLE_SET" {
+        if !civil.record.clear_band_set_ids(mut copy) { return .None }
+    }
     if !members.add(move civil.record.Member { key: id.to_i32(), handle, name: text.clone() }) || !members.store(mut parent, false) { return .None }
     let plan = civil.record.StyleCopy { base: handle, start: dest.base, lead, importing, parent: move parent, owner: to }
     plan.remap.insert(style, handle)
     for pair in known { plan.remap.insert(pair.0, pair.1) }
     plan.records.push(move copy)
-    if !owned_copies(items, tree, target, dest, source, text, mut plan) { return .None }
+    if !owned_copies(items, tree, target, dest, source, text, mut plan, 0u64) { return .None }
     .Some(move plan)
 }
 
@@ -179,6 +237,9 @@ priv fn install_style(mut objects: dwg.write.NamedObjects, move plan: civil.reco
         if plan.owner == plan.marker_index || !markers.store(mut objects.aec[plan.marker_index], false) { return .None }
     }
     objects.aec[plan.owner] = move plan.parent
+    for extra in move plan.extra_parents {
+        objects.aec[extra.0] = move extra.1
+    }
     for b in move plan.records { objects.aec.push(move b) }
     .Some(plan.base)
 }
