@@ -75,6 +75,10 @@ export async function cadaver(bytes, { maxInput = 0xffffffff, maxPixels = 0xffff
       check(api.cadaver_open_bytes(ctx, ...input(bytes), 0, 0, handle));
       return read(handle);
     });
+    return bind(doc);
+  }
+
+  function bind(doc) {
     live.add(doc);
     let disposed = false;
 
@@ -85,10 +89,13 @@ export async function cadaver(bytes, { maxInput = 0xffffffff, maxPixels = 0xffff
         const values = args.flatMap(v => typeof v === "string" ? input(encoder.encode(v)) : [v]);
         const n = slot();
         const query = name === "query_bbox";
-        const rc = fn(ctx, doc, ...values, 0, 0, n);
+        const capacity = name === "apply_edit" ? Math.min(65536, 512 + 16 * args[0].length) : 0;
+        const first = alloc(capacity);
+        const rc = fn(ctx, doc, ...values, first, capacity, n);
         if (rc !== 1) check(rc);
         const count = Number(read(n));
-        const p = alloc(count * (query ? 8 : 1));
+        const p = rc ? alloc(count * (query ? 8 : 1)) : first;
+        if (!rc && count > capacity) throw new RangeError("Output exceeded capacity");
         if (rc) check(fn(ctx, doc, ...values, p, count, n));
         const used = Number(read(n));
         if (used > count) throw new RangeError("Output changed size");
@@ -114,6 +121,22 @@ export async function cadaver(bytes, { maxInput = 0xffffffff, maxPixels = 0xffff
       },
       audit: () => json("audit_json", 0),
       edit: op => json("apply_edit", JSON.stringify(op)),
+      preview(op) {
+        if (disposed || !live.has(doc)) throw new Error("Drawing is closed");
+        if (live.size >= maxDrawings) throw new RangeError("Drawing budget exceeded");
+        const copy = bind(run(({ slot, check, read }) => {
+          const handle = slot();
+          check(api.cadaver_doc_clone(ctx, doc, handle));
+          return read(handle);
+        }));
+        try {
+          const report = copy.edit(op);
+          const { checked_entities, errors, warnings } = copy.audit();
+          return { ...report, checked_entities, errors, warnings };
+        } finally {
+          copy.close();
+        }
+      },
       solve: joints => json("solve", JSON.stringify(joints)),
       query(min, max) {
         if (min.length !== 3 || max.length !== 3 || ![...min, ...max].every(Number.isFinite) || min.some((v, i) => v > max[i])) {

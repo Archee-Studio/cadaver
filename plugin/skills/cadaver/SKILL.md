@@ -30,7 +30,7 @@ A window includes partial overlaps and skips records without bounds. Use the act
 
 ## Edit a copy
 
-Take the revision and every selected hexadecimal handle from the same query. For example, if the query returned two handles, substitute its values here.
+Use handles and revision from one query. Skip handle zero. If MCP offers `preview`, test the edit with that revision first. For two handles run
 
 ```sh
 cadaver edit plan.dxf moved.dxf move 10 0 --revision "$revision" --handle "$first" --handle "$second" > change.json

@@ -158,6 +158,16 @@ test("stdio discovery returns handles and an image, without a file tool", async 
         id: i + 3, method: "tools/call", params: { name, arguments:
           name === "query" ? { min: [0, 0, -1], max: [10, 10, 1] } : i === 6 ? { width: 3000 } : {} },
       })),
+      ...[
+        ["preview", { op: "delete", handles: ["20"] }],
+        ["preview", { op: "delete", handles: ["0"] }],
+        ["preview", { op: "move", handles: ["20"], args: [1, 2], path: file }],
+        ["preview", { op: "move", handles: ["20"], args: ["1", 2] }],
+        ["query", { min: [0, 0, -1], max: [10, 10, 1], limit: 1 }],
+        ["query", { min: [0, 0, -1], max: [10, 10, 1], offset: 1 }],
+        ["summary", {}],
+        ["preview", { op: "delete", handles: ["20"], revision: "stale" }],
+      ].map(([name, args], i) => ({ id: 10 + i, method: "tools/call", params: { name, arguments: args } })),
     ];
     const script = join(dirname(process.env.CADAVER_WASM ?? "dist/cadaver.wasm"), "mcp.js");
     const run = Bun.spawnSync(["node", script, file], {
@@ -165,8 +175,8 @@ test("stdio discovery returns handles and an image, without a file tool", async 
     });
     expect(run.exitCode).toBe(0);
     const replies = run.stdout.toString().trim().split("\n").map(s => JSON.parse(s));
-    expect(replies.map(r => r.id)).toEqual([1,2,3,4,5,6,7,8,9]);
-    expect(replies[1].result.tools.map(t => t.name)).toEqual(["summary", "audit", "entities", "query", "png"]);
+    expect(replies.map(r => r.id)).toEqual(Array.from({length: 17}, (_, i) => i + 1));
+    expect(replies[1].result.tools.map(t => t.name)).toEqual(["summary", "audit", "entities", "query", "preview", "png"]);
     const value = i => JSON.parse(replies[i].result.content[0].text);
     expect(value(2).entity_count).toBe(1);
     expect(value(3).entities[0].handle).toBe("20");
@@ -175,6 +185,15 @@ test("stdio discovery returns handles and an image, without a file tool", async 
     expect(replies[6].result.content[0].data).toStartWith("iVBOR");
     expect(replies[7].error.code).toBe(-32602);
     expect(replies[8].result.isError).toBe(true);
+    expect(value(9)).toMatchObject({ selected: 1, checked_entities: 0, errors: 0 });
+    for (const i of [10, 11, 12]) expect(replies[i].result.isError).toBe(true);
+    const revision = value(9).revision;
+    expect(revision).toMatch(/^\d+-\d+$/);
+    expect(replies[16].result.isError).toBe(true);
+    expect(value(13)).toEqual({ revision, total: 1, handles: ["20"], next: null });
+    expect(value(14)).toEqual({ revision, total: 1, handles: [], next: null });
+    expect(value(15).entity_count).toBe(1);
+    expect(new Uint8Array(await Bun.file(file).arrayBuffer())).toEqual(bytes);
   } finally { rmSync(dir, { recursive: true }); }
 });
 
@@ -201,4 +220,39 @@ test("a rejected GPU pipeline leaves the snapshot usable", async () => {
   using snapshot = await view(doc, device);
   expect(snapshot.backend).toBe("cpu");
   expect(await snapshot.pick(2.5, 4, 0)).toBe("20");
+});
+
+test("a preview releases its copy even on failure and respects the drawing budget", async () => {
+  using engine = await cadaver(await wasm(), { maxDrawings: 2 });
+  using source = engine.open(bytes);
+  const op = { op: "copy", args: [3, 0], handles: ["20"] };
+  for (const format of ["dwg-ac32", "dxf"]) {
+    const data = source.save(format);
+    const other = engine.open(data);
+    expect(() => source.preview(op)).toThrow("budget");
+    other.close();
+    await using isolated = await worker(await wasm(), { maxDrawings: 2 });
+    const doc = await isolated.open(data);
+    try {
+      expect(await failure(doc.preview({ ...op, args: [] }))).toBeTruthy();
+      expect((await doc.preview(op)).checked_entities).toBe(2);
+      expect((await isolated.stats()).drawings).toBe(1);
+      expect(await doc.bytes()).toEqual(data);
+    } finally {
+      await doc.close();
+    }
+  }
+});
+
+test("a large report retries without applying an edit twice", async () => {
+  using engine = await cadaver(await wasm());
+  const lines = Array.from({ length: 1600 }, (_, i) =>
+    `0\nLINE\n5\n${(i + 256).toString(16)}\n8\n0\n10\n1\n20\n2\n11\n4\n21\n6\n`);
+  const input = new TextEncoder().encode("0\nSECTION\n2\nENTITIES\n" + lines.join("") + "0\nENDSEC\n0\nEOF\n");
+  using doc = engine.open(input);
+  const result = doc.edit({ op: "move", kinds: ["LINE"], args: [3, 0] });
+  expect(JSON.stringify(result).length).toBeGreaterThan(65536);
+  expect(result.selected).toBe(1600);
+  expect(doc.summary().extents.min[0]).toBe(4);
+  expect(doc.summary().extents.max[0]).toBe(7);
 });
