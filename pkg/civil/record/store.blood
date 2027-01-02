@@ -28,6 +28,11 @@ pub struct Stored {
     extensions: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
     owned: Map<u64, u64> = Map.new<u64, u64>()
     reacting: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    raw_adds: Vec<(u64, Vec<u8>)> = Vec.new<(u64, Vec<u8>)>()
+    raw_changes: Vec<(u64, Vec<u8>)> = Vec.new<(u64, Vec<u8>)>()
+    acds: Vec<u8> = Vec.new<u8>()
+    acds_raw: Vec<u8> = Vec.new<u8>()
+    controls: [u64; 4] = [0u64; 4]
     named: u64
     next: u64
 }
@@ -50,7 +55,7 @@ priv fn named_row(mut scan: DwgScan, sections: dwg.headers.Sections, handle: u64
 
 fn open_stored(data: [u8]) -> Stored fails { Error } {
     if dwg.headers.detect_version(data) != .AC1032 { fail Error { msg: "Civil editing requires R2018" } }
-    let sections = try { dwg.headers.extract_sections(data)? }
+    let sections = try { dwg.headers.extract_extended(data)? }
     catch { dwg.headers.Error { msg } => fail Error { msg } }
     let classes = dwg.sections.read_classes(sections.classes.view_of(), .AC1032, sections.maintenance_version)
     let header = dwg.sections.read_header(sections.header.view_of(), .AC1032, sections.maintenance_version)
@@ -82,6 +87,8 @@ fn open_stored(data: [u8]) -> Stored fails { Error } {
     for byte in data { held.push(byte) }
     Stored {
         data: move held, scan: move scan, rows: move rows, section: sections.classes.clone(), classes: move classes,
+        acds_raw: sections.acds.clone(),
+        controls: [header.block_control_handle, header.layer_control_handle, header.ltype_control_handle, header.style_control_handle],
         named: header.named_objects_dict_handle, next: std.num.max(free, header.handseed),
     }
 }
@@ -583,8 +590,96 @@ priv fn grown_classes(section: [u8], fresh: [dwg.sections.Class]) -> Option<Vec<
     .Some(dwg.write.wrap_sentinel_section_ac32(dwg.sections.CLASSES_START_SENTINEL, dwg.sections.CLASSES_END_SENTINEL, pair.0))
 }
 
+fn Stored.add_raw(mut s: Stored, handle: u64, move record: Vec<u8>) -> bool {
+    if handle == 0u64 || s.has(handle) { return false }
+    s.raw_adds.push((handle, move record))
+    true
+}
+
+fn Stored.change_raw(mut s: Stored, handle: u64, move record: Vec<u8>) -> bool {
+    if handle == 0u64 { return false }
+    for i in 0u64..s.raw_changes.len() {
+        if s.raw_changes[i].0 == handle {
+            s.raw_changes[i].1 = move record
+            return true
+        }
+    }
+    s.raw_changes.push((handle, move record))
+    true
+}
+
+fn Stored.replace_acds(mut s: Stored, move section: Vec<u8>) {
+    s.acds = move section
+}
+
+fn Stored.acds_bytes(s: Stored) -> [u8] {
+    if !s.acds.is_empty() { s.acds.view_of() } else { s.acds_raw.view_of() }
+}
+
+fn Stored.control_handle(s: Stored, kind: u64) -> u64 {
+    if kind < 4u64 { s.controls[kind] } else { 0u64 }
+}
+
+fn Stored.raw_record_bytes(s: Stored, handle: u64) -> Option<Vec<u8>> {
+    for pair in s.raw_changes {
+        if pair.0 == handle { return .Some(pair.1.clone()) }
+    }
+    let sections = try { dwg.headers.extract_sections(s.data.view_of())? }
+        catch { dwg.headers.Error { msg: _ } => return .None }
+    let table = dwg.sections.read_handles(sections.handles.view_of())
+    let objects = sections.objects.view_of()
+    for i in 0u64..table.len() {
+        if table.view_of().handle[i] != handle { continue }
+        let rec = read_object_record_at(objects, table.view_of().offset[i], .AC1032)
+        if !rec.ok { return .None }
+        let start = rec.span_start.to_u64()
+        let end = rec.span_end.to_u64() + 2u64
+        if end > objects.len() { return .None }
+        return .Some(objects[start..end].to_vec())
+    }
+    .None
+}
+
+fn Stored.append_control(mut s: Stored, kind: u64, child: u64) -> bool {
+    let ctrl = s.control_handle(kind)
+    if ctrl == 0u64 || child == 0u64 { return false }
+    let raw = s.raw_record_bytes(ctrl) ?? return false
+    let rec = read_object_record_at(raw.view_of(), 0u64, .AC1032)
+    if !rec.ok { return false }
+    let refs_start = rec.mr.handle.bit_position()
+    let _ = dwg.objects.read_common_non_entity_data(mut rec.mr, raw.view_of(), .AC1032)
+    let count_pos = rec.mr.main.bit_position()
+    let count = rec.mr.main.read_bl(raw.view_of())
+    if count < 0i32 || count > 100000i32 || rec.mr.main.has_error { return false }
+    let first_ref = rec.mr.handle.bit_position()
+    let body = raw.view_of()[rec.mr.main.base..rec.span_end.to_u64()]
+    let b = dwg.write.ObjBuilder32.new()
+    dwg.delta.copy_bit_range(mut b.main, body, 0u64, count_pos)
+    b.main.write_bl(count + 1i32)
+    if rec.mr.text.text_stream_pos >= 0i64 {
+        dwg.delta.copy_bit_range(mut b.text, body, rec.mr.text.bit_position(), rec.mr.text.text_stream_pos.to_u64())
+    }
+    dwg.delta.copy_bit_range(mut b.handle, body, refs_start, first_ref)
+    for _ in 0i32..count {
+        let pair = rec.mr.handle.read_handle(raw.view_of())
+        let target = bits.stream.resolve_handle(pair.0, pair.1, ctrl)
+        b.handle.write_handle(2u8, target)
+    }
+    b.handle.write_handle(2u8, child)
+    while rec.mr.handle.remaining() >= 8u64 && !rec.mr.handle.has_error {
+        let pair = rec.mr.handle.read_handle(raw.view_of())
+        let target = bits.stream.resolve_handle(pair.0, pair.1, ctrl)
+        b.handle.write_handle(if pair.0 >= 6u8 { 3u8 } else { pair.0 }, target)
+    }
+    if rec.mr.handle.has_error { return false }
+    let pair = b.finish_three_stream()
+    let at = pair.0.len() * 8u64 - pair.1
+    s.change_raw(ctrl, dwg.delta.wrap_body(move pair.0, at))
+}
+
 fn Stored.finish(mut s: Stored) -> Vec<u8> fails { Error } {
-    if s.pending.is_empty() && s.dictionaries.is_empty() && s.gone.is_empty() && s.extended.is_empty() && s.reacting.is_empty() { return s.data.clone() }
+    if s.pending.is_empty() && s.dictionaries.is_empty() && s.gone.is_empty() && s.extended.is_empty() && s.reacting.is_empty()
+        && s.raw_adds.is_empty() && s.raw_changes.is_empty() && s.acds.is_empty() { return s.data.clone() }
     let plan = dwg.delta.RecordPlan.new()
     let i = 0u64
     while i < s.pending.len() {
@@ -618,6 +713,9 @@ fn Stored.finish(mut s: Stored) -> Vec<u8> fails { Error } {
     }
     for handle in s.gone { let _ = plan.remove(handle) }
     for handle in s.released { plan.release(handle) }
+    for pair in s.raw_adds { let _ = plan.add(pair.0, pair.1.clone()) }
+    for pair in s.raw_changes { let _ = plan.change(pair.0, pair.1.clone()) }
+    if !s.acds.is_empty() { plan.replace_acds(s.acds.clone()) }
     if !s.fresh.is_empty() {
         plan.replace_classes(grown_classes(s.section.view_of(), s.fresh.view_of()) ?? fail Error { msg: "The class section cannot be extended" })
     }
