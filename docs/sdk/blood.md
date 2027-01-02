@@ -28,7 +28,7 @@ Use `blood show sdk.Drawing` for fields and signatures. Constants belong to the 
 
 ## Constraints
 
-`drawing.solve(joints)?` proposes line endpoints. Each `sdk.Joint { a: "A1", b: "B2" }` ties the end of A1 to the start of B2 under the same owner. Set `first` and `second` to 0 for start or 1 for end. Choose `axis` from `x`, `y`, `z`, `xy` or the default `xyz`. The result minimizes squared displacement along the chosen axes. For incremental work keep `drawing.sketch()`, call `sketch.add(joint)?` and read `sketch.solve()`. Rebuild after editing the drawing.
+`drawing.solve(joints)?` proposes line endpoints. Each `sdk.Joint { a: "A1", b: "B2" }` ties the end of A1 to the start of B2 under the same owner. Set `first` and `second` to 0 for start or 1 for end. Choose `axis` from `x`, `y`, `z`, `xy`, `xz`, `yz` or the default `xyz`. The result minimizes squared displacement along the chosen axes. A single solve scans the drawing once and stores only referenced lines. For incremental work keep `drawing.sketch()`, call `sketch.add(joint)?` and read `sketch.solve()`. Rebuild after editing the drawing.
 
 ## Wasm
 
@@ -52,7 +52,7 @@ Here `file` is a browser File. Use `await engine.stats()` to check open drawings
 
 `await pool(bytes, {size: 2})` shares one compiled module. Each open drawing reserves one worker until closed. A full pool rejects further opens. Defaults limit each input to 64 MiB and each PNG to 16,777,216 pixels. These limits do not cap total memory.
 
-Import `view` from `view.js`. `await view(drawing, device)` snapshots model XY lines. A WebGPU device culls bounds before double-precision checks. Omit it for CPU selection. `await snapshot.query(left, bottom, right, top)` returns hex handles. `await snapshot.pick(x, y, radius)` returns the nearest line or null. Close and rebuild after edits. See [tests](../../sdk/wasm/cadaver.test.ts).
+Import `view` from `view.js`. `await view(drawing, device)` snapshots model XY lines. WebGPU culls bounds and rejects lines outside the pick radius before the CPU checks exact distances. Omit it for CPU selection. `await snapshot.query(left, bottom, right, top)` returns hex handles. `await snapshot.pick(x, y, radius)` returns the nearest line or null. Close and rebuild after edits. See [tests](../../sdk/wasm/cadaver.test.ts).
 
 ## MCP
 

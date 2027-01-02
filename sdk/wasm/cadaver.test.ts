@@ -185,7 +185,20 @@ test("endpoint solver projects selected axes without editing and refreshes after
   const result = await doc.solve([tie, tie]);
   expect(result.map(p => [p.end, p.x, p.y])).toEqual([[1, 2.5, 6], [0, 2.5, 2]]);
   expect(await doc.bytes()).toEqual(bytes);
+  expect((await doc.solve([{...tie, axis: "yz"}])).map(p => [p.x, p.y])).toEqual([[4, 4], [1, 4]]);
   expect(await failure(doc.solve([{...tie, first: 2}]))).toContain("endpoint");
   await doc.edit({ op: "move", args: [10, 0], handles: ["20"] });
   expect((await doc.solve([tie, tie]))[0].x).toBe(12.5);
+});
+
+test("a rejected GPU pipeline leaves the snapshot usable", async () => {
+  using engine = await cadaver(await wasm());
+  using doc = engine.open(bytes);
+  const device = {
+    limits: { maxComputeWorkgroupsPerDimension: 1, maxStorageBufferBindingSize: 1024 },
+    createShaderModule() { throw new Error("Unavailable"); },
+  };
+  using snapshot = await view(doc, device);
+  expect(snapshot.backend).toBe("cpu");
+  expect(await snapshot.pick(2.5, 4, 0)).toBe("20");
 });
