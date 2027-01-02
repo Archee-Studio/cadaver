@@ -53,6 +53,6 @@ web command='build':
 
 wasm out='dist':
     mkdir -p {{quote(out)}}
-    blood build pkg/ffi --target wasm32-unknown-unknown --wasm-stack-size 8388608 --release --emit cdylib -o {{quote(out)}}/cadaver.wasm
+    blood build pkg/ffi --target wasm32-unknown-unknown --wasm-stack-size 2097152 --release --opt z --lto full --emit cdylib -o {{quote(out)}}/cadaver.wasm
     cp sdk/wasm/*.js sdk/wasm/package.json LICENSE THIRD_PARTY_NOTICES.md {{quote(out)}}/
     CADAVER_WASM={{quote(out)}}/cadaver.wasm bun test sdk/wasm

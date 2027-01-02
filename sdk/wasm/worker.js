@@ -3,6 +3,13 @@ import { cadaver } from "./cadaver.js";
 let engine;
 const drawings = new Map();
 
+function transferList(value) {
+  if (ArrayBuffer.isView(value) && value.byteOffset === 0 && value.byteLength === value.buffer.byteLength) {
+    return [value.buffer];
+  }
+  return [];
+}
+
 self.onmessage = async ({ data: { id, doc, name, args } }) => {
   try {
     let value;
@@ -35,7 +42,7 @@ self.onmessage = async ({ data: { id, doc, name, args } }) => {
       value = drawing[name](...args);
       if (name === "close") drawings.delete(doc);
     }
-    self.postMessage({ id, value }, ArrayBuffer.isView(value) ? [value.buffer] : []);
+    self.postMessage({ id, value }, transferList(value));
   } catch (error) {
     self.postMessage({ id, error: error.message, fatal: error instanceof WebAssembly.RuntimeError });
   }

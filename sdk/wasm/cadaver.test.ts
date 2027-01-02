@@ -981,3 +981,91 @@ test("MCP stdio run_lisp supports dry_run preview, diff and revision-checked wri
     rmSync(dir, { recursive: true });
   }
 });
+
+test("reusable scratch buffers show zero linear memory drift across 100 mixed cycles", async () => {
+  using engine = await cadaver(await wasm());
+  const dxf = new TextEncoder().encode(
+    "0\nSECTION\n2\nENTITIES\n" +
+    "0\nLINE\n5\n10\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n" +
+    "0\nCIRCLE\n5\n11\n8\n0\n10\n5\n20\n4\n40\n2\n" +
+    "0\nENDSEC\n0\nEOF\n",
+  );
+  let settled = 0;
+  for (let i = 0; i < 100; i++) {
+    using doc = engine.open(dxf);
+    expect(doc.summary().entity_count).toBe(2);
+    expect(doc.tables().layers.length).toBeGreaterThanOrEqual(1);
+    expect(doc.entities("", "", 0, 16).returned).toBe(2);
+    expect(doc.audit().errors).toBe(0);
+    expect(doc.query([-1, -1, -1], [20, 20, 1]).length).toBe(2);
+    expect(doc.edit({ op: "move", args: [1, 2], handles: ["10"] }).selected).toBe(1);
+    expect(doc.runLisp(`(entmake '((0 . "POINT") (10 1 2 0)))`).entities).toBe(3);
+    expect(doc.solveConstraints([
+      { kind: "fixed", a: "10", first: 0, value: 0, value2: 0 },
+      { kind: "horizontal", a: "10" },
+      { kind: "distance", a: "10", value: 10 },
+    ]).converged).toBe(true);
+    expect(doc.svg(160, 120)).toContain("<svg");
+    expect([...doc.png(160, 120, 0x181a1fff).slice(0, 4)]).toEqual([137, 80, 78, 71]);
+    expect(engine.geom2d({
+      op: "union",
+      a: [{ x: 0, y: 0 }, { x: 4, y: 0 }, { x: 4, y: 4 }, { x: 0, y: 4 }],
+      b: [{ x: 2, y: 0 }, { x: 6, y: 0 }, { x: 6, y: 4 }, { x: 2, y: 4 }],
+    }).area).toBeCloseTo(24, 12);
+    if (i === 5) settled = engine.stats().bytes;
+  }
+  expect(settled).toBeGreaterThan(0);
+  expect(engine.stats()).toEqual({ bytes: settled, drawings: 0 });
+});
+
+test("worker supports optional zero-copy ArrayBuffer transfer on open and runLisp", async () => {
+  await using w = await worker(await wasm(), { maxDrawings: 2 });
+  const copy1 = bytes.slice();
+  const doc = await w.open(copy1, { transfer: true });
+  expect(copy1.byteLength).toBe(0);
+  expect((await doc.summary()).entity_count).toBe(1);
+  await doc.close();
+
+  const copy2 = bytes.slice();
+  const res = await w.runLisp(`(entmake '((0 . "POINT") (10 1 2 0)))`, { data: copy2, transfer: true });
+  expect(copy2.byteLength).toBe(0);
+  expect(res.entities).toBe(2);
+  await res.doc.close();
+});
+
+test("pool queues work, runs bounded maps, reports stats and rejects waiters on close", async () => {
+  await using p = await pool(await wasm(), { size: 2, maxInput: bytes.length * 4, maxPixels: 65536, queue: true });
+  expect(p.stats()).toEqual({ size: 2, active: 0, busy: 0, queued: 0 });
+
+  const docs = await Promise.all([
+    p.open(bytes),
+    p.open(bytes),
+  ]);
+  expect(p.stats()).toEqual({ size: 2, active: 2, busy: 2, queued: 0 });
+
+  const queuedDoc = p.open(bytes);
+  expect(p.stats().queued).toBe(1);
+  await docs[0].close();
+  const doc3 = await queuedDoc;
+  expect((await doc3.summary()).entity_count).toBe(1);
+  await docs[1].close();
+  await doc3.close();
+  expect(p.stats().busy).toBe(0);
+  expect(p.stats().queued).toBe(0);
+
+  const items = Array.from({ length: 8 }, (_, i) => i + 1);
+  const results = await p.map(items, async (eng, n) => {
+    await using d = await eng.open(bytes);
+    await d.edit({ op: "move", args: [n, 0], handles: ["20"] });
+    return (await d.entities("LINE")).entities[0].start[0];
+  });
+  expect(results).toEqual(items.map(n => 1 + n));
+
+  const held = await Promise.all([p.open(bytes), p.open(bytes)]);
+  const pending = p.open(bytes);
+  expect(p.stats().queued).toBe(1);
+  const closing = p.close();
+  expect(await failure(pending)).toContain("closed");
+  await closing;
+  await Promise.all(held.map(d => d.close()));
+});
