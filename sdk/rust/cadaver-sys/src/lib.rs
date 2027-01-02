@@ -266,4 +266,26 @@ extern "C" {
         out_len: usize,
         needed: *mut u64,
     ) -> i32;
+
+    pub fn cadaver_doc_run_lisp(
+        ctx: u64,
+        doc: u64,
+        request_json_ptr: *const u8,
+        request_json_len: usize,
+        out_ptr: *mut u8,
+        out_len: usize,
+        needed: *mut u64,
+    ) -> i32;
+
+    pub fn cadaver_run_lisp_json(
+        ctx: u64,
+        data_ptr: *const u8,
+        data_len: usize,
+        request_json_ptr: *const u8,
+        request_json_len: usize,
+        out_doc: *mut u64,
+        out_ptr: *mut u8,
+        out_len: usize,
+        needed: *mut u64,
+    ) -> i32;
 }
