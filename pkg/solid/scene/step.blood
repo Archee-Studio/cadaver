@@ -477,6 +477,7 @@ pub fn from_step(data: [u8]) -> Scene fails { solid.drawing.Error } {
     let reps = Map.new<u64, Step>()
     let srrs = Vec.new<Step>()
     let cdsrs = Vec.new<Step>()
+    let mapped_items = Vec.new<Step>()
     let has_nauo = false
     let budget = Surfaces {}
     let coordinates = 0u64
@@ -514,7 +515,7 @@ pub fn from_step(data: [u8]) -> Scene fails { solid.drawing.Error } {
         } else if s.take(data, "NEXT_ASSEMBLY_USAGE_OCCURRENCE")? {
             has_nauo = true
         } else if s.take(data, "MAPPED_ITEM")? {
-            fail solid.drawing.Error { msg: "STEP assemblies require resolved placements" }
+            mapped_items.push(start)
         }
         let record = start
         s.end(data)?
@@ -573,6 +574,13 @@ pub fn from_step(data: [u8]) -> Scene fails { solid.drawing.Error } {
         for uid in angle_unit_ids {
             let scale = resolve_unit_scale(uid, unit_defs, measure_defs, 0u64)
             if scale > 0.0 { angle_unit = scale; break }
+        }
+    }
+    for mi_start in mapped_items {
+        let mi = mi_start
+        let (target_rep, _) = step_parse_mapped_item(mut mi, data, parts)?
+        if !reps.contains(target_rep) {
+            fail solid.drawing.Error { msg: "STEP assemblies require resolved placements" }
         }
     }
     let scene = Scene.new(if unit > 0.0 { unit } else { 0.001 }, true)
@@ -665,11 +673,73 @@ pub fn from_step(data: [u8]) -> Scene fails { solid.drawing.Error } {
     }
     let rows = if tessellated { surfaces.view_of() } else { bodies.view_of() }
     let cache = StepEdgeCache { angle_scale: angle_unit }
-    for start in rows {
-        let row = start
-        let mesh = if tessellated { row.surface(data, mut budget)? } else { step_body_brep(mut row, data, parts, mut cache, mut budget)? }
-        let _ = scene.instance(mesh.name.clone(), -1i64, solid.drawing.identity(), scene.meshes.len().to_i64())?
-        scene.meshes.push(move mesh)
+    let used_mapped_reps = false
+    if !tessellated && !mapped_items.is_empty() {
+        let rep_has_mapped = false
+        let rep_order = Vec.new<u64>()
+        let child_reps = Set.new<u64>()
+        let rep_direct_bodies = Map.new<u64, Vec<u64>>()
+        let rep_mapped_refs = Map.new<u64, Vec<(u64, [f64; 16])>>()
+        for (rid, rstart) in reps.entries() {
+            rep_order.push(rid)
+            let r = rstart
+            let _ = r.take(data, "ADVANCED_BREP_SHAPE_REPRESENTATION")?
+                || r.take(data, "MANIFOLD_SURFACE_SHAPE_REPRESENTATION")?
+                || r.take(data, "SHAPE_REPRESENTATION")?
+            let (dbodies, dmapped) = step_parse_rep_items(mut r, data, parts)?
+            if !dbodies.is_empty() { rep_direct_bodies.insert(rid, move dbodies) }
+            if !dmapped.is_empty() {
+                rep_has_mapped = true
+                let mlist = Vec.new<(u64, [f64; 16])>()
+                for mid in dmapped {
+                    let ms = parts.lookup(mid) ?? fail solid.drawing.Error { msg: "STEP assemblies require resolved placements" }
+                    let (target_rep, mat) = step_parse_mapped_item(mut ms, data, parts)?
+                    let _ = child_reps.insert(target_rep)
+                    mlist.push((target_rep, mat))
+                }
+                rep_mapped_refs.insert(rid, move mlist)
+            }
+        }
+        if rep_has_mapped {
+            used_mapped_reps = true
+            let body_mesh_ids = Map.new<u64, i64>()
+            for rid in rep_order {
+                if rep_direct_bodies.lookup(rid) is .Some(blist) {
+                    for bid in blist {
+                        if !body_mesh_ids.contains(bid) {
+                            if parts.lookup(bid) is .Some(bstart) {
+                                let row = bstart
+                                let mesh = step_body_brep(mut row, data, parts, mut cache, mut budget)?
+                                body_mesh_ids.insert(bid, scene.meshes.len().to_i64())
+                                scene.meshes.push(move mesh)
+                            }
+                        }
+                    }
+                }
+            }
+            let roots = Vec.new<u64>()
+            for rid in rep_order {
+                if !child_reps.contains(rid) && (rep_mapped_refs.contains(rid) || rep_direct_bodies.contains(rid)) {
+                    roots.push(rid)
+                }
+            }
+            if roots.is_empty() { fail solid.drawing.Error { msg: "STEP assemblies require resolved placements" } }
+            for rid in roots {
+                let empty_stack = Vec.new<u64>()
+                step_expand_mapped_rep(
+                    mut scene, rid, -1i64, solid.drawing.identity(),
+                    rep_direct_bodies, rep_mapped_refs, body_mesh_ids, empty_stack.view_of(), 0u64,
+                )?
+            }
+        }
+    }
+    if !used_mapped_reps {
+        for start in rows {
+            let row = start
+            let mesh = if tessellated { row.surface(data, mut budget)? } else { step_body_brep(mut row, data, parts, mut cache, mut budget)? }
+            let _ = scene.instance(mesh.name.clone(), -1i64, solid.drawing.identity(), scene.meshes.len().to_i64())?
+            scene.meshes.push(move mesh)
+        }
     }
     if scene.meshes.is_empty() { fail solid.drawing.Error { msg: "STEP requires triangulated surfaces or planar solids" } }
     scene.sanitize()?
