@@ -16,6 +16,8 @@ self.onmessage = async ({ data: { id, doc, name, args } }) => {
       const { doc: drawing, handles } = engine.draft(args[0]);
       drawings.set(id, drawing);
       value = { doc: id, names: Object.keys(drawing), handles };
+    } else if (!doc && name === "geom2d") {
+      value = engine.geom2d(args[0]);
     } else if (!doc && name === "stats") {
       value = engine.stats();
     } else {

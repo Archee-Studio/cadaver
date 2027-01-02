@@ -1,10 +1,12 @@
+use std::ffi::CStr;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 use cadaver_rs::{
-    convert_bytes as rs_convert_bytes, patch_dwg_bytes as rs_patch_dwg_bytes,
-    thumbnail_bytes as rs_thumbnail_bytes, version as rs_version, CadDocument as RsDocument,
-    CadaverError as RsError, DrawingFormat, EditOp, EditSelection, Recover,
+    build_draft_json as rs_build_draft_json, convert_bytes as rs_convert_bytes, geom2d as rs_geom2d,
+    patch_dwg_bytes as rs_patch_dwg_bytes, thumbnail_bytes as rs_thumbnail_bytes,
+    version as rs_version, CadDocument as RsDocument, CadaverError as RsError, DrawingFormat,
+    EditOp, EditSelection, Recover,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::PyRuntimeError;
@@ -63,6 +65,205 @@ fn serde_to_py<T: serde::Serialize>(py: Python<'_>, value: &T) -> PyResult<Py<Py
     let json = serde_json::to_value(value)
         .map_err(|e| CadaverError::new_err(format!("serialization error: {e}")))?;
     json_to_py(py, &json)
+}
+
+fn json_bytes_to_py(py: Python<'_>, bytes: &[u8]) -> PyResult<Py<PyAny>> {
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|e| CadaverError::new_err(format!("json error: {e}")))?;
+    json_to_py(py, &value)
+}
+
+#[derive(FromPyObject)]
+enum JsonInput<'py> {
+    Bytes(Bound<'py, PyBytes>),
+    Str(String),
+}
+
+impl JsonInput<'_> {
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Bytes(b) => b.as_bytes().to_vec(),
+            Self::Str(s) => s.into_bytes(),
+        }
+    }
+}
+
+mod ffi_ext {
+    use std::ffi::c_char;
+
+    pub const CADAVER_OK: i32 = 0;
+    pub const CADAVER_ERR_BUFFER_TOO_SMALL: i32 = 1;
+    pub const CADAVER_ERR_INVALID_ARG: i32 = 2;
+    pub const CADAVER_ERR_PARSE: i32 = 3;
+    pub const CADAVER_ERR_UNSUPPORTED: i32 = 4;
+
+    extern "C" {
+        pub fn cadaver_rt_last_trap_code() -> i32;
+        pub fn cadaver_rt_last_trap_msg() -> *const c_char;
+        pub fn cadaver_ctx_new() -> u64;
+        pub fn cadaver_ctx_free(ctx: u64);
+        pub fn cadaver_ctx_last_error(
+            ctx: u64,
+            out_ptr: *mut u8,
+            out_len: usize,
+            needed: *mut u64,
+        ) -> i32;
+        pub fn cadaver_open_bytes(
+            ctx: u64,
+            data_ptr: *const u8,
+            data_len: usize,
+            password_ptr: *const u8,
+            password_len: usize,
+            out_doc: *mut u64,
+        ) -> i32;
+        pub fn cadaver_doc_free(doc: u64);
+        pub fn cadaver_doc_solve_constraints(
+            ctx: u64,
+            doc: u64,
+            request_ptr: *const u8,
+            request_len: usize,
+            out_ptr: *mut u8,
+            out_len: usize,
+            needed: *mut u64,
+        ) -> i32;
+    }
+}
+
+struct CtxGuard(u64);
+
+impl Drop for CtxGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                ffi_ext::cadaver_ctx_free(self.0);
+            }
+        }
+    }
+}
+
+struct DocGuard(u64);
+
+impl Drop for DocGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                ffi_ext::cadaver_doc_free(self.0);
+            }
+        }
+    }
+}
+
+fn slice_parts(bytes: &[u8]) -> (*const u8, usize) {
+    if bytes.is_empty() {
+        (std::ptr::null(), 0)
+    } else {
+        (bytes.as_ptr(), bytes.len())
+    }
+}
+
+fn check_ffi_trap() -> Result<(), RsError> {
+    let code = unsafe { ffi_ext::cadaver_rt_last_trap_code() };
+    if code != 0 {
+        let message = unsafe {
+            let ptr = ffi_ext::cadaver_rt_last_trap_msg();
+            if ptr.is_null() {
+                String::from("unknown trap")
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            }
+        };
+        return Err(RsError::Trap { code, message });
+    }
+    Ok(())
+}
+
+fn ffi_status_err(ctx: u64, code: i32) -> RsError {
+    let mut needed: u64 = 0;
+    let rc = unsafe { ffi_ext::cadaver_ctx_last_error(ctx, std::ptr::null_mut(), 0, &mut needed) };
+    let msg = if check_ffi_trap().is_ok()
+        && needed > 0
+        && (rc == ffi_ext::CADAVER_OK || rc == ffi_ext::CADAVER_ERR_BUFFER_TOO_SMALL)
+    {
+        if let Ok(len) = usize::try_from(needed) {
+            let mut buf = vec![0u8; len];
+            let rc2 = unsafe {
+                ffi_ext::cadaver_ctx_last_error(ctx, buf.as_mut_ptr(), buf.len(), &mut needed)
+            };
+            if check_ffi_trap().is_ok() && rc2 == ffi_ext::CADAVER_OK {
+                buf.truncate(needed as usize);
+                String::from_utf8_lossy(&buf).into_owned()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    match code {
+        ffi_ext::CADAVER_ERR_INVALID_ARG => RsError::InvalidArg(msg),
+        ffi_ext::CADAVER_ERR_PARSE => RsError::Parse(msg),
+        ffi_ext::CADAVER_ERR_UNSUPPORTED => RsError::Unsupported(msg),
+        _ => RsError::Internal(msg),
+    }
+}
+
+fn solve_constraints_raw(doc_bytes: &[u8], request_json: &[u8]) -> Result<Vec<u8>, RsError> {
+    let ctx = unsafe { ffi_ext::cadaver_ctx_new() };
+    if ctx == 0 {
+        return Err(RsError::Internal("cannot create a Cadaver context".into()));
+    }
+    let ctx = CtxGuard(ctx);
+    let (dp, dl) = slice_parts(doc_bytes);
+    let mut handle: u64 = 0;
+    let rc_open = unsafe {
+        ffi_ext::cadaver_open_bytes(ctx.0, dp, dl, std::ptr::null(), 0, &mut handle)
+    };
+    check_ffi_trap()?;
+    if rc_open != ffi_ext::CADAVER_OK {
+        return Err(ffi_status_err(ctx.0, rc_open));
+    }
+    let handle = DocGuard(handle);
+    let (rp, rl) = slice_parts(request_json);
+    let mut needed: u64 = 0;
+    let rc = unsafe {
+        ffi_ext::cadaver_doc_solve_constraints(
+            ctx.0,
+            handle.0,
+            rp,
+            rl,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        )
+    };
+    check_ffi_trap()?;
+    match rc {
+        ffi_ext::CADAVER_OK => return Ok(Vec::new()),
+        ffi_ext::CADAVER_ERR_BUFFER_TOO_SMALL => {}
+        other => return Err(ffi_status_err(ctx.0, other)),
+    }
+    let len = usize::try_from(needed)
+        .map_err(|_| RsError::Internal("response size exceeds addressable memory".into()))?;
+    let mut buf = vec![0u8; len];
+    let rc2 = unsafe {
+        ffi_ext::cadaver_doc_solve_constraints(
+            ctx.0,
+            handle.0,
+            rp,
+            rl,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut needed,
+        )
+    };
+    check_ffi_trap()?;
+    if rc2 != ffi_ext::CADAVER_OK {
+        return Err(ffi_status_err(ctx.0, rc2));
+    }
+    buf.truncate(needed as usize);
+    Ok(buf)
 }
 
 fn format_str(fmt: DrawingFormat) -> &'static str {
@@ -448,6 +649,15 @@ impl CadDocument {
         Ok(PyBytes::new(py, &bytes))
     }
 
+    fn solve_constraints(&self, py: Python<'_>, request_json: JsonInput<'_>) -> PyResult<Py<PyAny>> {
+        let req = request_json.into_bytes();
+        let out = self.with_doc(py, |doc| {
+            let bytes = doc.raw_bytes()?;
+            solve_constraints_raw(&bytes, &req)
+        })?;
+        json_bytes_to_py(py, &out)
+    }
+
     fn __repr__(&self) -> String {
         match self.inner.lock() {
             Ok(guard) => format!(
@@ -542,6 +752,25 @@ fn thumbnail_bytes<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Option<Bound<'
     }
 }
 
+#[pyfunction]
+fn build_draft(py: Python<'_>, spec_json: JsonInput<'_>) -> PyResult<(CadDocument, Py<PyAny>)> {
+    let spec = spec_json.into_bytes();
+    let (doc, result) = py
+        .detach(|| rs_build_draft_json(&spec))
+        .map_err(to_py_err)?;
+    let handles = serde_to_py(py, &result)?;
+    Ok((CadDocument::from_rs(doc), handles))
+}
+
+#[pyfunction]
+fn geom2d(py: Python<'_>, request_json: JsonInput<'_>) -> PyResult<Py<PyAny>> {
+    let req = request_json.into_bytes();
+    let out = py
+        .detach(|| rs_geom2d::call_json_raw(&req))
+        .map_err(to_py_err)?;
+    json_bytes_to_py(py, &out)
+}
+
 #[pymodule]
 fn _cadaver(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("CadaverError", py.get_type::<CadaverError>())?;
@@ -553,5 +782,7 @@ fn _cadaver(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(convert_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(patch_dwg_move, m)?)?;
     m.add_function(wrap_pyfunction!(thumbnail_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(build_draft, m)?)?;
+    m.add_function(wrap_pyfunction!(geom2d, m)?)?;
     Ok(())
 }

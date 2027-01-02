@@ -37,9 +37,37 @@ const DRAFT_OPS = [
   "point", "line", "circle", "arc", "text", "lwpolyline", "ellipse", "mtext",
   "solid", "hatch", "dimension", "leader", "insert", "xdata",
 ];
+const GEOM2D_OPS = [
+  "union", "intersection", "difference", "fillet", "chamfer", "offset", "trim",
+  "extend", "break_line", "array_rect", "array_polar", "nurbs_eval",
+  "nurbs_split", "nurbs_intersect",
+];
 const obj = (properties, required = []) => ({
   type: "object", properties, required, additionalProperties: false,
 });
+const point2Schema = obj({ x: { type: "number" }, y: { type: "number" } }, ["x", "y"]);
+const segment2Schema = obj({
+  x1: { type: "number" },
+  y1: { type: "number" },
+  x2: { type: "number" },
+  y2: { type: "number" },
+}, ["x1", "y1", "x2", "y2"]);
+const circle2Schema = obj({
+  cx: { type: "number" },
+  cy: { type: "number" },
+  r: { type: "number", exclusiveMinimum: 0 },
+}, ["cx", "cy", "r"]);
+const nurbsControlSchema = obj({
+  x: { type: "number" },
+  y: { type: "number" },
+  z: { type: "number" },
+  w: { type: "number", exclusiveMinimum: 0 },
+}, ["x", "y"]);
+const nurbsCurveSchema = obj({
+  degree: { type: "integer", minimum: 1, maximum: 64 },
+  knots: { type: "array", items: { type: "number" }, minItems: 3, maxItems: 8192 },
+  controls: { type: "array", items: nurbsControlSchema, minItems: 2, maxItems: 4096 },
+}, ["degree", "knots", "controls"]);
 const constraintSchema = obj({
   kind: { type: "string", enum: CONSTRAINT_KINDS },
   a: hexHandle,
@@ -152,6 +180,40 @@ const tools = [
     include_handles: { type: "boolean" },
     include_audit_issues: { type: "boolean" },
   }, ["spec"]),
+  tool("geom2d", "Evaluate stateless 2D CAD geometry operations (booleans, fillet, chamfer, offset, trim, extend, break_line, array_rect, array_polar, nurbs_eval, nurbs_split, nurbs_intersect).", {
+    op: { type: "string", enum: GEOM2D_OPS },
+    a: { type: "array", items: point2Schema, minItems: 0, maxItems: 4096 },
+    b: { type: "array", items: point2Schema, minItems: 0, maxItems: 4096 },
+    line1: segment2Schema,
+    line2: segment2Schema,
+    line: segment2Schema,
+    radius: { type: "number", minimum: 0 },
+    dist1: { type: "number", minimum: 0 },
+    dist2: { type: "number", minimum: 0 },
+    points: { type: "array", items: point2Schema, minItems: 0, maxItems: 4096 },
+    distance: { type: "number" },
+    closed: { type: "boolean" },
+    miter_limit: { type: "number", exclusiveMinimum: 0 },
+    pick: point2Schema,
+    extend_end: { type: "boolean" },
+    cutter_lines: { type: "array", items: segment2Schema, minItems: 0, maxItems: 4096 },
+    cutter_circles: { type: "array", items: circle2Schema, minItems: 0, maxItems: 4096 },
+    p1: point2Schema,
+    p2: point2Schema,
+    segments: { type: "array", items: segment2Schema, minItems: 0, maxItems: 4096 },
+    rows: { type: "integer", minimum: 1, maximum: 16384 },
+    cols: { type: "integer", minimum: 1, maximum: 16384 },
+    row_spacing: { type: "number" },
+    col_spacing: { type: "number" },
+    center: point2Schema,
+    count: { type: "integer", minimum: 1, maximum: 16384 },
+    total_angle_deg: { type: "number" },
+    rotate_items: { type: "boolean" },
+    curve: nurbsCurveSchema,
+    curve_b: nurbsCurveSchema,
+    u: { type: "number" },
+    tolerance: { type: "number", exclusiveMinimum: 0 },
+  }, ["op"]),
 ];
 
 function valid(rule, value) {
@@ -395,6 +457,7 @@ function invoke(name, args = {}) {
     return { content: [{ type: "image", data: Buffer.from(png).toString("base64"), mimeType: "image/png" }] };
   }
   if (name === "draft_preview") return draftPreview(args);
+  if (name === "geom2d") return { content: [{ type: "text", text: JSON.stringify(engine.geom2d(args)) }] };
   const output = name === "query" ? query(args)
     : name === "preview" ? preview(args)
     : name === "entities" ? entities(args)

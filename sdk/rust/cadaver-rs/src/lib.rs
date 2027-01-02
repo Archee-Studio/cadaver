@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod draft;
+pub mod geom2d;
 pub use draft::{DimKind, Draft, DraftOp, DraftResult, EntityStyle, PolyVertex, XDataTag};
 
 use std::cell::Cell;
