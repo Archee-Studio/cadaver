@@ -109,6 +109,26 @@ export async function cadaver(bytes, { maxInput = 0xffffffff, maxPixels = 0xffff
     return { doc: bind(handle), handles };
   }
 
+  function geom2d(request) {
+    if (!request || typeof request !== "object" || Array.isArray(request) || typeof request.op !== "string" || !request.op) {
+      throw new TypeError("Expected geom2d request object");
+    }
+    const encoded = encoder.encode(JSON.stringify(request));
+    if (encoded.length > maxInput) throw new RangeError("Input budget exceeded");
+    return run(({ alloc, input, slot, read, check }) => {
+      const n = slot();
+      const reqArg = input(encoded);
+      const rc = api.cadaver_geom2d_json(ctx, ...reqArg, 0, 0, n);
+      if (rc !== 1) check(rc);
+      const count = Number(read(n));
+      const p = alloc(count);
+      if (rc) check(api.cadaver_geom2d_json(ctx, ...reqArg, p, count, n));
+      const used = Number(read(n));
+      if (used > count) throw new RangeError("Output changed size");
+      return JSON.parse(decoder.decode(new Uint8Array(api.memory.buffer, p, used)));
+    });
+  }
+
   function diffDocs(docA, docB, tolerance = 1e-6) {
     if (!Number.isFinite(tolerance) || tolerance < 0) throw new RangeError("Invalid tolerance");
     return run(({ alloc, slot, read, check }) => {
@@ -247,6 +267,7 @@ export async function cadaver(bytes, { maxInput = 0xffffffff, maxPixels = 0xffff
   return {
     open,
     draft,
+    geom2d,
     stats() {
       if (!api) throw new Error("Cadaver is closed");
       return { bytes: api.memory.buffer.byteLength, drawings: live.size };
@@ -326,7 +347,7 @@ export async function worker(bytes, options) {
     stop(new Error("Cadaver is closed"));
   }
 
-  return { open, draft, get closed() { return closed; }, stats: () => send(0, "stats"), close, [Symbol.asyncDispose]: close };
+  return { open, draft, geom2d: request => send(0, "geom2d", request), get closed() { return closed; }, stats: () => send(0, "stats"), close, [Symbol.asyncDispose]: close };
 }
 
 export async function pool(bytes, { size = 2, maxInput = 64 << 20, maxPixels = 16 << 20 } = {}) {

@@ -26,6 +26,7 @@ Over MCP, keep responses small:
 - `preview` accepts `diff: true` or `compact: true` for extents delta and `added`/`removed`/`modified`/`unchanged` counts without the full `changes` list.
 - `solve_constraints` runs the 2D geometric constraint solver without editing the drawing and defaults to `changed_only: true`.
 - `draft_preview` builds a drawing spec in memory, returns summary and audit counts, and optionally attaches a PNG preview (`png: true`).
+- `geom2d` runs stateless 2D CAD geometry operations (`union`, `intersection`, `difference`, `fillet`, `chamfer`, `offset`, `trim`, `extend`, `break_line`, `array_rect`, `array_polar`, `nurbs_eval`, `nurbs_split`, `nurbs_intersect`) without modifying the drawing.
 
 ## Select
 

@@ -177,7 +177,7 @@ test("stdio discovery returns handles and an image, without a file tool", async 
     const replies = run.stdout.toString().trim().split("\n").map(s => JSON.parse(s));
     expect(replies.map(r => r.id)).toEqual(Array.from({length: 17}, (_, i) => i + 1));
     expect(replies[1].result.tools.map(t => t.name)).toEqual([
-      "summary", "audit", "entities", "query", "preview", "png", "solve_constraints", "draft_preview",
+      "summary", "audit", "entities", "query", "preview", "png", "solve_constraints", "draft_preview", "geom2d",
     ]);
     const value = i => JSON.parse(replies[i].result.content[0].text);
     expect(value(2).entity_count).toBe(1);
@@ -659,6 +659,215 @@ test("multi-step blind agent trial over MCP stdio achieves compact token budgets
       `preview full=${prevFullBytes}B compact=${prevCompactBytes}B (${pct(prevFullBytes, prevCompactBytes)}) | ` +
       `solve all=${textOf(replies1, 11).length}B changed_only=${textOf(replies1, 10).length}B (${pct(textOf(replies1, 11).length, textOf(replies1, 10).length)})`,
     );
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("engine.geom2d evaluates booleans, fillet, chamfer, offset, trim, extend, break, arrays and NURBS in main thread and worker", async () => {
+  const rect = (x: number, y: number, w: number, h: number) => [
+    { x, y },
+    { x: x + w, y },
+    { x: x + w, y: y + h },
+    { x, y: y + h },
+  ];
+  const quarterArc = {
+    degree: 2,
+    knots: [0, 0, 0, 1, 1, 1],
+    controls: [
+      { x: 1, y: 0, z: 0, w: 1 },
+      { x: 1, y: 1, z: 0, w: Math.SQRT1_2 },
+      { x: 0, y: 1, z: 0, w: 1 },
+    ],
+  };
+  const diagLine = {
+    degree: 1,
+    knots: [0, 0, 1, 1],
+    controls: [
+      { x: 0, y: 0, z: 0, w: 1 },
+      { x: 1, y: 1, z: 0, w: 1 },
+    ],
+  };
+
+  using engine = await cadaver(await wasm(), { maxDrawings: 1 });
+  expect(() => engine.geom2d(null as any)).toThrow();
+  expect(() => engine.geom2d({ op: "unknown_op" })).toThrow();
+
+  const a = rect(0, 0, 4, 4);
+  const b = rect(2, 0, 4, 4);
+  const u = engine.geom2d({ op: "union", a, b });
+  const inter = engine.geom2d({ op: "intersection", a, b });
+  const diff = engine.geom2d({ op: "difference", a, b });
+  expect(u.area).toBeCloseTo(24, 12);
+  expect(u.vertex_count).toBe(8);
+  expect(inter.area).toBeCloseTo(8, 12);
+  expect(diff.area).toBeCloseTo(8, 12);
+
+  const l1 = { x1: 0, y1: 0, x2: 50, y2: 0 };
+  const l2 = { x1: 0, y1: 0, x2: 0, y2: 50 };
+  const f = engine.geom2d({ op: "fillet", line1: l1, line2: l2, radius: 10 });
+  expect(f.has_arc).toBe(true);
+  expect(f.arc.cx).toBeCloseTo(10, 9);
+  expect(f.arc.cy).toBeCloseTo(10, 9);
+  expect(f.arc.r).toBeCloseTo(10, 9);
+  expect(Math.hypot(f.line1.x1 - f.arc.cx, f.line1.y1 - f.arc.cy)).toBeCloseTo(10, 9);
+  expect(Math.hypot(f.line2.x1 - f.arc.cx, f.line2.y1 - f.arc.cy)).toBeCloseTo(10, 9);
+
+  const ch = engine.geom2d({ op: "chamfer", line1: l1, line2: l2, dist1: 5, dist2: 12 });
+  expect(Math.hypot(ch.bevel.x2 - ch.bevel.x1, ch.bevel.y2 - ch.bevel.y1)).toBeCloseTo(13, 9);
+
+  const sq = rect(0, 0, 10, 10);
+  const inward = engine.geom2d({ op: "offset", points: sq, distance: 1, closed: true, miter_limit: 4 });
+  const outward = engine.geom2d({ op: "offset", points: sq, distance: -2, closed: true, miter_limit: 4 });
+  expect(inward.closed).toBe(true);
+  expect(inward.area).toBeCloseTo(64, 9);
+  expect(outward.area).toBeCloseTo(196, 9);
+
+  const base = { x1: 0, y1: 0, x2: 10, y2: 0 };
+  const trimmed = engine.geom2d({
+    op: "trim",
+    line: base,
+    pick: { x: 5, y: 0 },
+    cutter_lines: [
+      { x1: 3, y1: -5, x2: 3, y2: 5 },
+      { x1: 7, y1: -5, x2: 7, y2: 5 },
+    ],
+    cutter_circles: [],
+  });
+  expect(trimmed.segments.length).toBe(2);
+  expect(trimmed.segments[0].x2).toBeCloseTo(3, 9);
+  expect(trimmed.segments[1].x1).toBeCloseTo(7, 9);
+
+  const ext = engine.geom2d({
+    op: "extend",
+    line: { x1: 0, y1: 0, x2: 5, y2: 0 },
+    extend_end: true,
+    cutter_lines: [],
+    cutter_circles: [{ cx: 15, cy: 0, r: 3 }],
+  });
+  expect(ext.segment.x2).toBeCloseTo(12, 9);
+
+  const broken = engine.geom2d({
+    op: "break_line",
+    line: base,
+    p1: { x: 2, y: 0 },
+    p2: { x: 6, y: 0 },
+  });
+  expect(broken.segments.length).toBe(2);
+  expect(broken.segments[0].x2).toBeCloseTo(2, 9);
+  expect(broken.segments[1].x1).toBeCloseTo(6, 9);
+
+  const rectArr = engine.geom2d({
+    op: "array_rect",
+    segments: [{ x1: 0, y1: 0, x2: 2, y2: 0 }],
+    rows: 3,
+    cols: 4,
+    row_spacing: 10,
+    col_spacing: 20,
+  });
+  expect(rectArr.segments.length).toBe(11);
+  expect(rectArr.segments[10].x1).toBeCloseTo(60, 9);
+
+  const polarArr = engine.geom2d({
+    op: "array_polar",
+    segments: [{ x1: 10, y1: 0, x2: 12, y2: 0 }],
+    center: { x: 0, y: 0 },
+    count: 6,
+    total_angle_deg: 360,
+    rotate_items: true,
+  });
+  expect(polarArr.segments.length).toBe(5);
+  expect(polarArr.segments[2].x1).toBeCloseTo(-10, 9);
+
+  const mid = engine.geom2d({ op: "nurbs_eval", curve: quarterArc, u: 0.5 });
+  expect(mid.x).toBeCloseTo(Math.SQRT1_2, 12);
+  expect(mid.y).toBeCloseTo(Math.SQRT1_2, 12);
+
+  const split = engine.geom2d({ op: "nurbs_split", curve: quarterArc, u: 0.375 });
+  expect(split.left.knots.length).toBe(6);
+  expect(split.right.knots.length).toBe(6);
+  const orig = engine.geom2d({ op: "nurbs_eval", curve: quarterArc, u: 0.25 });
+  const left = engine.geom2d({ op: "nurbs_eval", curve: split.left, u: 0.25 });
+  expect(left.x).toBeCloseTo(orig.x, 12);
+  expect(left.y).toBeCloseTo(orig.y, 12);
+
+  const hits = engine.geom2d({ op: "nurbs_intersect", curve: quarterArc, curve_b: diagLine, tolerance: 1e-7 });
+  expect(hits.points.length).toBe(1);
+  expect(hits.points[0].x).toBeCloseTo(Math.SQRT1_2, 7);
+  expect(hits.points[0].y).toBeCloseTo(Math.SQRT1_2, 7);
+  expect(engine.stats().drawings).toBe(0);
+
+  await using w = await worker(await wasm(), { maxDrawings: 1 });
+  const wu = await w.geom2d({ op: "union", a, b });
+  expect(wu.area).toBeCloseTo(24, 12);
+  expect((await w.stats()).drawings).toBe(0);
+});
+
+test("MCP stdio geom2d evaluates booleans, fillet, offset and NURBS split without modifying the drawing", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { dirname, join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "cadaver-mcp-geom2d-"));
+  const file = join(dir, "drawing.dxf");
+  const rect = (x: number, y: number, w: number, h: number) => [
+    { x, y },
+    { x: x + w, y },
+    { x: x + w, y: y + h },
+    { x, y: y + h },
+  ];
+  const quarterArc = {
+    degree: 2,
+    knots: [0, 0, 0, 1, 1, 1],
+    controls: [
+      { x: 1, y: 0, z: 0, w: 1 },
+      { x: 1, y: 1, z: 0, w: Math.SQRT1_2 },
+      { x: 0, y: 1, z: 0, w: 1 },
+    ],
+  };
+  try {
+    await Bun.write(file, bytes);
+    const script = join(dirname(process.env.CADAVER_WASM ?? "dist/cadaver.wasm"), "mcp.js");
+    const call = (id: number, name: string, args: unknown) => ({ id, method: "tools/call", params: { name, arguments: args } });
+    const frames = [
+      { id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } } },
+      { id: 2, method: "tools/list" },
+      call(3, "geom2d", { op: "union", a: rect(0, 0, 4, 4), b: rect(2, 0, 4, 4) }),
+      call(4, "geom2d", { op: "difference", a: rect(0, 0, 4, 4), b: rect(2, 0, 4, 4) }),
+      call(5, "geom2d", { op: "fillet", line1: { x1: 0, y1: 0, x2: 50, y2: 0 }, line2: { x1: 0, y1: 0, x2: 0, y2: 50 }, radius: 10 }),
+      call(6, "geom2d", { op: "offset", points: rect(0, 0, 10, 10), distance: 1, closed: true }),
+      call(7, "geom2d", { op: "nurbs_split", curve: quarterArc, u: 0.375 }),
+      call(8, "geom2d", { op: "nurbs_eval", curve: quarterArc, u: 0.25 }),
+      call(9, "geom2d", { op: "bad_op" }),
+      call(10, "geom2d", { op: "union", a: rect(0, 0, 4, 4), b: rect(2, 0, 4, 4), extra: 1 }),
+    ];
+    const run = Bun.spawnSync(["node", script, file], {
+      stdin: Buffer.from(frames.map(f => JSON.stringify({ jsonrpc: "2.0", ...f })).join("\n") + "\n"),
+    });
+    expect(run.exitCode).toBe(0);
+    const replies = run.stdout.toString().trim().split("\n").map(s => JSON.parse(s));
+    const jsonOf = (id: number) => JSON.parse(replies.find(r => r.id === id).result.content[0].text);
+
+    const toolList = replies.find(r => r.id === 2).result.tools;
+    expect(toolList.length).toBe(9);
+    const geomTool = toolList.find((t: any) => t.name === "geom2d");
+    expect(geomTool.annotations).toEqual({ readOnlyHint: true, openWorldHint: false });
+    expect(geomTool.inputSchema.additionalProperties).toBe(false);
+
+    expect(jsonOf(3).area).toBeCloseTo(24, 12);
+    expect(jsonOf(4).area).toBeCloseTo(8, 12);
+    const f = jsonOf(5);
+    expect(f.has_arc).toBe(true);
+    expect(Math.hypot(f.line1.x1 - f.arc.cx, f.line1.y1 - f.arc.cy)).toBeCloseTo(10, 9);
+    expect(Math.hypot(f.line2.x1 - f.arc.cx, f.line2.y1 - f.arc.cy)).toBeCloseTo(10, 9);
+    expect(jsonOf(6).area).toBeCloseTo(64, 9);
+    const split = jsonOf(7);
+    expect(split.left.knots.length).toBe(6);
+    expect(split.right.knots.length).toBe(6);
+    const origPt = jsonOf(8);
+    expect(origPt.x * origPt.x + origPt.y * origPt.y).toBeCloseTo(1, 12);
+    expect(replies.find(r => r.id === 9).result.isError).toBe(true);
+    expect(replies.find(r => r.id === 10).result.isError).toBe(true);
+    expect(new Uint8Array(await Bun.file(file).arrayBuffer())).toEqual(bytes);
   } finally {
     rmSync(dir, { recursive: true });
   }

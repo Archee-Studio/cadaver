@@ -40,6 +40,23 @@ svg = edited.svg(1280, 720)
 pdf = edited.pdf(612.0, 792.0)
 png = edited.png(1024, 768)
 glb = edited.glb()
+
+import json
+
+draft_doc, built = cadaver.build_draft(json.dumps([
+    {"op": "line", "p1": [0, 0, 0], "p2": [3, 0, 0]},
+]))
+solved = draft_doc.solve_constraints(json.dumps({
+    "constraints": [
+        {"kind": "fixed", "a": built["handles"][0], "first": 0, "value": 0, "value2": 0},
+        {"kind": "distance", "a": built["handles"][0], "value": 5},
+    ]
+}))
+union = cadaver.geom2d(json.dumps({
+    "op": "union",
+    "a": [{"x": 0, "y": 0}, {"x": 4, "y": 0}, {"x": 4, "y": 4}, {"x": 0, "y": 4}],
+    "b": [{"x": 2, "y": 0}, {"x": 6, "y": 0}, {"x": 6, "y": 4}, {"x": 2, "y": 4}],
+}))
 ```
 
 ## Thread safety and parallelism
@@ -58,6 +75,6 @@ with ThreadPoolExecutor(max_workers=8) as pool:
 
 ## Reference
 
-[The type stubs](../../sdk/python/python/cadaver/__init__.pyi) list arguments, defaults and return types. `cadaver.read` accepts bytes directly. `convert_bytes` returns the output and a dictionary with formats and byte counts. For damaged drawings, `recover_bytes` returns a document and recovery report.
+[The type stubs](../../sdk/python/python/cadaver/__init__.pyi) list arguments, defaults and return types. `cadaver.read` accepts bytes directly. `convert_bytes` returns the output and a dictionary with formats and byte counts. For damaged drawings, `recover_bytes` returns a document and recovery report. `build_draft`, `doc.solve_constraints` and `geom2d` accept `str` or `bytes` JSON and release the GIL while running.
 
 `render_png` uses the CPU. On macOS, `doc.gpu(1024, 768)` returns PNG bytes from Metal. A missing device or unsupported platform raises `cadaver.CadaverError`. See [plot limits](../io/plot.md#on-the-graphics-card).
