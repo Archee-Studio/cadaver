@@ -1,6 +1,6 @@
 # The browser page
 
-[cadaver.archee.studio](https://cadaver.archee.studio) opens a DWG or DXF with the [Wasm bundle](sdk/blood.md#wasm). The drawing stays on the computer. `web/headers.txt` allows connections to the page's own address only.
+[cadaver.archee.studio](https://cadaver.archee.studio) opens a DWG or DXF with the [Wasm bundle](../sdk/blood.md#wasm). The drawing stays on the computer. `web/headers.txt` allows connections to the page's own address only.
 
 | File | Does |
 | --- | --- |

@@ -1,0 +1,333 @@
+namespace command
+
+priv fn run_bench_simd_dxf(
+    path: str,
+    move raw: Vec<u8>,
+    iters_in: u64,
+) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let iters: u64 = if iters_in > 0u64 { iters_in } else { 1u64 }
+    let file_bytes: u64 = raw.len()
+
+    let alloc_before: u64 = std.perf.heap_allocs()
+    let bytes_before: u64 = std.perf.heap_bytes()
+    let doc_warm: model.doc.CadDocument = dxf.simd.read(raw.view_of())
+    let open_allocs: u64 = std.perf.heap_allocs() - alloc_before
+    let open_heap_bytes: u64 = std.perf.heap_bytes() - bytes_before
+    let _ = doc_warm.entity_count().black_box()
+    doc_warm = model.doc.CadDocument.new()
+
+    let simd_ns: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let doc: model.doc.CadDocument = move doc_warm
+    let r: u64 = 0u64
+    while r < iters {
+        let t0: u64 = std.perf.now_ns()
+        let d_i: model.doc.CadDocument = dxf.simd.read(raw.view_of())
+        let dt: u64 = std.perf.now_ns() - t0
+        let _ = d_i.entity_count().black_box()
+        simd_ns.push(dt)
+        if r + 1u64 == iters {
+            doc = move d_i
+        }
+        r = r + 1u64
+    }
+    sort_u64(mut simd_ns)
+
+    let par_ns: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let par_count: u64 = 0u64
+    let pw: model.doc.CadDocument = dxf.simd.read_parallel(raw.view_of())
+    let _ = pw.entity_count().black_box()
+    r = 0u64
+    while r < iters {
+        let t0: u64 = std.perf.now_ns()
+        let pd: model.doc.CadDocument = dxf.simd.read_parallel(raw.view_of())
+        let dt: u64 = std.perf.now_ns() - t0
+        par_count = pd.entity_count().black_box()
+        par_ns.push(dt)
+        r = r + 1u64
+    }
+    sort_u64(mut par_ns)
+
+    let entity_count: u64 = doc.entity_count()
+    let bb: model.types.BBox3 = doc.drawing_bbox()
+    let tb0: u64 = std.perf.now_ns()
+    let bvh: model.bvh.Morton = model.bvh.Morton.build(doc)
+    let bvh_build_ns: u64 = std.perf.now_ns() - tb0
+
+    let span_x: f64 = if bb.valid { bb.max_x - bb.min_x } else { 1.0 }
+    let span_y: f64 = if bb.valid { bb.max_y - bb.min_y } else { 1.0 }
+    let q_w: f64 = span_x * 0.1
+    let q_h: f64 = span_y * 0.1
+    let min_x: f64 = if bb.valid { bb.min_x } else { 0.0 }
+    let min_y: f64 = if bb.valid { bb.min_y } else { 0.0 }
+    let min_z: f64 = if bb.valid { bb.min_z } else { 0.0 }
+    let max_z: f64 = if bb.valid { bb.max_z } else { 0.0 }
+
+    let q_hits: u64 = 0u64
+    let tq0: u64 = std.perf.now_ns()
+    let qi: u64 = 0u64
+    while qi < 200u64 {
+        let fx: f64 = ((qi % 20u64).to_f64()) / 20.0
+        let fy: f64 = ((qi / 20u64).to_f64()) / 10.0
+        let qx: f64 = min_x + span_x * fx
+        let qy: f64 = min_y + span_y * fy
+        let qbox: model.types.BBox3 = model.types.BBox3.from_bounds(
+            qx,
+            qy,
+            min_z,
+            qx + q_w,
+            qy + q_h,
+            max_z,
+        )
+        q_hits = q_hits + model.bvh.Morton.query_bbox(bvh, qbox)
+        qi = qi + 1u64
+    }
+    let bvh_q_ns: u64 = std.perf.now_ns() - tq0
+    let _ = q_hits.black_box()
+
+    doc.raw_source = move raw
+    let delta_ns: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let full_ns: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let written_delta: u64 = 0u64
+    let written_full: u64 = 0u64
+
+    r = 0u64
+    while r < iters {
+        let t0: u64 = std.perf.now_ns()
+        doc.dirty_order.clear()
+        doc.translate_entity(0u64, 1.0, 2.0, 0.0)
+        let out_bytes: Vec<u8> = dxf.write.delta(doc)
+        let dt: u64 = std.perf.now_ns() - t0
+        written_delta = out_bytes.len().black_box()
+        delta_ns.push(dt)
+        r = r + 1u64
+    }
+    sort_u64(mut delta_ns)
+
+    r = 0u64
+    while r < iters {
+        let t0: u64 = std.perf.now_ns()
+        doc.translate_entity(0u64, 1.0, 2.0, 0.0)
+        let out_bytes: Vec<u8> = dxf.write.full(doc)
+        let dt: u64 = std.perf.now_ns() - t0
+        written_full = out_bytes.len().black_box()
+        full_ns.push(dt)
+        r = r + 1u64
+    }
+    sort_u64(mut full_ns)
+
+    let mid: u64 = iters / 2u64
+    let simd_ms: f64 = simd_ns[mid].to_f64() / 1000000.0
+    let par_ms: f64 = par_ns[mid].to_f64() / 1000000.0
+    let bvh_build_ms: f64 = bvh_build_ns.to_f64() / 1000000.0
+    let bvh_q_us: f64 = bvh_q_ns.to_f64() / 1000.0
+    let delta_ms: f64 = delta_ns[mid].to_f64() / 1000000.0
+    let full_ms: f64 = full_ns[mid].to_f64() / 1000000.0
+    let peak_rss_kb: u64 = (std.perf.peak_rss_bytes() ?? 0u64) / 1024u64
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(640u64)
+    out.push_str("{\"path\":")
+    model.json.push_string(mut out, path)
+    out.push_str(",\"format\":\"dxf\",\"version\":\"")
+    out.push_str(model.types.DxfVersion.as_str(doc.version))
+    out.push_str("\",\"iters\":")
+    out.push_u64(iters)
+    out.push_str(",\"file_bytes\":")
+    out.push_u64(file_bytes)
+    out.push_str(",\"entity_count\":")
+    out.push_u64(entity_count)
+    out.push_str(",\"par_entity_count\":")
+    out.push_u64(par_count)
+    out.push_str(",\"simd_open_ms\":")
+    push_f64_fixed3(mut out, simd_ms)
+    out.push_str(",\"par_open_ms\":")
+    push_f64_fixed3(mut out, par_ms)
+    out.push_str(",\"open_allocs\":")
+    out.push_u64(open_allocs)
+    out.push_str(",\"open_heap_kb\":")
+    out.push_u64(open_heap_bytes / 1024u64)
+    out.push_str(",\"bvh_build_ms\":")
+    push_f64_fixed3(mut out, bvh_build_ms)
+    out.push_str(",\"bvh_200q_us\":")
+    push_f64_fixed3(mut out, bvh_q_us)
+    out.push_str(",\"bvh_200q_hits\":")
+    out.push_u64(q_hits)
+    out.push_str(",\"delta_save_ms\":")
+    push_f64_fixed3(mut out, delta_ms)
+    out.push_str(",\"full_save_ms\":")
+    push_f64_fixed3(mut out, full_ms)
+    out.push_str(",\"written_delta_bytes\":")
+    out.push_u64(written_delta)
+    out.push_str(",\"written_full_bytes\":")
+    out.push_u64(written_full)
+    out.push_str(",\"peak_rss_kb\":")
+    out.push_u64(peak_rss_kb)
+    out.push_str("}\n")
+
+    std.sys.Stdio.write_out(out.view_of())?
+    0u8
+}
+
+priv fn run_bench_simd_dwg(
+    path: str,
+    raw: Vec<u8>,
+    iters_in: u64,
+) -> u8 needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, dwg.read.Error, dwg.parallel.Error } {
+    let iters: u64 = if iters_in > 0u64 { iters_in } else { 1u64 }
+    let file_bytes: u64 = raw.len()
+
+    let alloc_before: u64 = std.perf.heap_allocs()
+    let bytes_before: u64 = std.perf.heap_bytes()
+    let doc_warm: model.doc.CadDocument = dwg.read.bytes(raw.view_of())?
+    let open_allocs: u64 = std.perf.heap_allocs() - alloc_before
+    let open_heap_bytes: u64 = std.perf.heap_bytes() - bytes_before
+    let _ = doc_warm.entity_count().black_box()
+    doc_warm = model.doc.CadDocument.new()
+
+    let seq_ns: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let doc: model.doc.CadDocument = move doc_warm
+    let r: u64 = 0u64
+    while r < iters {
+        let t0: u64 = std.perf.now_ns()
+        let d_i: model.doc.CadDocument = dwg.read.bytes(raw.view_of())?
+        let dt: u64 = std.perf.now_ns() - t0
+        let _ = d_i.entity_count().black_box()
+        seq_ns.push(dt)
+        if r + 1u64 == iters {
+            doc = move d_i
+        }
+        r = r + 1u64
+    }
+    sort_u64(mut seq_ns)
+
+    let par_ns: Vec<u64> = Vec.with_capacity<u64>(iters)
+    let par_count: u64 = 0u64
+    let pw: model.doc.CadDocument = dwg.parallel.read(raw.view_of(), 8u64)?
+    let _ = pw.entity_count().black_box()
+    r = 0u64
+    while r < iters {
+        let t0: u64 = std.perf.now_ns()
+        let pd: model.doc.CadDocument = dwg.parallel.read(raw.view_of(), 8u64)?
+        let dt: u64 = std.perf.now_ns() - t0
+        par_count = pd.entity_count().black_box()
+        par_ns.push(dt)
+        r = r + 1u64
+    }
+    sort_u64(mut par_ns)
+
+    let lazy_ok: bool = false
+    let lazy_handles: u64 = 0u64
+    let lazy_open_ns: u64 = 0u64
+    try {
+        let tl0: u64 = std.perf.now_ns()
+        let lidx: dwg.lazy.Index = dwg.lazy.Index.open(raw.view_of())?
+        lazy_open_ns = std.perf.now_ns() - tl0
+        lazy_handles = dwg.lazy.Index.handle_count(lidx).black_box()
+        lazy_ok = true
+    } catch {
+        dwg.headers.Error { msg: _ } => {
+            lazy_ok = false
+            lazy_handles = 0u64
+        }
+    }
+
+    let patch_handle: u64 = pick_patch_handle(doc)
+    let ops: Vec<dwg.delta.PatchOp> = Vec.new<dwg.delta.PatchOp>()
+    ops.push(dwg.delta.PatchOp {
+        handle: patch_handle,
+        dx: 1.0,
+        dy: 2.0,
+        dz: 0.0,
+    })
+    let patch_ok: bool = false
+    let patch_bytes: u64 = 0u64
+    let patch_ns: Vec<u64> = Vec.with_capacity<u64>(iters)
+    r = 0u64
+    while r < iters {
+        try {
+            let tp0: u64 = std.perf.now_ns()
+            let pbuf: Vec<u8> = dwg.delta.patch_translate(raw.view_of(), ops.view_of())?
+            let dt: u64 = std.perf.now_ns() - tp0
+            patch_bytes = pbuf.len().black_box()
+            patch_ns.push(dt)
+            patch_ok = true
+        } catch {
+            dwg.delta.Error { msg: _ } => {
+                break
+            }
+        }
+        r = r + 1u64
+    }
+    let patch_ms: f64 = if patch_ns.len() > 0u64 {
+        sort_u64(mut patch_ns)
+        patch_ns[patch_ns.len() / 2u64].to_f64() / 1000000.0
+    } else {
+        0.0
+    }
+
+    let mid: u64 = iters / 2u64
+    let seq_ms: f64 = seq_ns[mid].to_f64() / 1000000.0
+    let par_ms: f64 = par_ns[mid].to_f64() / 1000000.0
+    let lazy_ms: f64 = lazy_open_ns.to_f64() / 1000000.0
+    let peak_rss_kb: u64 = (std.perf.peak_rss_bytes() ?? 0u64) / 1024u64
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(640u64)
+    out.push_str("{\"path\":")
+    model.json.push_string(mut out, path)
+    out.push_str(",\"format\":\"dwg\",\"version\":\"")
+    out.push_str(model.types.DxfVersion.as_str(doc.version))
+    out.push_str("\",\"iters\":")
+    out.push_u64(iters)
+    out.push_str(",\"file_bytes\":")
+    out.push_u64(file_bytes)
+    out.push_str(",\"entity_count\":")
+    out.push_u64(doc.entity_count())
+    out.push_str(",\"par_entity_count\":")
+    out.push_u64(par_count)
+    out.push_str(",\"seq_open_ms\":")
+    push_f64_fixed3(mut out, seq_ms)
+    out.push_str(",\"par_open_ms\":")
+    push_f64_fixed3(mut out, par_ms)
+    out.push_str(",\"open_allocs\":")
+    out.push_u64(open_allocs)
+    out.push_str(",\"open_heap_kb\":")
+    out.push_u64(open_heap_bytes / 1024u64)
+    out.push_str(",\"lazy_open_ok\":")
+    out.push_str(if lazy_ok { "true" } else { "false" })
+    out.push_str(",\"lazy_open_ms\":")
+    push_f64_fixed3(mut out, lazy_ms)
+    out.push_str(",\"lazy_handles\":")
+    out.push_u64(lazy_handles)
+    out.push_str(",\"patch_handle\":\"0x")
+    out.push_hex(patch_handle, 1u64, std.enc.Case.Lower)
+    out.push_str("\",\"delta_patch_ok\":")
+    out.push_str(if patch_ok { "true" } else { "false" })
+    out.push_str(",\"delta_patch_ms\":")
+    push_f64_fixed3(mut out, patch_ms)
+    out.push_str(",\"delta_patch_bytes\":")
+    out.push_u64(patch_bytes)
+    out.push_str(",\"handles_checksum\":\"")
+    push_hex_lower16(mut out, doc.handles_checksum())
+    out.push_str("\",\"peak_rss_kb\":")
+    out.push_u64(peak_rss_kb)
+    out.push_str("}\n")
+
+    std.sys.Stdio.write_out(out.view_of())?
+    0u8
+}
+
+priv fn run_bench_simd(
+    path: str,
+    iters: u64,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, dwg.read.Error, dwg.parallel.Error } {
+    let raw: Vec<u8> = std.sys.Fs.read(path)?
+    if dxf.binary.is_binary(raw.view_of()) {
+        std.sys.Stdio.eprintln("This benchmark expects text DXF or DWG input.")
+        return 1u8
+    }
+    if is_dwg_input(path, raw.view_of()) {
+        run_bench_simd_dwg(path, raw, iters)?
+    } else {
+        run_bench_simd_dxf(path, move raw, iters)?
+    }
+    0u8
+}

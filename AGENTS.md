@@ -20,18 +20,18 @@ Change the documentation in the same pull request when a decision changes.
 | `pkg/edit` | every change a person can make to a drawing |
 | `pkg/plot` | the drawing as it prints |
 | `pkg/gpu` | the drawing on the graphics card, optional |
-| `pkg/sdk` | the high-level capability-free Blood SDK facade (`caps: []`) |
+| `pkg/api` | shared drawing operations, published as the Blood package `sdk` (`caps: []`) |
 | `pkg/ffi` | the C-ABI staticlib export layer (`--emit staticlib --rt-prefix cadaver_rt`), pure Blood |
 | `sdk/rust` | thin safe Rust wrapper crates (`cadaver-sys`, `cadaver-rs`) linking `libcadaver.a` in-process |
 | `sdk/python` | native Python 3.14 extension (`PyO3` + `maturin`) wrapping `cadaver-rs` with GIL release |
 | `pkg/aec` | Civil 3D and AEC static catalog tables shared by `dwg` and `civil` |
-| `plugin` | the plugin for six coding agents. `skills/cadaver/SKILL.md` is its only instruction text, and the two catalogs in `.claude-plugin` and `.agents/plugins` point to it |
-| `web` | [cadaver.archee.studio](https://cadaver.archee.studio), the page that opens a drawing in the browser. [docs/web.md](docs/web.md) says how it works |
+| `plugin` | the plugin for six coding agents. `skills/cadaver/SKILL.md` is its only instruction text, and the catalog in `.claude-plugin` points to it |
+| `web` | [cadaver.archee.studio](https://cadaver.archee.studio), the page that opens a drawing in the browser. [docs/dev/web.md](docs/dev/web.md) says how it works |
 | `bench` | Linux reader measurements, raw samples and reproduction steps |
-| `examples/headless-pipeline` | 100k-entity headless open, query, binary delta patch, diff, and plot showcase |
-| `examples/entity-atlas` | full CAD entity gallery matching acadrust's entity atlas |
-| `examples/gpu-plot` | the Metal CLI entry and offscreen PNG example for macOS |
-| `examples/wgpu-plot` | the wgpu CLI entry and example, the only package that links wgpu-native |
+| `bench/pipeline` | 100k-entity headless open, query, binary delta patch, diff, and plot showcase |
+| `bench/atlas` | full CAD entity gallery matching acadrust's entity atlas |
+| `app/metal` | the Metal CLI entry and offscreen PNG example for macOS |
+| `app/wgpu` | the wgpu CLI entry and example, the only package that links wgpu-native |
 | `docs` | how each part works |
 
 ## Read before you change
@@ -43,8 +43,8 @@ Change the documentation in the same pull request when a decision changes.
 | what a record keeps | [docs/model/entities.md](docs/model/entities.md), [docs/model/solids.md](docs/model/solids.md) |
 | a record | [docs/model/records.md](docs/model/records.md) |
 | Civil 3D, Architecture or subassemblies | [docs/aec/civil.md](docs/aec/civil.md), [docs/aec/architecture.md](docs/aec/architecture.md), [docs/aec/subassembly.md](docs/aec/subassembly.md) |
-| anything ported from acadrust | [docs/port.md](docs/port.md), and run `just progress` |
-| a version or a release | [docs/release.md](docs/release.md) |
+| anything ported from acadrust | [docs/dev/port.md](docs/dev/port.md), and run `just progress` |
+| a version or a release | [docs/dev/release.md](docs/dev/release.md) |
 
 ## Around it
 
@@ -57,7 +57,7 @@ Change the documentation in the same pull request when a decision changes.
 
 ## Rules
 
-- All CAD core packages (`app`, `pkg/*`, `bench/*`, `examples/*`) are 100% pure Blood — zero C files, zero Rust in `pkg/`. Only `pkg/gpu` (system graphics library), `examples/wgpu-plot` (links wgpu-native) and `pkg/ffi` (C-ABI staticlib export surface) declare `ffi`, and `app` does not depend on any of them. `sdk/rust` and `sdk/python` hold optional thin host bindings over `pkg/ffi`.
+- All CAD core packages (`app`, `pkg/*`, `app/*`, `bench/*`) are 100% pure Blood — zero C files, zero Rust in `pkg/`. Only `app/metal`, `pkg/gpu` (system graphics library), `app/wgpu` (links wgpu-native) and `pkg/ffi` (C-ABI staticlib export surface) declare `ffi`, and the CPU entry does not depend on any of them. `sdk/rust` and `sdk/python` hold optional thin host bindings over `pkg/ffi`.
 - Only `app` can touch files in production. The benchmark reads its input before timing. Every package in `pkg` works on bytes it is given, so a bad drawing can do nothing else.
 - A drawing is untrusted. It can be wrong, huge or hostile, and it must never crash Cadaver.
 - What Cadaver does not understand, it keeps and writes back unchanged.
@@ -69,7 +69,7 @@ Change the documentation in the same pull request when a decision changes.
 
 ## Progress
 
-`just progress` is the only source for how far the port is. A pull request that changes a file's state changes its row in `docs/port.tsv`. Do not prove a `done` row again.
+`just progress` is the only source for how far the port is. A pull request that changes a file's state changes its row in `docs/dev/port.tsv`. Do not prove a `done` row again.
 
 ## Check
 

@@ -25,11 +25,11 @@ cadaver audit moved.dxf
 
 Or [open a drawing in your browser](https://cadaver.archee.studio). It is not uploaded.
 
-[Downloads](https://github.com/Archee-Studio/cadaver/releases) include the CLI and SDKs. [Install Cadaver](docs/release.md#install) or [set up your agent](docs/sdk/agents.md). This is a research preview. Keep the original and check the copy in a second reader. A successful conversion can still list omissions under `not_written`.
+[Downloads](https://github.com/Archee-Studio/cadaver/releases) include the CLI and SDKs. [Install Cadaver](docs/dev/release.md#install) or [set up your agent](docs/sdk/agents.md). This is a research preview. Keep the original and check the copy in a second reader. A successful conversion can still list omissions under `not_written`.
 
 To build this branch, install Blood 0.0.30 and just, then run `blood pkg fetch && just build` and use `./cadaver`. [GPU options](docs/io/plot.md#on-the-graphics-card) apply to the source build.
 
-[Limits](docs/release.md) · [Read and write by version](docs/io/files.md) · [Editing](docs/io/files.md#editing-from-the-command-line) · [Layouts and viewports](docs/io/plot.md#layouts-and-viewports) · [Blood](docs/sdk/blood.md) · [Wasm and MCP](docs/sdk/blood.md#wasm) · [Rust and C](docs/sdk/rust.md) · [Python](docs/sdk/python.md) · [Benchmarks](docs/dev/benchmarks.md)
+[Limits](docs/dev/release.md) · [Read and write by version](docs/io/files.md) · [Editing](docs/io/files.md#editing-from-the-command-line) · [Layouts and viewports](docs/io/plot.md#layouts-and-viewports) · [Blood](docs/sdk/blood.md) · [Wasm and MCP](docs/sdk/blood.md#wasm) · [Rust and C](docs/sdk/rust.md) · [Python](docs/sdk/python.md) · [Benchmarks](docs/dev/benchmarks.md)
 
 ## Somebody has to open it.
 

@@ -1,12 +1,18 @@
 # Agents
 
-For edits, [install Cadaver](../release.md#install) and run `cadaver parity --help` in the agent’s shell. Expect drawing commands. A WebDAV client has the same name.
+For edits, [install Cadaver](../dev/release.md#install) and run `cadaver parity --help` in the agent’s shell. Expect drawing commands. A WebDAV client has the same name.
 
 For read-only tools on one drawing, skip to [MCP](#mcp).
 
 ## Install
 
-Each plugin loads the same [skill](../../plugin/skills/cadaver/SKILL.md). Run one row. Review the [plugin](../../plugin) before using Grok’s `--trust`, which skips confirmation.
+Install the [skill](../../plugin/skills/cadaver/SKILL.md) with [skills.sh](https://skills.sh/docs) or choose one plugin below. Both use the same instructions.
+
+```sh
+npx skills add Archee-Studio/cadaver --skill cadaver
+```
+
+Review the [plugin](../../plugin) before using Grok’s `--trust`, which skips confirmation.
 
 | Agent | Install |
 | --- | --- |
@@ -53,5 +59,5 @@ User settings follow you across projects. Remove the entry with `codex mcp remov
 ## Add an agent
 
 1. Point the client at the [skill](../../plugin/skills/cadaver/SKILL.md) or the [plugin manifest](../../plugin/plugin.json). Keep one copy of the instructions.
-2. For marketplace installs, follow the [Codex](../../.agents/plugins/marketplace.json) or [Claude](../../.claude-plugin/marketplace.json) catalog. Both point to `./plugin`. Only add an [adapter](../../plugin/opencode.ts) if the client needs one.
+2. Use the [shared catalog](../../.claude-plugin/marketplace.json) for Claude Code, Codex and Muse Code. It points to `./plugin`. Add an [adapter](../../plugin/opencode.ts) only when a client needs one.
 3. In a clean profile, check discovery, run the count above and compare the original bytes. Test MCP with a path containing spaces. Record installation and task results separately.

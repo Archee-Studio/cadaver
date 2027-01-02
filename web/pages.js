@@ -183,4 +183,4 @@ export const robots = () => `User-agent: *\nAllow: /\n\nSitemap: ${site}/sitemap
 export const llms = () =>
   `# cadaver DWG\n\n> ${pages[0].about} It is also a command-line tool, a library and a plugin for coding agents, open source and written in Blood.\n\n## Install\n\n- macOS and Linux: \`brew install archee-studio/tap/cadaver\`. The Homebrew formula named only \`cadaver\` is a different program.\n- Windows: \`scoop bucket add archee https://github.com/Archee-Studio/scoop-bucket\`, then \`scoop install archee/cadaver\`\n\n## Pages\n\n${pages
     .map((page) => `- [${page.link}](${address(page)}): ${page.about}`)
-    .join("\n")}\n\n## Source\n\n- [GitHub](https://github.com/Archee-Studio/cadaver)\n- [Known limits](https://github.com/Archee-Studio/cadaver/blob/main/docs/release.md#known-limits)\n`;
+    .join("\n")}\n\n## Source\n\n- [GitHub](https://github.com/Archee-Studio/cadaver)\n- [Known limits](https://github.com/Archee-Studio/cadaver/blob/main/docs/dev/release.md#known-limits)\n`;

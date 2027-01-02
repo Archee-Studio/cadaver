@@ -1,13 +1,30 @@
 const shader = `
 @group(0) @binding(0) var<storage,read> lines: array<vec4f>;
-@group(0) @binding(1) var<uniform> box: vec4f;
+struct Window {
+  bounds: vec4f,
+  pick: vec4f,
+}
+@group(0) @binding(1) var<uniform> window: Window;
 @group(0) @binding(2) var<storage,read_write> mask: array<atomic<u32>>;
 @compute @workgroup_size(64)
 fn selectLines(@builtin(global_invocation_id) id: vec3u) {
   let i = id.x;
   if (i >= arrayLength(&lines)) { return; }
   let p = lines[i];
+  let box = window.bounds;
   if (all(max(p.xy,p.zw) >= box.xy) && all(min(p.xy,p.zw) <= box.zw)) {
+    if (window.pick.w > 0.0) {
+      let delta = p.zw - p.xy;
+      let point = window.pick.xy - p.xy;
+      let extent = max(abs(delta.x), abs(delta.y));
+      if (extent > 1e-18 && extent < 1e18) {
+        let axis = delta / extent;
+        let scale = max(max(abs(p.x),abs(p.y)), max(abs(p.z),abs(p.w)));
+        let margin = 0.000008 * max(scale, extent);
+        let gap = abs(point.x * axis.y - point.y * axis.x);
+        if (gap > window.pick.z * length(axis) + margin) { return; }
+      }
+    }
     atomicOr(&mask[i / 32u], 1u << (i % 32u));
   }
 }`;
@@ -32,14 +49,17 @@ function upload(device, rows) {
   try {
     const { STORAGE, UNIFORM, COPY_DST, COPY_SRC, MAP_READ } = GPUBufferUsage;
     const lines = buffer(data.byteLength, STORAGE | COPY_DST);
-    const box = buffer(16, UNIFORM | COPY_DST);
+    const box = buffer(32, UNIFORM | COPY_DST);
     const mask = buffer(size, STORAGE | COPY_DST | COPY_SRC);
     const result = buffer(size, COPY_DST | MAP_READ);
     device.queue.writeBuffer(lines, 0, data);
     const group = device.createBindGroup({ layout: pipeline.getBindGroupLayout(0),
       entries: [lines, box, mask].map((buffer, binding) => ({ binding, resource: { buffer } })) });
-    async function scan(bounds) {
-      device.queue.writeBuffer(box, 0, new Float32Array(bounds));
+    async function scan(bounds, pick) {
+      const params = new Float32Array(8);
+      params.set(bounds);
+      if (pick) params.set(pick, 4);
+      device.queue.writeBuffer(box, 0, params);
       const encoder = device.createCommandEncoder();
       encoder.clearBuffer(mask);
       const pass = encoder.beginComputePass();
@@ -62,15 +82,17 @@ function upload(device, rows) {
 
 export async function view(drawing, device) {
   const { entities: rows } = await drawing.entities("LINE", "", 0, Number.MAX_SAFE_INTEGER);
-  let gpu = upload(device, rows);
+  let gpu;
+  try { gpu = upload(device, rows); }
+  catch { gpu = null; }
   let closed = false;
   let queue = Promise.resolve();
-  async function select(bounds) {
+  async function select(bounds, point) {
     if (closed) throw new Error("View is closed");
     if (!bounds.every(Number.isFinite) || bounds[0] > bounds[2] || bounds[1] > bounds[3]) throw new RangeError("Invalid bounds");
     let mask;
     if (gpu && bounds.every(n => Number.isFinite(Math.fround(n)))) {
-      const task = queue.then(() => gpu?.scan(bounds));
+      const task = queue.then(() => gpu?.scan(bounds, point));
       queue = task.catch(() => {});
       try { mask = await task; }
       catch { gpu?.close(); gpu = null; }
@@ -98,7 +120,7 @@ export async function view(drawing, device) {
     if (!Number.isFinite(radius) || radius < 0) throw new RangeError("Invalid radius");
     let hit = null;
     let gap = radius;
-    for (const { handle, start: [a,b], end: [u,v] } of await select([x-radius, y-radius, x+radius, y+radius])) {
+    for (const { handle, start: [a,b], end: [u,v] } of await select([x-radius, y-radius, x+radius, y+radius], [x, y, radius, 1])) {
       const dx = u-a, dy = v-b;
       const square = dx*dx + dy*dy;
       const t = square ? Math.min(1, Math.max(0, ((x-a)*dx + (y-b)*dy)/square)) : 0;

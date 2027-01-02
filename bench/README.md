@@ -26,7 +26,7 @@ From the repository root on Linux with Blood 0.0.24 installed, use a fresh direc
 ```sh
 blood pkg fetch
 blood build app --release -o /tmp/cadaver
-blood build examples/headless-pipeline --release -o /tmp/network
+blood build bench/pipeline --release -o /tmp/network
 blood build bench --release -o /tmp/measure
 dir=$(mktemp -d)
 /tmp/network --stress --out "$dir"

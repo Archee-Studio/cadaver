@@ -15,14 +15,14 @@ type State = keyof typeof meaning;
 type Row = { rust: string; lines: number; state: State; blood: string[]; proof: string; open: string };
 
 function parse() {
-  const [first, ...body] = readFileSync(join(root, "docs/port.tsv"), "utf8").trimEnd().split("\n");
+  const [first, ...body] = readFileSync(join(root, "docs/dev/port.tsv"), "utf8").trimEnd().split("\n");
   const problems: string[] = [];
-  if (first !== header) problems.push("docs/port.tsv has the wrong header");
+  if (first !== header) problems.push("docs/dev/port.tsv has the wrong header");
   const rows: Row[] = [];
   for (const text of body) {
     const [rust = "", lines = "", state = "", blood = "", proof = "", open = "", ...rest] = text.split("\t");
     const row = { rust, lines: Number(lines), state: state as State, blood: blood.split(" ").filter(Boolean), proof, open };
-    const bad = (why: string) => problems.push(`docs/port.tsv: ${rust || "a row"} ${why}`);
+    const bad = (why: string) => problems.push(`docs/dev/port.tsv: ${rust || "a row"} ${why}`);
     if (rest.length > 0 || !/^\d+$/.test(lines)) bad("needs six columns, with a line count in the second");
     if (!Object.hasOwn(meaning, state)) bad(`has the unknown state ${state}`);
     const last = rows.at(-1);
@@ -36,7 +36,7 @@ function parse() {
     if (state !== "done" && !open) bad("needs to say what is open");
     rows.push(row);
   }
-  if (rows.length !== total) problems.push(`docs/port.tsv has ${rows.length} rows for ${total} Rust files`);
+  if (rows.length !== total) problems.push(`docs/dev/port.tsv has ${rows.length} rows for ${total} Rust files`);
   return { rows, problems };
 }
 

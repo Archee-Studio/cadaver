@@ -1,6 +1,6 @@
 # Plotting
 
-`render-png`, `convert` to SVG, PDF or PNG, and `Drawing.open_plot` decode extended records. CPU plots use flat projections. Sheet viewports can remove hidden lines. See [known limits](../release.md#known-limits).
+`render-png`, `convert` to SVG, PDF or PNG, and `Drawing.open_plot` decode extended records. CPU plots use flat projections. Sheet viewports can remove hidden lines. See [known limits](../dev/release.md#known-limits).
 
 ## PNG and PDF export
 
@@ -162,11 +162,11 @@ just build
 
 On macOS, `just build` uses Metal. Elsewhere it builds the CPU command. `just build cadaver cpu` and `blood build app --release -o cadaver` need no graphics library on any platform. All three entry points use the same commands in `app/command`. Only the GPU entry points depend on `pkg/gpu`.
 
-For wgpu, download [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1) for your machine, check its SHA-256 against the release and extract its `lib` folder into `examples/wgpu-plot`. The shared library must be available when the process starts, even for CPU mode. Linux also needs a Vulkan driver for graphics. On macOS use `DYLD_LIBRARY_PATH` in place of `LD_LIBRARY_PATH`.
+For wgpu, download [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1) for your machine, check its SHA-256 against the release and extract its `lib` folder into `app/wgpu`. The shared library must be available when the process starts, even for CPU mode. Linux also needs a Vulkan driver for graphics. On macOS use `DYLD_LIBRARY_PATH` in place of `LD_LIBRARY_PATH`.
 
 ```sh
 just build cadaver wgpu
-LD_LIBRARY_PATH=examples/wgpu-plot/lib ./cadaver render-png plan.dwg plan.png 1600 1200 --renderer gpu
+LD_LIBRARY_PATH=app/wgpu/lib ./cadaver render-png plan.dwg plan.png 1600 1200 --renderer gpu
 ```
 
 PNG exports through the CLI and `Drawing.raster` accept 1 to 65,535 pixels per side and at most 268,435,456 pixels total. GPU exports upload the drawing once and draw tiles up to 4,096 pixels per side. Large embedded pictures use tiles with a one-pixel filtering border. Direct device textures still have a 16,384-pixel side limit. The host holds the full image.
@@ -186,7 +186,7 @@ blood build gpu_plot.main --release -o probe
 
 ```sh
 blood build wgpu_plot.main --release -o probe
-LD_LIBRARY_PATH=examples/wgpu-plot/lib ./probe --check
+LD_LIBRARY_PATH=app/wgpu/lib ./probe --check
 ```
 
 Exit code zero means the pixels matched. Record the adapter name printed by `gpu.Device.adapter()`. A wgpu result of `software` or `unknown adapter` leaves physical GPU support unverified. On Windows, put the wgpu DLL beside `probe.exe` and run `.\probe.exe --check`.
