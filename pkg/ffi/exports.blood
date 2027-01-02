@@ -155,18 +155,13 @@ pub fn cadaver_doc_query_bbox(
 ) -> i32 {
     provide { std.tasks.PoolTasks } {
         ctx_clear_err(ctx)
-        let (k0, k1) = key_mix(CACHE_QUERY_BBOX, 0xCBF29CE484222325u64, min_x.to_bits())
-        let (k0, k1) = key_mix(k0, k1, min_y.to_bits())
-        let (k0, k1) = key_mix(k0, k1, min_z.to_bits())
-        let (k0, k1) = key_mix(k0, k1, max_x.to_bits())
-        let (k0, k1) = key_mix(k0, k1, max_y.to_bits())
-        let (k0, k1) = key_mix(k0, k1, max_z.to_bits())
-        if try_serve_cached_u64(doc, k0, k1, mut out_handles, mut needed) is .Some(rc) { return rc }
+        let window = Window { bounds: [min_x.to_bits(), min_y.to_bits(), min_z.to_bits(), max_x.to_bits(), max_y.to_bits(), max_z.to_bits()] }
+        if cached_hits(doc, window, mut out_handles, mut needed) is .Some(rc) { return rc }
         let loaded = try { load_handle(doc, false, false)? }
             catch { e => return fail_status(ctx, e) }
         let q = model.types.BBox3 { min_x, min_y, min_z, max_x, max_y, max_z, valid: true }
         let found = query_bbox_handles(loaded.doc, q)
-        write_cached_u64(doc, k0, k1, found.view_of(), mut out_handles, mut needed)
+        save_hits(doc, window, move found, mut out_handles, mut needed)
     }
 }
 
@@ -254,6 +249,12 @@ pub fn cadaver_doc_save_bytes(ctx: u64, doc: u64, format: [u8], mut out: [u8], m
         if try_serve_cached(doc, k0, k1, mut out, mut needed) is .Some(rc) { return rc }
         let fmt = try { parse_utf8_arg(format, "format")? }
             catch { e => return fail_status(ctx, e) }
+        if fmt == "json" {
+            let raw = try { read_doc_data(doc)? } catch { e => return fail_status(ctx, e) }
+            let bytes = try { sdk.archive(raw.view_of())? }
+                catch { sdk.Error { msg } => { ctx_set_err(ctx, msg); return STATUS_PARSE } }
+            return write_cached(doc, k0, k1, bytes.view_of(), mut out, mut needed)
+        }
         let loaded = try { load_handle(doc, true, true)? }
             catch { e => return fail_status(ctx, e) }
         let saved = try { save_loaded(move loaded, fmt)? }
@@ -277,6 +278,12 @@ pub fn cadaver_convert_bytes(
             catch { e => return fail_status(ctx, e) }
         let fmt = try { parse_utf8_arg(format, "format")? }
             catch { e => return fail_status(ctx, e) }
+        if fmt == "json" {
+            let raw = try { unlock_bytes(data, pw)? } catch { e => return fail_status(ctx, e) }
+            let bytes = try { sdk.archive(raw.view_of())? }
+                catch { sdk.Error { msg } => { ctx_set_err(ctx, msg); return STATUS_PARSE } }
+            return write_out(bytes.view_of(), mut out, mut needed)
+        }
         let loaded = try { open_loaded(data, pw, true, true)? }
             catch { e => return fail_status(ctx, e) }
         let saved = try { save_loaded(move loaded, fmt)? }
@@ -377,21 +384,42 @@ pub fn cadaver_doc_render_pdf(ctx: u64, doc: u64, width: f64, height: f64, mut o
 
 @export("cadaver_doc_render_png")
 pub fn cadaver_doc_render_png(ctx: u64, doc: u64, width: u32, height: u32, bg_rgba: u32, mut out: [u8], mut needed: u64) -> i32 {
-    provide { std.tasks.PoolTasks } {
-        ctx_clear_err(ctx)
-        if width == 0u32 || height == 0u32 {
-            ctx_set_err(ctx, "width and height must be positive")
-            return STATUS_INVALID_ARG
-        }
-        let (k0, k1) = key_mix(CACHE_PNG, 0xCBF29CE484222325u64, width.to_u64())
-        let (k0, k1) = key_mix(k0, k1, height.to_u64())
-        let (k0, k1) = key_mix(k0, k1, bg_rgba.to_u64())
-        if try_serve_cached(doc, k0, k1, mut out, mut needed) is .Some(rc) { return rc }
-        let loaded = try { load_handle(doc, true, false)? }
-            catch { e => return fail_status(ctx, e) }
-        let png = render_png(loaded, width, height, bg_rgba)
-        write_cached(doc, k0, k1, png.view_of(), mut out, mut needed)
+    provide { std.tasks.PoolTasks, sdk.Accelerator.Offline } {
+        png(ctx, doc, width, height, bg_rgba, false, mut out, mut needed)
     }
+}
+
+@export("cadaver_doc_gpu")
+pub fn cadaver_doc_gpu(ctx: u64, doc: u64, width: u32, height: u32, bg_rgba: u32, mut out: [u8], mut needed: u64) -> i32 {
+    if std.os.macos() {
+        provide { std.tasks.PoolTasks, gpu.Mtl } {
+            provide { gpu.MetalRaster } {
+                png(ctx, doc, width, height, bg_rgba, true, mut out, mut needed)
+            }
+        }
+    } else {
+        ctx_set_err(ctx, "This library has no GPU renderer")
+        STATUS_UNSUPPORTED
+    }
+}
+
+priv fn png(ctx: u64, doc: u64, width: u32, height: u32, bg: u32, accelerated: bool, mut out: [u8], mut needed: u64) -> i32 needs { std.tasks.Tasks, sdk.Accelerator } {
+    ctx_clear_err(ctx)
+    if !sdk.pixels(width, height) {
+        ctx_set_err(ctx, "PNG dimensions must be 1 to 65535 pixels and at most 268435456 pixels in total")
+        return STATUS_INVALID_ARG
+    }
+    let key = if accelerated { CACHE_GPU } else { CACHE_PNG }
+    let (a, b) = key_mix(key, 0xCBF29CE484222325u64, width.to_u64())
+    let (a, b) = key_mix(a, b, height.to_u64())
+    let (a, b) = key_mix(a, b, bg.to_u64())
+    if try_serve_cached(doc, a, b, mut out, mut needed) is .Some(rc) { return rc }
+    let loaded = try { load_handle(doc, true, false)? }
+        catch { e => return fail_status(ctx, e) }
+    let renderer: sdk.Renderer = if accelerated { .Gpu } else { .Cpu }
+    let data = try { loaded.render_png(sdk.RasterOptions { width, height, background: bg, renderer })? }
+        catch { sdk.Error { msg } => { ctx_set_err(ctx, msg); return STATUS_UNSUPPORTED } }
+    write_cached(doc, a, b, data.view_of(), mut out, mut needed)
 }
 
 @export("cadaver_doc_export_glb")

@@ -1,18 +1,38 @@
 # Files
 
-| Format | Reads | Writes |
-| --- | --- | --- |
-| DWG | R10 to R2018 | `convert`: R12, R2000, R2004, R2007, R2010, R2013, R2018. `edit`: in place on R2004, R2010, R2013 and R2018 |
-| DXF | R12 to R2018, text and binary | text and binary, and R12 |
+| DWG | Code | Read | Convert to | Edit in place |
+| --- | --- | --- | --- | --- |
+| R10 | AC1006 | Yes | No | No |
+| R11 and R12 | AC1009 | Yes | `dwg-r12` | No |
+| R13 | AC1012 | Yes | `dwg-r13` | No |
+| R14 | AC1014 | Yes | `dwg-r14` | No |
+| 2000 | AC1015 | Yes | `dwg-ac15` | No |
+| 2004 | AC1018 | Yes | `dwg-ac18` | Yes |
+| 2007 | AC1021 | Yes | `dwg-ac21` | No |
+| 2010 | AC1024 | Yes | `dwg-ac24` | Yes |
+| 2013 | AC1027 | Yes | `dwg-ac27` | Yes |
+| 2018 | AC1032 | Yes | `dwg-ac32` | Yes |
+
+DXF reads text and binary from R12 through R2018. Use `dxf` for text, `dxf-binary` for binary, `dxf-delta` for source edits or `dxf-r12` for legacy text. Only R12 has a dedicated DXF version switch.
 
 [Known limits](release.md#known-limits) lists what a save can lose. See also [plotting](plot.md), [records and library calls](entities.md), [solids](solids.md) and [DXF](dxf.md).
 
-- A drawing is untrusted. Every length and count in a file is checked against the file before it is used.
-- A change should touch only what was asked, and a record Cadaver does not know should be kept where the output has a place for it.
-- A damaged drawing is refused by the ordinary commands or opens in part. `recover` reads as far as it can, with a list of what was lost.
-- When a file and its written specification disagree, the file made by the original program wins, and the reason goes in this folder.
+Start with `cadaver parity plan.dwg` for the version, entity counts and bounds. A damaged file can open in part. Use [recovery](#damaged-drawings) if the counts look wrong.
 
-The CLI requires a recognizable drawing header. Text DXF can start with a UTF-8 byte order mark or group 999 comments, followed by a named section or the EOF record. Group 999 comments may also appear between a SECTION marker and its name.
+Text DXF needs a named section or an EOF record. A UTF-8 byte order mark and group 999 comments may precede it. Comments can also separate SECTION from its name.
+
+## JSON
+
+```sh
+cadaver convert plan.dwg plan.json json
+cadaver convert plan.json copy.dwg original
+```
+
+The snapshot preserves file bytes. UTF-8 DXF stores ordered code and value pairs with line endings. Other inputs use base64. DWG objects stay encoded. Use `original` to restore the bytes and a drawing format to re-encode them.
+
+## Selection
+
+`cadaver query plan.dwg 0 0 100 100 --kind LINE --handles` lists hexadecimal handles for `edit --handle`. Omit `--handles` for the count. Bounds touching the window count.
 
 ## Damaged drawings
 
@@ -34,7 +54,7 @@ The layout follows acadrust: RC4 on each page marked as encrypted, with a key fr
 
 ## Saving and converting
 
-The `convert` targets `dwg-ac15`, `dwg-ac18`, `dwg-ac21`, `dwg-ac24`, `dwg-ac27` and `dwg-ac32` write R2000, R2004, R2007, R2010, R2013 and R2018. From Blood, `dwg.write.encode(drawing, extended, .AC1032)` (or `.AC1024`, `.AC1027`) saves with named block geometry, and `dwg.write.encode_parallel` parallelizes multi-core encoding across the task pool.
+From Blood, `dwg.write.encode(drawing, extended, .AC1032)` (or `.AC1024`, `.AC1027`) saves with named block geometry, and `dwg.write.encode_parallel` parallelizes multi-core encoding across the task pool.
 
 The R10 DWG reader accepts AC1006 drawings with 158 or 160 header variables. It follows relocation records and assigns handles when the file omits them. An unknown numeric DWG signature returns an error.
 
@@ -42,7 +62,15 @@ R10 and R12 DWG conversion decodes polylines with their vertices and faces, bloc
 
 DWG output from R2000 to R2018 keeps the handle of every entity, table record, block record, layout and named object that has one, when it is valid and no other record holds it. A duplicate or zero handle gets a new one. Records that Cadaver adds take handles after the largest one, and `HANDSEED` follows. Where the source uses one of the writer's standard numbers for something else, the standard record moves. Extension dictionaries, and objects that Cadaver does not read, do not keep their numbers. R12 output and DXF output number records as before.
 
-A conversion that writes a drawing names what it left out. When a record of the source has no place in the output, `cadaver convert` prints a warning with each type and count and adds the same counts to its JSON under `not_written`. The output is still written. An entity of a DWG that names a block whose header does not list it is not part of the block: it is left out and counted as `UNLISTED_ENTITY`, and the recovery report names it too. DXF and R2018 DWG keep every entity in its model space, paper layout or block, together with the layout names and tab order. The R2000, R2004 and R2007 DWG writers keep the same spaces, layouts, blocks and attributes as R2018. They keep OLE objects. They leave out tables, lights, underlays, point clouds and the other record types that only the R2018 writer encodes, and count them. Solids, regions and bodies are kept too, as SAT text in R2000 and R2004. R2000 has no field for a true color or a gradient: the record holds the nearest index color, and the true color of an entity, a layer or a gradient is stored beside it the way AutoCAD stores it, so it comes back on reading. A multiline attribute below R2018 shows its first line in the record and keeps all lines in `ACAD_MLATT`. R2000 to R2007 output does not carry materials of its own. A conversion from DWG to R2000 or later also counts, under `not_written`, the groups, scales, materials, visual styles, multiline styles, table styles, multileader styles, plot settings, view styles and color book entries that the output has no record of. A DWG written from a DWG or DXF drawing keeps the extended data of entities and table records, their extension dictionaries with the dictionaries and records in them, those of the other objects it writes, such as material maps, and the custom entries of the named object dictionary. From a DWG source it also keeps the drawing variables and the scale list. When the source is a DWG of the same version, R2004 or later, other objects under those dictionaries are copied as they were stored, with their class. From a DXF drawing, or a DWG of another version from R2000, the associative and dynamic block records among them are built again in the form of the target version, and so are annotation context records, apart from those of hatches and multileaders, and from a DWG also those of dimensions. The draw order of a block is kept. References follow the handles of the output. A reference to a record that is not written is cleared, and a record that cannot be kept is counted. An entity of a DWG whose type Cadaver does not read is copied as it was stored into a DWG of the same version. A DWG of another version from R2000, or a DXF, holds it as an `ACAD_PROXY_ENTITY` with its class, picture and data. R12 output leaves it out and counts it. An object nobody reads, such as the settings of AutoCAD Mechanical, goes into a DWG of another version as an `ACAD_PROXY_OBJECT` with its class and data, and stays itself in the same version, with a reference to a missing record cleared. Fields and other objects of AutoCAD itself are not written that way: those without a form in the output are left out and counted. An `ACAD_PROXY_OBJECT` of a DWG, or one of a DXF with binary data, keeps its class in every DWG from R2000. Render settings, page setups, cell style maps and other AutoCAD objects are left out of another version and counted. DXF written from a DWG keeps the dictionaries of the named object dictionary and of entities and table records, with their records, drawing variables, scales, groups, draw order, plot style names and annotation context records, apart from those of hatches and multileaders. It does not yet write visual, table, multiline or multileader styles there, or associative and dynamic block records. DXF output and DXF input are not counted this way. When the output format has no record for a type, `cadaver convert` writes the nearest thing it has and counts it under `converted` in the JSON output, with the old and new kind in the name.
+Check the JSON even on exit code 0. `not_written` counts omissions by type. `converted` names substitutions such as MTEXT to TEXT. An entity absent from its owner's member list counts as `UNLISTED_ENTITY`. The CLI writes the result and warns about omissions. A drawing made entirely of proxies can reopen empty in R12.
+
+**Spaces and attributes.** Modern DWG and DXF keep model space, blocks, paper layouts, names and tab order. R2000 to R2007 DWG keeps OLE objects and supported bodies, regions and solids. R2000 and R2004 use SAT text. R2000 approximates true color with an index and stores the original color alongside it. Multiline attributes before R2018 keep the first line in the record and the full text in `ACAD_MLATT`.
+
+**Dictionaries.** Modern DWG carries entity and table extended data, extension dictionaries, material maps and custom named dictionary entries. A DWG source also supplies drawing variables and scales. From R2004, saving at the source version can copy dictionary objects with their classes. When converting versions or importing DXF, Cadaver rebuilds supported associative and dynamic block records and annotation contexts. Hatch and multileader contexts can be lost, as can dimension contexts from DWG. Block draw order survives. References follow new handles and clear when the target is missing.
+
+**Unknown records.** A DWG saved at the original version can retain the stored record. In another modern DWG, a custom entity becomes `ACAD_PROXY_ENTITY` with its class, picture and data. An unknown custom object becomes `ACAD_PROXY_OBJECT`. A proxy with binary data can retain its class from DXF. Built-in records without an output representation, including some fields, render settings, page setups and cell style maps, can be lost.
+
+**DXF output.** A DWG can supply named and extension dictionaries, variables, scales, groups, draw order, plot style names and supported annotation contexts. Check styles, dynamic blocks and associations in a second reader. DXF omissions have less complete reporting than DWG.
 
 | Source | R2000 to R2007 DWG | R12 DWG and R12 DXF |
 | --- | --- | --- |
@@ -59,9 +87,9 @@ A conversion that writes a drawing names what it left out. When a record of the 
 | Solid, region, body, surface | kept, or counted as lost when the older release has no form for its geometry | block of its edges |
 | Table | counted as lost | its picture block, or lines and text |
 
-R12 holds 2D and 3D polylines, meshes, polyface meshes, dimensions with a picture block, viewports, attributes, attribute definitions and the linetype of an entity. It has no lineweight, transparency or true color, and a picture is counted as lost. A linetype scale becomes a linetype of its own with scaled dashes. It has one paper space: entities of any other layout move to a block named `LAYOUT_n`, and their viewports are counted as lost. An invisible entity moves to the layer `INVISIBLE`, which is off. Block names that R12 would make equal get a number. A dimension without a picture gets one. When none can be built it becomes a block of lines and text. A custom entity without a stored picture, and a multileader with no line or text, are counted as lost. R12 has no mark for a layer that does not plot, but it never plots `DEFPOINTS`, so entities of such a layer move there and keep their color and linetype. R12 cannot mask either: the parts of lines, arcs, circles and lightweight polylines under a wipeout or a text background move to `DEFPOINTS` too. The contents of a block insert under a mask stay visible. R12 DWG and R12 DXF compare the entity count of the written file with the source and report any shortfall as `ENTITY`.
+R12 DXF keeps a SHAPE name or uses its number when the name is missing. R12 holds 2D and 3D polylines, meshes, polyface meshes, dimensions with a picture block, viewports, attributes, attribute definitions and the linetype of an entity. It has no lineweight, transparency or true color, and a picture is counted as lost. A linetype scale becomes a linetype of its own with scaled dashes. It has one paper space: entities of any other layout move to a block named `LAYOUT_n`, and their viewports are counted as lost. An invisible entity moves to the layer `INVISIBLE`, which is off. Block names that R12 would make equal get a number. A dimension without a picture gets one. When none can be built it becomes a block of lines and text. A custom entity without a stored picture, and a multileader with no line or text, are counted as lost. R12 has no mark for a layer that does not plot, but it never plots `DEFPOINTS`, so entities of such a layer move there and keep their color and linetype. R12 cannot mask either: the parts of lines, arcs, circles and lightweight polylines under a wipeout or a text background move to `DEFPOINTS` too. The contents of a block insert under a mask stay visible. R12 DWG and R12 DXF compare the entity count of the written file with the source and report any shortfall as `ENTITY`.
 
-A table in a drawing older than R2004 is read as an insert of its picture block, with the same handle. Its cells are not read. R2000 layouts do not list their viewports. R13 and R14 DWG paper viewports take their view from the same `ACAD/MVIEW` data. Frozen layers, snap and grid spacing and the circle sides of such a view are not carried.
+A table in a drawing older than R2004 is read as an insert of its picture block, with the same handle. Its cells are not read.
 
 R2000 layouts do not list their viewports. R13 and R14 paper viewports take their view from the `ACAD/MVIEW` data. Frozen layers, snap and grid spacing and the circle sides of such a view are not carried. A drawing read from R12 or older gets the page defaults for its Model and Layout1 layouts, and DXF and R2000 or later DWG output carry them. R12 DXF can omit handles and block records. Import restores block ownership, assigns missing handles and reserves the next free one, keeping larger explicit seeds.
 
@@ -124,15 +152,18 @@ Call `Drawing.open_plot` and `Drawing.export_model` for the same result in Blood
 
 ### Mesh files into drawings
 
-`cadaver convert part.stl part.dxf dxf` reads STL (ASCII or binary), OBJ with its material libraries, glTF, GLB, COLLADA and FBX (ASCII or binary) and writes MESH entities. The output is one of `dxf`, `dxf-binary`, `dwg-ac32`, `svg`, `pdf` or `png`. In Blood, call `solid.scene.from_stl`, `from_obj`, `from_gltf`, `from_collada` or `from_fbx`, then `to_document` and `Drawing.from_import`. `obj_libraries` and `gltf_files` name the side files to supply. A side file must sit in or below the folder of the input.
+`cadaver convert rotor.step rotor.dxf dxf` creates MESH entities. Other outputs include `dxf-binary`, `dwg-ac32`, `svg`, `pdf`, `png` and the [mesh formats](#mesh-output). Drawings use Z up and keep the source unit in `$INSUNITS`.
 
-The drawing keeps the unit of the file, sets `$INSUNITS` to match and has Z up. This follows acadrust's interchange scene model.
+In Blood, use `solid.scene.read`, then `to_document` and `Drawing.from_import`. Supply the side files named by `obj_libraries` and `gltf_files` from the input folder or its subfolders.
+
+STEP (`.step` or `.stp`) uses the AP242 triangles in `TRIANGULATED_SURFACE_SET` and `TRIANGULATED_FACE`. Without triangles, `from_step` reads AP203 and AP214 faceted and manifold solids with planar faces and straight edges, including holes. Assemblies, mixed units and curved solids without tessellation are unsupported.
 
 | Format | Unit | Up axis |
 | --- | --- | --- |
 | glTF, GLB | metres | Y, turned to Z |
 | COLLADA | `<unit meter>`, else metres | `<up_axis>`, else Y |
 | FBX | `UnitScaleFactor`, else millimetres | `UpAxis`, else Y |
+| STEP | SI length unit, default millimetres | taken as Z |
 | STL, OBJ | not stated, numbers kept and marked millimetres | taken as Z |
 
 A unit without an `$INSUNITS` code leaves the drawing unitless. An FBX X up axis is read as Y up and the axis sign is ignored.
@@ -145,19 +176,19 @@ Cadaver refuses a file that acadrust reads in part: a face that names a missing 
 
 ### Mesh output
 
-`cadaver convert input part.glb glb` writes mesh output from a drawing or a mesh file. The targets are `glb`, `gltf` with a `.bin` beside it, `fbx` (binary 7.4, which Blender opens), `fbx-ascii`, `obj` with a `.mtl` beside it, `dae` and `stl` (binary).
+`cadaver convert input part.glb glb` writes mesh output from a drawing or a mesh file. The targets are `glb`, `gltf` with a `.bin` beside it, `fbx` (binary 7.4, which Blender opens), `fbx-ascii`, `obj` with a `.mtl` beside it, `dae`, `step` (AP242 triangles) and `stl` (binary).
 
 | Target | Unit | Up axis |
 | --- | --- | --- |
 | `glb`, `gltf` | metres | Y |
 | `fbx`, `dae` | millimetres, stated in the file | Z, stated in the file |
-| `obj`, `stl` | millimetres | Z |
+| `step`, `obj`, `stl` | millimetres | Z |
 
-A mesh file keeps its node names, hierarchy, materials, normals and texture coordinates as far as the target can hold them. OBJ and STL have no hierarchy, so each placed mesh is written in world space. STL keeps triangles alone. Textures, skins and animations are not converted.
+A mesh file keeps its node names, hierarchy, materials, normals and texture coordinates as far as the target can hold them. OBJ, STL and STEP flatten placements into world space. STL keeps triangles alone. `Scene.write_step` writes mesh geometry and normals. Materials, analytic surfaces and solid history are lost. Textures, skins and animations are not converted.
 
 A drawing gives the faces of the GLB model export as one object per block name used by a model-space insert, and one per layer for the rest, with layer colors and normals. acadrust makes one object per insert. A drawing with more than 128 such block names gets objects per layer only, with a warning. Each block name costs one more pass over the drawing. A drawing with no faces is refused.
 
-In Blood, build a `solid.scene.Scene` with a mesh reader or with `from_blocks`, then call `write_glb`, `write_gltf`, `write_binary_fbx`, `write_fbx` (ASCII), `write_obj`, `write_collada` or `write_stl`.
+In Blood, build a `solid.scene.Scene` with a mesh reader or with `from_blocks`, then call `write_glb`, `write_gltf`, `write_binary_fbx`, `write_fbx` (ASCII), `write_obj`, `write_collada`, `write_step` or `write_stl`.
 
 ## Editing from the command line
 

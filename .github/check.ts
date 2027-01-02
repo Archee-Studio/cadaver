@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { problems as portProblems } from "./progress";
-import { manifests, source, versionedManifest, versionSource } from "./version";
+import { bindings, sync, manifests, source, versionedManifest, versionSource } from "./version";
 
 const root = join(import.meta.dir, "..");
 const read = (path: string) => readFileSync(join(root, path), "utf8");
@@ -23,6 +23,10 @@ for (const name of new Set(files.map((path) => path.split("/")[0] ?? path))) {
 
 const version = read("VERSION").trim();
 if (read(source) !== versionSource(version)) problems.push(`Run just version ${version} to sync the DWG product version`);
+for (const path of bindings) {
+  const text = read(path);
+  if (!text.includes(`version = "${version}"`) || sync(text, version) !== text) problems.push(`Run just version ${version} to sync ${path}`);
+}
 for (const path of manifests) {
   const text = read(path);
   if (!text.includes(`    version: "${version}"\n`) || versionedManifest(text, version) !== text) problems.push(`${path} is not at ${version}; run just version ${version}`);
@@ -71,14 +75,12 @@ const bloodCandidates = [
   join(homedir(), ".blood", "bin", process.platform === "win32" ? "blood.exe" : "blood"),
 ].filter((p): p is string => Boolean(p) && existsSync(p!));
 const bloodBin = bloodCandidates[0];
-if (!bloodBin && (process.platform !== "win32" || !process.env.GITHUB_ACTIONS)) {
+if (!bloodBin) {
   throw new Error("Install Blood " + release + " before running just check");
 }
-if (bloodBin) {
-  for (const args of [["check"], ["lint"], ["test", "--release"]]) {
-    const res = Bun.spawnSync([bloodBin, ...args], { cwd: root, stdout: "inherit", stderr: "inherit" });
-    if (res.exitCode !== 0) process.exit(res.exitCode);
-  }
+for (const args of [["check"], ["lint"], ["test", "--release"]]) {
+  const res = Bun.spawnSync([bloodBin, ...args], { cwd: root, stdout: "inherit", stderr: "inherit" });
+  if (res.exitCode !== 0) process.exit(res.exitCode);
 }
 
 console.log(`ok ${version}, ${files.length} files`);

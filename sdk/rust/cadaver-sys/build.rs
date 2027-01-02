@@ -46,6 +46,9 @@ fn emit_link_directives(lib_dir: &Path) {
             println!("cargo:rustc-link-lib=dl");
         }
         "macos" => {
+            println!("cargo:rustc-link-lib=framework=Metal");
+            println!("cargo:rustc-link-lib=framework=Foundation");
+            println!("cargo:rustc-link-lib=objc");
             println!("cargo:rustc-link-lib=m");
             println!("cargo:rustc-link-lib=pthread");
         }
@@ -58,26 +61,34 @@ fn emit_link_directives(lib_dir: &Path) {
     }
 }
 
+fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
 fn main() {
+    if env::var_os("DOCS_RS").is_some() {
+        return;
+    }
     println!("cargo:rerun-if-env-changed=CADAVER_LIB_DIR");
     println!("cargo:rerun-if-env-changed=BLOOD_BIN");
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let repo_root = manifest_dir
+    let checkout = manifest_dir
         .join("..")
         .join("..")
         .join("..")
         .canonicalize()
         .unwrap_or_else(|_| manifest_dir.join("..").join("..").join(".."));
-
-    let ffi_dir = repo_root.join("pkg").join("ffi");
-    if ffi_dir.is_dir() {
-        println!("cargo:rerun-if-changed={}", ffi_dir.join("package.blood").display());
-        println!("cargo:rerun-if-changed={}", ffi_dir.join("handles.blood").display());
-        println!("cargo:rerun-if-changed={}", ffi_dir.join("document.blood").display());
-        println!("cargo:rerun-if-changed={}", ffi_dir.join("edit.blood").display());
-        println!("cargo:rerun-if-changed={}", ffi_dir.join("exports.blood").display());
-    }
 
     if let Ok(explicit_dir) = env::var("CADAVER_LIB_DIR") {
         let dir = PathBuf::from(&explicit_dir);
@@ -87,6 +98,7 @@ fn main() {
             "libcadaver.a"
         });
         if archive.is_file() {
+            println!("cargo:rerun-if-changed={}", archive.display());
             emit_link_directives(&dir);
             return;
         }
@@ -98,6 +110,18 @@ fn main() {
     }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let sources = manifest_dir.join("blood");
+    let repo_root = if sources.is_dir() {
+        println!("cargo:rerun-if-changed=blood");
+        let root = out_dir.join("blood");
+        copy(&sources, &root).expect("cannot unpack Cadaver sources");
+        root
+    } else {
+        for input in ["pkg", "workspace.blood", "package.lock"] {
+            println!("cargo:rerun-if-changed={}", checkout.join(input).display());
+        }
+        checkout
+    };
     let lib_path = out_dir.join(if cfg!(windows) {
         "cadaver.lib"
     } else {
@@ -110,6 +134,12 @@ fn main() {
             "Could not find Blood toolchain ({BLOOD_RELEASE}). Install Blood or set CADAVER_LIB_DIR / BLOOD_BIN."
         )
     });
+
+    if sources.is_dir() {
+        let fetched = Command::new(&blood).current_dir(&repo_root)
+            .args(["pkg", "fetch"]).status().expect("cannot fetch Blood dependencies");
+        assert!(fetched.success(), "blood pkg fetch failed");
+    }
 
     let status = Command::new(&blood)
         .current_dir(&repo_root)

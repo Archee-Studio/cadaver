@@ -260,7 +260,7 @@ fn vs_main(
         let end_clip = camera.view_proj * vec4<f32>(b.xyz, 1.0);
         let start_ndc = start_clip.xy / max(start_clip.w, 1e-6);
         let end_ndc = end_clip.xy / max(end_clip.w, 1e-6);
-        let dir = end_ndc - start_ndc;
+        let dir = (end_ndc - start_ndc) * camera.viewport;
         let len = length(dir);
         var normal = vec2<f32>(0.0, 1.0);
         if len > 1e-5 {
@@ -423,12 +423,6 @@ fn fs_fill(in: FillOut, @builtin(front_facing) front_facing: bool) -> @location(
     return vec4<f32>(in.color.rgb * shade, in.color.a);
 }
 
-// --- Analytic closed surfaces -------------------------------------------
-//
-// A filled analytic face is uploaded as a descriptor instead of a triangle
-// mesh. Each patch is drawn as one full-screen triangle and evaluated per
-// fragment, so its silhouette follows the true surface at any zoom.
-
 struct SurfacePatch {
     // x: 0 sphere, 1 torus. y: sense flip. z: lighting model.
     kind: vec4<f32>,
@@ -456,12 +450,17 @@ fn vs_surface(
     @builtin(vertex_index) vertex: u32,
     @builtin(instance_index) instance: u32,
 ) -> SurfaceOut {
-    var corners = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(3.0, -1.0),
-        vec2<f32>(-1.0, 3.0),
+    let surface = patches[instance];
+    let radius = select(abs(surface.axis.w) + abs(surface.east.w), abs(surface.center.w), surface.kind.x < 0.5);
+    let center = ndc_of(surface.center.xyz);
+    let basis = transpose(camera.view_proj);
+    let extent = radius * vec2<f32>(length(basis[0].xyz), length(basis[1].xyz)) + vec2<f32>(2.0) / camera.viewport;
+    let corner = vec2<f32>(
+        select(-1.0, 1.0, vertex == 1u || vertex == 2u || vertex == 4u),
+        select(-1.0, 1.0, vertex == 2u || vertex == 4u || vertex == 5u),
     );
-    return SurfaceOut(vec4<f32>(corners[vertex], 0.0, 1.0), instance);
+    let pos = clamp(center + corner * extent, vec2<f32>(-1.0), vec2<f32>(1.0));
+    return SurfaceOut(vec4<f32>(pos, 0.0, 1.0), instance);
 }
 
 fn ray_through(ndc: vec2<f32>) -> vec3<f32> {

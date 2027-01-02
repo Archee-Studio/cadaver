@@ -1,14 +1,26 @@
 # Algorithms
 
-Code carries no inline comments. Rationale, citations, and bounds live here.
-
 ## Eisel-Lemire `f64` parser (`pkg/bits/float.blood`)
 
 Decimal strings are parsed into a 64-bit significand and base-10 exponent, then multiplied by a 128-bit power of five (`POW5_HI`/`POW5_LO`, covering exponents `-342` to `308`). Both interval endpoints are rounded to IEEE-754 round-to-nearest-even; when they agree, the result is exact to 0 ULP with zero heap allocations. Halfway ties (`< 0.07%`), inputs beyond 19 significant digits, and non-decimal tokens fall back to `std.num.parse_f64`. Daniel Lemire, *Number Parsing at a Gigabyte per Second*, [`arXiv:2101.11408`](https://arxiv.org/abs/2101.11408).
 
-## 2D Morton BVH (`pkg/model/bvh.blood`)
+## Window index
 
-Entity bounding boxes are quantized to 16-bit centers, interleaved into 32-bit Morton Z-order codes, and sorted with a 4-pass 8-bit LSD radix sort in `O(N)` time. Ranges are split iteratively on the highest differing bit with a leaf size of 16, then refit bottom-up into flat SoA columns. Each node stores a 32-bit link to the next node after its subtree. A left child links to its right sibling and a right child inherits its parent’s link. Queries use these links without a stack and skip Z comparisons when the window covers the root’s Z interval. Lauterbach et al., *Fast BVH Construction on GPUs* (2009); Karras, *Maximizing Parallelism in the Construction of BVHs, Octrees, and k-d Trees* (2012).
+[`Morton.build`](../pkg/model/bvh.blood) orders entity boxes by their centers. Each axis contributes 16 bits. The usual pair is XY. When X or Y is constant, Z can take its place. Ordered codes skip sorting and the second box array. One varying axis needs two byte passes, two axes need four. The tree splits on the highest differing bit and stores up to 16 boxes per leaf.
+
+For n fixed-size bounds, construction takes Θ(n) time and space. Reading the bounds alone costs Ω(n). After construction a disjoint window or one containing the root takes Θ(1). Overlapping boxes can force Θ(n) visits. Subtree counts and next-node links keep traversal space at Θ(1). See [range counting](https://arxiv.org/pdf/1603.02063#page=16).
+
+The host SDK returns handles. Copying k hits costs Ω(k). Its cache compares all six bounds and keeps handles in their original 64-bit representation.
+
+## Layouts and conversion
+
+Tab order sorts by signed position and then input index. Ordered tabs take Θ(n) time. The general case takes O(n log n) comparisons and O(n) space. Names are copied once. Inventory building and comparison use name indexes. For n records and u distinct bounded names, expected time is Θ(n) and extra space O(u). Hash collisions can cost O(nu). A generic DIMENSION count absorbs named subtypes once.
+
+## Pixels
+
+A triangle intersects each row at two edges. Evaluate both from their lower endpoint and fill pixel centers in a half-open interval. Adjacent triangles share the same crossing. For h clipped rows and p painted pixels, time is Θ(h + p) and scratch space Θ(1).
+
+For n glyphs with u distinct font, size and character combinations, atlas copies cost O(u b) for at most b pixels per bitmap. Lookup and placement take expected O(n) time. Each [GPU tile](plot.md#on-the-graphics-card) redraws the batch. Smaller render targets save device memory at the cost of extra draws.
 
 ## SIMD 2-stage DXF scanner (`pkg/dxf/simd.blood`)
 
@@ -21,10 +33,6 @@ A register-resident `u8x32` scanner keeps the current 32-byte newline bitmask in
 ## Page-preserving DWG delta patch (`pkg/dwg`)
 
 Edits to existing records patch only the affected object stream bytes and rebuild the touched section pages, CRC/checksums, and handle offsets while leaving untouched pages intact.
-
-## Counting a window
-
-The two children of an internal Morton node occupy adjacent slots. Each node stores its subtree count and the next node to visit after skipping that subtree. This costs one extra 32-bit index per node and removes the traversal stack. Queries spanning the full height skip Z comparisons. When a query contains all six bounds, the traversal adds that count and skips the descendants. A query that contains the root takes constant time after construction. Overlapping boxes can still require a linear scan. This follows the [range counting technique for compressed spatial trees](https://arxiv.org/pdf/1603.02063#page=16).
 
 ## Batch edits
 
@@ -138,3 +146,7 @@ Use `dwg.delta.associate_dimension` with the same arguments to edit an existing 
 A plot keeps millions of points, so each one is stored as two `f32` values (`pkg/plot/render/points.blood`). A map drawing sits hundreds of thousands of units from the origin, or billions in millimetres, where `f32` cannot tell neighbouring points apart. A point beyond 65,536 units is therefore stored from a base: its coordinate rounded down to a multiple of 4,096. Nearer points have a base of zero. `Scene.segment` and `Scene.vertex` add the base back, and the stored values cannot be read any other way. The base depends only on the point, so the order in which a file lists its entities never changes a plot. SVG output subtracts one base from every coordinate of a far drawing, because viewers also work in `f32`.
 
 The model plot leaves paper layouts out. A layout plot keeps them.
+
+## Catalogs
+
+Seven AEC catalogs hold 10,156 word positions. Direct indexing takes Θ(1). A second dictionary lookup saved space in a standalone build but slowed random reads. Tests check every [span and substitution](../pkg/aec/words_tests.blood). For R2007 and later, the writer counts UTF-16 units, then writes them directly. That costs Θ(b) time for b input bytes and Θ(1) temporary space beyond the output.

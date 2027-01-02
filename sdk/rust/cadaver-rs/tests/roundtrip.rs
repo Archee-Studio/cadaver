@@ -80,6 +80,8 @@ fn full_roundtrip_edit_diff_save_render() {
         DwgVersion::Ac1021,
         DwgVersion::Ac1018,
         DwgVersion::Ac1015,
+        DwgVersion::Ac1014,
+        DwgVersion::Ac1012,
         DwgVersion::R12,
     ] {
         let bytes = DwgWriter::to_bytes(&edited, dwg_ver).expect("save dwg");
@@ -204,4 +206,47 @@ fn open_bytes_and_edge_cases_and_cache() {
     assert!(matches!(doc.render_pdf(f64::NAN, 792.0), Err(cadaver_rs::CadaverError::InvalidArg(_))));
     assert!(matches!(doc.render_png(0, 100, 0xFFFF_FFFF), Err(cadaver_rs::CadaverError::InvalidArg(_))));
     assert!(matches!(doc.render_svg(100, 0), Err(cadaver_rs::CadaverError::InvalidArg(_))));
+}
+
+#[test]
+fn gpu() {
+    let doc = DxfReader::from_bytes(&sample_dxf()).unwrap();
+    assert!(matches!(doc.render_png(65535, 65535, 0), Err(cadaver_rs::CadaverError::InvalidArg(_))));
+    let result = doc.gpu(128, 96, 0xFFFF_FFFF);
+    match result {
+        Ok(png) => {
+            assert_eq!(&png[16..24], &[0, 0, 0, 128, 0, 0, 0, 96]);
+            assert_eq!(png, doc.gpu(128, 96, 0xFFFF_FFFF).unwrap());
+        }
+        Err(cadaver_rs::CadaverError::Unsupported(_)) => {}
+        Err(err) => panic!("{err}"),
+    }
+}
+
+#[test]
+fn snapshots_preserve_original_and_edited_bytes() {
+    let mut doc = CadDocument::open_bytes(&sample_dxf()).unwrap();
+    doc.apply_edit(
+        &EditOp::Move { dx: 7.0, dy: 0.0, dz: 0.0 },
+        &EditSelection::Handles(vec!["20".into()]),
+    ).unwrap();
+    for raw in [doc.raw_bytes().unwrap(), doc.save_as("dwg-ac32").unwrap(), doc.save_as("dxf-binary").unwrap()] {
+        let drawing = CadDocument::open_bytes(&raw).unwrap();
+        let json = serde_json::to_vec(&drawing).unwrap();
+        let copy: CadDocument = serde_json::from_slice(&json).unwrap();
+        assert_eq!(copy.raw_bytes().unwrap(), raw);
+    }
+    assert!(serde_json::from_str::<CadDocument>("{}").is_err());
+}
+
+#[test]
+fn short_calls() {
+    let mut d: cadaver_rs::Drawing = cadaver_rs::open(&sample_dxf()).unwrap();
+    assert_eq!(d.query([0.; 3], [20.; 3]).unwrap().len(), 3);
+    let op = EditOp::Move { dx: 2., dy: 0., dz: 0. };
+    let handles = EditSelection::Handles(vec!["20".into()]);
+    assert_eq!(d.edit(&op, &handles).unwrap().selected, 1);
+    assert_eq!(d.png(100, 100, 0xffffffff).unwrap(), d.render_png(100, 100, 0xffffffff).unwrap());
+    let copy = cadaver_rs::open(&d.save("json").unwrap()).unwrap();
+    assert_eq!(copy.bytes().unwrap(), d.bytes().unwrap());
 }
