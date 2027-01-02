@@ -297,7 +297,7 @@ export function view(canvas, hooks = {}) {
     const glb = await d.glb(),
       made = performance.now() - t;
     let m =
-        glb.byteLength > 1000 ? await build(glb.buffer.slice(glb.byteOffset, glb.byteOffset + glb.byteLength)) : null,
+        glb.byteLength > 1000 && !hooks.plan?.(name) ? await build(glb.buffer.slice(glb.byteOffset, glb.byteOffset + glb.byteLength)) : null,
       drawn = made;
     if (!m || !m.faces || m.faces < sum.entity_count / 2) {
       t = performance.now();
@@ -318,6 +318,8 @@ export function view(canvas, hooks = {}) {
       entities: sum.entity_count,
       version: sum.version,
       faces: m.faces || 0,
+      model: glb.byteLength > 1000,
+      extents: sum.extents,
       layers:
         m.kind === "solid"
           ? state.groups
@@ -692,7 +694,14 @@ export const mega = (b) => (b < 1e6 ? Math.max(1, Math.round(b / 1e3)) + " KB" :
 export async function save(api, hooks, kind) {
   const d = hooks.drawing;
   if (!d) return;
-  const b = kind === "glb" ? await d.glb() : await d.save(kind === "dxf" ? "dxf" : "dwg-ac32");
+  const { min, max } = api.stats.extents ?? { min: [1, 0], max: [2, 0] },
+    tall = max[1] - min[1] > max[0] - min[0],
+    b =
+      kind === "glb"
+        ? await d.glb()
+        : kind === "pdf"
+          ? await d.pdf(...(tall ? [842, 1191] : [1191, 842]))
+          : await d.save(kind === "dxf" ? "dxf" : "dwg-ac32");
   const a = document.createElement("a");
   a.href = URL.createObjectURL(new Blob([b]));
   a.download = (api.stats?.name || "drawing").replace(/\.[^.]+$/, "") + "." + kind;

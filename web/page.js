@@ -66,7 +66,13 @@ hooks.ready = (s) => {
   $("#boom").value = 0;
   const top = s.layers[0]?.faces || 1;
   list(s.layers, s.kind === "solid");
-  $("#demo").hidden = s.name === "engine.dwg";
+  const shown = s.name === "engine.dwg",
+    take = $("#take");
+  $("#demo").hidden = shown || !!take;
+  if (take) {
+    take.hidden = shown || (take.dataset.k === "glb" && !s.model);
+    if (!shown && take.hidden) $("#err").textContent = "no 3D in this drawing";
+  }
   measure(false);
   const rows = [
     ["name", s.name],
@@ -150,7 +156,11 @@ const demo = () =>
     $("#load").style.width = 0;
     $("#err").textContent = e.message;
   });
-$("#home").onclick = $("#demo").onclick = demo;
+$("#demo").onclick = demo;
+$("#home").onclick = () => (location.pathname === "/" ? demo() : location.assign("/"));
+const take = $("#take");
+if (take) take.onclick = () => save(v, hooks, take.dataset.k);
+hooks.plan = (name) => take?.dataset.k === "pdf" && name !== "engine.dwg";
 $("#fit").onclick = () => v.whole();
 let rule = false,
   ends = [],
@@ -232,6 +242,7 @@ document.querySelectorAll("nav button").forEach(
       $("#layers").hidden = b.dataset.t !== "layers";
       $("#info").hidden = b.dataset.t !== "file";
       $("#get").hidden = b.dataset.t !== "get";
+      $("#help").hidden = b.dataset.t !== "help";
     }),
 );
 $("#out").onclick = (e) => e.target.dataset.k && save(v, hooks, e.target.dataset.k);

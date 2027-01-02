@@ -1,6 +1,7 @@
 import { cp, mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { build } from "esbuild";
+import { llms, pages, robots, sitemap, write } from "./pages.js";
 
 const here = import.meta.dir;
 const root = join(here, "..");
@@ -39,8 +40,13 @@ await build({
   alias: { cadaver: join(wasm, "cadaver.js") },
   loader: { ".woff": "file", ".woff2": "file" },
 });
-for (const name of ["index.html", "drop.svg", "icon.svg", "card.jpg"]) await cp(join(here, name), join(out, name));
+for (const name of ["drop.svg", "icon.svg", "card.jpg"]) await cp(join(here, name), join(out, name));
 for (const name of ["cadaver.js", "worker.js", "cadaver.wasm"]) await cp(join(wasm, name), join(out, name));
+const html = await Bun.file(join(here, "index.html")).text();
+for (const page of pages) await Bun.write(join(out, `${page.path || "index"}.html`), write(html, page));
+await Bun.write(join(out, "sitemap.xml"), sitemap());
+await Bun.write(join(out, "robots.txt"), robots());
+await Bun.write(join(out, "llms.txt"), llms());
 await cp(join(here, "headers.txt"), join(out, "_headers"));
 const fonts = ["@fontsource/anton", "@fontsource-variable/jetbrains-mono"];
 const licenses = [join(root, "THIRD_PARTY_NOTICES.md"), ...fonts.map((name) => join(here, "node_modules", name, "LICENSE"))];
