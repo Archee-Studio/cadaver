@@ -31,7 +31,7 @@ To build this branch, install Blood 0.0.30 and just, then run `blood pkg fetch &
 
 ## For agents
 
-One [skill](plugin/skills/cadaver/SKILL.md) teaches your agent to look, edit a copy, check it and say what was lost. Install the command line first.
+Install [Cadaver](docs/release.md#install) first. The [skill](plugin/skills/cadaver/SKILL.md) shows your agent how to select handles, edit a copy, check the result and report losses.
 
 | Agent | Install |
 | --- | --- |
