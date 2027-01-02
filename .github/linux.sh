@@ -43,13 +43,26 @@ cp -R "$root/usr" "%{buildroot}/"
 SPEC
 rpmbuild -bb --define "_topdir $work" --define "_rpmdir $work/RPMS" "$work/cadaver.spec"
 cp "$work"/RPMS/*/*.rpm "$dist/"
+export GNUPGHOME="$work/keys"
+install -d -m700 "$GNUPGHOME"
+key="$name-$version-$(uname -m)"
+gpg --batch --pinentry-mode loopback --passphrase '' --quick-generate-key "$key" rsa3072 sign 0
+gpg --batch --armor --export "$key" > "$dist/$key.asc"
+rpmsign --addsign --define "_gpg_name $key" --define "__gpg /usr/bin/gpg" --define "_gpg_digest_algo sha256" "$dist"/*.rpm
+gpgconf --kill gpg-agent
 for format in deb rpm; do
   case $format in
     deb) image=debian:12-slim ;;
     rpm) image=fedora:latest ;;
   esac
   docker run --rm -v "$dist:/dist:ro" "$image" sh -ec "
-    if [ '$format' = deb ]; then dpkg -i /dist/*.deb; else rpm -i /dist/*.rpm; fi
+    if [ '$format' = deb ]; then
+      dpkg -i /dist/*.deb
+    else
+      rpmkeys --import /dist/$key.asc
+      rpmkeys --checksig /dist/*.rpm
+      rpm -i /dist/*.rpm
+    fi
     test \"\$(cadaver --version)\" = 'cadaver $version'
   "
 done
