@@ -23,6 +23,7 @@ fn preview(move bytes: Vec<u8>) -> Vec<u8> fails { sdk.Error } {
 | Plot | Open with `sdk.plot.open(move bytes)?` for styles and geometry. Use `drawing.svg(w, h)`, `drawing.pdf(w, h)` or `drawing.png(w, h, rgba)`. |
 | Export | `drawing.glb()?` writes a 3D model. `drawing.model(w, h)` prepares a scene for the renderer. |
 | Snapshot | `sdk.archive(slice)?` and `sdk.restore(json)?` preserve the [source bytes](../io/files.md#json). |
+| Build | `sdk.Draft.new()` constructs sheets in memory with layers, linetypes, text styles, blocks, inserts, points, lines, circles, arcs, lwpolylines, ellipses, solids, texts, mtexts, hatches, dimensions with picture blocks, leaders, xdata, units and paper limits. `sdk.build_draft_json(spec)?` builds from ordered JSON operations. |
 
 Use `blood show sdk.Drawing` for fields and signatures. Constants belong to the module that defines their meaning. Use `model.kind.LINE` for a kind ID and `aec.gravity.WORDS` for that catalog. Keep implementation limits private. Keep units in names when a number could mean bytes, records or pixels.
 

@@ -1,7 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod draft;
-pub use draft::Draft;
+pub use draft::{DimKind, Draft, DraftOp, DraftResult, EntityStyle, PolyVertex, XDataTag};
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -288,6 +288,14 @@ pub struct Extents {
     pub max: [f64; 3],
 }
 
+fn default_one() -> f64 {
+    1.0
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Summary {
     pub format: String,
@@ -298,6 +306,10 @@ pub struct Summary {
     pub layout_count: u64,
     pub counts: BTreeMap<String, u64>,
     pub extents: Option<Extents>,
+    #[serde(default)]
+    pub insunits: i16,
+    #[serde(default)]
+    pub plimmax: [f64; 2],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,6 +361,12 @@ pub struct LayerRecord {
     pub handle: String,
     pub name: String,
     pub color_aci: i64,
+    #[serde(default)]
+    pub color_rgb: i32,
+    #[serde(default)]
+    pub line_weight: i16,
+    #[serde(default = "default_true")]
+    pub plottable: bool,
     pub is_on: bool,
     pub flags: u64,
     pub line_type: String,
@@ -359,6 +377,8 @@ pub struct LineTypeRecord {
     pub handle: String,
     pub name: String,
     pub description: String,
+    #[serde(default)]
+    pub dashes: Vec<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -367,6 +387,8 @@ pub struct TextStyleRecord {
     pub name: String,
     pub font: String,
     pub height: f64,
+    #[serde(default = "default_one")]
+    pub width_factor: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -386,6 +408,10 @@ pub struct LayoutRecord {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tables {
+    #[serde(default)]
+    pub insunits: i16,
+    #[serde(default)]
+    pub plimmax: [f64; 2],
     pub layers: Vec<LayerRecord>,
     pub line_types: Vec<LineTypeRecord>,
     pub text_styles: Vec<TextStyleRecord>,
@@ -950,6 +976,35 @@ pub fn patch_dwg_bytes(
     call_bytes(|ctx, ptr, len, needed| unsafe {
         sys::cadaver_patch_dwg_bytes(ctx, dp, dl, pp, pl, op_ptr, op_len, ptr, len, needed)
     })
+}
+
+pub fn build_draft_json(spec_json: &[u8]) -> Result<(Drawing, DraftResult)> {
+    let ctx = enter_ctx();
+    let (sp, sl) = slice_parts(spec_json);
+    let mut handle: u64 = 0;
+    let mut needed: u64 = 0;
+    let rc = unsafe {
+        sys::cadaver_build_draft_json(ctx, sp, sl, &mut handle, std::ptr::null_mut(), 0, &mut needed)
+    };
+    check_trap()?;
+    match rc {
+        sys::CADAVER_OK => return Ok((CadDocument { handle }, DraftResult { handles: Vec::new() })),
+        sys::CADAVER_ERR_BUFFER_TOO_SMALL => {}
+        other => return Err(status_err(ctx, other)),
+    }
+    let len = usize::try_from(needed)
+        .map_err(|_| CadaverError::Internal("response size exceeds addressable memory".into()))?;
+    let mut buf = vec![0u8; len];
+    let rc2 = unsafe {
+        sys::cadaver_build_draft_json(ctx, sp, sl, &mut handle, buf.as_mut_ptr(), buf.len(), &mut needed)
+    };
+    check_trap()?;
+    if rc2 != sys::CADAVER_OK {
+        return Err(status_err(ctx, rc2));
+    }
+    buf.truncate(needed as usize);
+    let result: DraftResult = serde_json::from_slice(&buf)?;
+    Ok((CadDocument { handle }, result))
 }
 
 pub fn thumbnail_bytes(bytes: &[u8]) -> Result<Thumbnail> {
