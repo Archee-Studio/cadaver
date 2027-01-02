@@ -113,6 +113,23 @@ class CadDocument:
     ) -> bytes: ...
     def export_glb(self) -> bytes: ...
     def solve_constraints(self, request_json: str | bytes) -> dict[str, Any]: ...
+    def run_lisp(
+        self,
+        code: str,
+        *,
+        mode: str = "lisp",
+        dry_run: bool = False,
+        format: str | None = None,
+        name: str | None = None,
+    ) -> dict[str, Any]: ...
+    def run_script(
+        self,
+        script: str,
+        *,
+        dry_run: bool = False,
+        format: str | None = None,
+        name: str | None = None,
+    ) -> dict[str, Any]: ...
     bytes = raw_bytes
     query = query_bbox
     save = save_as
@@ -150,6 +167,23 @@ def patch_dwg_move(
 def thumbnail_bytes(data: bytes) -> bytes | None: ...
 def build_draft(spec_json: str | bytes) -> tuple[CadDocument, dict[str, Any]]: ...
 def geom2d(request_json: str | bytes) -> dict[str, Any]: ...
+def run_lisp(
+    code: str,
+    data: bytes | None = None,
+    *,
+    mode: str = "lisp",
+    dry_run: bool = False,
+    format: str | None = None,
+    name: str | None = None,
+) -> tuple[CadDocument | None, dict[str, Any]]: ...
+def run_script(
+    script: str,
+    data: bytes | None = None,
+    *,
+    dry_run: bool = False,
+    format: str | None = None,
+    name: str | None = None,
+) -> tuple[CadDocument | None, dict[str, Any]]: ...
 
 __all__ = [
     "CadDocument",
@@ -161,6 +195,8 @@ __all__ = [
     "open_bytes",
     "patch_dwg_move",
     "recover_bytes",
+    "run_lisp",
+    "run_script",
     "thumbnail_bytes",
     "version",
 ]

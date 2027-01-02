@@ -393,3 +393,58 @@ def test_build_draft_solve_constraints_and_geom2d() -> None:
 
     with pytest.raises(CadaverError):
         doc.solve_constraints(b"not-json")
+
+
+def test_run_lisp_and_run_script() -> None:
+    code = """
+    (princ "hello")
+    (entmake '((0 . "LAYER") (2 . "WALLS") (62 . 3)))
+    (entmake '((0 . "LINE") (8 . "WALLS") (62 . 7) (10 0.0 0.0 0.0) (11 10.0 0.0 0.0)))
+    (setq ss (ssget "X" '((0 . "LINE"))))
+    (setq en (ssname ss 0))
+    (setq ed (entget en))
+    (entmod (subst (cons 62 1) (assoc 62 ed) ed))
+    (cdr (assoc 62 (entget en)))
+    """
+    doc, res = cadaver.run_lisp(code)
+    assert doc is not None
+    assert res["result"] == "1"
+    assert res["output"] == "hello"
+    assert res["entities"] == 1
+    assert res["layers"] == 2
+    assert res["created"] == 1
+    assert res["modified"] == 1
+    assert res["dirty"] is True
+    assert doc.entity_count == 1
+
+    preview = doc.run_lisp(
+        '(entmake \'((0 . "CIRCLE") (8 . "WALLS") (10 2 2 0) (40 . 1.5)))',
+        dry_run=True,
+    )
+    assert preview["entities"] == 2
+    assert preview["created"] == 1
+    assert doc.entity_count == 1
+
+    scr = '; batch\n-LAYER M STEEL C 4 STEEL \n(entmake \'((0 . "LINE") (8 . "STEEL") (10 0 0 0) (11 20 0 0)))\nMOVE ALL  0,0 5,3\n'
+    sres = doc.run_script(scr)
+    assert sres["entities"] == 2
+    assert sres["dirty"] is True
+    assert doc.entity_count == 2
+
+    raw = doc.bytes()
+    dry_doc, dry_res = cadaver.run_lisp('(entdel (entlast))', raw, dry_run=True)
+    assert dry_doc is None
+    assert dry_res["entities"] == 1
+    assert dry_res["deleted"] == 1
+
+    scr_doc, audit_res = cadaver.run_script('(command "_.AUDIT" "N")', raw)
+    assert scr_doc is not None
+    assert audit_res["audit_ran"] is True
+    assert audit_res["audit_errors"] == 0
+    assert scr_doc.entity_count == 2
+
+    with pytest.raises(CadaverError):
+        doc.run_lisp("(/ 1 0)")
+
+    with pytest.raises(CadaverError):
+        doc.run_lisp("(+ 1 2)", mode="invalid")

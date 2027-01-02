@@ -129,6 +129,52 @@ export async function cadaver(bytes, { maxInput = 0xffffffff, maxPixels = 0xffff
     });
   }
 
+  function runLisp(code, { data = null, mode = "lisp", dryRun = false, format = "", name = "" } = {}) {
+    if (typeof code !== "string") throw new TypeError("Expected AutoLISP code string");
+    if (mode !== "lisp" && mode !== "script" && mode !== "scr") throw new TypeError("Expected mode 'lisp' or 'script'");
+    if (!dryRun && live.size >= maxDrawings) throw new RangeError("Drawing budget exceeded");
+    let rawBytes = new Uint8Array(0);
+    if (data !== null && data !== undefined) {
+      if (!(data instanceof ArrayBuffer || data instanceof Uint8Array)) throw new TypeError("Expected drawing bytes");
+      if (data.byteLength > maxInput) throw new RangeError("Input budget exceeded");
+      rawBytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    }
+    const encoded = encoder.encode(JSON.stringify({ code, mode, dry_run: Boolean(dryRun), format, name }));
+    if (encoded.length > maxInput) throw new RangeError("Input budget exceeded");
+    const { handle, report } = run(({ alloc, input, slot, read, check }) => {
+      const outDoc = slot();
+      const n = slot();
+      const dataArg = input(rawBytes);
+      const reqArg = input(encoded);
+      const capacity = Math.min(65536, 512 + 4 * code.length);
+      const first = alloc(capacity);
+      const rc = api.cadaver_run_lisp_json(ctx, ...dataArg, ...reqArg, outDoc, first, capacity, n);
+      if (rc !== 1) check(rc);
+      const count = Number(read(n));
+      const p = rc ? alloc(count) : first;
+      if (!rc && count > capacity) throw new RangeError("Output exceeded capacity");
+      if (rc) check(api.cadaver_run_lisp_json(ctx, ...dataArg, ...reqArg, outDoc, p, count, n));
+      const used = Number(read(n));
+      const docHandle = read(outDoc);
+      if (used > count) {
+        if (docHandle) api.cadaver_doc_free(docHandle);
+        throw new RangeError("Output changed size");
+      }
+      try {
+        const parsed = JSON.parse(decoder.decode(new Uint8Array(api.memory.buffer, p, used)));
+        return { handle: docHandle, report: parsed };
+      } catch (error) {
+        if (docHandle) api.cadaver_doc_free(docHandle);
+        throw error;
+      }
+    });
+    return { doc: handle ? bind(handle) : null, ...report };
+  }
+
+  function runScript(script, options = {}) {
+    return runLisp(script, { ...options, mode: "script" });
+  }
+
   function diffDocs(docA, docB, tolerance = 1e-6) {
     if (!Number.isFinite(tolerance) || tolerance < 0) throw new RangeError("Invalid tolerance");
     return run(({ alloc, slot, read, check }) => {
@@ -163,7 +209,7 @@ export async function cadaver(bytes, { maxInput = 0xffffffff, maxPixels = 0xffff
         const values = args.flatMap(v => typeof v === "string" ? input(encoder.encode(v)) : [v]);
         const n = slot();
         const query = name === "query_bbox";
-        const capacity = name === "apply_edit" ? Math.min(65536, 512 + 16 * args[0].length) : 0;
+        const capacity = (name === "apply_edit" || name === "run_lisp") ? Math.min(65536, 512 + 16 * args[0].length) : 0;
         const first = alloc(capacity);
         const rc = fn(ctx, doc, ...values, first, capacity, n);
         if (rc !== 1) check(rc);
@@ -195,6 +241,60 @@ export async function cadaver(bytes, { maxInput = 0xffffffff, maxPixels = 0xffff
       },
       audit: () => json("audit_json", 0),
       edit: op => json("apply_edit", JSON.stringify(op)),
+      runLisp(code, { mode = "lisp", dryRun = false, format = "", name = "" } = {}) {
+        if (typeof code !== "string") throw new TypeError("Expected AutoLISP code string");
+        if (mode !== "lisp" && mode !== "script" && mode !== "scr") throw new TypeError("Expected mode 'lisp' or 'script'");
+        return json("run_lisp", JSON.stringify({ code, mode, dry_run: Boolean(dryRun), format, name }));
+      },
+      runScript(script, options = {}) {
+        if (typeof script !== "string") throw new TypeError("Expected script string");
+        return json("run_lisp", JSON.stringify({ code: script, mode: "script", dry_run: Boolean(options.dryRun), format: options.format ?? "", name: options.name ?? "" }));
+      },
+      previewLisp(code, { mode = "lisp", diff = false, tolerance = 1e-6, format = "", name = "" } = {}) {
+        if (disposed || !live.has(doc)) throw new Error("Drawing is closed");
+        if (typeof code !== "string") throw new TypeError("Expected AutoLISP code string");
+        if (mode !== "lisp" && mode !== "script" && mode !== "scr") throw new TypeError("Expected mode 'lisp' or 'script'");
+        if (diff && (!Number.isFinite(tolerance) || tolerance < 0)) throw new RangeError("Invalid tolerance");
+        if (!diff) {
+          return json("run_lisp", JSON.stringify({ code, mode, dry_run: true, format, name }));
+        }
+        if (live.size >= maxDrawings) throw new RangeError("Drawing budget exceeded");
+        const copyHandle = run(({ slot, check, read }) => {
+          const handle = slot();
+          check(api.cadaver_doc_clone(ctx, doc, handle));
+          return read(handle);
+        });
+        const copy = bind(copyHandle);
+        try {
+          const beforeExtents = json("summary_json").extents;
+          const report = copy.runLisp(code, { mode, dryRun: false, format, name });
+          const { checked_entities, errors: audit_errors, warnings: audit_warnings } = copy.audit();
+          const afterExtents = copy.summary().extents;
+          const fullDiff = diffDocs(doc, copyHandle, tolerance);
+          let max_delta = 0;
+          for (const entry of fullDiff.entries) {
+            if (entry.max_delta > max_delta) max_delta = entry.max_delta;
+          }
+          return {
+            ...report,
+            checked_entities,
+            audit_errors: report.audit_ran ? report.audit_errors : audit_errors,
+            audit_warnings: report.audit_ran ? report.audit_warnings : audit_warnings,
+            before_extents: beforeExtents,
+            after_extents: afterExtents,
+            extents_delta: extentsDelta(beforeExtents, afterExtents),
+            diff: {
+              added: fullDiff.added,
+              removed: fullDiff.removed,
+              modified: fullDiff.modified,
+              unchanged: fullDiff.unchanged,
+              max_delta,
+            },
+          };
+        } finally {
+          copy.close();
+        }
+      },
       preview(op, { diff = false, tolerance = 1e-6 } = {}) {
         if (disposed || !live.has(doc)) throw new Error("Drawing is closed");
         if (diff && (!Number.isFinite(tolerance) || tolerance < 0)) throw new RangeError("Invalid tolerance");
@@ -268,6 +368,8 @@ export async function cadaver(bytes, { maxInput = 0xffffffff, maxPixels = 0xffff
     open,
     draft,
     geom2d,
+    runLisp,
+    runScript,
     stats() {
       if (!api) throw new Error("Cadaver is closed");
       return { bytes: api.memory.buffer.byteLength, drawings: live.size };
@@ -343,11 +445,20 @@ export async function worker(bytes, options) {
     return { doc: wrapDoc(doc, names), handles };
   }
 
+  async function runLisp(code, options) {
+    const { doc, names, ...report } = await send(0, "runLisp", code, options);
+    return { doc: doc ? wrapDoc(doc, names) : null, ...report };
+  }
+
+  async function runScript(script, options) {
+    return runLisp(script, { ...options, mode: "script" });
+  }
+
   async function close() {
     stop(new Error("Cadaver is closed"));
   }
 
-  return { open, draft, geom2d: request => send(0, "geom2d", request), get closed() { return closed; }, stats: () => send(0, "stats"), close, [Symbol.asyncDispose]: close };
+  return { open, draft, geom2d: request => send(0, "geom2d", request), runLisp, runScript, get closed() { return closed; }, stats: () => send(0, "stats"), close, [Symbol.asyncDispose]: close };
 }
 
 export async function pool(bytes, { size = 2, maxInput = 64 << 20, maxPixels = 16 << 20 } = {}) {
