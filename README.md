@@ -25,24 +25,11 @@ cadaver audit moved.dxf
 
 Or [open a drawing in your browser](https://cadaver.archee.studio). It is not uploaded.
 
-[Downloads](https://github.com/Archee-Studio/cadaver/releases) include the CLI and SDKs. See [installation](docs/release.md#install) for each platform. This is a research preview. Keep the original and check the copy in a second reader. A successful conversion can still list omissions under `not_written`.
+[Downloads](https://github.com/Archee-Studio/cadaver/releases) include the CLI and SDKs. [Install Cadaver](docs/release.md#install) or [set up your agent](docs/release.md#agents). This is a research preview. Keep the original and check the copy in a second reader. A successful conversion can still list omissions under `not_written`.
 
 To build this branch, install Blood 0.0.30 and just, then run `blood pkg fetch && just build` and use `./cadaver`. [GPU options](docs/io/plot.md#on-the-graphics-card) apply to the source build.
 
 [Limits](docs/release.md) · [Read and write by version](docs/io/files.md) · [Editing](docs/io/files.md#editing-from-the-command-line) · [Layouts and viewports](docs/io/plot.md#layouts-and-viewports) · [Blood](docs/sdk/blood.md) · [Wasm and MCP](docs/sdk/blood.md#wasm) · [Rust and C](docs/sdk/rust.md) · [Python](docs/sdk/python.md) · [Benchmarks](docs/dev/benchmarks.md)
-
-## For agents
-
-Install [Cadaver](docs/release.md#install) first. The [skill](plugin/skills/cadaver/SKILL.md) shows your agent how to select handles, edit a copy, check the result and report losses.
-
-| Agent | Install |
-| --- | --- |
-| Claude Code | `claude plugin install cadaver --marketplace Archee-Studio/cadaver` |
-| Codex | `codex plugin marketplace add Archee-Studio/cadaver && codex plugin add cadaver@cadaver` |
-| OpenCode | `opencode plugin add 'github:Archee-Studio/cadaver#main::path:plugin'` |
-| Antigravity | `agy plugin install https://github.com/Archee-Studio/cadaver/tree/main/plugin` |
-| Muse Code | `muse plugins marketplace add cadaver https://github.com/Archee-Studio/cadaver && muse plugins install cadaver@cadaver` |
-| Grok Build | `grok plugin install Archee-Studio/cadaver#plugin --trust` |
 
 ## Somebody has to open it.
 

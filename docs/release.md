@@ -23,6 +23,21 @@ rpmkeys --checksig archee-cadaver-0.0.5-1.$(uname -m).rpm
 
 The Linux packages conflict with the WebDAV client named `cadaver`. Use the tarball in a separate folder if you need both. The WinGet manifest is for local installation.
 
+## Agents
+
+[Install Cadaver](#install) first. Run `cadaver parity --help` to check that your agent will find the CAD tool. The [skill](../plugin/skills/cadaver/SKILL.md) teaches it to select handles, edit a copy and report what changed.
+
+| Agent | Install |
+| --- | --- |
+| Claude Code | `claude plugin install cadaver --marketplace Archee-Studio/cadaver` |
+| Codex | `codex plugin marketplace add Archee-Studio/cadaver && codex plugin add cadaver@cadaver` |
+| OpenCode | `opencode plugin add 'github:Archee-Studio/cadaver#main::path:plugin'` |
+| Antigravity | `agy plugin install https://github.com/Archee-Studio/cadaver/tree/main/plugin` |
+| Muse Code | `muse plugins marketplace add cadaver https://github.com/Archee-Studio/cadaver && muse plugins install cadaver@cadaver` |
+| Grok Build | `grok plugin install Archee-Studio/cadaver#plugin --trust` |
+
+Try asking your agent to count the circles in `plan.dwg` and save a preview as `preview.png`. For read-only access, use the [MCP server](sdk/blood.md#mcp).
+
 ## Known limits
 
 Keep the original. Use another reader to check the copy. The last AutoCAD audit covered early outputs before 0.0.1. AutoCAD rejected modern text DXF then. The writer changed afterwards and needs another check.
