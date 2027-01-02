@@ -247,4 +247,14 @@ extern "C" {
         out_len: usize,
         needed: *mut u64,
     ) -> i32;
+
+    pub fn cadaver_build_draft_json(
+        ctx: u64,
+        spec_json_ptr: *const u8,
+        spec_json_len: usize,
+        out_doc: *mut u64,
+        out_handles_ptr: *mut u8,
+        out_handles_len: usize,
+        needed: *mut u64,
+    ) -> i32;
 }

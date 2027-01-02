@@ -24,7 +24,7 @@ let dwg = doc.save("dwg-ac32")?;
 let svg = doc.svg(1280, 720)?;
 ```
 
-For a new drawing, start with `let mut draft = cadaver_rs::Draft::new();`. Use `draft.line([0.; 3], [40., 0., 0.])?` and `draft.circle([0.; 3], 10.)?`, then `draft.finish()?`. Points, arcs in degrees and single-line ASCII text also work. The draft uses layer 0 and passes through R2000 DXF. Keep the [handles returned by each call](../../sdk/rust/cadaver-rs/src/draft.rs) for selection before conversion.
+For a new drawing, start with `let mut draft = cadaver_rs::Draft::new();`. Use `draft.line([0.; 3], [40., 0., 0.])?`, `draft.circle([0.; 3], 10.)?`, `draft.lwpolyline(...)`, `draft.ellipse(...)`, `draft.mtext(...)`, `draft.solid(...)`, `draft.hatch(...)`, `draft.dimension(...)`, `draft.leader(...)`, `draft.begin_block(...)`/`end_block()`, `draft.insert(...)`, `draft.layer(...)`, `draft.linetype(...)`, `draft.style(...)`, `draft.xdata(...)`, `draft.units(...)`, and `draft.paper_limits(...)`, then `draft.finish()?` or `draft.finish_with_handles()?`. The Rust builder delegates to `cadaver_build_draft_json` in pure Blood. `Summary` and `Tables` expose `insunits`, `plimmax`, layer RGB/lineweight/plottable, linetype dashes, and text style width factor. Entity JSON readback includes `linetype`, `invisible`, `owner_handle`, `TEXT` alignment/style, `MTEXT` width/attachment/direction/style, `LWPOLYLINE` constant width, and `ELLIPSE` parameters.
 
 `Drawing` implements Serde through the [file snapshot](../io/files.md#json). For the API reference, run `cargo doc --manifest-path sdk/rust/Cargo.toml --no-deps`.
 
