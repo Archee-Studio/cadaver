@@ -53,18 +53,11 @@ pub struct Export {
     pub report: Summary
 }
 
-@derive(Copy, Eq, Hash)
-struct Textured {
-    corner: Corner
-    u: u32
-    v: u32
-}
-
 struct Batch {
     paint: Paint
     mesh: solid.mesh.Buffer = solid.mesh.Buffer.new()
     uv: Vec<(f32, f32)> = Vec.new<(f32, f32)>()
-    ids: Map<Textured, u32> = Map.new<Textured, u32>()
+    table: Vec<u32> = Vec.new<u32>()
 }
 
 pub struct Builder {
@@ -100,27 +93,117 @@ priv fn project_uv(p: model.types.Vec3, n: model.types.Vec3) -> (f32, f32) {
     ((p.x*sign(n.z)).to_f32(), (-p.y).to_f32())
 }
 
+@inline
+priv fn next_pow2(n: u64) -> u64 {
+    let p = 64u64
+    while p < n { p = p << 1u64 }
+    p
+}
+
+@inline
+priv fn hash_bits(x: u32, y: u32, z: u32, nx: u32, ny: u32, nz: u32, u: u32, vv: u32) -> u64 {
+    let h = model.types.FNV_OFFSET
+    h = model.types.fnv1a_mix(h, x.to_u64() | (y.to_u64() << 32u64))
+    h = model.types.fnv1a_mix(h, z.to_u64() | (nx.to_u64() << 32u64))
+    h = model.types.fnv1a_mix(h, ny.to_u64() | (nz.to_u64() << 32u64))
+    h = model.types.fnv1a_mix(h, u.to_u64() | (vv.to_u64() << 32u64))
+    h ^ (h >> 32u64)
+}
+
+priv fn Batch.rehash(mut b: Batch, new_cap: u64) {
+    let cap = next_pow2(new_cap)
+    let tab = Vec.with_capacity<u32>(cap)
+    let i = 0u64
+    while i < cap {
+        tab.push(0u32)
+        i = i + 1u64
+    }
+    let mask = cap - 1u64
+    let vi = 0u64
+    let n = b.mesh.verts.len()
+    let vs = b.mesh.verts.view_of()
+    while vi < n {
+        let uv = b.uv[vi]
+        let slot = hash_bits(
+            canonical(vs.x[vi]), canonical(vs.y[vi]), canonical(vs.z[vi]),
+            canonical(vs.nx[vi]), canonical(vs.ny[vi]), canonical(vs.nz[vi]),
+            canonical(uv.0), canonical(uv.1),
+        ) & mask
+        while tab[slot] != 0u32 {
+            slot = (slot + 1u64) & mask
+        }
+        tab[slot] = (vi + 1u64).to_u32()
+        vi = vi + 1u64
+    }
+    b.table = move tab
+}
+
 priv fn Batch.write(mut b: Batch, p: model.types.Vec3, n: model.types.Vec3, face: model.types.Vec3) {
     let uv = project_uv(p, face)
-    let v = solid.mesh.Vertex {
-        x: p.x.to_f32(), y: p.y.to_f32(), z: p.z.to_f32(),
-        nx: n.x.to_f32(), ny: n.y.to_f32(), nz: n.z.to_f32(),
+    let vx = p.x.to_f32()
+    let vy = p.y.to_f32()
+    let vz = p.z.to_f32()
+    let vnx = n.x.to_f32()
+    let vny = n.y.to_f32()
+    let vnz = n.z.to_f32()
+    let cx = canonical(vx)
+    let cy = canonical(vy)
+    let cz = canonical(vz)
+    let cnx = canonical(vnx)
+    let cny = canonical(vny)
+    let cnz = canonical(vnz)
+    let cu = canonical(uv.0)
+    let cv = canonical(uv.1)
+    if b.table.len() == 0u64 || (b.mesh.verts.len() + 1u64) * 10u64 >= b.table.len() * 7u64 {
+        let cap = if b.table.len() == 0u64 { 64u64 } else { b.table.len() * 2u64 }
+        b.rehash(cap)
     }
-    let key = Textured { corner: corner(v), u: canonical(uv.0), v: canonical(uv.1) }
-    if b.ids.lookup(key) is .Some(id) { b.mesh.indices.push(id); return }
+    let mask = b.table.len() - 1u64
+    let slot = hash_bits(cx, cy, cz, cnx, cny, cnz, cu, cv) & mask
+    let vs = b.mesh.verts.view_of()
+    let uvs = b.uv.view_of()
+    let found = 0u32
+    loop {
+        let entry = b.table[slot]
+        if entry == 0u32 {
+            break
+        }
+        let idx = (entry - 1u32).to_u64()
+        if canonical(vs.x[idx]) == cx
+            && canonical(vs.y[idx]) == cy
+            && canonical(vs.z[idx]) == cz
+            && canonical(vs.nx[idx]) == cnx
+            && canonical(vs.ny[idx]) == cny
+            && canonical(vs.nz[idx]) == cnz
+            && canonical(uvs[idx].0) == cu
+            && canonical(uvs[idx].1) == cv {
+            found = entry
+            break
+        }
+        slot = (slot + 1u64) & mask
+    }
+    if found != 0u32 {
+        b.mesh.indices.push(found - 1u32)
+        return
+    }
     let index = b.mesh.verts.len().to_u32()
-    b.ids.insert(key, index)
+    b.table[slot] = index + 1u32
     b.mesh.indices.push(index)
-    b.mesh.bounds.expand_point(v.x.to_f64(), v.y.to_f64(), v.z.to_f64())
-    b.mesh.verts.push(move v)
+    b.mesh.bounds.expand_point(vx.to_f64(), vy.to_f64(), vz.to_f64())
+    b.mesh.verts.push(move solid.mesh.Vertex { x: vx, y: vy, z: vz, nx: vnx, ny: vny, nz: vnz })
     b.uv.push(uv)
 }
 
 priv fn normal(normals: [model.types.Vec3], i: u64, face: model.types.Vec3) -> model.types.Vec3 {
     if normals.len() == 0u64 { return face }
     let n = y_up(normals[i])
-    let len = std.f64.sqrt(solid.split.dot(n, n))
-    if len > 1.0e-12 && std.f64.is_finite(len) { return solid.split.unit(n) }
+    let len_sq = solid.split.dot(n, n)
+    if std.f64.abs(len_sq - 1.0) <= 1.0e-12 { return n }
+    let len = std.f64.sqrt(len_sq)
+    if len > 1.0e-12 && std.f64.is_finite(len) {
+        let inv = 1.0 / len
+        return model.types.Vec3 { x: n.x * inv, y: n.y * inv, z: n.z * inv }
+    }
     face
 }
 
@@ -149,7 +232,8 @@ priv fn Batch.append(mut b: Batch, points: [model.types.Vec3], normals: [model.t
             report.degenerate = report.degenerate+1u64
             continue
         }
-        let face = solid.split.unit(cross)
+        let inv_area = 1.0 / area
+        let face = model.types.Vec3 { x: cross.x * inv_area, y: cross.y * inv_area, z: cross.z * inv_area }
         let na = normal(normals, k, face)
         let nc = normal(normals, k+1u64, face)
         let nd = normal(normals, k+2u64, face)
@@ -178,11 +262,15 @@ pub fn Builder.reserve(mut b: Builder, move paint: Paint, corners: u64) {
     let slot = b.slots.lookup(key) ?? b.batches.len()
     if slot == b.batches.len() {
         b.slots.insert(move key, slot)
+        let tab_cap = next_pow2(est_verts * 2u64)
+        let tab = Vec.with_capacity<u32>(tab_cap)
+        let ti = 0u64
+        while ti < tab_cap { tab.push(0u32); ti = ti + 1u64 }
         b.batches.push(move Batch {
             paint: move p,
             mesh: solid.mesh.Buffer.with_capacity(est_verts, corners),
             uv: Vec.with_capacity<(f32, f32)>(est_verts),
-            ids: Map.with_capacity<Textured, u32>(est_verts),
+            table: move tab,
         })
     }
 }
@@ -220,11 +308,15 @@ pub fn Builder.fill(mut b: Builder, points: [model.types.Vec3], normals: [model.
         let corners = points.len()
         let est_verts = if corners > 3u64 { (corners * 2u64) / 3u64 } else { corners }
         b.slots.insert(move key, slot)
+        let tab_cap = next_pow2(est_verts * 2u64)
+        let tab = Vec.with_capacity<u32>(tab_cap)
+        let ti = 0u64
+        while ti < tab_cap { tab.push(0u32); ti = ti + 1u64 }
         b.batches.push(move Batch {
             paint: move p,
             mesh: solid.mesh.Buffer.with_capacity(est_verts, corners),
             uv: Vec.with_capacity<(f32, f32)>(est_verts),
-            ids: Map.with_capacity<Textured, u32>(est_verts),
+            table: move tab,
         })
     } else if p.double_sided {
         b.batches[slot].paint.double_sided = true

@@ -17,11 +17,15 @@ pub struct Edge {
     pub feature: bool
     pub alignment: bool = false
     pub loose_start: bool = false
+    bounds: Box2 = Box2 { min_x: 0.0, max_x: 0.0, min_y: 0.0, max_y: 0.0, straight: false }
 }
 
 pub struct Split {
     pub nodes: Vec<model.types.Vec3> = Vec.new<model.types.Vec3>()
     pub edges: Vec<Edge> = Vec.new<Edge>()
+    node_grid: Map<u64, u64> = Map.new<u64, u64>()
+    node_next: Vec<u64> = Vec.new<u64>()
+    grid_ok: bool = true
 }
 
 @derive(Copy)
@@ -57,15 +61,57 @@ priv fn point(s: Split, i: u64) -> model.types.Vec2 {
     model.types.Vec2 { x: p.x, y: p.y }
 }
 
+@inline
+priv fn grid_key(cx: i64, cy: i64) -> u64 {
+    ((cx.to_u64() & 0xFFFFFFFFu64) << 32u64) | (cy.to_u64() & 0xFFFFFFFFu64)
+}
+
 priv fn new_node(mut s: Split, start: u64, end: u64, at: model.types.Vec2, z: f64) -> Option<u64> {
-    let i = start
-    while i < end {
-        if near(point(s, i), at) { return .Some(i) }
-        i = i + 1u64
+    let in_range = std.f64.abs(at.x) <= 1.0e7 && std.f64.abs(at.y) <= 1.0e7
+    if !in_range { s.grid_ok = false }
+    if s.grid_ok && (end - start) > 16u64 {
+        let cx = std.f64.floor(at.x * 100.0).to_i64()
+        let cy = std.f64.floor(at.y * 100.0).to_i64()
+        let best = end
+        let dx = -1i64
+        while dx <= 1i64 {
+            let dy = -1i64
+            while dy <= 1i64 {
+                if s.node_grid.lookup(grid_key(cx + dx, cy + dy)) is .Some(head) {
+                    let cur = head
+                    while cur != 0u64 {
+                        let idx = cur - 1u64
+                        if idx >= start && idx < end && idx < best && near(point(s, idx), at) {
+                            best = idx
+                        }
+                        cur = s.node_next[idx]
+                    }
+                }
+                dy = dy + 1i64
+            }
+            dx = dx + 1i64
+        }
+        if best < end { return .Some(best) }
+    } else {
+        let i = start
+        while i < end {
+            if near(point(s, i), at) { return .Some(i) }
+            i = i + 1u64
+        }
     }
     if !std.f64.is_finite(z) { return .None }
     let id = s.nodes.len()
     s.nodes.push(model.types.Vec3 { x: at.x, y: at.y, z })
+    if s.grid_ok {
+        let cx = std.f64.floor(at.x * 100.0).to_i64()
+        let cy = std.f64.floor(at.y * 100.0).to_i64()
+        let key = grid_key(cx, cy)
+        let prev = s.node_grid.lookup(key) ?? 0u64
+        s.node_next.push(prev)
+        s.node_grid.insert(key, id + 1u64)
+    } else {
+        s.node_next.push(0u64)
+    }
     .Some(id)
 }
 
@@ -99,6 +145,8 @@ priv fn own_nodes(mut s: Split, path: Path) -> Option<Edge> {
 @derive(Copy)
 priv struct Pending {
     segment: u64
+    prior_seg: u64
+    prior_t: f64
     mark: Crossing
 }
 
@@ -108,39 +156,117 @@ priv struct Breaks {
     pending: Vec<Pending> = Vec.new<Pending>()
 }
 
+@derive(Copy)
+priv struct Box2 {
+    min_x: f64
+    max_x: f64
+    min_y: f64
+    max_y: f64
+    straight: bool
+}
+
+priv fn straight_box(p: model.types.Vec2, q: model.types.Vec2) -> Box2 {
+    let min_x = std.f64.min(p.x, q.x)
+    let max_x = std.f64.max(p.x, q.x)
+    let min_y = std.f64.min(p.y, q.y)
+    let max_y = std.f64.max(p.y, q.y)
+    let pad = 1e-7 * (1.0 + std.f64.max(max_x - min_x, max_y - min_y) + std.f64.max(std.f64.abs(p.x), std.f64.abs(p.y)))
+    Box2 { min_x: min_x - pad, max_x: max_x + pad, min_y: min_y - pad, max_y: max_y + pad, straight: true }
+}
+
+priv fn boxes_overlap(a: Box2, b: Box2) -> bool {
+    !(a.max_x < b.min_x || a.min_x > b.max_x || a.max_y < b.min_y || a.min_y > b.max_y)
+}
+
 priv fn gather(s: Split, e: Edge, runs: [Piece]) -> Option<Breaks> {
     let cuts = Breaks {}
     for _ in runs { cuts.fresh.push(move Cuts {}) }
+    let run_boxes = Vec.with_capacity<Box2>(runs.len())
+    let all_straight = true
+    let p_min_x = 1e300f64
+    let p_max_x = -1e300f64
+    let p_min_y = 1e300f64
+    let p_max_y = -1e300f64
+    for run in runs {
+        if run.g == 0.0 {
+            let b = straight_box(run.p, run.q)
+            if b.min_x < p_min_x { p_min_x = b.min_x }
+            if b.max_x > p_max_x { p_max_x = b.max_x }
+            if b.min_y < p_min_y { p_min_y = b.min_y }
+            if b.max_y > p_max_y { p_max_y = b.max_y }
+            run_boxes.push(b)
+        } else {
+            all_straight = false
+            run_boxes.push(Box2 { min_x: 0.0, max_x: 0.0, min_y: 0.0, max_y: 0.0, straight: false })
+        }
+    }
+    let path_box = Box2 { min_x: p_min_x, max_x: p_max_x, min_y: p_min_y, max_y: p_max_y, straight: all_straight }
     let hits = Vec.new<Crossing>()
     for old in s.edges {
         let from = cuts.prior.len()
-        let pieces = Vec.new<Piece>()
+        let old_n = count(old)
+        if all_straight && old.bounds.straight && !boxes_overlap(path_box, old.bounds) {
+            let j = 0u64
+            while j < old_n {
+                cuts.prior.push(move Cuts {})
+                j = j + 1u64
+            }
+            continue
+        }
+        let pieces = Vec.with_capacity<Piece>(old_n)
+        let piece_idx = Vec.with_capacity<u64>(old_n)
+        let piece_boxes = Vec.with_capacity<Box2>(old_n)
         let j = 0u64
-        while j < count(old) {
-            pieces.push(move old_piece(s, old, j) ?? return .None)
+        while j < old_n {
             cuts.prior.push(move Cuts {})
+            let v = old.vertices[j]
+            let next_v = old.vertices[(j + 1u64) % old.vertices.len()]
+            if v.bulge == 0.0 && all_straight {
+                let ob = straight_box(point(s, v.node), point(s, next_v.node))
+                if !boxes_overlap(path_box, ob) {
+                    j = j + 1u64
+                    continue
+                }
+                pieces.push(move old_piece(s, old, j) ?? return .None)
+                piece_idx.push(j)
+                piece_boxes.push(ob)
+            } else {
+                let q = old_piece(s, old, j) ?? return .None
+                let ob = if v.bulge == 0.0 { straight_box(q.p, q.q) } else { Box2 { min_x: 0.0, max_x: 0.0, min_y: 0.0, max_y: 0.0, straight: false } }
+                pieces.push(move q)
+                piece_idx.push(j)
+                piece_boxes.push(ob)
+            }
             j = j + 1u64
         }
+        if pieces.len() == 0u64 { continue }
         let i = 0u64
         for run in runs {
+            let rb = run_boxes[i]
             let start = cuts.pending.len()
-            j = 0u64
-            for q in pieces {
+            let pj = 0u64
+            while pj < pieces.len() {
+                if rb.straight && piece_boxes[pj].straight && !boxes_overlap(rb, piece_boxes[pj]) {
+                    pj = pj + 1u64
+                    continue
+                }
+                let q = pieces[pj]
+                let orig_j = piece_idx[pj]
                 if !meet(mut hits, run, q) { return .None }
                 for hit in hits {
                     if inner(hit.first) && inner(hit.second) {
                         let at = cuts.pending.len()
                         while at > start && cuts.pending[at - 1u64].mark.first > hit.first { at = at - 1u64 }
-                        cuts.pending.insert(at, Pending { segment: i, mark: hit }) ?? return .None
+                        cuts.pending.insert(at, Pending { segment: i, prior_seg: from + orig_j, prior_t: hit.second, mark: hit }) ?? return .None
                     } else if inner(hit.first) {
-                        let k = if hit.second < 0.5 { j } else { (j + 1u64) % old.vertices.len() }
+                        let k = if hit.second < 0.5 { orig_j } else { (orig_j + 1u64) % old.vertices.len() }
                         if !cuts.fresh[i].add(hit.first, old.vertices[k].node) { return .None }
                     } else if inner(hit.second) {
                         let k = if hit.first < 0.5 { i } else { (i + 1u64) % e.vertices.len() }
-                        if !cuts.prior[from + j].add(hit.second, e.vertices[k].node) { return .None }
+                        if !cuts.prior[from + orig_j].add(hit.second, e.vertices[k].node) { return .None }
                     }
                 }
-                j = j + 1u64
+                pj = pj + 1u64
             }
             i = i + 1u64
         }
@@ -169,33 +295,7 @@ priv fn place_crossings(mut s: Split, path: Path, runs: [Piece], mut cuts: Break
         let z = interpolate(s, path, i, m.first, passed[i])
         let id = new_node(mut s, start, s.nodes.len(), m.point, z) ?? return false
         if !cuts.fresh[i].add(m.first, id) { return false }
-    }
-    let k = 0u64
-    let new_end = s.nodes.len()
-    if start < new_end {
-        for old in s.edges {
-            let i = 0u64
-            while i < count(old) {
-                let q = old_piece(s, old, i) ?? return false
-                let straight = q.g == 0.0
-                let min_x = if straight { std.f64.min(q.p.x, q.q.x) } else { 0.0 }
-                let max_x = if straight { std.f64.max(q.p.x, q.q.x) } else { 0.0 }
-                let min_y = if straight { std.f64.min(q.p.y, q.q.y) } else { 0.0 }
-                let max_y = if straight { std.f64.max(q.p.y, q.q.y) } else { 0.0 }
-                let pad = if straight { 1e-7 * (1.0 + std.f64.max(max_x - min_x, max_y - min_y) + std.f64.max(std.f64.abs(q.p.x), std.f64.abs(q.p.y))) } else { 0.0 }
-                let node = start
-                while node < new_end {
-                    let pt = point(s, node)
-                    if !straight || (pt.x >= min_x - pad && pt.x <= max_x + pad && pt.y >= min_y - pad && pt.y <= max_y + pad) {
-                        let t = parameter(q, pt) ?? 0.0
-                        if inner(t) && !cuts.prior[k].add(t, node) { return false }
-                    }
-                    node = node + 1u64
-                }
-                k = k + 1u64
-                i = i + 1u64
-            }
-        }
+        if !cuts.prior[p.prior_seg].add(p.prior_t, id) { return false }
     }
     let hits = Vec.new<Crossing>()
     let i = 0u64
@@ -261,11 +361,39 @@ priv fn insert_path(mut s: Split, path: Path, mut layout: Layout) -> bool {
     let from = 0u64
     while i < s.edges.len() {
         let n = count(s.edges[i])
-        divide(mut s.edges[i], cuts.prior.view_of(), from, 0u64)
+        let any_cut = false
+        let c = 0u64
+        while c < n {
+            if cuts.prior[from + c].points.len() > 0u64 {
+                any_cut = true
+                break
+            }
+            c = c + 1u64
+        }
+        if any_cut {
+            divide(mut s.edges[i], cuts.prior.view_of(), from, 0u64)
+        }
         from = from + n
         i = i + 1u64
     }
     divide(mut e, cuts.fresh.view_of(), 0u64, if path.feature || path.alignment { 0u64 } else { old })
+    let e_min_x = 1e300f64
+    let e_max_x = -1e300f64
+    let e_min_y = 1e300f64
+    let e_max_y = -1e300f64
+    let e_straight = true
+    for r in runs {
+        if r.g == 0.0 {
+            let b = straight_box(r.p, r.q)
+            if b.min_x < e_min_x { e_min_x = b.min_x }
+            if b.max_x > e_max_x { e_max_x = b.max_x }
+            if b.min_y < e_min_y { e_min_y = b.min_y }
+            if b.max_y > e_max_y { e_max_y = b.max_y }
+        } else {
+            e_straight = false
+        }
+    }
+    e.bounds = Box2 { min_x: e_min_x, max_x: e_max_x, min_y: e_min_y, max_y: e_max_y, straight: e_straight }
     s.edges.push(move e)
     !layout.enabled || connect(mut layout, s)
 }
