@@ -199,6 +199,137 @@ pub struct Outcome {
     pub refused: Vec<u64> = Vec.new<u64>()
 }
 
+priv fn ext_empty(e: model.extended.Entities) -> bool {
+    e.splines.len() == 0u64
+        && e.polylines.len() == 0u64
+        && e.hatches.len() == 0u64
+        && e.dimensions.len() == 0u64
+        && e.leaders.len() == 0u64
+        && e.multileaders.len() == 0u64
+        && e.viewports.len() == 0u64
+        && e.attdefs.len() == 0u64
+        && e.attribs.len() == 0u64
+        && e.meshes.len() == 0u64
+        && e.mlines.len() == 0u64
+        && e.tables.len() == 0u64
+        && e.helixes.len() == 0u64
+        && e.tolerances.len() == 0u64
+        && e.shapes.len() == 0u64
+        && e.wipeouts.len() == 0u64
+        && e.raster_images.len() == 0u64
+        && e.underlays.len() == 0u64
+        && e.lights.len() == 0u64
+        && e.ole2frames.len() == 0u64
+        && e.solid3ds.len() == 0u64
+        && e.sections.len() == 0u64
+        && e.position_markers.len() == 0u64
+        && e.arc_texts.len() == 0u64
+        && e.remote_texts.len() == 0u64
+        && e.coordination_models.len() == 0u64
+        && e.clouds.len() == 0u64
+        && e.section_symbols.len() == 0u64
+        && e.view_borders.len() == 0u64
+}
+
+priv fn wrap_deg180(deg: f64) -> f64 {
+    if deg > 180.0 { deg - 360.0 } else if deg <= -180.0 { deg + 360.0 } else { deg }
+}
+
+priv fn rotate_z_fast(
+    mut doc: model.doc.CadDocument,
+    ext: model.extended.Entities,
+    handles: [u64],
+    origin: model.types.Vec3,
+    radians: f64,
+) -> Option<Outcome> {
+    if handles.len() == 0u64 || !ext_empty(ext) || !doc.attached.items.is_empty() { return .None }
+    if doc.handle_index.len() == 0u64 || doc.raw_entities.len() != 0u64 { return .None }
+    if !finite(origin) || !std.f64.is_finite(radians) || radians == 0.0 { return .Some(Outcome {}) }
+    let (s, c) = std.f64.sin_cos(radians)
+    let ox = origin.x
+    let oy = origin.y
+    let n_doc = doc.order_kind.len()
+    let ords = Vec.with_capacity<u64>(handles.len())
+    let seen = Vec.new<u64>()
+    let use_seen = false
+    let last_ord = 0u64
+    let i = 0u64
+    while i < handles.len() {
+        let h = handles[i]
+        i = i + 1u64
+        if h == 0u64 { return .None }
+        let id = match doc.handle_index.lookup(h) {
+            .Some(v) => v
+            .None => return .None
+        }
+        let ord = id.to_u64()
+        if ord >= n_doc || doc.handle_at(ord) != h { return .None }
+        if doc.order_kind[ord] > model.kind.XLINE { return .None }
+        if !use_seen {
+            if ords.len() > 0u64 && ord <= last_ord {
+                let words = (n_doc + 63u64) >> 6u64
+                let w = 0u64
+                while w < words {
+                    seen.push(0u64)
+                    w = w + 1u64
+                }
+                let p = 0u64
+                while p < ords.len() {
+                    let prev = ords[p]
+                    let wi = prev >> 6u64
+                    seen[wi] = seen[wi] | (1u64 << (prev & 63u64))
+                    p = p + 1u64
+                }
+                use_seen = true
+            } else {
+                last_ord = ord
+                ords.push(ord)
+                continue
+            }
+        }
+        let wi = ord >> 6u64
+        let bit = 1u64 << (ord & 63u64)
+        if (seen[wi] & bit) == 0u64 {
+            seen[wi] = seen[wi] | bit
+            ords.push(ord)
+        }
+    }
+    let m_opt: Option<model.transform.Mat4> = .None
+    let raw_deg = radians * model.entities.RAD
+    let deg = std.f64.rem_euclid(raw_deg + 180.0, 360.0) - 180.0
+    let zero_origin = ox == 0.0 && oy == 0.0
+    let changed = 0u64
+    let j = 0u64
+    while j < ords.len() {
+        let ord = ords[j]
+        if doc.apply_rotate_z(ord, ox, oy, zero_origin, c, s, deg) {
+            changed = changed + 1u64
+        } else {
+            let m = match m_opt {
+                .Some(mat) => mat
+                .None => {
+                    match rotation(origin, .Z, radians) {
+                        .Some(mat) => {
+                            let m_copy = model.transform.Mat4 {
+                                m00: mat.m00, m01: mat.m01, m02: mat.m02, m03: mat.m03,
+                                m10: mat.m10, m11: mat.m11, m12: mat.m12, m13: mat.m13,
+                                m20: mat.m20, m21: mat.m21, m22: mat.m22, m23: mat.m23,
+                                m30: mat.m30, m31: mat.m31, m32: mat.m32, m33: mat.m33,
+                            }
+                            m_opt = .Some(move m_copy)
+                            move mat
+                        }
+                        .None => return .Some(Outcome {})
+                    }
+                }
+            }
+            if doc.apply_affine(ord, m) { changed = changed + 1u64 }
+        }
+        j = j + 1u64
+    }
+    .Some(Outcome { changed: changed, refused: Vec.new<u64>() })
+}
+
 priv fn apply_drawing(
     mut doc: model.doc.CadDocument,
     mut ext: model.extended.Entities,
@@ -209,16 +340,17 @@ priv fn apply_drawing(
     let out = Outcome {}
     if handles.len() == 0u64 || m == model.transform.Mat4.identity() { return out }
     if !std.f64.is_finite(m.m03) || !std.f64.is_finite(m.m13) || !std.f64.is_finite(m.m23) { return out }
-    let wanted = Map.new<u64, u8>()
+    let wanted = Map.with_capacity<u64, u8>(handles.len())
     let i = 0u64
     while i < handles.len() {
         if handles[i] != 0u64 { wanted.insert(handles[i], 1u8) }
         i = i + 1u64
     }
-    let extended = ext.targets(wanted)
-    let found = Map.new<u64, u8>()
+    let has_ext = !ext_empty(ext)
+    let extended = if has_ext { ext.targets(wanted) } else { Map.new<u64, model.extended.Target>() }
+    let found = Map.with_capacity<u64, u8>(handles.len())
     let inserts = Map.new<u64, u8>()
-    let ords = Vec.new<u64>()
+    let ords = Vec.with_capacity<u64>(handles.len())
     let ord = 0u64
     while ord < doc.order_kind.len() {
         let handle = doc.handle_at(ord)
@@ -233,25 +365,27 @@ priv fn apply_drawing(
         ord = ord + 1u64
     }
     let targets = Vec.new<model.extended.Target>()
-    let seen = Map.new<u64, u8>()
+    let seen = Map.with_capacity<u64, u8>(handles.len())
     i = 0u64
     while i < handles.len() {
         let handle = handles[i]
         i = i + 1u64
         if handle == 0u64 || seen.contains(handle) { continue }
         seen.insert(handle, 1u8)
-        if extended.lookup(handle) is .Some(target) {
+        if has_ext && extended.lookup(handle) is .Some(target) {
             if inserts.contains(owner_of(ext, target)) { continue }
             if ext.accepts(target) { targets.push(target) } else { out.refused.push(handle) }
         } else if !found.contains(handle) { out.refused.push(handle) }
     }
-    let row = 0u64
-    while row < ext.attribs.len() {
-        if inserts.contains(ext.attribs.view_of().owner[row]) {
-            let target = model.extended.Target { kind: model.kind.ATTRIB, row: row }
-            if ext.accepts(target) { targets.push(target) } else { out.refused.push(ext.attribs.view_of().handle[row]) }
+    if inserts.len() > 0u64 {
+        let row = 0u64
+        while row < ext.attribs.len() {
+            if inserts.contains(ext.attribs.view_of().owner[row]) {
+                let target = model.extended.Target { kind: model.kind.ATTRIB, row: row }
+                if ext.accepts(target) { targets.push(target) } else { out.refused.push(ext.attribs.view_of().handle[row]) }
+            }
+            row = row + 1u64
         }
-        row = row + 1u64
     }
     if out.refused.len() != 0u64 { return out }
     let j = 0u64
@@ -276,7 +410,7 @@ priv fn apply_drawing(
         }
         j = j + 1u64
     }
-    if out.changed > 0u64 { move_extended_data(mut doc, wanted, m) }
+    if out.changed > 0u64 && !doc.attached.items.is_empty() { move_extended_data(mut doc, wanted, m) }
     out
 }
 
@@ -316,6 +450,9 @@ pub fn rotate_drawing(
     axis: RotationAxis,
     radians: f64,
 ) -> Outcome {
+    if axis is .Z {
+        if rotate_z_fast(mut doc, ext, handles, origin, radians) is .Some(res) { return res }
+    }
     if rotation(origin, axis, radians) is .Some(m) { return apply_drawing(mut doc, mut ext, handles, m, .None) }
     Outcome {}
 }
