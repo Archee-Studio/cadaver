@@ -1,0 +1,227 @@
+namespace command
+
+priv fn save_format_for(out_path: str, version_hint: str) -> str {
+    let up = std.text.ascii_upper_str(out_path)
+    let vh = std.text.ascii_upper_str(version_hint)
+    if up.ends_with(".DXF") {
+        if vh == "R12" || vh == "AC1009" { return "dxf-r12" }
+        return "dxf"
+    }
+    if vh == "2013" || vh == "AC1027" || vh == "R2013" { return "dwg-ac27" }
+    if vh == "2010" || vh == "AC1024" || vh == "R2010" { return "dwg-ac24" }
+    if vh == "2007" || vh == "AC1021" || vh == "R2007" { return "dwg-ac21" }
+    if vh == "2004" || vh == "AC1018" || vh == "R2004" { return "dwg-ac18" }
+    if vh == "2000" || vh == "AC1015" || vh == "R2000" { return "dwg-ac15" }
+    if vh == "R12" || vh == "AC1009" { return "dwg-r12" }
+    "dwg-ac32"
+}
+
+priv fn base_name(path: str) -> str {
+    let b = std.bytes.of_str(path)
+    let last = 0u64
+    for i in 0u64..b.len() {
+        if b[i] == 47u8 || b[i] == 92u8 { last = i + 1u64 }
+    }
+    (std.text.from_utf8_slice(b.view_of()[last..b.len()]) ?? path).clone()
+}
+
+priv fn dir_name(path: str) -> str {
+    let b = std.bytes.of_str(path)
+    let last = 0u64
+    let found = false
+    for i in 0u64..b.len() {
+        if b[i] == 47u8 || b[i] == 92u8 { last = i; found = true }
+    }
+    if !found { return "." }
+    (std.text.from_utf8_slice(b.view_of()[0u64..last]) ?? ".").clone()
+}
+
+priv fn is_scr_path(path: str) -> bool {
+    std.text.ascii_upper_str(path).ends_with(".SCR")
+}
+
+priv fn preload_loads(mut files: Map<str, str>, src: str, base_dir: str) needs { std.sys.Fs } {
+    let b = std.bytes.of_str(src)
+    let i = 0u64
+    while i + 5u64 < b.len() {
+        if b[i] == 40u8 {
+            let j = i + 1u64
+            while j < b.len() && (b[j] == 32u8 || b[j] == 9u8) { j = j + 1u64 }
+            if j + 4u64 <= b.len() {
+                let kw = std.text.ascii_upper_str(std.text.from_utf8_slice(b.view_of()[j..j + 4u64]) ?? "")
+                if kw == "LOAD" && j + 4u64 < b.len() && (b[j + 4u64] == 32u8 || b[j + 4u64] == 9u8) {
+                    let k = j + 4u64
+                    while k < b.len() && (b[k] == 32u8 || b[k] == 9u8) { k = k + 1u64 }
+                    if k < b.len() && b[k] == 34u8 {
+                        let start = k + 1u64
+                        let end = start
+                        while end < b.len() && b[end] != 34u8 { end = end + 1u64 }
+                        if end < b.len() {
+                            let target = (std.text.from_utf8_slice(b.view_of()[start..end]) ?? "").clone()
+                            if target != "" && !files.contains(target) {
+                                let candidate = if target.starts_with("/") { target.clone() } else { "$base_dir/$target" }
+                                let loaded = try {
+                                    let raw = std.sys.Fs.read(candidate)?
+                                    std.text.from_utf8_lossy(raw.view_of())
+                                } catch {
+                                    std.sys.IoError { .. } => {
+                                        try {
+                                            let raw = std.sys.Fs.read(target)?
+                                            std.text.from_utf8_lossy(raw.view_of())
+                                        } catch {
+                                            std.sys.IoError { path: missing, kind: _ } => {
+                                                let _ = missing
+                                                ""
+                                            }
+                                        }
+                                    }
+                                }
+                                if loaded != "" {
+                                    files.insert(target.clone(), loaded.clone())
+                                    files.insert(std.text.ascii_lower_str(target), loaded)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn run_lisp(in_path: str, args: [str], password: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, sdk.Error } {
+    let scripts = Vec.new<str>()
+    let exprs = Vec.new<str>()
+    let out_path = ""
+    let json_mode = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--script" || a == "-s" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln(command.help.usage("run"))
+                return 2u8
+            }
+            scripts.push(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "--expr" || a == "-e" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln(command.help.usage("run"))
+                return 2u8
+            }
+            exprs.push(args[i + 1u64].clone())
+            i = i + 2u64
+        } else if a == "-o" || a == "--out" || a == "--output" {
+            if i + 1u64 >= args.len() {
+                std.sys.Stdio.eprintln(command.help.usage("run"))
+                return 2u8
+            }
+            out_path = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--json" {
+            json_mode = true
+            i = i + 1u64
+        } else {
+            std.sys.Stdio.eprintln("unknown option: $a\n${command.help.usage("run")}")
+            return 2u8
+        }
+    }
+    if scripts.is_empty() && exprs.is_empty() {
+        std.sys.Stdio.eprintln("give at least one --script or --expr\n${command.help.usage("run")}")
+        return 2u8
+    }
+
+    let drawing = if in_path == "new" {
+        sdk.Drawing.new()
+    } else {
+        let raw = std.sys.Fs.read(in_path)?
+        raw = sdk.unlock(move raw, password)?
+        if sdk.dwg_signature(raw.view_of()) {
+            sdk.Drawing.open_source(move raw, .Some(dwg.extended.MeshBudget.unlimited()))?
+        } else {
+            sdk.Drawing.open_vec(move raw)?
+        }
+    }
+
+    let rt = lisp.Runtime.new(move drawing, base_name(in_path))
+    for sp in scripts {
+        let raw = std.sys.Fs.read(sp)?
+        let text = std.text.from_utf8_lossy(raw.view_of())
+        preload_loads(mut rt.files, text, dir_name(sp))
+        let res = try {
+            let _ = rt.run_script(text, is_scr_path(sp))?
+            true
+        } catch {
+            lisp.Error { msg } => {
+                std.sys.Stdio.eprintln("lisp error ($sp): $msg")
+                false
+            }
+        }
+        if !res { return 1u8 }
+    }
+    for ex in exprs {
+        preload_loads(mut rt.files, ex, ".")
+        let res = try {
+            let _ = rt.eval_str(ex)?
+            true
+        } catch {
+            lisp.Error { msg } => {
+                std.sys.Stdio.eprintln("lisp error: $msg")
+                false
+            }
+        }
+        if !res { return 1u8 }
+    }
+
+    let final_out = if out_path != "" { out_path.clone() } else if rt.save_requested && rt.save_path != "" { rt.save_path.clone() } else { "" }
+    let entities = rt.drawing.doc.order_kind.len()
+    let layers = rt.drawing.doc.tables.layers.len()
+    let text_out = rt.output()
+    let created = rt.entities_created
+    let modified = rt.entities_modified
+    let deleted = rt.entities_deleted
+    let cmds = rt.commands_run
+    let audit_ran = rt.audit_ran
+    let audit_errors = rt.audit_errors
+    let save_ver = rt.save_version.clone()
+
+    if final_out != "" {
+        let fmt = save_format_for(final_out, save_ver)
+        let drw = move rt.drawing
+        let bytes = drw.save(fmt)?
+        write_output(final_out, bytes.view_of(), final_out == in_path)?
+    }
+
+    if json_mode {
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        out.push_str("{\"input\":")
+        model.json.push_string(mut out, in_path)
+        out.push_str(",\"output\":")
+        model.json.push_string(mut out, final_out)
+        out.push_str(",\"entities\":")
+        out.push_u64(entities)
+        out.push_str(",\"layers\":")
+        out.push_u64(layers)
+        out.push_str(",\"created\":")
+        out.push_u64(created)
+        out.push_str(",\"modified\":")
+        out.push_u64(modified)
+        out.push_str(",\"deleted\":")
+        out.push_u64(deleted)
+        out.push_str(",\"commands\":")
+        out.push_u64(cmds)
+        out.push_str(",\"audit_ran\":")
+        out.push_str(if audit_ran { "true" } else { "false" })
+        out.push_str(",\"audit_errors\":")
+        out.push_u64(audit_errors)
+        out.push_str(",\"stdout\":")
+        model.json.push_string(mut out, text_out)
+        out.push_str("}\n")
+        std.sys.Stdio.write_out(out.view_of())?
+    } else if text_out != "" {
+        let bytes = std.bytes.of_str(text_out)
+        std.sys.Stdio.write_out(bytes.view_of())?
+    }
+    0u8
+}
