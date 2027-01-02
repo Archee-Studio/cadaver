@@ -1,0 +1,1424 @@
+namespace sdk
+
+@derive(std.Json)
+pub struct Constraint {
+    pub kind: str
+    pub a: str
+    pub b: str = ""
+    pub first: u64 = 0u64
+    pub second: u64 = 0u64
+    pub value: f64 = 0.0
+    pub value2: f64 = 0.0
+    pub signed: bool = false
+    pub mode: str = ""
+}
+
+@derive(Copy, std.Json)
+pub struct SolveOptions {
+    pub max_iterations: u64 = 100u64
+    pub tolerance: f64 = 1e-10
+}
+
+@derive(std.Json)
+pub struct ConstraintRequest {
+    pub constraints: Vec<Constraint>
+    pub max_iterations: u64 = 100u64
+    pub tolerance: f64 = 1e-10
+}
+
+@derive(std.Json)
+pub struct SolvedEntity {
+    pub handle: str
+    pub kind: str
+    pub x1: f64 = 0.0
+    pub y1: f64 = 0.0
+    pub z1: f64 = 0.0
+    pub x2: f64 = 0.0
+    pub y2: f64 = 0.0
+    pub z2: f64 = 0.0
+    pub cx: f64 = 0.0
+    pub cy: f64 = 0.0
+    pub cz: f64 = 0.0
+    pub radius: f64 = 0.0
+}
+
+@derive(std.Json)
+pub struct SolveResult {
+    pub status: str
+    pub converged: bool
+    pub iterations: u64
+    pub max_residual: f64
+    pub variables: u64
+    pub equations: u64
+    pub rank: u64
+    pub dof: i64
+    pub components: u64
+    pub over_constrained: bool
+    pub entities: Vec<SolvedEntity>
+}
+
+priv const ENT_LINE: u8 = 1u8
+priv const ENT_CIRCLE: u8 = 2u8
+priv const ENT_ARC: u8 = 3u8
+priv const ENT_POINT: u8 = 4u8
+
+priv const K_COINCIDENT: u8 = 1u8
+priv const K_FIXED: u8 = 2u8
+priv const K_FIXED_X: u8 = 3u8
+priv const K_FIXED_Y: u8 = 4u8
+priv const K_HORIZONTAL: u8 = 5u8
+priv const K_VERTICAL: u8 = 6u8
+priv const K_DISTANCE: u8 = 7u8
+priv const K_PARALLEL: u8 = 8u8
+priv const K_PERPENDICULAR: u8 = 9u8
+priv const K_EQUAL_LENGTH: u8 = 10u8
+priv const K_ANGLE: u8 = 11u8
+priv const K_POINT_ON_LINE: u8 = 12u8
+priv const K_POINT_ON_CIRCLE: u8 = 13u8
+priv const K_CONCENTRIC: u8 = 14u8
+priv const K_RADIUS: u8 = 15u8
+priv const K_EQUAL_RADIUS: u8 = 16u8
+priv const K_TANGENT_LC: u8 = 17u8
+priv const K_TANGENT_CC: u8 = 18u8
+
+priv const DEG_EPS: f64 = 1e-12
+priv const MIN_RADIUS: f64 = 1e-12
+priv const RAD_PER_DEG: f64 = 0.017453292519943295
+
+priv struct GeomEnt {
+    handle: u64
+    owner: u64
+    kind: u8
+    var_start: u64
+    var_count: u64
+    x1: f64
+    y1: f64
+    z1: f64
+    x2: f64
+    y2: f64
+    z2: f64
+    cx: f64
+    cy: f64
+    cz: f64
+    radius: f64
+}
+
+@derive(Copy)
+priv struct CompiledConstraint {
+    kind: u8
+    ea: u64
+    eb: u64
+    first: u64
+    second: u64
+    target: f64
+    target2: f64
+    signed: bool
+    internal: bool
+    has_b: bool
+}
+
+@derive(Copy)
+priv struct UnionNode {
+    parent: u64
+    size: u64
+}
+
+priv struct WorkBuf {
+    res: Vec<f64> = Vec.new<f64>()
+    res_trial: Vec<f64> = Vec.new<f64>()
+    row_start: Vec<u64> = Vec.new<u64>()
+    j_col: Vec<u64> = Vec.new<u64>()
+    j_val: Vec<f64> = Vec.new<f64>()
+    grad: Vec<f64> = Vec.new<f64>()
+    mat: Vec<f64> = Vec.new<f64>()
+    chol: Vec<f64> = Vec.new<f64>()
+    diag: Vec<f64> = Vec.new<f64>()
+    step: Vec<f64> = Vec.new<f64>()
+    x_trial: Vec<f64> = Vec.new<f64>()
+    rhs: Vec<f64> = Vec.new<f64>()
+    qr: Vec<f64> = Vec.new<f64>()
+    col_norm: Vec<f64> = Vec.new<f64>()
+}
+
+priv fn uf_root(mut nodes: Vec<UnionNode>, at: u64) -> u64 {
+    let i = at
+    while nodes[i].parent != i {
+        let next = nodes[nodes[i].parent].parent
+        nodes[i].parent = next
+        i = next
+    }
+    i
+}
+
+priv fn uf_join(mut nodes: Vec<UnionNode>, a: u64, b: u64) {
+    let x = uf_root(mut nodes, a)
+    let y = uf_root(mut nodes, b)
+    if x == y { return }
+    if nodes[x].size < nodes[y].size {
+        nodes[y].size = nodes[y].size + nodes[x].size
+        nodes[x].parent = y
+    } else {
+        nodes[x].size = nodes[x].size + nodes[y].size
+        nodes[y].parent = x
+    }
+}
+
+priv fn is_round(kind: u8) -> bool {
+    kind == ENT_CIRCLE || kind == ENT_ARC
+}
+
+priv fn kind_name(kind: u8) -> str {
+    if kind == ENT_LINE { return "LINE" }
+    if kind == ENT_CIRCLE { return "CIRCLE" }
+    if kind == ENT_ARC { return "ARC" }
+    "POINT"
+}
+
+priv fn check_point_end(ent: GeomEnt, end: u64) fails { Error } {
+    if ent.kind == ENT_LINE {
+        if end > 1u64 { fail Error { msg: "expected line endpoint 0 or 1" } }
+    } else if end != 0u64 {
+        fail Error { msg: "expected endpoint 0 for non-line entity" }
+    }
+}
+
+priv fn point_vars(ent: GeomEnt, end: u64) -> (u64, u64) {
+    if ent.kind == ENT_LINE && end == 1u64 {
+        (ent.var_start + 2u64, ent.var_start + 3u64)
+    } else {
+        (ent.var_start, ent.var_start + 1u64)
+    }
+}
+
+priv fn radius_var(ent: GeomEnt) -> u64 {
+    ent.var_start + 2u64
+}
+
+priv fn line_vars(ent: GeomEnt) -> (u64, u64, u64, u64) {
+    (ent.var_start, ent.var_start + 1u64, ent.var_start + 2u64, ent.var_start + 3u64)
+}
+
+priv fn ent_pt(ent: GeomEnt, end: u64) -> (f64, f64) {
+    if ent.kind == ENT_LINE {
+        if end == 1u64 { (ent.x2, ent.y2) } else { (ent.x1, ent.y1) }
+    } else if ent.kind == ENT_POINT {
+        (ent.x1, ent.y1)
+    } else {
+        (ent.cx, ent.cy)
+    }
+}
+
+priv fn wrap_pi(angle: f64) -> f64 {
+    let pi = model.transform.PI
+    let two_pi = 2.0 * pi
+    let a = angle
+    if !std.f64.is_finite(a) { return 0.0 }
+    while a > pi { a = a - two_pi }
+    while a <= -pi { a = a + two_pi }
+    a
+}
+
+priv fn collect_entities(d: Drawing, wanted: Set<u64>) -> (Vec<GeomEnt>, Map<u64, u64>, Vec<u64>) fails { Error } {
+    let ents = Vec.new<GeomEnt>()
+    let by_handle = Map.new<u64, u64>()
+    let dupes = Set.new<u64>()
+    let counts = Vec.new<u64>()
+
+    let lines = d.doc.lines.view_of()
+    for i in 0u64..d.doc.lines.len() {
+        let h = lines.handle[i]
+        if !wanted.contains(h) { continue }
+        if by_handle.lookup(h) is .Some(_) { let _ = dupes.insert(h)
+            continue }
+        let x1 = lines.x1[i]
+        let y1 = lines.y1[i]
+        let z1 = lines.z1[i]
+        let x2 = lines.x2[i]
+        let y2 = lines.y2[i]
+        let z2 = lines.z2[i]
+        if !std.f64.is_finite(x1) || !std.f64.is_finite(y1) || !std.f64.is_finite(z1) || !std.f64.is_finite(x2) || !std.f64.is_finite(y2) || !std.f64.is_finite(z2) {
+            fail Error { msg: "nonfinite line" }
+        }
+        let idx = ents.len()
+        by_handle.insert(h, idx)
+        counts.push(4u64)
+        ents.push(GeomEnt {
+            handle: h, owner: lines.owner[i], kind: ENT_LINE, var_start: 0u64, var_count: 4u64,
+            x1, y1, z1, x2, y2, z2, cx: 0.0, cy: 0.0, cz: 0.0, radius: 0.0,
+        })
+    }
+
+    let circles = d.doc.circles.view_of()
+    for i in 0u64..d.doc.circles.len() {
+        let h = circles.handle[i]
+        if !wanted.contains(h) { continue }
+        if by_handle.lookup(h) is .Some(_) { let _ = dupes.insert(h)
+            continue }
+        let cx = circles.cx[i]
+        let cy = circles.cy[i]
+        let cz = circles.cz[i]
+        let r = circles.radius[i]
+        if !std.f64.is_finite(cx) || !std.f64.is_finite(cy) || !std.f64.is_finite(cz) || !std.f64.is_finite(r) || r <= 0.0 {
+            fail Error { msg: "invalid circle geometry" }
+        }
+        let idx = ents.len()
+        by_handle.insert(h, idx)
+        counts.push(3u64)
+        ents.push(GeomEnt {
+            handle: h, owner: circles.owner[i], kind: ENT_CIRCLE, var_start: 0u64, var_count: 3u64,
+            x1: 0.0, y1: 0.0, z1: 0.0, x2: 0.0, y2: 0.0, z2: 0.0, cx, cy, cz, radius: r,
+        })
+    }
+
+    let arcs = d.doc.arcs.view_of()
+    for i in 0u64..d.doc.arcs.len() {
+        let h = arcs.handle[i]
+        if !wanted.contains(h) { continue }
+        if by_handle.lookup(h) is .Some(_) { let _ = dupes.insert(h)
+            continue }
+        let cx = arcs.cx[i]
+        let cy = arcs.cy[i]
+        let cz = arcs.cz[i]
+        let r = arcs.radius[i]
+        if !std.f64.is_finite(cx) || !std.f64.is_finite(cy) || !std.f64.is_finite(cz) || !std.f64.is_finite(r) || r <= 0.0 {
+            fail Error { msg: "invalid arc geometry" }
+        }
+        let idx = ents.len()
+        by_handle.insert(h, idx)
+        counts.push(3u64)
+        ents.push(GeomEnt {
+            handle: h, owner: arcs.owner[i], kind: ENT_ARC, var_start: 0u64, var_count: 3u64,
+            x1: 0.0, y1: 0.0, z1: 0.0, x2: 0.0, y2: 0.0, z2: 0.0, cx, cy, cz, radius: r,
+        })
+    }
+
+    let points = d.doc.points.view_of()
+    for i in 0u64..d.doc.points.len() {
+        let h = points.handle[i]
+        if !wanted.contains(h) { continue }
+        if by_handle.lookup(h) is .Some(_) { let _ = dupes.insert(h)
+            continue }
+        let x = points.x[i]
+        let y = points.y[i]
+        let z = points.z[i]
+        if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) {
+            fail Error { msg: "nonfinite point" }
+        }
+        let idx = ents.len()
+        by_handle.insert(h, idx)
+        counts.push(2u64)
+        ents.push(GeomEnt {
+            handle: h, owner: points.owner[i], kind: ENT_POINT, var_start: 0u64, var_count: 2u64,
+            x1: x, y1: y, z1: z, x2: 0.0, y2: 0.0, z2: 0.0, cx: 0.0, cy: 0.0, cz: 0.0, radius: 0.0,
+        })
+    }
+
+    if !dupes.is_empty() { fail Error { msg: "ambiguous entity handle" } }
+    (move ents, move by_handle, move counts)
+}
+
+priv fn eq_count(kind: u8) -> u64 {
+    if kind == K_COINCIDENT || kind == K_FIXED || kind == K_CONCENTRIC { 2u64 } else { 1u64 }
+}
+
+priv fn compile_one(c: Constraint, ents: [GeomEnt], by_handle: Map<u64, u64>) -> CompiledConstraint fails { Error } {
+    if !std.f64.is_finite(c.value) || !std.f64.is_finite(c.value2) {
+        fail Error { msg: "constraint value must be finite" }
+    }
+    let ha = sdk.edit.handle_of(c.a) ?? fail Error { msg: "invalid first handle" }
+    let ea = by_handle.lookup(ha) ?? fail Error { msg: "missing first entity" }
+    let ent_a = ents[ea]
+    let has_b = !c.b.is_empty()
+    let eb = ea
+    if has_b {
+        let hb = sdk.edit.handle_of(c.b) ?? fail Error { msg: "invalid second handle" }
+        eb = by_handle.lookup(hb) ?? fail Error { msg: "missing second entity" }
+        if ents[eb].owner != ent_a.owner { fail Error { msg: "different entity owners" } }
+    }
+    let ent_b = ents[eb]
+
+    if c.kind == "coincident" {
+        if !has_b { fail Error { msg: "coincident requires two entities" } }
+        check_point_end(ent_a, c.first)?
+        check_point_end(ent_b, c.second)?
+        return CompiledConstraint { kind: K_COINCIDENT, ea, eb, first: c.first, second: c.second, target: 0.0, target2: 0.0, signed: false, internal: false, has_b: true }
+    }
+    if c.kind == "fixed" {
+        check_point_end(ent_a, c.first)?
+        if c.mode == "current" {
+            let (px, py) = ent_pt(ent_a, c.first)
+            return CompiledConstraint { kind: K_FIXED, ea, eb: ea, first: c.first, second: 0u64, target: px, target2: py, signed: false, internal: false, has_b: false }
+        }
+        if c.mode == "x" {
+            return CompiledConstraint { kind: K_FIXED_X, ea, eb: ea, first: c.first, second: 0u64, target: c.value, target2: 0.0, signed: false, internal: false, has_b: false }
+        }
+        if c.mode == "y" {
+            return CompiledConstraint { kind: K_FIXED_Y, ea, eb: ea, first: c.first, second: 0u64, target: c.value, target2: 0.0, signed: false, internal: false, has_b: false }
+        }
+        return CompiledConstraint { kind: K_FIXED, ea, eb: ea, first: c.first, second: 0u64, target: c.value, target2: c.value2, signed: false, internal: false, has_b: false }
+    }
+    if c.kind == "horizontal" {
+        if has_b {
+            check_point_end(ent_a, c.first)?
+            check_point_end(ent_b, c.second)?
+            return CompiledConstraint { kind: K_HORIZONTAL, ea, eb, first: c.first, second: c.second, target: 0.0, target2: 0.0, signed: false, internal: false, has_b: true }
+        }
+        if ent_a.kind != ENT_LINE { fail Error { msg: "horizontal requires a line or two entities" } }
+        return CompiledConstraint { kind: K_HORIZONTAL, ea, eb: ea, first: 0u64, second: 1u64, target: 0.0, target2: 0.0, signed: false, internal: false, has_b: false }
+    }
+    if c.kind == "vertical" {
+        if has_b {
+            check_point_end(ent_a, c.first)?
+            check_point_end(ent_b, c.second)?
+            return CompiledConstraint { kind: K_VERTICAL, ea, eb, first: c.first, second: c.second, target: 0.0, target2: 0.0, signed: false, internal: false, has_b: true }
+        }
+        if ent_a.kind != ENT_LINE { fail Error { msg: "vertical requires a line or two entities" } }
+        return CompiledConstraint { kind: K_VERTICAL, ea, eb: ea, first: 0u64, second: 1u64, target: 0.0, target2: 0.0, signed: false, internal: false, has_b: false }
+    }
+    if c.kind == "distance" {
+        if c.value < 0.0 { fail Error { msg: "distance must be non-negative" } }
+        if has_b {
+            check_point_end(ent_a, c.first)?
+            check_point_end(ent_b, c.second)?
+            return CompiledConstraint { kind: K_DISTANCE, ea, eb, first: c.first, second: c.second, target: c.value, target2: 0.0, signed: false, internal: false, has_b: true }
+        }
+        if ent_a.kind != ENT_LINE { fail Error { msg: "single-entity distance requires a line" } }
+        return CompiledConstraint { kind: K_DISTANCE, ea, eb: ea, first: 0u64, second: 1u64, target: c.value, target2: 0.0, signed: false, internal: false, has_b: false }
+    }
+    if c.kind == "parallel" {
+        if !has_b || ent_a.kind != ENT_LINE || ent_b.kind != ENT_LINE { fail Error { msg: "parallel requires two lines" } }
+        return CompiledConstraint { kind: K_PARALLEL, ea, eb, first: 0u64, second: 0u64, target: 0.0, target2: 0.0, signed: false, internal: false, has_b: true }
+    }
+    if c.kind == "perpendicular" {
+        if !has_b || ent_a.kind != ENT_LINE || ent_b.kind != ENT_LINE { fail Error { msg: "perpendicular requires two lines" } }
+        return CompiledConstraint { kind: K_PERPENDICULAR, ea, eb, first: 0u64, second: 0u64, target: 0.0, target2: 0.0, signed: false, internal: false, has_b: true }
+    }
+    if c.kind == "equal_length" {
+        if !has_b || ent_a.kind != ENT_LINE || ent_b.kind != ENT_LINE { fail Error { msg: "equal_length requires two lines" } }
+        return CompiledConstraint { kind: K_EQUAL_LENGTH, ea, eb, first: 0u64, second: 0u64, target: 0.0, target2: 0.0, signed: false, internal: false, has_b: true }
+    }
+    if c.kind == "angle" {
+        if ent_a.kind != ENT_LINE { fail Error { msg: "angle requires a line" } }
+        if has_b && ent_b.kind != ENT_LINE { fail Error { msg: "angle requires two lines" } }
+        let angle = if c.mode == "deg" { c.value * RAD_PER_DEG } else { c.value }
+        return CompiledConstraint { kind: K_ANGLE, ea, eb, first: 0u64, second: 0u64, target: angle, target2: 0.0, signed: c.signed, internal: false, has_b }
+    }
+    if c.kind == "point_on_line" {
+        if !has_b || ent_b.kind != ENT_LINE { fail Error { msg: "point_on_line requires a point and a line" } }
+        check_point_end(ent_a, c.first)?
+        return CompiledConstraint { kind: K_POINT_ON_LINE, ea, eb, first: c.first, second: 0u64, target: 0.0, target2: 0.0, signed: false, internal: false, has_b: true }
+    }
+    if c.kind == "point_on_circle" {
+        if !has_b || !is_round(ent_b.kind) { fail Error { msg: "point_on_circle requires a point and a circle or arc" } }
+        check_point_end(ent_a, c.first)?
+        return CompiledConstraint { kind: K_POINT_ON_CIRCLE, ea, eb, first: c.first, second: 0u64, target: 0.0, target2: 0.0, signed: false, internal: false, has_b: true }
+    }
+    if c.kind == "concentric" {
+        if !has_b || !is_round(ent_a.kind) || !is_round(ent_b.kind) { fail Error { msg: "concentric requires two circles or arcs" } }
+        return CompiledConstraint { kind: K_CONCENTRIC, ea, eb, first: 0u64, second: 0u64, target: 0.0, target2: 0.0, signed: false, internal: false, has_b: true }
+    }
+    if c.kind == "radius" {
+        if !is_round(ent_a.kind) { fail Error { msg: "radius requires a circle or arc" } }
+        if c.value <= 0.0 { fail Error { msg: "radius must be positive" } }
+        return CompiledConstraint { kind: K_RADIUS, ea, eb: ea, first: 0u64, second: 0u64, target: c.value, target2: 0.0, signed: false, internal: false, has_b: false }
+    }
+    if c.kind == "equal_radius" {
+        if !has_b || !is_round(ent_a.kind) || !is_round(ent_b.kind) { fail Error { msg: "equal_radius requires two circles or arcs" } }
+        return CompiledConstraint { kind: K_EQUAL_RADIUS, ea, eb, first: 0u64, second: 0u64, target: 0.0, target2: 0.0, signed: false, internal: false, has_b: true }
+    }
+    if c.kind == "tangent" {
+        if !has_b { fail Error { msg: "tangent requires two entities" } }
+        if ent_a.kind == ENT_LINE && is_round(ent_b.kind) {
+            return CompiledConstraint { kind: K_TANGENT_LC, ea: eb, eb: ea, first: 0u64, second: 0u64, target: 0.0, target2: 0.0, signed: false, internal: false, has_b: true }
+        }
+        if is_round(ent_a.kind) && ent_b.kind == ENT_LINE {
+            return CompiledConstraint { kind: K_TANGENT_LC, ea, eb, first: 0u64, second: 0u64, target: 0.0, target2: 0.0, signed: false, internal: false, has_b: true }
+        }
+        if is_round(ent_a.kind) && is_round(ent_b.kind) {
+            let internal = if c.mode == "internal" {
+                true
+            } else if c.mode == "external" {
+                false
+            } else {
+                let dx = ent_b.cx - ent_a.cx
+                let dy = ent_b.cy - ent_a.cy
+                let dist = std.f64.sqrt(dx * dx + dy * dy)
+                let err_ext = std.f64.abs(dist - (ent_a.radius + ent_b.radius))
+                let err_int = std.f64.abs(dist - std.f64.abs(ent_a.radius - ent_b.radius))
+                err_int < err_ext
+            }
+            return CompiledConstraint { kind: K_TANGENT_CC, ea, eb, first: 0u64, second: 0u64, target: 0.0, target2: 0.0, signed: false, internal, has_b: true }
+        }
+        fail Error { msg: "tangent requires line-circle or circle-circle" }
+    }
+    fail Error { msg: "unknown constraint kind" }
+}
+
+priv fn push_j(mut j_col: Vec<u64>, mut j_val: Vec<f64>, col: u64, val: f64) {
+    if val != 0.0 {
+        j_col.push(col)
+        j_val.push(val)
+    }
+}
+
+priv fn eval_system(
+    ents: [GeomEnt],
+    cons: [CompiledConstraint],
+    x: [f64],
+    mut res: Vec<f64>,
+    need_jac: bool,
+    mut row_start: Vec<u64>,
+    mut j_col: Vec<u64>,
+    mut j_val: Vec<f64>,
+) -> bool {
+    res.clear()
+    if need_jac {
+        row_start.clear()
+        j_col.clear()
+        j_val.clear()
+    }
+    for c in cons {
+        let ea = ents[c.ea]
+        let eb = ents[c.eb]
+        if c.kind == K_COINCIDENT {
+            let (ax, ay) = point_vars(ea, c.first)
+            let (bx, by) = point_vars(eb, c.second)
+            res.push(x[ax] - x[bx])
+            if need_jac {
+                row_start.push(j_col.len())
+                push_j(mut j_col, mut j_val, ax, 1.0)
+                push_j(mut j_col, mut j_val, bx, -1.0)
+            }
+            res.push(x[ay] - x[by])
+            if need_jac {
+                row_start.push(j_col.len())
+                push_j(mut j_col, mut j_val, ay, 1.0)
+                push_j(mut j_col, mut j_val, by, -1.0)
+            }
+        } else if c.kind == K_FIXED {
+            let (ax, ay) = point_vars(ea, c.first)
+            res.push(x[ax] - c.target)
+            if need_jac {
+                row_start.push(j_col.len())
+                push_j(mut j_col, mut j_val, ax, 1.0)
+            }
+            res.push(x[ay] - c.target2)
+            if need_jac {
+                row_start.push(j_col.len())
+                push_j(mut j_col, mut j_val, ay, 1.0)
+            }
+        } else if c.kind == K_FIXED_X {
+            let (ax, _) = point_vars(ea, c.first)
+            res.push(x[ax] - c.target)
+            if need_jac {
+                row_start.push(j_col.len())
+                push_j(mut j_col, mut j_val, ax, 1.0)
+            }
+        } else if c.kind == K_FIXED_Y {
+            let (_, ay) = point_vars(ea, c.first)
+            res.push(x[ay] - c.target)
+            if need_jac {
+                row_start.push(j_col.len())
+                push_j(mut j_col, mut j_val, ay, 1.0)
+            }
+        } else if c.kind == K_HORIZONTAL {
+            let (_, ay) = point_vars(ea, c.first)
+            let (_, by) = point_vars(eb, c.second)
+            res.push(x[by] - x[ay])
+            if need_jac {
+                row_start.push(j_col.len())
+                push_j(mut j_col, mut j_val, by, 1.0)
+                push_j(mut j_col, mut j_val, ay, -1.0)
+            }
+        } else if c.kind == K_VERTICAL {
+            let (ax, _) = point_vars(ea, c.first)
+            let (bx, _) = point_vars(eb, c.second)
+            res.push(x[bx] - x[ax])
+            if need_jac {
+                row_start.push(j_col.len())
+                push_j(mut j_col, mut j_val, bx, 1.0)
+                push_j(mut j_col, mut j_val, ax, -1.0)
+            }
+        } else if c.kind == K_DISTANCE {
+            let (ax, ay) = point_vars(ea, c.first)
+            let (bx, by) = point_vars(eb, c.second)
+            let dx = x[bx] - x[ax]
+            let dy = x[by] - x[ay]
+            let dist = std.f64.sqrt(dx * dx + dy * dy)
+            res.push(dist - c.target)
+            if need_jac {
+                row_start.push(j_col.len())
+                let nx = if dist > DEG_EPS { dx / dist } else { 1.0 }
+                let ny = if dist > DEG_EPS { dy / dist } else { 0.0 }
+                push_j(mut j_col, mut j_val, ax, -nx)
+                push_j(mut j_col, mut j_val, ay, -ny)
+                push_j(mut j_col, mut j_val, bx, nx)
+                push_j(mut j_col, mut j_val, by, ny)
+            }
+        } else if c.kind == K_PARALLEL {
+            let (ax1, ay1, ax2, ay2) = line_vars(ea)
+            let (bx1, by1, bx2, by2) = line_vars(eb)
+            let ux = x[ax2] - x[ax1]
+            let uy = x[ay2] - x[ay1]
+            let vx = x[bx2] - x[bx1]
+            let vy = x[by2] - x[by1]
+            let lu = std.f64.sqrt(ux * ux + uy * uy)
+            let lv = std.f64.sqrt(vx * vx + vy * vy)
+            if lu <= DEG_EPS || lv <= DEG_EPS {
+                res.push(0.0)
+                if need_jac { row_start.push(j_col.len()) }
+            } else {
+                let uhx = ux / lu
+                let uhy = uy / lu
+                let vhx = vx / lv
+                let vhy = vy / lv
+                let f = uhx * vhy - uhy * vhx
+                res.push(f)
+                if need_jac {
+                    row_start.push(j_col.len())
+                    let dux = (vhy - f * uhx) / lu
+                    let duy = (-vhx - f * uhy) / lu
+                    let dvx = (-uhy - f * vhx) / lv
+                    let dvy = (uhx - f * vhy) / lv
+                    push_j(mut j_col, mut j_val, ax1, -dux)
+                    push_j(mut j_col, mut j_val, ay1, -duy)
+                    push_j(mut j_col, mut j_val, ax2, dux)
+                    push_j(mut j_col, mut j_val, ay2, duy)
+                    push_j(mut j_col, mut j_val, bx1, -dvx)
+                    push_j(mut j_col, mut j_val, by1, -dvy)
+                    push_j(mut j_col, mut j_val, bx2, dvx)
+                    push_j(mut j_col, mut j_val, by2, dvy)
+                }
+            }
+        } else if c.kind == K_PERPENDICULAR {
+            let (ax1, ay1, ax2, ay2) = line_vars(ea)
+            let (bx1, by1, bx2, by2) = line_vars(eb)
+            let ux = x[ax2] - x[ax1]
+            let uy = x[ay2] - x[ay1]
+            let vx = x[bx2] - x[bx1]
+            let vy = x[by2] - x[by1]
+            let lu = std.f64.sqrt(ux * ux + uy * uy)
+            let lv = std.f64.sqrt(vx * vx + vy * vy)
+            if lu <= DEG_EPS || lv <= DEG_EPS {
+                res.push(0.0)
+                if need_jac { row_start.push(j_col.len()) }
+            } else {
+                let uhx = ux / lu
+                let uhy = uy / lu
+                let vhx = vx / lv
+                let vhy = vy / lv
+                let f = uhx * vhx + uhy * vhy
+                res.push(f)
+                if need_jac {
+                    row_start.push(j_col.len())
+                    let dux = (vhx - f * uhx) / lu
+                    let duy = (vhy - f * uhy) / lu
+                    let dvx = (uhx - f * vhx) / lv
+                    let dvy = (uhy - f * vhy) / lv
+                    push_j(mut j_col, mut j_val, ax1, -dux)
+                    push_j(mut j_col, mut j_val, ay1, -duy)
+                    push_j(mut j_col, mut j_val, ax2, dux)
+                    push_j(mut j_col, mut j_val, ay2, duy)
+                    push_j(mut j_col, mut j_val, bx1, -dvx)
+                    push_j(mut j_col, mut j_val, by1, -dvy)
+                    push_j(mut j_col, mut j_val, bx2, dvx)
+                    push_j(mut j_col, mut j_val, by2, dvy)
+                }
+            }
+        } else if c.kind == K_EQUAL_LENGTH {
+            let (ax1, ay1, ax2, ay2) = line_vars(ea)
+            let (bx1, by1, bx2, by2) = line_vars(eb)
+            let ux = x[ax2] - x[ax1]
+            let uy = x[ay2] - x[ay1]
+            let vx = x[bx2] - x[bx1]
+            let vy = x[by2] - x[by1]
+            let lu = std.f64.sqrt(ux * ux + uy * uy)
+            let lv = std.f64.sqrt(vx * vx + vy * vy)
+            res.push(lu - lv)
+            if need_jac {
+                row_start.push(j_col.len())
+                let uhx = if lu > DEG_EPS { ux / lu } else { 1.0 }
+                let uhy = if lu > DEG_EPS { uy / lu } else { 0.0 }
+                let vhx = if lv > DEG_EPS { vx / lv } else { 1.0 }
+                let vhy = if lv > DEG_EPS { vy / lv } else { 0.0 }
+                push_j(mut j_col, mut j_val, ax1, -uhx)
+                push_j(mut j_col, mut j_val, ay1, -uhy)
+                push_j(mut j_col, mut j_val, ax2, uhx)
+                push_j(mut j_col, mut j_val, ay2, uhy)
+                push_j(mut j_col, mut j_val, bx1, vhx)
+                push_j(mut j_col, mut j_val, by1, vhy)
+                push_j(mut j_col, mut j_val, bx2, -vhx)
+                push_j(mut j_col, mut j_val, by2, -vhy)
+            }
+        } else if c.kind == K_ANGLE {
+            let (ax1, ay1, ax2, ay2) = line_vars(ea)
+            let ux = x[ax2] - x[ax1]
+            let uy = x[ay2] - x[ay1]
+            let lu2 = ux * ux + uy * uy
+            if !c.has_b {
+                if lu2 <= DEG_EPS * DEG_EPS {
+                    res.push(0.0)
+                    if need_jac { row_start.push(j_col.len()) }
+                } else {
+                    let phi = std.f64.atan2(uy, ux)
+                    let f = if c.signed {
+                        wrap_pi(phi - c.target)
+                    } else {
+                        let t = std.f64.abs(wrap_pi(c.target))
+                        let ep = wrap_pi(phi - t)
+                        let en = wrap_pi(phi + t)
+                        if std.f64.abs(ep) <= std.f64.abs(en) { ep } else { en }
+                    }
+                    res.push(f)
+                    if need_jac {
+                        row_start.push(j_col.len())
+                        let dux = -uy / lu2
+                        let duy = ux / lu2
+                        push_j(mut j_col, mut j_val, ax1, -dux)
+                        push_j(mut j_col, mut j_val, ay1, -duy)
+                        push_j(mut j_col, mut j_val, ax2, dux)
+                        push_j(mut j_col, mut j_val, ay2, duy)
+                    }
+                }
+            } else {
+                let (bx1, by1, bx2, by2) = line_vars(eb)
+                let vx = x[bx2] - x[bx1]
+                let vy = x[by2] - x[by1]
+                let lv2 = vx * vx + vy * vy
+                if lu2 <= DEG_EPS * DEG_EPS || lv2 <= DEG_EPS * DEG_EPS {
+                    res.push(0.0)
+                    if need_jac { row_start.push(j_col.len()) }
+                } else {
+                    let dot = ux * vx + uy * vy
+                    let cross = ux * vy - uy * vx
+                    let phi = std.f64.atan2(cross, dot)
+                    let f = if c.signed {
+                        wrap_pi(phi - c.target)
+                    } else {
+                        let t = std.f64.abs(wrap_pi(c.target))
+                        let ep = wrap_pi(phi - t)
+                        let en = wrap_pi(phi + t)
+                        if std.f64.abs(ep) <= std.f64.abs(en) { ep } else { en }
+                    }
+                    res.push(f)
+                    if need_jac {
+                        row_start.push(j_col.len())
+                        let dux = uy / lu2
+                        let duy = -ux / lu2
+                        let dvx = -vy / lv2
+                        let dvy = vx / lv2
+                        push_j(mut j_col, mut j_val, ax1, -dux)
+                        push_j(mut j_col, mut j_val, ay1, -duy)
+                        push_j(mut j_col, mut j_val, ax2, dux)
+                        push_j(mut j_col, mut j_val, ay2, duy)
+                        push_j(mut j_col, mut j_val, bx1, -dvx)
+                        push_j(mut j_col, mut j_val, by1, -dvy)
+                        push_j(mut j_col, mut j_val, bx2, dvx)
+                        push_j(mut j_col, mut j_val, by2, dvy)
+                    }
+                }
+            }
+        } else if c.kind == K_POINT_ON_LINE {
+            let (px, py) = point_vars(ea, c.first)
+            let (bx1, by1, bx2, by2) = line_vars(eb)
+            let vx = x[bx2] - x[bx1]
+            let vy = x[by2] - x[by1]
+            let lv = std.f64.sqrt(vx * vx + vy * vy)
+            if lv <= DEG_EPS {
+                res.push(0.0)
+                if need_jac { row_start.push(j_col.len()) }
+            } else {
+                let rx = x[px] - x[bx1]
+                let ry = x[py] - x[by1]
+                let vhx = vx / lv
+                let vhy = vy / lv
+                let f = rx * vhy - ry * vhx
+                res.push(f)
+                if need_jac {
+                    row_start.push(j_col.len())
+                    let dpx = vhy
+                    let dpy = -vhx
+                    let dvx = (-ry - f * vhx) / lv
+                    let dvy = (rx - f * vhy) / lv
+                    push_j(mut j_col, mut j_val, px, dpx)
+                    push_j(mut j_col, mut j_val, py, dpy)
+                    push_j(mut j_col, mut j_val, bx1, -dpx - dvx)
+                    push_j(mut j_col, mut j_val, by1, -dpy - dvy)
+                    push_j(mut j_col, mut j_val, bx2, dvx)
+                    push_j(mut j_col, mut j_val, by2, dvy)
+                }
+            }
+        } else if c.kind == K_POINT_ON_CIRCLE {
+            let (px, py) = point_vars(ea, c.first)
+            let (cx, cy) = point_vars(eb, 0u64)
+            let rv = radius_var(eb)
+            let dx = x[px] - x[cx]
+            let dy = x[py] - x[cy]
+            let dist = std.f64.sqrt(dx * dx + dy * dy)
+            res.push(dist - x[rv])
+            if need_jac {
+                row_start.push(j_col.len())
+                let nx = if dist > DEG_EPS { dx / dist } else { 1.0 }
+                let ny = if dist > DEG_EPS { dy / dist } else { 0.0 }
+                push_j(mut j_col, mut j_val, px, nx)
+                push_j(mut j_col, mut j_val, py, ny)
+                push_j(mut j_col, mut j_val, cx, -nx)
+                push_j(mut j_col, mut j_val, cy, -ny)
+                push_j(mut j_col, mut j_val, rv, -1.0)
+            }
+        } else if c.kind == K_CONCENTRIC {
+            let (ax, ay) = point_vars(ea, 0u64)
+            let (bx, by) = point_vars(eb, 0u64)
+            res.push(x[ax] - x[bx])
+            if need_jac {
+                row_start.push(j_col.len())
+                push_j(mut j_col, mut j_val, ax, 1.0)
+                push_j(mut j_col, mut j_val, bx, -1.0)
+            }
+            res.push(x[ay] - x[by])
+            if need_jac {
+                row_start.push(j_col.len())
+                push_j(mut j_col, mut j_val, ay, 1.0)
+                push_j(mut j_col, mut j_val, by, -1.0)
+            }
+        } else if c.kind == K_RADIUS {
+            let rv = radius_var(ea)
+            res.push(x[rv] - c.target)
+            if need_jac {
+                row_start.push(j_col.len())
+                push_j(mut j_col, mut j_val, rv, 1.0)
+            }
+        } else if c.kind == K_EQUAL_RADIUS {
+            let ra = radius_var(ea)
+            let rb = radius_var(eb)
+            res.push(x[ra] - x[rb])
+            if need_jac {
+                row_start.push(j_col.len())
+                push_j(mut j_col, mut j_val, ra, 1.0)
+                push_j(mut j_col, mut j_val, rb, -1.0)
+            }
+        } else if c.kind == K_TANGENT_LC {
+            let (cx, cy) = point_vars(ea, 0u64)
+            let rv = radius_var(ea)
+            let (bx1, by1, bx2, by2) = line_vars(eb)
+            let vx = x[bx2] - x[bx1]
+            let vy = x[by2] - x[by1]
+            let lv = std.f64.sqrt(vx * vx + vy * vy)
+            if lv <= DEG_EPS {
+                res.push(-x[rv])
+                if need_jac {
+                    row_start.push(j_col.len())
+                    push_j(mut j_col, mut j_val, rv, -1.0)
+                }
+            } else {
+                let rx = x[cx] - x[bx1]
+                let ry = x[cy] - x[by1]
+                let vhx = vx / lv
+                let vhy = vy / lv
+                let d = rx * vhy - ry * vhx
+                let s = if d < 0.0 { -1.0 } else { 1.0 }
+                res.push(s * d - x[rv])
+                if need_jac {
+                    row_start.push(j_col.len())
+                    let dcx = s * vhy
+                    let dcy = -s * vhx
+                    let dvx = s * (-ry - d * vhx) / lv
+                    let dvy = s * (rx - d * vhy) / lv
+                    push_j(mut j_col, mut j_val, cx, dcx)
+                    push_j(mut j_col, mut j_val, cy, dcy)
+                    push_j(mut j_col, mut j_val, bx1, -dcx - dvx)
+                    push_j(mut j_col, mut j_val, by1, -dcy - dvy)
+                    push_j(mut j_col, mut j_val, bx2, dvx)
+                    push_j(mut j_col, mut j_val, by2, dvy)
+                    push_j(mut j_col, mut j_val, rv, -1.0)
+                }
+            }
+        } else {
+            let (ax, ay) = point_vars(ea, 0u64)
+            let ra = radius_var(ea)
+            let (bx, by) = point_vars(eb, 0u64)
+            let rb = radius_var(eb)
+            let dx = x[bx] - x[ax]
+            let dy = x[by] - x[ay]
+            let dist = std.f64.sqrt(dx * dx + dy * dy)
+            let nx = if dist > DEG_EPS { dx / dist } else { 1.0 }
+            let ny = if dist > DEG_EPS { dy / dist } else { 0.0 }
+            if c.internal {
+                let s = if x[ra] >= x[rb] { 1.0 } else { -1.0 }
+                res.push(dist - s * (x[ra] - x[rb]))
+                if need_jac {
+                    row_start.push(j_col.len())
+                    push_j(mut j_col, mut j_val, ax, -nx)
+                    push_j(mut j_col, mut j_val, ay, -ny)
+                    push_j(mut j_col, mut j_val, bx, nx)
+                    push_j(mut j_col, mut j_val, by, ny)
+                    push_j(mut j_col, mut j_val, ra, -s)
+                    push_j(mut j_col, mut j_val, rb, s)
+                }
+            } else {
+                res.push(dist - (x[ra] + x[rb]))
+                if need_jac {
+                    row_start.push(j_col.len())
+                    push_j(mut j_col, mut j_val, ax, -nx)
+                    push_j(mut j_col, mut j_val, ay, -ny)
+                    push_j(mut j_col, mut j_val, bx, nx)
+                    push_j(mut j_col, mut j_val, by, ny)
+                    push_j(mut j_col, mut j_val, ra, -1.0)
+                    push_j(mut j_col, mut j_val, rb, -1.0)
+                }
+            }
+        }
+    }
+    if need_jac { row_start.push(j_col.len()) }
+    for v in res {
+        if !std.f64.is_finite(v) { return false }
+    }
+    if need_jac {
+        for v in j_val {
+            if !std.f64.is_finite(v) { return false }
+        }
+    }
+    true
+}
+
+priv fn cholesky_solve(n: u64, a: [f64], b: [f64], mut l: Vec<f64>, mut y: Vec<f64>, mut out: Vec<f64>) -> bool {
+    l.clear()
+    for _i in 0u64..(n * n) { l.push(0.0) }
+    for i in 0u64..n {
+        for j in 0u64..(i + 1u64) {
+            let sum = a[i * n + j]
+            for k in 0u64..j {
+                sum = sum - l[i * n + k] * l[j * n + k]
+            }
+            if i == j {
+                if !std.f64.is_finite(sum) || sum <= 1e-18 { return false }
+                l[i * n + j] = std.f64.sqrt(sum)
+            } else {
+                l[i * n + j] = sum / l[j * n + j]
+            }
+        }
+    }
+    y.clear()
+    for i in 0u64..n {
+        let sum = b[i]
+        for k in 0u64..i {
+            sum = sum - l[i * n + k] * y[k]
+        }
+        y.push(sum / l[i * n + i])
+    }
+    out.clear()
+    for _i in 0u64..n { out.push(0.0) }
+    let idx = n
+    while idx > 0u64 {
+        idx = idx - 1u64
+        let sum = y[idx]
+        for k in (idx + 1u64)..n {
+            sum = sum - l[k * n + idx] * out[k]
+        }
+        out[idx] = sum / l[idx * n + idx]
+    }
+    for v in out {
+        if !std.f64.is_finite(v) { return false }
+    }
+    true
+}
+
+priv fn residual_stats(res: [f64]) -> (f64, f64) {
+    let cost = 0.0
+    let max_r = 0.0
+    for v in res {
+        let av = std.f64.abs(v)
+        if av > max_r { max_r = av }
+        cost = cost + 0.5 * v * v
+    }
+    (cost, max_r)
+}
+
+priv fn estimate_rank_qr(m: u64, n: u64, row_start: [u64], j_col: [u64], j_val: [f64], mut qr: Vec<f64>, mut col_norm: Vec<f64>) -> u64 {
+    if m == 0u64 || n == 0u64 { return 0u64 }
+    let total = m * n
+    qr.clear()
+    for _i in 0u64..total { qr.push(0.0) }
+    for r in 0u64..m {
+        let s = row_start[r]
+        let e = row_start[r + 1u64]
+        for p in s..e {
+            let c = j_col[p]
+            qr[c * m + r] = qr[c * m + r] + j_val[p]
+        }
+    }
+    col_norm.clear()
+    let max_norm_sq = 0.0
+    for c in 0u64..n {
+        let base = c * m
+        let ns = 0.0
+        for r in 0u64..m {
+            let v = qr[base + r]
+            ns = ns + v * v
+        }
+        col_norm.push(ns)
+        if ns > max_norm_sq { max_norm_sq = ns }
+    }
+    if max_norm_sq <= 1e-24 { return 0u64 }
+    let tol_sq = (1e-9 * 1e-9) * max_norm_sq
+    let limit = if m < n { m } else { n }
+    let rank = 0u64
+    for k in 0u64..limit {
+        let best = k
+        let best_sq = col_norm[k]
+        for c in (k + 1u64)..n {
+            if col_norm[c] > best_sq {
+                best_sq = col_norm[c]
+                best = c
+            }
+        }
+        if best_sq <= tol_sq { break }
+        if best != k {
+            let bk = k * m
+            let bb = best * m
+            for r in 0u64..m {
+                let tmp = qr[bk + r]
+                qr[bk + r] = qr[bb + r]
+                qr[bb + r] = tmp
+            }
+            let tn = col_norm[k]
+            col_norm[k] = col_norm[best]
+            col_norm[best] = tn
+        }
+        let bk = k * m
+        let norm_k = 0.0
+        for r in 0u64..m {
+            let v = qr[bk + r]
+            norm_k = norm_k + v * v
+        }
+        norm_k = std.f64.sqrt(norm_k)
+        if norm_k <= 1e-9 * std.f64.sqrt(max_norm_sq) { break }
+        let inv = 1.0 / norm_k
+        for r in 0u64..m { qr[bk + r] = qr[bk + r] * inv }
+        rank = rank + 1u64
+        for c in (k + 1u64)..n {
+            let bc = c * m
+            let dot = 0.0
+            for r in 0u64..m { dot = dot + qr[bk + r] * qr[bc + r] }
+            for r in 0u64..m { qr[bc + r] = qr[bc + r] - dot * qr[bk + r] }
+            let dot2 = 0.0
+            for r in 0u64..m { dot2 = dot2 + qr[bk + r] * qr[bc + r] }
+            let ns = 0.0
+            for r in 0u64..m {
+                let v = qr[bc + r] - dot2 * qr[bk + r]
+                qr[bc + r] = v
+                ns = ns + v * v
+            }
+            col_norm[c] = ns
+        }
+    }
+    rank
+}
+
+priv fn estimate_rank_normal(n: u64, row_start: [u64], j_col: [u64], j_val: [f64], m: u64, mut mat: Vec<f64>, mut diag: Vec<f64>) -> u64 {
+    mat.clear()
+    for _i in 0u64..(n * n) { mat.push(0.0) }
+    for r in 0u64..m {
+        let s = row_start[r]
+        let e = row_start[r + 1u64]
+        for p in s..e {
+            let cp = j_col[p]
+            let vp = j_val[p]
+            for q in s..e {
+                mat[cp * n + j_col[q]] = mat[cp * n + j_col[q]] + vp * j_val[q]
+            }
+        }
+    }
+    let max_d = 0.0
+    for i in 0u64..n {
+        let d = mat[i * n + i]
+        if d > max_d { max_d = d }
+    }
+    if max_d <= 1e-24 { return 0u64 }
+    let tol = 1e-10 * max_d
+    diag.clear()
+    for _i in 0u64..n { diag.push(0.0) }
+    let rank = 0u64
+    for k in 0u64..n {
+        let best = k
+        let best_v = mat[k * n + k]
+        for i in (k + 1u64)..n {
+            let v = mat[i * n + i]
+            if v > best_v {
+                best_v = v
+                best = i
+            }
+        }
+        if best_v <= tol { break }
+        if best != k {
+            for j in 0u64..n {
+                let tmp = mat[k * n + j]
+                mat[k * n + j] = mat[best * n + j]
+                mat[best * n + j] = tmp
+            }
+            for i in 0u64..n {
+                let tmp = mat[i * n + k]
+                mat[i * n + k] = mat[i * n + best]
+                mat[i * n + best] = tmp
+            }
+        }
+        let piv = mat[k * n + k]
+        rank = rank + 1u64
+        for i in (k + 1u64)..n {
+            let factor = mat[i * n + k] / piv
+            for j in (k + 1u64)..n {
+                mat[i * n + j] = mat[i * n + j] - factor * mat[k * n + j]
+            }
+        }
+    }
+    rank
+}
+
+priv fn solve_component(
+    mut ents: Vec<GeomEnt>,
+    cons: [CompiledConstraint],
+    n: u64,
+    m: u64,
+    max_iterations: u64,
+    tolerance: f64,
+    mut buf: WorkBuf,
+) -> (u64, f64, u64, bool) {
+    let x = Vec.with_capacity<f64>(n)
+    for ent in ents {
+        if ent.kind == ENT_LINE {
+            x.push(ent.x1)
+            x.push(ent.y1)
+            x.push(ent.x2)
+            x.push(ent.y2)
+        } else if is_round(ent.kind) {
+            x.push(ent.cx)
+            x.push(ent.cy)
+            x.push(ent.radius)
+        } else {
+            x.push(ent.x1)
+            x.push(ent.y1)
+        }
+    }
+
+    let ok = eval_system(ents.view_of(), cons, x.view_of(), mut buf.res, true, mut buf.row_start, mut buf.j_col, mut buf.j_val)
+    if !ok {
+        return (0u64, 1e30, 0u64, false)
+    }
+    let (cost, max_r) = residual_stats(buf.res.view_of())
+    let iters = 0u64
+    let lambda: f64 = 1e-3
+    let converged = max_r <= tolerance
+
+    while !converged && iters < max_iterations {
+        buf.grad.clear()
+        buf.mat.clear()
+        buf.diag.clear()
+        for _i in 0u64..n { buf.grad.push(0.0)
+            buf.diag.push(0.0) }
+        for _i in 0u64..(n * n) { buf.mat.push(0.0) }
+
+        for r in 0u64..m {
+            let s = buf.row_start[r]
+            let e = buf.row_start[r + 1u64]
+            let rv = buf.res[r]
+            for p in s..e {
+                let cp = buf.j_col[p]
+                let vp = buf.j_val[p]
+                buf.grad[cp] = buf.grad[cp] - vp * rv
+                for q in s..e {
+                    let cq = buf.j_col[q]
+                    buf.mat[cp * n + cq] = buf.mat[cp * n + cq] + vp * buf.j_val[q]
+                }
+            }
+        }
+        for i in 0u64..n {
+            let d = buf.mat[i * n + i]
+            buf.diag[i] = if d > 1.0 { d } else { 1.0 }
+        }
+
+        let grad_max = 0.0
+        for g in buf.grad {
+            let ag = std.f64.abs(g)
+            if ag > grad_max { grad_max = ag }
+        }
+        if grad_max <= 1e-15 { break }
+
+        let accepted = false
+        let tries = 0u64
+        while !accepted && tries < 24u64 && lambda <= 1e12 {
+            tries = tries + 1u64
+            for i in 0u64..n {
+                buf.mat[i * n + i] = buf.mat[i * n + i] + lambda * buf.diag[i]
+            }
+            let solved = cholesky_solve(n, buf.mat.view_of(), buf.grad.view_of(), mut buf.chol, mut buf.rhs, mut buf.step)
+            for i in 0u64..n {
+                buf.mat[i * n + i] = buf.mat[i * n + i] - lambda * buf.diag[i]
+            }
+            if !solved {
+                lambda = lambda * 10.0
+                continue
+            }
+
+            buf.x_trial.clear()
+            let radius_ok = true
+            for i in 0u64..n { buf.x_trial.push(x[i] + buf.step[i]) }
+            for ent in ents {
+                if is_round(ent.kind) && buf.x_trial[radius_var(ent)] <= MIN_RADIUS {
+                    radius_ok = false
+                    break
+                }
+            }
+            if !radius_ok {
+                lambda = lambda * 5.0
+                continue
+            }
+
+            let trial_ok = eval_system(ents.view_of(), cons, buf.x_trial.view_of(), mut buf.res_trial, false, mut buf.row_start, mut buf.j_col, mut buf.j_val)
+            if !trial_ok {
+                lambda = lambda * 5.0
+                continue
+            }
+            let (cost_trial, max_r_trial) = residual_stats(buf.res_trial.view_of())
+            if cost_trial < cost {
+                let delta_cost = cost - cost_trial
+                let step_sq = 0.0
+                let x_sq = 0.0
+                for i in 0u64..n {
+                    step_sq = step_sq + buf.step[i] * buf.step[i]
+                    x_sq = x_sq + x[i] * x[i]
+                    x[i] = buf.x_trial[i]
+                }
+                cost = cost_trial
+                max_r = max_r_trial
+                lambda = std.f64.max(lambda * 0.3, 1e-12)
+                accepted = true
+                iters = iters + 1u64
+                if max_r <= tolerance {
+                    converged = true
+                } else {
+                    let _ = eval_system(ents.view_of(), cons, x.view_of(), mut buf.res, true, mut buf.row_start, mut buf.j_col, mut buf.j_val)
+                    if delta_cost <= 1e-18 * (1.0 + cost) && std.f64.sqrt(step_sq) <= 1e-14 * (1.0 + std.f64.sqrt(x_sq)) {
+                        let rank_now = if m <= 256u64 && n <= 256u64 {
+                            estimate_rank_qr(m, n, buf.row_start.view_of(), buf.j_col.view_of(), buf.j_val.view_of(), mut buf.qr, mut buf.col_norm)
+                        } else {
+                            estimate_rank_normal(n, buf.row_start.view_of(), buf.j_col.view_of(), buf.j_val.view_of(), m, mut buf.mat, mut buf.diag)
+                        }
+                        for i in 0u64..ents.len() {
+                            let vs = ents[i].var_start
+                            if ents[i].kind == ENT_LINE {
+                                ents[i].x1 = x[vs]
+                                ents[i].y1 = x[vs + 1u64]
+                                ents[i].x2 = x[vs + 2u64]
+                                ents[i].y2 = x[vs + 3u64]
+                            } else if is_round(ents[i].kind) {
+                                ents[i].cx = x[vs]
+                                ents[i].cy = x[vs + 1u64]
+                                ents[i].radius = x[vs + 2u64]
+                            } else {
+                                ents[i].x1 = x[vs]
+                                ents[i].y1 = x[vs + 1u64]
+                            }
+                        }
+                        return (iters, max_r, rank_now, converged)
+                    }
+                }
+            } else {
+                lambda = lambda * 5.0
+            }
+        }
+        if !accepted { break }
+    }
+
+    let _ = eval_system(ents.view_of(), cons, x.view_of(), mut buf.res, true, mut buf.row_start, mut buf.j_col, mut buf.j_val)
+    let (_, final_max_r) = residual_stats(buf.res.view_of())
+    let rank = if m <= 256u64 && n <= 256u64 {
+        estimate_rank_qr(m, n, buf.row_start.view_of(), buf.j_col.view_of(), buf.j_val.view_of(), mut buf.qr, mut buf.col_norm)
+    } else {
+        estimate_rank_normal(n, buf.row_start.view_of(), buf.j_col.view_of(), buf.j_val.view_of(), m, mut buf.mat, mut buf.diag)
+    }
+
+    for i in 0u64..ents.len() {
+        let vs = ents[i].var_start
+        if ents[i].kind == ENT_LINE {
+            ents[i].x1 = x[vs]
+            ents[i].y1 = x[vs + 1u64]
+            ents[i].x2 = x[vs + 2u64]
+            ents[i].y2 = x[vs + 3u64]
+        } else if is_round(ents[i].kind) {
+            ents[i].cx = x[vs]
+            ents[i].cy = x[vs + 1u64]
+            ents[i].radius = x[vs + 2u64]
+        } else {
+            ents[i].x1 = x[vs]
+            ents[i].y1 = x[vs + 1u64]
+        }
+    }
+    (iters, final_max_r, rank, final_max_r <= tolerance)
+}
+
+pub fn Drawing.solve_constraints(d: Drawing, constraints: [Constraint], options: SolveOptions = SolveOptions {}) -> SolveResult fails { Error } {
+    if constraints.is_empty() {
+        return SolveResult {
+            status: "converged",
+            converged: true,
+            iterations: 0u64,
+            max_residual: 0.0,
+            variables: 0u64,
+            equations: 0u64,
+            rank: 0u64,
+            dof: 0i64,
+            components: 0u64,
+            over_constrained: false,
+            entities: Vec.new<SolvedEntity>(),
+        }
+    }
+    if options.max_iterations == 0u64 { fail Error { msg: "max_iterations must be positive" } }
+    if !std.f64.is_finite(options.tolerance) || options.tolerance <= 0.0 { fail Error { msg: "tolerance must be finite and positive" } }
+
+    let wanted = Set.new<u64>()
+    for c in constraints {
+        let _ = wanted.insert(sdk.edit.handle_of(c.a) ?? fail Error { msg: "invalid first handle" })
+        if !c.b.is_empty() {
+            let _ = wanted.insert(sdk.edit.handle_of(c.b) ?? fail Error { msg: "invalid second handle" })
+        }
+    }
+
+    let (ents, by_handle, _counts) = collect_entities(d, wanted)?
+    let compiled = Vec.with_capacity<CompiledConstraint>(constraints.len())
+    for c in constraints {
+        compiled.push(compile_one(c, ents.view_of(), by_handle)?)
+    }
+
+    let uf = Vec.with_capacity<UnionNode>(ents.len())
+    for i in 0u64..ents.len() {
+        uf.push(UnionNode { parent: i, size: 1u64 })
+    }
+    for c in compiled {
+        if c.has_b { uf_join(mut uf, c.ea, c.eb) }
+    }
+
+    let comp_of_root = Map.new<u64, u64>()
+    let comp_ents = Vec.new<Vec<GeomEnt>>()
+    let comp_cons = Vec.new<Vec<CompiledConstraint>>()
+    let comp_vars = Vec.new<u64>()
+    let comp_eqs = Vec.new<u64>()
+    let ent_comp = Vec.with_capacity<u64>(ents.len())
+    let ent_local = Vec.with_capacity<u64>(ents.len())
+    let global_order = Vec.with_capacity<u64>(ents.len())
+
+    for i in 0u64..ents.len() {
+        let r = uf_root(mut uf, i)
+        let cid = match comp_of_root.lookup(r) {
+            .Some(id) => id
+            .None => {
+                let id = comp_ents.len()
+                comp_of_root.insert(r, id)
+                comp_ents.push(Vec.new<GeomEnt>())
+                comp_cons.push(Vec.new<CompiledConstraint>())
+                comp_vars.push(0u64)
+                comp_eqs.push(0u64)
+                id
+            }
+        }
+        let local_idx = comp_ents[cid].len()
+        let e = ents[i].clone()
+        e.var_start = comp_vars[cid]
+        comp_vars[cid] = comp_vars[cid] + e.var_count
+        comp_ents[cid].push(move e)
+        ent_comp.push(cid)
+        ent_local.push(local_idx)
+        global_order.push(i)
+    }
+
+    for c in compiled {
+        let cid = ent_comp[c.ea]
+        let lc = c
+        lc.ea = ent_local[c.ea]
+        lc.eb = ent_local[c.eb]
+        comp_cons[cid].push(lc)
+        comp_eqs[cid] = comp_eqs[cid] + eq_count(lc.kind)
+    }
+
+    let total_vars = 0u64
+    let total_eqs = 0u64
+    let total_rank = 0u64
+    let total_iters = 0u64
+    let max_residual = 0.0
+    let all_converged = true
+    let buf = WorkBuf {}
+
+    for cid in 0u64..comp_ents.len() {
+        let n_c = comp_vars[cid]
+        let m_c = comp_eqs[cid]
+        let (iters_c, max_r_c, rank_c, ok_c) = solve_component(
+            mut comp_ents[cid],
+            comp_cons[cid].view_of(),
+            n_c,
+            m_c,
+            options.max_iterations,
+            options.tolerance,
+            mut buf,
+        )
+        total_vars = total_vars + n_c
+        total_eqs = total_eqs + m_c
+        total_rank = total_rank + rank_c
+        if iters_c > total_iters { total_iters = iters_c }
+        if max_r_c > max_residual { max_residual = max_r_c }
+        if !ok_c { all_converged = false }
+    }
+
+    let out = Vec.with_capacity<SolvedEntity>(ents.len())
+    for i in global_order {
+        let cid = ent_comp[i]
+        let li = ent_local[i]
+        let e = comp_ents[cid][li]
+        out.push(move SolvedEntity {
+            handle: model.types.format_hex(e.handle),
+            kind: kind_name(e.kind),
+            x1: e.x1, y1: e.y1, z1: e.z1,
+            x2: e.x2, y2: e.y2, z2: e.z2,
+            cx: e.cx, cy: e.cy, cz: e.cz,
+            radius: e.radius,
+        })
+    }
+
+    let over_constrained = total_eqs > total_rank
+    let status = if all_converged {
+        "converged"
+    } else if over_constrained {
+        "conflicting"
+    } else {
+        "not_converged"
+    }
+    let dof = total_vars.to_i64() - total_rank.to_i64()
+
+    SolveResult {
+        status,
+        converged: all_converged,
+        iterations: total_iters,
+        max_residual,
+        variables: total_vars,
+        equations: total_eqs,
+        rank: total_rank,
+        dof,
+        components: comp_ents.len(),
+        over_constrained,
+        entities: move out,
+    }
+}
+
+pub fn Drawing.solve_constraints_json(d: Drawing, request: [u8]) -> SolveResult fails { Error } {
+    let i = 0u64
+    while i < request.len() && (request[i] == 32u8 || request[i] == 9u8 || request[i] == 10u8 || request[i] == 13u8) {
+        i = i + 1u64
+    }
+    if i >= request.len() { fail Error { msg: "empty constraint request" } }
+    if request[i] == 91u8 {
+        let list = try { std.json.decode_bytes<Vec<Constraint>>(request)? }
+            catch { std.json.Bad { .. } => fail Error { msg: "invalid constraint list" } }
+        return d.solve_constraints(list.view_of(), SolveOptions {})?
+    }
+    let req = try { std.json.decode_bytes<ConstraintRequest>(request)? }
+        catch { std.json.Bad { .. } => fail Error { msg: "invalid constraint request" } }
+    d.solve_constraints(req.constraints.view_of(), SolveOptions { max_iterations: req.max_iterations, tolerance: req.tolerance })?
+}

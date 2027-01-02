@@ -138,6 +138,7 @@ export async function cadaver(bytes, { maxInput = 0xffffffff, maxPixels = 0xffff
         }
       },
       solve: joints => json("solve", JSON.stringify(joints)),
+      solveConstraints: request => json("solve_constraints", JSON.stringify(request)),
       query(min, max) {
         if (min.length !== 3 || max.length !== 3 || ![...min, ...max].every(Number.isFinite) || min.some((v, i) => v > max[i])) {
           throw new TypeError("Expected two XYZ points");
