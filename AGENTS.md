@@ -26,6 +26,7 @@ Change the documentation in the same pull request when a decision changes.
 | `sdk/python` | native Python 3.14 extension (`PyO3` + `maturin`) wrapping `cadaver-rs` with GIL release |
 | `pkg/aec` | Civil 3D and AEC static catalog tables shared by `dwg` and `civil` |
 | `plugin` | the plugin for six coding agents. `skills/cadaver/SKILL.md` is its only instruction text, and the two catalogs in `.claude-plugin` and `.agents/plugins` point to it |
+| `web` | [cadaver.archee.studio](https://cadaver.archee.studio), the page that opens a drawing in the browser. [docs/web.md](docs/web.md) says how it works |
 | `bench` | Linux reader measurements, raw samples and reproduction steps |
 | `examples/headless-pipeline` | 100k-entity headless open, query, binary delta patch, diff, and plot showcase |
 | `examples/entity-atlas` | full CAD entity gallery matching acadrust's entity atlas |
