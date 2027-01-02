@@ -37,6 +37,10 @@ For a new drawing, start with `let mut draft = cadaver_rs::Draft::new();`. Use `
 - NURBS: `geom2d::nurbs_eval`, `geom2d::nurbs_split` and `geom2d::nurbs_intersect_2d`
 - Raw JSON: `geom2d::call_json_raw(request_json)?`
 
+## AutoLISP and scripts
+
+`run_lisp`, `run_script`, `run_lisp_with` and `run_lisp_json` run AutoLISP (`.lsp`) and AutoCAD scripts (`.scr`) headlessly in pure Blood from optional input bytes (pass `None` to start from a blank drawing). On an open `CadDocument`, use `run_lisp`, `run_script`, `preview_lisp`, `preview_script` or `run_lisp_with` (with `LispOptions { mode, name, dry_run, format }`).
+
 ## PNG
 
 `doc.png(width, height, rgba)` uses the CPU. On macOS, `doc.gpu(width, height, rgba)` requests Metal and returns PNG bytes. Handle `CadaverError::Unsupported` to fall back explicitly. The C function is `cadaver_doc_gpu`. Both paths use [the same size limits](../io/plot.md#on-the-graphics-card). Build the library and bindings from the same revision. The 0.0.4 archive predates this call.

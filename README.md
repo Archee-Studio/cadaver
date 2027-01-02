@@ -20,8 +20,11 @@ Check the drawing version and entity count in the JSON, then open `preview.png`.
 
 ```sh
 cadaver edit drawing.dwg moved.dxf move 10 0 --kind LINE
+cadaver run drawing.dwg --script batch.lsp -o out.dwg
 cadaver audit moved.dxf
 ```
+
+`cadaver run` executes AutoLISP (`.lsp`) and AutoCAD scripts (`.scr`) headlessly in pure Blood, and is also exposed through the C ABI, Rust, Python, Wasm and MCP (`run_lisp`).
 
 Or [open a drawing in your browser](https://cadaver.archee.studio). It is not uploaded.
 

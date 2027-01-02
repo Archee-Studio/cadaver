@@ -75,6 +75,6 @@ with ThreadPoolExecutor(max_workers=8) as pool:
 
 ## Reference
 
-[The type stubs](../../sdk/python/python/cadaver/__init__.pyi) list arguments, defaults and return types. `cadaver.read` accepts bytes directly. `convert_bytes` returns the output and a dictionary with formats and byte counts. For damaged drawings, `recover_bytes` returns a document and recovery report. `build_draft`, `doc.solve_constraints` and `geom2d` accept `str` or `bytes` JSON and release the GIL while running.
+[The type stubs](../../sdk/python/python/cadaver/__init__.pyi) list arguments, defaults and return types. `cadaver.read` accepts bytes directly. `convert_bytes` returns the output and a dictionary with formats and byte counts. For damaged drawings, `recover_bytes` returns a document and recovery report. `build_draft`, `doc.solve_constraints` and `geom2d` accept `str` or `bytes` JSON and release the GIL while running. `cadaver.run_lisp`, `cadaver.run_script`, `doc.run_lisp` and `doc.run_script` execute AutoLISP and `.scr` scripts headlessly (supporting `dry_run=True` for previews) while releasing the GIL.
 
 `render_png` uses the CPU. On macOS, `doc.gpu(1024, 768)` returns PNG bytes from Metal. A missing device or unsupported platform raises `cadaver.CadaverError`. See [plot limits](../io/plot.md#on-the-graphics-card).
