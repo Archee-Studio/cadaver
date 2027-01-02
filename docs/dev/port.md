@@ -1,24 +1,8 @@
 # Port
 
-[Cadaver's port table](port.tsv) tracks 488 Rust files from [acadrust](https://github.com/hakanaktt/acadrust/tree/198c1e27/src). New [toolset records](https://github.com/hakanaktt/acadrust/pull/2090) fall outside that count.
+Cadaver was originally ported from [acadrust](https://github.com/hakanaktt/acadrust/tree/198c1e27/src) (488 Rust files tracked through completion of the software-closable parity work). The historical `port.tsv` tracker has been retired so Cadaver can grow independently.
 
 Two later changes apply to plotting. [Wipeout frames](https://github.com/hakanaktt/acadrust/pull/2083) follow the clip and the drawing variables. Tests cover inverted clips and hidden frames in text DXF, binary DXF and R2018 DWG. The [hatch sweep](https://github.com/hakanaktt/acadrust/commit/b08b5304) skips distant loops. A test checks the same grouping and order on 4,000 rings along each axis.
-
-## Progress
-
-Run `just progress` for totals, `just progress dxf` to filter paths or `just progress partial` for unfinished comparisons, longest first. Quote only these counts.
-
-| State | Meaning |
-| --- | --- |
-| `done` | compared with acadrust, nothing known to be open |
-| `partial` | written or compared in part, and the row names what is open |
-| `built` | written in Blood, no comparison on record |
-| `missing` | not written |
-| `skipped` | nothing to port, and the row says why |
-
-- A pull request that changes the state of a file changes its row.
-- `proof` says what was compared and names the pull request. A `done` row is settled: compare it again only when the code behind it changes.
-- `just check` refuses a row without its proof, its open part or its Blood modules.
 
 ## Proof
 
@@ -28,6 +12,15 @@ Run `just progress` for totals, `just progress dxf` to filter paths or `just pro
 - Matching acadrust shows the port is faithful. Drawings opened in other programs show it is right.
 
 A LEADER whose dimension style names an arrowhead block in DIMLDRBLK plots that block, where acadrust draws its default arrowhead.
+
+## Audit divergences
+
+Across the 48 public sample drawings compared against `acadrust 0.7.0`:
+
+- 33/48 match `(errors, warnings)` identically.
+- `aec_objects/AecObjects.dwg` keeps real DXF class names instead of `UNKNOWN` (avoiding 892 spurious `UnsupportedRecord` warnings).
+- `sample_AC1009_ascii.dxf` and `sample_AC1009_binary.dxf` skip pre-R13 entity owner checks where `acadrust` synthesizes handles and warns on null/dangling owners.
+- `sample_AC1015/18/21` DXFs and `sample_AC1014/15/18/21/24/27` DWGs keep annotative layers that `acadrust` deletes (see below); `collect_attached_all` inspects entity extension dictionaries and reactors as well as objects.
 
 ## Licence
 
