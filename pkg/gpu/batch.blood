@@ -204,26 +204,125 @@ pub fn Batch.torus(mut b: Batch, t: Torus, color: [f32; 4], lighting: plot.sheet
     point(mut b.surfaces, t.north, 0.0f32)
 }
 
-pub fn Batch.picture(mut b: Batch, corners: [model.types.Vec3], uvs: [(f32, f32)], pixels: [u8], width: u32, height: u32, opacity: f32) {
-    let count = width.to_u64() * height.to_u64()
-    if count == 0u64 || count > pixels.len() / 4u64 || corners.len() < 3u64 || uvs.len() != corners.len() { return }
-    let size = count * 4u64
+@derive(Copy)
+priv struct Corner {
+    p: model.types.Vec3
+    u: f64
+    v: f64
+}
+
+priv fn cut(input: [Corner], mut output: Vec<Corner>, vertical: bool, bound: f64, sign: f64) {
+    output.clear()
+    if input.len() < 3u64 { return }
+    let a = input[input.len() - 1u64]
+    let da = ((if vertical { a.u } else { a.v }) - bound) * sign
+    for b in input {
+        let db = ((if vertical { b.u } else { b.v }) - bound) * sign
+        if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) {
+            let t = da / (da - db)
+            output.push(Corner {
+                p: a.p.add(b.p.subtract(a.p).scale(t)),
+                u: if vertical { bound } else { a.u + (b.u - a.u) * t },
+                v: if vertical { a.v + (b.v - a.v) * t } else { bound },
+            })
+        }
+        if db >= 0.0 { output.push(b) }
+        a = b
+        da = db
+    }
+}
+
+@derive(Copy)
+priv struct Strip {
+    low: f64
+    high: f64
+    end: u64
+    offset: u64
+    size: u64
+}
+
+priv fn strip(start: u64, side: u64) -> Strip {
+    let end = if side <= TILE.to_u64() { side } else { std.num.min(start + TILE.to_u64() - 2u64, side) }
+    let offset = if start == 0u64 { 0u64 } else { start - 1u64 }
+    Strip {
+        low: if start == 0u64 { -std.f64.INFINITY } else { start.to_f64() },
+        high: if end == side { std.f64.INFINITY } else { end.to_f64() },
+        end, offset, size: std.num.min(end + 1u64, side) - offset,
+    }
+}
+
+priv fn Batch.region(mut b: Batch, move vertices: std.bytes.Bytes, pixels: [u8], stride: u64, x: Strip, y: Strip, opacity: f32) {
+    let count = vertices.len() / PICTURE_STRIDE
+    if count == 0u64 { return }
+    let size = x.size * y.size * 4u64
     let held = Vec.with_capacity<u8>(size)
-    held.push_bytes(pixels[0u64..size])
+    if x.size == stride {
+        let start = y.offset * stride * 4u64
+        held.push_bytes(pixels[start..start + size])
+    } else {
+        for row in y.offset..y.offset + y.size {
+            let start = (row * stride + x.offset) * 4u64
+            held.push_bytes(pixels[start..start + x.size * 4u64])
+        }
+    }
     if opacity < 1.0f32 {
         let alpha = std.f64.max(opacity.to_f64(), 0.0)
         let i = 3u64
         while i < size {
-            held[i] = std.f64.round(pixels[i].to_f64() * alpha).to_u8()
+            held[i] = std.f64.round(held[i].to_f64() * alpha).to_u8()
             i = i + 4u64
         }
     }
-    let vertices = std.bytes.Bytes.with_capacity(corners.len() * PICTURE_STRIDE)
-    for i in 0u64..corners.len() {
-        b.reach(corners[i])
-        point(mut vertices, corners[i], 1.0f32)
-        float(mut vertices, uvs[i].0)
-        float(mut vertices, uvs[i].1)
+    b.pictures.push(Picture { vertices: move vertices, count, pixels: move held, width: x.size.to_u32(), height: y.size.to_u32() })
+}
+
+pub fn Batch.picture(mut b: Batch, corners: [model.types.Vec3], uvs: [(f32, f32)], pixels: [u8], width: u32, height: u32, opacity: f32) {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w * h == 0u64 || w * h > pixels.len() / 4u64 || corners.len() < 3u64 || uvs.len() != corners.len() { return }
+    if width <= TILE && height <= TILE {
+        let vertices = std.bytes.Bytes.with_capacity(corners.len() * PICTURE_STRIDE)
+        for i in 0u64..corners.len() {
+            b.reach(corners[i])
+            point(mut vertices, corners[i], 1.0f32)
+            float(mut vertices, uvs[i].0)
+            float(mut vertices, uvs[i].1)
+        }
+        b.region(move vertices, pixels, w, strip(0u64, w), strip(0u64, h), opacity)
+        return
     }
-    b.pictures.push(Picture { vertices: move vertices, count: corners.len(), pixels: move held, width, height })
+    for p in corners { b.reach(p) }
+    let poly = Vec.with_capacity<Corner>(7u64)
+    let tmp = Vec.with_capacity<Corner>(7u64)
+    let top = 0u64
+    while top < h {
+        let y = strip(top, h)
+        let left = 0u64
+        while left < w {
+            let x = strip(left, w)
+            let vertices = std.bytes.Bytes.new()
+            for face in 0u64..corners.len() / 3u64 {
+                poly.clear()
+                for j in 0u64..3u64 {
+                    let i = face * 3u64 + j
+                    poly.push(Corner { p: corners[i], u: uvs[i].0.to_f64() * w.to_f64(), v: uvs[i].1.to_f64() * h.to_f64() })
+                }
+                cut(poly.view_of(), mut tmp, true, x.low, 1.0)
+                cut(tmp.view_of(), mut poly, true, x.high, -1.0)
+                cut(poly.view_of(), mut tmp, false, y.low, 1.0)
+                cut(tmp.view_of(), mut poly, false, y.high, -1.0)
+                for j in 2u64..poly.len() {
+                    for k in [0u64, j - 1u64, j] {
+                        let c = poly[k]
+                        point(mut vertices, c.p, 1.0f32)
+                        float(mut vertices, ((c.u - x.offset.to_f64()) / x.size.to_f64()).to_f32())
+                        float(mut vertices, ((c.v - y.offset.to_f64()) / y.size.to_f64()).to_f32())
+                    }
+                }
+            }
+            b.region(move vertices, pixels, w, x, y, opacity)
+            left = x.end
+        }
+        top = y.end
+    }
 }

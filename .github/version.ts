@@ -8,11 +8,13 @@ export const source = "pkg/model/release.blood";
 export const manifests = ["app/package.blood", ...readdirSync(join(root, "pkg")).sort().map((name) => `pkg/${name}/package.blood`)];
 
 export const bindings = [
+  "sdk/wasm/package.json",
   "sdk/python/Cargo.toml", "sdk/python/pyproject.toml",
   "sdk/rust/cadaver-sys/Cargo.toml", "sdk/rust/cadaver-rs/Cargo.toml",
 ];
 
 export function sync(text: string, version: string) {
+  if (text.startsWith("{")) return text.replace(/"version": "[^"]+"/, `"version": "${version}"`);
   return text.replace(/^version = "[^"]+"/m, `version = "${version}"`)
     .replace(/(cadaver-(?:sys|rs) = \{ path = "[^"]+", version = ")=[^"]+"/g, `$1=${version}"`);
 }

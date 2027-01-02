@@ -63,19 +63,7 @@ priv fn takes(operation: Operation, n: u64) -> bool {
 }
 
 pub fn handle_of(s: str) -> Option<u64> {
-    let bytes = std.bytes.of_str(s)
-    let i = if bytes.len() > 2u64 && bytes[0u64] == 48u8 && (bytes[1u64] == 120u8 || bytes[1u64] == 88u8) { 2u64 } else { 0u64 }
-    if i >= bytes.len() || bytes.len() - i > 16u64 { return .None }
-    let v = 0u64
-    while i < bytes.len() {
-        let c = bytes[i]
-        let d = if c >= 48u8 && c <= 57u8 { c - 48u8 }
-            else if c >= 65u8 && c <= 70u8 { c - 55u8 }
-            else if c >= 97u8 && c <= 102u8 { c - 87u8 }
-            else { return .None }
-        v = (v << 4u64) | d.to_u64()
-        i = i + 1u64
-    }
+    let v = model.types.Handle.parse(s) ?? return .None
     if v == 0u64 { return .None }
     .Some(v)
 }
@@ -503,7 +491,44 @@ priv fn with_pictures(data: [u8], sheet: edit.splice.Sheet, selected: [u64], ope
     move out
 }
 
+priv fn placed(raw: [u8], after: Model, request: Request, move plan: dwg.delta.EditPlan) -> Vec<u8> fails { sdk.Error } {
+    if after.doc.annotation_rows.len() == 0u64 || request.operation != .Move { return write_in_place(raw, after, plan)? }
+    let selected = Set.new<u64>()
+    for op in plan.records {
+        if after.doc.annotation_rows.contains(op.source) { let _ = selected.insert(op.source) }
+    }
+    if selected.len() == 0u64 { return write_in_place(raw, after, plan)? }
+    let doc = try { dwg.read.stored(raw)? } catch { dwg.read.Error { msg } => fail sdk.Error { msg } }
+    let ext = try { dwg.extended.read(raw)? } catch { dwg.extended.Error { msg } => fail sdk.Error { msg } }
+    let handles = Vec.new<u64>()
+    let replaced = Set.new<u64>()
+    for item in dwg.read.representations(raw, mut doc) {
+        if !selected.contains(item.handle) { continue }
+        let _ = replaced.insert(item.handle)
+        for copy in item.copies { handles.push(copy.handle) }
+        for piece in item.pieces { handles.push(piece) }
+    }
+    for op in plan.records {
+        if !replaced.contains(op.source) { handles.push(op.source) }
+    }
+    if ext.attribs.len() != 0u64 {
+        let owners = Set.new<u64>()
+        for h in handles { let _ = owners.insert(h) }
+        let attrs = ext.attribs.view_of()
+        for i in 0u64..ext.attribs.len() {
+            if owners.contains(attrs.owner[i]) && !owners.contains(attrs.handle[i]) { handles.push(attrs.handle[i]) }
+        }
+    }
+    let stored = Model { doc: move doc, ext: move ext }
+    let result = transform(mut stored, request, handles.view_of())
+    if !result.refused.is_empty() { fail sdk.Error { msg: "a scale copy cannot follow this move; nothing was written" } }
+    plan.records = Vec.new<dwg.delta.Rewrite>()
+    for h in handles { plan.records.push(dwg.delta.Rewrite { source: h, target: h, reshape: true }) }
+    write_in_place(raw, stored, plan)?
+}
+
 priv fn geometry(mut work: Work, data: [u8], sheet: edit.splice.Sheet, selected: [u64], raw: [u8], old: [u8], old_sheet: edit.splice.Sheet, request: Request, dwg_out: bool) -> Vec<u8> fails { sdk.Error } {
+    let mapped = dwg_out && !dwg.headers.detect_version(raw).is_pre_r13()
     let operation = request.operation
     let handles = Vec.new<u64>()
     let chosen = selected.len()
@@ -531,13 +556,15 @@ priv fn geometry(mut work: Work, data: [u8], sheet: edit.splice.Sheet, selected:
         }
         fail sdk.Error { msg: "cannot $verb an unsupported entity:$names; nothing was written" }
     }
-    let patched = if dwg_out {
+    let patched = if mapped {
         let plan = in_place(data, sheet, moving, operation, work.next)?
         plan.motion = motion(request)
         let shift = carry(request)
         plan.matrix = .Some(shift.matrix)
         plan.size = shift.size
-        write_in_place(raw, after, plan)?
+        placed(raw, after, request, move plan)?
+    } else if dwg_out && operation == .Move {
+        dwg.delta.shift(raw, after.doc, after.ext, handles.view_of(), motion(request)) ?? Vec.new<u8>()
     } else { Vec.new<u8>() }
     let new = serialize(move after)?
     let new_sheet = scan(new.view_of())?
@@ -571,7 +598,7 @@ priv fn geometry(mut work: Work, data: [u8], sheet: edit.splice.Sheet, selected:
         let i = 0u64
         while i < unit.len() {
             let bad_code = 0i64
-            let change = edit.splice.checked_changes(data, sheet, unit[i], old, old_sheet, before[i], new.view_of(), new_sheet, next[i], dwg_out && unit[i] == before[i], mut bad_code)
+            let change = edit.splice.checked_changes(data, sheet, unit[i], old, old_sheet, before[i], new.view_of(), new_sheet, next[i], mapped && unit[i] == before[i], mut bad_code)
                 ?? fail refuse(operation, data, sheet, record, "group $bad_code holds geometry that would stay behind")
             edit.splice.carry(data, sheet, unit[i], shift.matrix, shift.size, mut change)
             if i == 0u64 && outcome.changed > 0u64 && !change.touched && modeled(kind_text(data, sheet, record)) {
@@ -1097,14 +1124,14 @@ pub fn apply(raw: [u8], request: Request, target: Target) -> Outcome fails { Inv
             geometry(mut work, data.view_of(), sheet, selected.view_of(), raw, old.view_of(), sheet, request, true)?
         } else {
             let other = scan(old.view_of())?
-            geometry(mut work, data.view_of(), sheet, selected.view_of(), raw, old.view_of(), other, request, false)?
+            geometry(mut work, data.view_of(), sheet, selected.view_of(), raw, old.view_of(), other, request, target.dwg)?
         }
     }
     let out = edit.splice.apply(data.view_of(), sheet, work.plan, work.next)
     let converted = from_dwg && !target.dwg
     let format = if target.dwg { "dwg" } else if binary { "dxf-binary" } else { "dxf" }
     if target.dwg {
-        if !mapped { patched = splice(raw, out.view_of(), work, operation == .Copy)? }
+        if !mapped && patched.is_empty() { patched = splice(raw, out.view_of(), work, operation == .Copy)? }
         verify(out.view_of(), patched.view_of())?
         out = move patched
     } else if binary {

@@ -3,7 +3,14 @@ namespace plot.legacy
 priv fn stored_graphics(e: model.extended.Entities) -> Map<u64, (bool, u64)> {
     let out = Map.new<u64, (bool, u64)>()
     for i in 0u64..e.cached_graphics.len() { out.insert(e.cached_graphics[i].handle, (false, i)) }
-    for i in 0u64..e.proxy_entities.len() { out.insert(e.proxy_entities[i].handle, (true, i)) }
+    for i in 0u64..e.proxy_entities.len() {
+        let p = e.proxy_entities[i]
+        if p.graphics.len() <= 8u64 && out.lookup(p.handle) is .Some(pair) && !pair.0 {
+            let saved = e.cached_graphics[pair.1]
+            if saved.form is .Some(_) || saved.graphics.len() > 8u64 { continue }
+        }
+        out.insert(p.handle, (true, i))
+    }
     let _ = out.remove(0u64)
     out
 }
@@ -29,6 +36,9 @@ priv fn lower_picture(mut s: State, mut d: model.doc.CadDocument, mut e: model.e
     }
     if invisible { src.flags = s.hidden }
     if paper && s.hidden == 2u16 { src.flags = src.flags | 1u16 }
+    if proxy && s.format != .R10Dwg && graphics.len() <= 8u64 {
+        return archive(mut s, mut d, e, src, i)
+    }
     let (at, name) = grouped(mut s, mut d, src)
     let mark = d.order_kind.len()
     if figure.is_empty() { draw_graphics(mut s, mut d, mut e, at, graphics.view_of()) }
@@ -238,4 +248,74 @@ priv fn lower_tolerance(mut s: State, mut d: model.doc.CadDocument, e: model.ext
     if d.order_kind.len() == mark { return .Drop("TOLERANCE") }
     close_group(mut s, mut d, src, name)
     .Replace
+}
+
+pub const ARCHIVE: str = "CADAVER"
+
+priv fn archived(item: model.attached.Item) -> bool {
+    for app in item.apps { if std.text.eq_ignore_ascii_case(app.app_name, ARCHIVE) { return true } }
+    false
+}
+
+priv fn chunks(mut app: model.xdata.AppXData, data: [u8]) {
+    let start = 0u64
+    while start < data.len() {
+        let end = std.num.min(start + 127u64, data.len())
+        app.values.push(.BinaryChunk(data[start..end].to_vec()))
+        start = end
+    }
+}
+
+priv fn archive(mut s: State, mut d: model.doc.CadDocument, e: model.extended.Entities, src: Source, row: u64) -> bool {
+    let p = e.proxy_entities[row]
+    if p.class_id < 500i32 || (p.class_id - 500i32).to_u64() >= e.proxy_classes.len() { return false }
+    if p.data.is_empty() || !p.dxf_data.is_empty() || p.data.len() + p.text.len() > 15000u64 || p.references.len() > 600u64 { return false }
+    if p.data_bits > p.data.len() * 8u64 || p.text_bits > p.text.len() * 8u64 { return false }
+    if (p.data_bits + 7u64) / 8u64 != p.data.len() || (p.text_bits + 7u64) / 8u64 != p.text.len() { return false }
+    let cls = e.proxy_classes[(p.class_id - 500i32).to_u64()]
+    let app = model.xdata.AppXData.new(ARCHIVE)
+    app.values.push(.Str("ACAD_PROXY_ENTITY"))
+    for name in [cls.dxf.clone(), cls.cpp.clone(), cls.app.clone(), p.subclass.clone()] {
+        if name.len() > 255u64 { return false }
+        for i in 0u64..name.len() { if name.byte(i) < 32u8 || name.byte(i) > 126u8 { return false } }
+        app.values.push(.Str(name.clone()))
+    }
+    app.values.push(.Int16(cls.flags))
+    app.values.push(.Int32(p.stored_format()))
+    app.values.push(.Int32(p.maintenance_version))
+    app.values.push(.Int32(p.data_bits.to_i32()))
+    app.values.push(.Int32(p.text_bits.to_i32()))
+    app.values.push(.Int32(p.graphics.len().to_i32()))
+    chunks(mut app, p.data.view_of())
+    chunks(mut app, p.text.view_of())
+    chunks(mut app, p.graphics.view_of())
+    for r in p.references {
+        app.values.push(.Int16(r.code.to_i16()))
+        app.values.push(.Str(model.types.format_hex(r.handle)))
+    }
+    let used = std.bytes.Bytes.new()
+    if d.attached.find(src.handle) is .Some(at) {
+        let item = d.attached.items[at]
+        if !item.entity || archived(item) { return false }
+        for other in item.apps { other.write_dxf(mut used) }
+    }
+    let size = used.len() + p.data.len() + p.text.len() + p.graphics.len() + app.values.len() * 5u64
+    if size + cls.dxf.len() + cls.cpp.len() + cls.app.len() + p.subclass.len() + p.references.len() * 16u64 + 32u64 > 16384u64 { return false }
+    if s.archive == "" {
+        if s.blocks >= MAX_BLOCKS { return false }
+        let (_, name) = open_block(mut s, mut d, "*X")
+        s.archive = move name
+        let known = for id in d.tables.extra_apps() {
+            if d.tables.app_ids.get_view(id) is .Some(a) && std.text.eq_ignore_ascii_case(a.name, ARCHIVE) { break true }
+        } else { false }
+        if !known { let _ = d.tables.app_ids.alloc(model.tables.AppId { name: ARCHIVE }) }
+    }
+    d.attached.add(model.attached.Item { handle: src.handle, entity: true })
+    let at = d.attached.find(src.handle) ?? return false
+    d.attached.items[at].apps.push(move app)
+    let _ = d.push_insert(move model.entities.InsertRow {
+        handle: src.handle, owner: src.owner, layer: src.layer, color_aci: src.aci, color_rgb: src.rgb,
+        line_weight: src.weight, flags: src.flags, block_name: s.archive.clone(), sx: 1.0, sy: 1.0, sz: 1.0,
+    })
+    true
 }

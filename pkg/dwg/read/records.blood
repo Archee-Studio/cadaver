@@ -649,7 +649,8 @@ struct RecordHeader {
     handle: u64
     kind: u8
     flag: u8
-    layer_id: u32
+    layer_id: u32 = 0u32
+    layer_index: i16
     options: u16
     ent_flags: u16
     color_aci: i16
@@ -660,15 +661,14 @@ struct RecordHeader {
 }
 
 fn read_record_header(
-    data: [u8], rec_start: u64, crc_end: u64, tables: R12Tables, is_r10: bool,
+    data: [u8], rec_start: u64, crc_end: u64, is_r10: bool,
 ) -> RecordHeader fails { Error } {
     let c: Cursor = Cursor { pos: rec_start, end: crc_end }
     let kind: u8 = cur_u8(data, mut c)? & 127u8
     let flag: u8 = cur_u8(data, mut c)?
     let _ = cur_u16(data, mut c)?
 
-    let layer_idx: i16 = cur_i16(data, mut c)?
-    let layer_id: u32 = resolve_layer_id(tables, layer_idx)
+    let layer_index = cur_i16(data, mut c)?
     let opts: u16 = cur_u16(data, mut c)?
 
     if is_r10 && (flag & 64u8) != 0u8 {
@@ -717,7 +717,39 @@ fn read_record_header(
     if (extra & 4u8) != 0u8 {
         let _ = cur_u16(data, mut c)?
     }
-    RecordHeader { cursor: c, handle, kind, flag, layer_id, options: opts, ent_flags, color_aci, linetype, elevation, thickness, eed }
+    RecordHeader { cursor: c, handle, kind, flag, layer_index, options: opts, ent_flags, color_aci, linetype, elevation, thickness, eed }
+}
+
+pub fn positions(data: [u8], start: u64, stop: u64, r10: bool) -> Option<(u64, u64)> {
+    if stop > data.len() || start >= stop { return .None }
+    let h = read_record_header(data, start, stop, r10) ?? return .None
+    if h.eed.end > h.eed.pos { return .None }
+    let first = h.cursor.pos
+    let second = 0u64
+    if h.kind == 1u8 || h.kind == 21u8 {
+        second = first + (if (h.flag & 4u8) == 0u8 { 24u64 } else { 16u64 })
+    } else if h.kind == 14u8 {
+        if (h.options & 256u16) != 0u16 { return .None }
+        first = first + 2u64
+    } else if h.kind == 7u8 || h.kind == 16u8 {
+        let flags = if h.kind == 7u8 { h.options } else { h.options >> 1u16 }
+        if (flags & 128u16) != 0u16 { return .None }
+        if (flags & 64u16) != 0u16 {
+            let c = h.cursor
+            let _ = font(data, h, mut c) ?? return .None
+            if (flags & 16u16) != 0u16 { let _ = cur_u8(data, mut c) ?? return .None }
+            let horizontal = if (flags & 32u16) != 0u16 { cur_u8(data, mut c) ?? return .None } else { 0u8 }
+            let at = c.pos
+            let x = cur_f64(data, mut c) ?? return .None
+            let y = cur_f64(data, mut c) ?? return .None
+            let vertical = if (flags & 256u16) != 0u16 { cur_u8(data, mut c) ?? return .None } else { 0u8 }
+            if horizontal != 0u8 || vertical != 0u8 || x != 0.0 || y != 0.0 { second = at }
+        }
+    } else if h.kind == 3u8 || h.kind == 8u8 {
+        if (h.options & 1u16) != 0u16 { return .None }
+    } else if h.kind != 2u8 { return .None }
+    if first + 16u64 > stop || (second != 0u64 && second + 16u64 > stop) { return .None }
+    .Some((first, second))
 }
 
 priv fn extrusion(data:[u8], mut c:Cursor, opts:u16) -> (f64,f64,f64) fails { Error } {
@@ -1275,8 +1307,7 @@ fn reserve_identity(mut doc: model.doc.CadDocument) -> u64 fails { Error } {
     handle
 }
 
-fn text_font(data: [u8], header: RecordHeader, styles: TableLocator) -> Option<str> fails { Error } {
-    let c = header.cursor
+priv fn font(data: [u8], header: RecordHeader, mut c: Cursor) -> u64 fails { Error } {
     let _ = cur_take(mut c, 24u64)?
     cur_skip_str(data, mut c)?
     let opts = header.options
@@ -1289,7 +1320,12 @@ fn text_font(data: [u8], header: RecordHeader, styles: TableLocator) -> Option<s
     if (opts & 1u16) != 0u16 { let _ = cur_take(mut c, 8u64)? }
     if (opts & 2u16) != 0u16 { let _ = cur_take(mut c, 8u64)? }
     if (opts & 4u16) != 0u16 { let _ = cur_take(mut c, 8u64)? }
-    let index = if (opts & 8u16) == 0u16 { 0u64 } else { cur_u8(data, mut c)?.to_u64() }
+    if (opts & 8u16) == 0u16 { 0u64 } else { cur_u8(data, mut c)?.to_u64() }
+}
+
+fn text_font(data: [u8], header: RecordHeader, styles: TableLocator) -> Option<str> fails { Error } {
+    let c = header.cursor
+    let index = font(data, header, mut c)?
     if index >= styles.count.to_u64() { return .None }
     let p = styles.address.to_u64() + index * styles.record_size.to_u64() + 66u64
     let key = std.bytes.Bytes.new()
@@ -1396,7 +1432,7 @@ fn decode_streams(
                 if !text && (data[pos + 1u64] & 32u8) == 0u8 {
                     handle = reserve_identity(mut doc)?
                 } else {
-                    let header = read_record_header(data, pos, pos + size, tables, true)?
+                    let header = read_record_header(data, pos, pos + size, true)?
                     if header.handle == 0u64 { handle = reserve_identity(mut doc)? }
                     if text {
                         if text_font(data, header, styles)? is .Some(font) {
@@ -1455,7 +1491,8 @@ fn decode_streams(
                     fail Error { msg: "Pre-R13 block entity appears outside BLOCK/ENDBLK" }
                 }
                 let stop = if is_r10 { pos + size } else { pos + size - 2u64 }
-                let header = read_record_header(data, pos, stop, tables, is_r10)?
+                let header = read_record_header(data, pos, stop, is_r10)?
+                header.layer_id = resolve_layer_id(tables, header.layer_index)
                 if generated != 0u64 { header.handle = generated }
                 if kind == 12u8 {
                     st.owner = tables.block_owners.lookup(pos - spans[0u64].pos) ?? 0u64

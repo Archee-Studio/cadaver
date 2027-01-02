@@ -26,9 +26,13 @@ fn preview(move bytes: Vec<u8>) -> Vec<u8> fails { sdk.Error } {
 
 Use `blood show sdk.Drawing` for fields and signatures. Constants belong to the module that defines their meaning. Use `model.kind.LINE` for a kind ID and `aec.gravity.WORDS` for that catalog. Keep implementation limits private. Keep units in names when a number could mean bytes, records or pixels.
 
+## Constraints
+
+`drawing.solve(joints)?` proposes line endpoints. Each `sdk.Joint { a: "A1", b: "B2" }` ties the end of A1 to the start of B2 under the same owner. Set `first` and `second` to 0 for start or 1 for end. Choose `axis` from `x`, `y`, `z`, `xy` or the default `xyz`. The result minimizes squared displacement along the chosen axes. For incremental work keep `drawing.sketch()`, call `sketch.add(joint)?` and read `sketch.solve()`. Rebuild after editing the drawing.
+
 ## Wasm
 
-Run `just wasm dist` with Blood 0.0.30, a Wasm linker and Bun. Serve the Wasm file and both JavaScript files together. The [JavaScript wrapper](../../sdk/wasm/cadaver.js) accepts buffers.
+Run `just wasm dist` with Blood 0.0.30, a Wasm linker and Bun. Serve the Wasm file with `cadaver.js`, `worker.js` and `view.js`. The [JavaScript wrapper](../../sdk/wasm/cadaver.js) accepts buffers.
 
 ```js
 import { worker } from "./cadaver.js";
@@ -44,7 +48,15 @@ try {
 }
 ```
 
-Here `file` is a browser File. Use `await engine.stats()` to check open drawings and memory. Closing the worker frees its Wasm memory. For synchronous drawing calls on the current thread, import `cadaver` instead. Both render on the CPU. See the [edit and query test](../../sdk/wasm/cadaver.test.ts).
+Here `file` is a browser File. Use `await engine.stats()` to check open drawings and memory. Closing the worker frees its Wasm memory. For synchronous drawing calls on the current thread, import `cadaver` instead. Both render on the CPU. Try `await drawing.entities("LINE", "", 0, 10)` or `await drawing.solve([{a: "A1", b: "B2"}])`.
+
+`await pool(bytes, {size: 2})` shares one compiled module. Each open drawing reserves one worker until closed. A full pool rejects further opens. Defaults limit each input to 64 MiB and each PNG to 16,777,216 pixels. These limits do not cap total memory.
+
+Import `view` from `view.js`. `await view(drawing, device)` snapshots model XY lines. A WebGPU device culls bounds before double-precision checks. Omit it for CPU selection. `await snapshot.query(left, bottom, right, top)` returns hex handles. `await snapshot.pick(x, y, radius)` returns the nearest line or null. Close and rebuild after edits. See [tests](../../sdk/wasm/cadaver.test.ts).
+
+## MCP
+
+Run `node dist/mcp.js drawing.dwg` or the installed `cadaver-mcp drawing.dwg` over stdio. The agent can call `summary`, `audit`, `entities`, `query` and `png`. It cannot open another file or save changes.
 
 ## GPU rendering
 

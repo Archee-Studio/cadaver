@@ -1,7 +1,8 @@
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-export async function cadaver(bytes) {
+export async function cadaver(bytes, { maxInput = 0xffffffff, maxPixels = 0xffffffff, maxDrawings = 0xffffffff } = {}) {
+  if (![maxInput, maxPixels, maxDrawings].every(n => Number.isSafeInteger(n) && n > 0)) throw new RangeError("Invalid budget");
   const loaded = await WebAssembly.instantiate(bytes, {});
   let api = (loaded.instance ?? loaded).exports;
   api.__wasm_call_ctors?.();
@@ -65,6 +66,9 @@ export async function cadaver(bytes) {
   }
 
   function open(data) {
+    if (live.size >= maxDrawings) throw new RangeError("Drawing budget exceeded");
+    if (!(data instanceof ArrayBuffer || data instanceof Uint8Array)) throw new TypeError("Expected drawing bytes");
+    if (data.byteLength > maxInput) throw new RangeError("Input budget exceeded");
     const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
     const doc = run(({ input, slot, read, check }) => {
       const handle = slot();
@@ -103,16 +107,25 @@ export async function cadaver(bytes) {
     return {
       summary: () => json("summary_json"),
       tables: () => json("tables_json"),
+      entities(kind = "", layer = "", offset = 0, limit = 256) {
+        if (typeof kind !== "string" || typeof layer !== "string") throw new TypeError("Invalid filter");
+        if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1) throw new RangeError("Invalid page");
+        return json("entities_json", kind, layer, BigInt(offset), BigInt(limit));
+      },
       audit: () => json("audit_json", 0),
       edit: op => json("apply_edit", JSON.stringify(op)),
+      solve: joints => json("solve", JSON.stringify(joints)),
       query(min, max) {
-        if (min.length !== 3 || max.length !== 3 || ![...min, ...max].every(Number.isFinite)) {
+        if (min.length !== 3 || max.length !== 3 || ![...min, ...max].every(Number.isFinite) || min.some((v, i) => v > max[i])) {
           throw new TypeError("Expected two XYZ points");
         }
         return call("query_bbox", ...min, ...max);
       },
       bytes: () => call("bytes"),
-      save: format => call("save_bytes", format),
+      save(format) {
+        if (typeof format !== "string" || !format) throw new TypeError("Expected an output format");
+        return call("save_bytes", format);
+      },
       glb: () => call("export_glb"),
       svg(w, h) {
         if (![w,h].every(n => Number.isSafeInteger(n) && n > 0)) throw new RangeError("Invalid SVG size");
@@ -121,6 +134,7 @@ export async function cadaver(bytes) {
       pdf: (w, h) => call("render_pdf", w, h),
       png(w, h, color = 0xffffffff) {
         if (![w,h].every(n => Number.isInteger(n) && n > 0 && n <= 65535)) throw new RangeError("Invalid PNG size");
+        if (w * h > maxPixels) throw new RangeError("Pixel budget exceeded");
         return call("render_png", w, h, color);
       },
       close: dispose,
@@ -138,7 +152,7 @@ export async function cadaver(bytes) {
   };
 }
 
-export async function worker(bytes) {
+export async function worker(bytes, options) {
   const thread = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
   const pending = new Map();
   let next = 0;
@@ -175,7 +189,7 @@ export async function worker(bytes) {
   };
 
   try {
-    await send(0, "start", bytes);
+    await send(0, "start", bytes, options);
   } catch (error) {
     stop(error);
     throw error;
@@ -199,5 +213,46 @@ export async function worker(bytes) {
     stop(new Error("Cadaver is closed"));
   }
 
-  return { open, stats: () => send(0, "stats"), close, [Symbol.asyncDispose]: close };
+  return { open, get closed() { return closed; }, stats: () => send(0, "stats"), close, [Symbol.asyncDispose]: close };
+}
+
+export async function pool(bytes, { size = 2, maxInput = 64 << 20, maxPixels = 16 << 20 } = {}) {
+  if (!Number.isInteger(size) || size < 1 || size > 16) throw new RangeError("Invalid pool size");
+  if (![maxInput, maxPixels].every(n => Number.isSafeInteger(n) && n > 0)) throw new RangeError("Invalid budget");
+  const module = bytes instanceof WebAssembly.Module ? bytes : await WebAssembly.compile(bytes);
+  const slots = Array.from({ length: size }, () => ({ busy: false, engine: null }));
+  let closed = false;
+
+  async function open(data) {
+    if (closed) throw new Error("Pool is closed");
+    if (data.byteLength > maxInput) throw new RangeError("Input budget exceeded");
+    const slot = slots.find(s => !s.busy);
+    if (!slot) throw new Error("Pool is busy");
+    slot.busy = true;
+    try {
+      if (!slot.engine || slot.engine.closed) {
+        slot.engine = await worker(module, { maxInput, maxPixels, maxDrawings: 1 });
+        if (closed) {
+          await slot.engine.close();
+          throw new Error("Pool is closed");
+        }
+      }
+      const doc = await slot.engine.open(data);
+      let closing;
+      function dispose() {
+        return closing ??= doc.close().finally(() => { slot.busy = false; });
+      }
+      return { ...doc, close: dispose, [Symbol.asyncDispose]: dispose };
+    } catch (error) {
+      slot.busy = false;
+      throw error;
+    }
+  }
+
+  async function close() {
+    closed = true;
+    await Promise.all(slots.map(s => s.engine?.close()));
+  }
+
+  return { open, close, [Symbol.asyncDispose]: close };
 }

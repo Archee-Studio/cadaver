@@ -25,7 +25,7 @@ const version = read("VERSION").trim();
 if (read(source) !== versionSource(version)) problems.push(`Run just version ${version} to sync the DWG product version`);
 for (const path of bindings) {
   const text = read(path);
-  if (!text.includes(`version = "${version}"`) || sync(text, version) !== text) problems.push(`Run just version ${version} to sync ${path}`);
+  if (!text.includes(`"${version}"`) || sync(text, version) !== text) problems.push(`Run just version ${version} to sync ${path}`);
 }
 for (const path of manifests) {
   const text = read(path);
