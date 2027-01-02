@@ -16,6 +16,7 @@ pub struct PlotSegment {
     pub z: f64 = 0.0
     pub color_rgba: u32 = 0xFFFFFFFFu32
     pub lineweight_mm: f64 = 0.25
+    pub stroke_style: u8 = 0x54u8
 }
 
 pub struct Spec {
@@ -42,6 +43,64 @@ pub struct ComposedSheet {
     pub scene: plot.render.Scene
 }
 
+@derive(Copy, Eq, Show)
+pub enum LineEnd {
+    Butt,
+    Square,
+    Round,
+    Diamond,
+    Object,
+}
+
+pub fn LineEnd.from_code(code: u8) -> LineEnd {
+    match code {
+        0u8 => .Butt,
+        1u8 => .Square,
+        2u8 => .Round,
+        3u8 => .Diamond,
+        _ => .Object,
+    }
+}
+
+pub fn LineEnd.to_code(e: LineEnd) -> u8 {
+    match e {
+        .Butt => plot.render.END_BUTT,
+        .Square => plot.render.END_SQUARE,
+        .Round => plot.render.END_ROUND,
+        .Diamond => plot.render.END_DIAMOND,
+        .Object => plot.render.END_OBJECT,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineJoin {
+    Miter,
+    Bevel,
+    Round,
+    Diamond,
+    Object,
+}
+
+pub fn LineJoin.from_code(code: u8) -> LineJoin {
+    match code {
+        0u8 => .Miter,
+        1u8 => .Bevel,
+        2u8 => .Round,
+        3u8 => .Diamond,
+        _ => .Object,
+    }
+}
+
+pub fn LineJoin.to_code(j: LineJoin) -> u8 {
+    match j {
+        .Miter => plot.render.JOIN_MITER,
+        .Bevel => plot.render.JOIN_BEVEL,
+        .Round => plot.render.JOIN_ROUND,
+        .Diamond => plot.render.JOIN_DIAMOND,
+        .Object => plot.render.JOIN_OBJECT,
+    }
+}
+
 @derive(Copy)
 pub struct PenStyle {
     pub color_rgb: u32 = 0u32
@@ -49,11 +108,22 @@ pub struct PenStyle {
     pub screening: u8 = 100u8
     pub grayscale: bool = false
     pub adaptive_lt: bool = true
+    pub end_style: LineEnd = .Object
+    pub join_style: LineJoin = .Object
+    pub use_object_color: bool = false
+}
+
+pub fn PenStyle.packed_stroke(p: PenStyle) -> u8 {
+    plot.render.pack_stroke_style(p.end_style.to_code(), p.join_style.to_code())
 }
 
 pub struct StyleTable {
     pub pens: [PenStyle; 255]
     pub name: str = "acad.ctb"
+    pub is_stb: bool = false
+    pub named_pens: Vec<PenStyle> = Vec.new<PenStyle>()
+    pub named_index: Map<str, u32> = Map.new<str, u32>()
+    pub default_named: Option<PenStyle> = .None
 }
 
 @derive(Copy)
@@ -874,6 +944,59 @@ pub fn StyleTable.resolve_pen(table: StyleTable, aci: u8, entity_lw_mm: f64) -> 
         screening: eff_screen,
         grayscale: base.grayscale,
         adaptive_lt: base.adaptive_lt,
+        end_style: base.end_style,
+        join_style: base.join_style,
+        use_object_color: false,
+    }
+}
+
+pub fn StyleTable.lookup_named(table: StyleTable, name: str) -> Option<PenStyle> {
+    if name.is_empty() { return .None }
+    let key = std.text.ascii_upper_str(name)
+    if table.named_index.lookup(key) is .Some(idx) {
+        let i = idx.to_u64()
+        if i < table.named_pens.len() { return .Some(table.named_pens[i]) }
+    }
+    .None
+}
+
+pub fn StyleTable.resolve_named_pen(table: StyleTable, name: str, object_rgb: u32, entity_lw_mm: f64) -> PenStyle {
+    let base: PenStyle = match table.lookup_named(name) {
+        .Some(found) => found,
+        .None => match table.default_named {
+            .Some(fallback) => fallback,
+            .None => PenStyle {
+                color_rgb: object_rgb & 0xFFFFFFu32,
+                lineweight_mm: -1.0,
+                screening: 100u8,
+                grayscale: false,
+                adaptive_lt: true,
+                end_style: .Object,
+                join_style: .Object,
+                use_object_color: true,
+            },
+        },
+    }
+    let raw_rgb: u32 = if base.use_object_color { object_rgb & 0xFFFFFFu32 } else { base.color_rgb & 0xFFFFFFu32 }
+    let rgb: u32 = if base.grayscale { rgb_to_gray_u32(raw_rgb) } else { raw_rgb }
+    let screened: u32 = apply_screening_u32(rgb, base.screening)
+    let eff_lw: f64 = if base.lineweight_mm >= 0.0 {
+        base.lineweight_mm
+    } else if entity_lw_mm > 0.0 {
+        entity_lw_mm
+    } else {
+        DEFAULT_LINEWEIGHT_MM
+    }
+    let eff_screen: u8 = if base.screening > 100u8 { 100u8 } else { base.screening }
+    PenStyle {
+        color_rgb: screened,
+        lineweight_mm: eff_lw,
+        screening: eff_screen,
+        grayscale: base.grayscale,
+        adaptive_lt: base.adaptive_lt,
+        end_style: base.end_style,
+        join_style: base.join_style,
+        use_object_color: base.use_object_color,
     }
 }
 
@@ -1095,7 +1218,7 @@ priv fn project_image(p: plot.render.Stamp, vp: Spec, frame: model.types.BBox3, 
 
 priv fn project_strokes(
     model_scene: plot.render.Scene, first: u64, end: u64, vp: Spec, scale: f64, sn: f64, cs: f64,
-    frame: model.types.BBox3, color: u32, weight: f64, unique: bool, mut out: ComposedSheet,
+    frame: model.types.BBox3, color: u32, weight: f64, stroke_style: u8, unique: bool, mut out: ComposedSheet,
 ) {
     let seen = Set.new<plot.render.ProjectedEdge>()
     let nearest = Map.new<plot.render.ProjectedEdge, f64>()
@@ -1127,6 +1250,12 @@ priv fn project_strokes(
         emit_vp_seg(vp, scale, sn, cs,
             frame.min_x, frame.min_y, frame.max_x, frame.max_y, vp.clip_x.len() >= 3u64,
             x0, y0, x1, y1, 0.0, color, weight, mut out)
+        let k = from
+        while k < out.segments.len() {
+            out.segments[k].stroke_style = stroke_style
+            out.scene.record_stroke_style(k, stroke_style)
+            k = k + 1u64
+        }
         if out.hidden.on { out.hidden.add_heights(model_scene, j, vp, out.segments, from) }
         j = j + 1u64
     }
@@ -1176,6 +1305,7 @@ priv fn project_ranges(
                 if key != rep.key { continue }
             }
             let pen = source_pen(d, src, pens, frozen) ?? continue
+            let stroke_style = pen.packed_stroke()
             if active {
                 let host = if src.member != 0u64 { src.member } else { src.handle }
                 let shown = e.annotations.resolve(window, host)
@@ -1193,7 +1323,7 @@ priv fn project_ranges(
                         label.clear()
                         if plot.render.draw_annotation(d, e, choice, row, placed, sources.tolerance, color, mut label) {
                             if transform is .Some(m) { plot.render.transform_annotation(mut label, m) }
-                            project_strokes(label, 0u64, label.segment_count(), vp, scale, sn, cs, frame, color, pen.lineweight_mm, false, mut out)
+                            project_strokes(label, 0u64, label.segment_count(), vp, scale, sn, cs, frame, color, pen.lineweight_mm, stroke_style, false, mut out)
                             project_triangles(label, 0u64, label.tri_idx.len(), vp, frame, color, false, mut out.scene, mut out.hidden.order)
                             continue
                         }
@@ -1208,7 +1338,7 @@ priv fn project_ranges(
             let tri_end = if i < ranges.len() { ranges[i].first_triangle } else { model_scene.tri_idx.len() }
             let styled = src.geometry != .Flat
             let skip_edges = styled && style.edges == .None && tri_end > src.first_triangle
-            if !skip_edges { project_strokes(model_scene, src.first_segment, end, vp, scale, sn, cs, frame, color, pen.lineweight_mm, src.geometry == .Body, mut out) }
+            if !skip_edges { project_strokes(model_scene, src.first_segment, end, vp, scale, sn, cs, frame, color, pen.lineweight_mm, stroke_style, src.geometry == .Body, mut out) }
             if !styled || style.show_fills {
                 let fill = if styled && !src.highlighted { style.fill(color) } else { color }
                 project_triangles(model_scene, src.first_triangle, tri_end, vp, frame, fill, src.geometry == .Body, mut out.scene, mut out.hidden.order)
@@ -1387,6 +1517,7 @@ priv fn viewport_frame(
         aci: v.color_aci[index], rgb: v.color_rgb[index], weight: v.line_weight[index],
     }
     let pen = source_pen(d, source, pens, Map.new<u64, bool>()) ?? return
+    let stroke_style = pen.packed_stroke()
     let color = (pen.color_rgb << 8u32) | plot.render.layer_alpha(d, 0u32, source.layer)
     let box = viewport_bounds(e, index)
     if !box.valid { return }
@@ -1396,8 +1527,10 @@ priv fn viewport_frame(
         let pieces = paper.uncovered_segment(above, xs[k], ys[k], xs[k + 1u64], ys[k + 1u64], color)
         for n in 0u64..pieces.segment_count() {
             let (x1, y1, x2, y2) = pieces.segment(n)
-            out.segments.push(PlotSegment { x1, y1, x2, y2, color_rgba: color, lineweight_mm: pen.lineweight_mm })
+            let seg_idx = out.scene.segment_count()
+            out.segments.push(PlotSegment { x1, y1, x2, y2, color_rgba: color, lineweight_mm: pen.lineweight_mm, stroke_style })
             plot.render.Scene.push_segment(mut out.scene, x1, y1, x2, y2, color)
+            out.scene.record_stroke_style(seg_idx, stroke_style)
         }
     }
 }
@@ -1420,8 +1553,10 @@ priv fn project_under(
         let pieces = paper.uncovered_segment(above, seg.x1, seg.y1, seg.x2, seg.y2, seg.color_rgba)
         for k in 0u64..pieces.segment_count() {
             let (x1, y1, x2, y2) = pieces.segment(k)
-            out.segments.push(PlotSegment { x1, y1, x2, y2, z: seg.z, color_rgba: seg.color_rgba, lineweight_mm: seg.lineweight_mm })
+            let seg_idx = out.scene.segment_count()
+            out.segments.push(PlotSegment { x1, y1, x2, y2, z: seg.z, color_rgba: seg.color_rgba, lineweight_mm: seg.lineweight_mm, stroke_style: seg.stroke_style })
             plot.render.Scene.push_segment(mut out.scene, x1, y1, x2, y2, seg.color_rgba)
+            out.scene.record_stroke_style(seg_idx, seg.stroke_style)
         }
     }
     out.scene.take_uncovered(part.scene, paper, above)
@@ -1434,7 +1569,9 @@ priv fn ComposedSheet.settle(mut out: ComposedSheet, frame: model.types.BBox3, l
         out.scene.cut_back(lines)
         for i in lines..out.segments.len() {
             let s = out.segments[i]
+            let seg_idx = out.scene.segment_count()
             plot.render.Scene.push_segment(mut out.scene, s.x1, s.y1, s.x2, s.y2, s.color_rgba)
+            out.scene.record_stroke_style(seg_idx, s.stroke_style)
         }
     }
     out.hidden = Occlusion {}

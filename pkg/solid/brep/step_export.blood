@@ -1,0 +1,569 @@
+namespace solid.brep
+
+priv struct StepWriter {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    next_id: u64 = 1u64
+}
+
+priv fn StepWriter.alloc(mut w: StepWriter) -> u64 {
+    let id = w.next_id
+    w.next_id = id + 1u64
+    id
+}
+
+priv fn step_num(mut out: std.bytes.Bytes, x: f64) fails { Error } {
+    if !std.f64.is_finite(x) { fail Error { msg: "STEP export needs finite coordinates" } }
+    let s = "$x"
+    let dot = false
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c == 46u8 { dot = true }
+        if c == 101u8 || c == 69u8 {
+            if !dot { out.push_byte(46u8) }
+            dot = true
+            out.push_byte(69u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    if !dot { out.push_byte(46u8) }
+}
+
+priv fn step_label(mut out: std.bytes.Bytes, name: str) {
+    out.push_byte(39u8)
+    for i in 0u64..name.len() {
+        let c = name.byte(i)
+        if c == 39u8 || c == 92u8 { out.push_byte(c) }
+        out.push_byte(if c >= 32u8 && c < 127u8 { c } else { 95u8 })
+    }
+    out.push_byte(39u8)
+}
+
+priv fn StepWriter.point(mut w: StepWriter, p: model.types.Vec3) -> u64 fails { Error } {
+    let id = w.alloc()
+    w.out.push_str("#$id=CARTESIAN_POINT('',(")
+    step_num(mut w.out, p.x)?
+    w.out.push_byte(44u8)
+    step_num(mut w.out, p.y)?
+    w.out.push_byte(44u8)
+    step_num(mut w.out, p.z)?
+    w.out.push_str("));\n")
+    id
+}
+
+priv fn StepWriter.direction(mut w: StepWriter, d: model.types.Vec3) -> u64 fails { Error } {
+    let n = v3_norm(d, model.types.Vec3.z_axis())
+    let id = w.alloc()
+    w.out.push_str("#$id=DIRECTION('',(")
+    step_num(mut w.out, n.x)?
+    w.out.push_byte(44u8)
+    step_num(mut w.out, n.y)?
+    w.out.push_byte(44u8)
+    step_num(mut w.out, n.z)?
+    w.out.push_str("));\n")
+    id
+}
+
+priv fn StepWriter.vector(mut w: StepWriter, d: model.types.Vec3) -> u64 fails { Error } {
+    let dir_id = w.direction(d)?
+    let id = w.alloc()
+    w.out.push_str("#$id=VECTOR('',#$dir_id,1.);\n")
+    id
+}
+
+priv fn StepWriter.axis2(
+    mut w: StepWriter, origin: model.types.Vec3, z_hint: model.types.Vec3, x_hint: model.types.Vec3,
+) -> u64 fails { Error } {
+    let z = v3_norm(z_hint, model.types.Vec3.z_axis())
+    let x = ortho_u(z, x_hint)
+    let p_id = w.point(origin)?
+    let z_id = w.direction(z)?
+    let x_id = w.direction(x)?
+    let id = w.alloc()
+    w.out.push_str("#$id=AXIS2_PLACEMENT_3D('',#$p_id,#$z_id,#$x_id);\n")
+    id
+}
+
+priv fn StepWriter.vertex(mut w: StepWriter, p: model.types.Vec3) -> u64 fails { Error } {
+    let p_id = w.point(p)?
+    let id = w.alloc()
+    w.out.push_str("#$id=VERTEX_POINT('',#$p_id);\n")
+    id
+}
+
+priv fn StepWriter.line_curve(mut w: StepWriter, origin: model.types.Vec3, dir: model.types.Vec3) -> u64 fails { Error } {
+    let p_id = w.point(origin)?
+    let v_id = w.vector(dir)?
+    let id = w.alloc()
+    w.out.push_str("#$id=LINE('',#$p_id,#$v_id);\n")
+    id
+}
+
+priv fn StepWriter.circle_or_ellipse(
+    mut w: StepWriter, origin: model.types.Vec3, axis: model.types.Vec3, major: model.types.Vec3, ratio: f64,
+) -> u64 fails { Error } {
+    let r_maj = v3_len(major)
+    if !(r_maj > 1.0e-12) { fail Error { msg: "Zero-radius STEP conic curve" } }
+    let r_ratio = std.f64.abs(ratio)
+    if !(r_ratio > 1.0e-12) { fail Error { msg: "Degenerate STEP ellipse ratio" } }
+    let ax_id = w.axis2(origin, axis, major)?
+    let id = w.alloc()
+    if std.f64.abs(r_ratio - 1.0) <= 1.0e-9 {
+        w.out.push_str("#$id=CIRCLE('',#$ax_id,")
+        step_num(mut w.out, r_maj)?
+        w.out.push_str(");\n")
+    } else {
+        w.out.push_str("#$id=ELLIPSE('',#$ax_id,")
+        step_num(mut w.out, r_maj)?
+        w.out.push_byte(44u8)
+        step_num(mut w.out, r_maj * r_ratio)?
+        w.out.push_str(");\n")
+    }
+    id
+}
+
+priv fn StepWriter.bspline_curve(mut w: StepWriter, c: IntCurve, tf: Transform) -> u64 fails { Error } {
+    let n = c.controls.len()
+    let p = c.degree.to_u64()
+    if n < 2u64 || c.knots.len() != n + p + 1u64 {
+        fail Error { msg: "Invalid B-spline curve for STEP export" }
+    }
+    let v = c.controls.view_of()
+    let rational = for i in 0u64..n {
+        if std.f64.abs(v.w[i] - 1.0) > 1.0e-12 { break true }
+    } else { false }
+    let pt_ids = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        let wp = apply_tf_point(tf, model.types.Vec3 { x: v.x[i], y: v.y[i], z: v.z[i] })
+        pt_ids.push(w.point(wp)?)
+    }
+    let knots = Vec.new<f64>()
+    let mults = Vec.new<u64>()
+    for k in c.knots {
+        if !knots.is_empty() && std.f64.abs(k - knots[knots.len() - 1u64]) <= 1.0e-12 {
+            let last = mults.len() - 1u64
+            mults[last] = mults[last] + 1u64
+        } else {
+            knots.push(k)
+            mults.push(1u64)
+        }
+    }
+    let id = w.alloc()
+    if rational {
+        w.out.push_str("#$id=(BOUNDED_CURVE() B_SPLINE_CURVE($p,(")
+    } else {
+        w.out.push_str("#$id=B_SPLINE_CURVE_WITH_KNOTS('',$p,(")
+    }
+    for i in 0u64..pt_ids.len() {
+        if i > 0u64 { w.out.push_byte(44u8) }
+        w.out.push_str("#${pt_ids[i]}")
+    }
+    w.out.push_str("),.UNSPECIFIED.,.F.,.F.")
+    if rational {
+        w.out.push_str(") B_SPLINE_CURVE_WITH_KNOTS((")
+    } else {
+        w.out.push_str(",(")
+    }
+    for i in 0u64..mults.len() {
+        if i > 0u64 { w.out.push_byte(44u8) }
+        w.out.push_u64(mults[i])
+    }
+    w.out.push_str("),(")
+    for i in 0u64..knots.len() {
+        if i > 0u64 { w.out.push_byte(44u8) }
+        step_num(mut w.out, knots[i])?
+    }
+    if rational {
+        w.out.push_str("),.UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE((")
+        for i in 0u64..n {
+            if i > 0u64 { w.out.push_byte(44u8) }
+            step_num(mut w.out, v.w[i])?
+        }
+        w.out.push_str(")) REPRESENTATION_ITEM(''));\n")
+    } else {
+        w.out.push_str("),.UNSPECIFIED.);\n")
+    }
+    id
+}
+
+priv fn StepWriter.surface_entity(mut w: StepWriter, sf: Surface, tf: Transform) -> (u64, bool) fails { Error } {
+    let origin = apply_tf_point(tf, sf.origin)
+    let scale = if std.f64.abs(tf.scale) > 1.0e-12 { std.f64.abs(tf.scale) } else { 1.0 }
+    let axis = v3_norm(apply_tf_vec(tf, sf.axis), model.types.Vec3.z_axis())
+    let u_dir = ortho_u(axis, apply_tf_vec(tf, sf.u_dir))
+    match sf.kind {
+        .Plane => {
+            let ax = w.axis2(origin, axis, u_dir)?
+            let id = w.alloc()
+            w.out.push_str("#$id=PLANE('',#$ax);\n")
+            (id, false)
+        }
+        .Cylinder => {
+            let r = std.f64.abs(sf.radius) * scale
+            if !(r > 1.0e-12) { fail Error { msg: "Zero-radius STEP cylinder" } }
+            let ax = w.axis2(origin, axis, u_dir)?
+            let id = w.alloc()
+            w.out.push_str("#$id=CYLINDRICAL_SURFACE('',#$ax,")
+            step_num(mut w.out, r)?
+            w.out.push_str(");\n")
+            (id, false)
+        }
+        .Cone => {
+            let r = std.f64.abs(sf.radius) * scale
+            if !(r > 1.0e-12) { fail Error { msg: "Zero-radius STEP cone" } }
+            if std.f64.abs(sf.sin_half) <= 1.0e-9 {
+                let ax = w.axis2(origin, axis, u_dir)?
+                let id = w.alloc()
+                w.out.push_str("#$id=CYLINDRICAL_SURFACE('',#$ax,")
+                step_num(mut w.out, r)?
+                w.out.push_str(");\n")
+                (id, false)
+            } else {
+                let semi = std.f64.atan2(sf.sin_half, sf.cos_half)
+                let cone_ax = axis
+                if semi < 0.0 {
+                    cone_ax = v3_scale(axis, -1.0)
+                    semi = -semi
+                }
+                let ax = w.axis2(origin, cone_ax, u_dir)?
+                let id = w.alloc()
+                w.out.push_str("#$id=CONICAL_SURFACE('',#$ax,")
+                step_num(mut w.out, r)?
+                w.out.push_byte(44u8)
+                step_num(mut w.out, semi)?
+                w.out.push_str(");\n")
+                (id, false)
+            }
+        }
+        .Sphere => {
+            let r = std.f64.abs(sf.radius) * scale
+            if !(r > 1.0e-12) { fail Error { msg: "Zero-radius STEP sphere" } }
+            let ax = w.axis2(origin, axis, u_dir)?
+            let id = w.alloc()
+            w.out.push_str("#$id=SPHERICAL_SURFACE('',#$ax,")
+            step_num(mut w.out, r)?
+            w.out.push_str(");\n")
+            (id, true)
+        }
+        .Torus => {
+            let maj = std.f64.abs(sf.radius) * scale
+            let min_r = std.f64.abs(sf.minor_radius) * scale
+            if !(maj > 1.0e-12) || !(min_r > 1.0e-12) { fail Error { msg: "Zero-radius STEP torus" } }
+            let ax = w.axis2(origin, axis, u_dir)?
+            let id = w.alloc()
+            w.out.push_str("#$id=TOROIDAL_SURFACE('',#$ax,")
+            step_num(mut w.out, maj)?
+            w.out.push_byte(44u8)
+            step_num(mut w.out, min_r)?
+            w.out.push_str(");\n")
+            (id, false)
+        }
+        _ => fail Error { msg: "Surface kind has no analytic STEP representation" },
+    }
+}
+
+priv fn StepWriter.emit_torus_seam_bound(
+    mut w: StepWriter, sf: Surface, tf: Transform,
+) -> u64 fails { Error } {
+    let scale = if std.f64.abs(tf.scale) > 1.0e-12 { std.f64.abs(tf.scale) } else { 1.0 }
+    let maj = std.f64.abs(sf.radius) * scale
+    let min_r = std.f64.abs(sf.minor_radius) * scale
+    let origin = apply_tf_point(tf, sf.origin)
+    let axis = v3_norm(apply_tf_vec(tf, sf.axis), model.types.Vec3.z_axis())
+    let x = ortho_u(axis, apply_tf_vec(tf, sf.u_dir))
+    let y = v3_norm(v3_cross(axis, x), model.types.Vec3 { x: 0.0, y: 1.0, z: 0.0 })
+    let v_pt = w.vertex(v3_add(origin, v3_scale(x, maj + min_r)))?
+    let c_maj = w.circle_or_ellipse(origin, axis, v3_scale(x, maj + min_r), 1.0)?
+    let ec_maj = w.alloc()
+    w.out.push_str("#$ec_maj=EDGE_CURVE('',#$v_pt,#$v_pt,#$c_maj,.T.);\n")
+    let c_min = w.circle_or_ellipse(v3_add(origin, v3_scale(x, maj)), v3_scale(y, -1.0), v3_scale(x, min_r), 1.0)?
+    let ec_min = w.alloc()
+    w.out.push_str("#$ec_min=EDGE_CURVE('',#$v_pt,#$v_pt,#$c_min,.T.);\n")
+    let oe1 = w.alloc()
+    w.out.push_str("#$oe1=ORIENTED_EDGE('',*,*,#$ec_maj,.F.);\n")
+    let oe2 = w.alloc()
+    w.out.push_str("#$oe2=ORIENTED_EDGE('',*,*,#$ec_min,.F.);\n")
+    let oe3 = w.alloc()
+    w.out.push_str("#$oe3=ORIENTED_EDGE('',*,*,#$ec_maj,.T.);\n")
+    let oe4 = w.alloc()
+    w.out.push_str("#$oe4=ORIENTED_EDGE('',*,*,#$ec_min,.T.);\n")
+    let lp = w.alloc()
+    w.out.push_str("#$lp=EDGE_LOOP('',(#$oe1,#$oe2,#$oe3,#$oe4));\n")
+    let fb = w.alloc()
+    w.out.push_str("#$fb=FACE_BOUND('',#$lp,.T.);\n")
+    fb
+}
+
+pub fn Solid.has_analytic_surfaces(brep: Solid) -> bool {
+    if brep.faces.is_empty() || brep.surfaces.is_empty() { return false }
+    for f in brep.faces {
+        if f.surface_idx < 0i64 || f.surface_idx.to_u64() >= brep.surfaces.len() { return false }
+        match brep.surfaces[f.surface_idx.to_u64()].kind {
+            .Plane => {}
+            .Cylinder => {}
+            .Cone => {}
+            .Sphere => {}
+            .Torus => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn scale_tf(tf: Transform, unit_scale: f64) -> Transform {
+    let base = if std.f64.abs(tf.scale) > 1.0e-12 { tf.scale } else { 1.0 }
+    Transform {
+        record_id: tf.record_id,
+        r00: tf.r00,
+        r01: tf.r01,
+        r02: tf.r02,
+        r10: tf.r10,
+        r11: tf.r11,
+        r12: tf.r12,
+        r20: tf.r20,
+        r21: tf.r21,
+        r22: tf.r22,
+        tx: tf.tx * unit_scale,
+        ty: tf.ty * unit_scale,
+        tz: tf.tz * unit_scale,
+        scale: base * unit_scale,
+    }
+}
+
+priv fn step_begin(name: str) -> StepWriter {
+    let w = StepWriter { next_id: 16u64 }
+    w.out.push_str("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('STEP AP242 analytic B-Rep'),'2;1');\n")
+    w.out.push_str("FILE_NAME('','1970-01-01T00:00:00',(''),(''),'Cadaver','Cadaver','');\n")
+    w.out.push_str("FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF {1 0 10303 442 1 1 4}'));\nENDSEC;\nDATA;\n")
+    w.out.push_str("#1=APPLICATION_CONTEXT('managed model based 3d engineering');\n")
+    w.out.push_str("#2=APPLICATION_PROTOCOL_DEFINITION('international standard','ap242_managed_model_based_3d_engineering',2013,#1);\n")
+    w.out.push_str("#3=PRODUCT_CONTEXT('',#1,'mechanical');\n")
+    w.out.push_str("#4=PRODUCT(")
+    step_label(mut w.out, name)
+    w.out.push_byte(44u8)
+    step_label(mut w.out, name)
+    w.out.push_str(",'',(#3));\n")
+    w.out.push_str("#5=PRODUCT_DEFINITION_FORMATION('','',#4);\n")
+    w.out.push_str("#6=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');\n")
+    w.out.push_str("#7=PRODUCT_DEFINITION('design','',#5,#6);\n")
+    w.out.push_str("#8=PRODUCT_DEFINITION_SHAPE('','',#7);\n")
+    w.out.push_str("#9=SHAPE_DEFINITION_REPRESENTATION(#8,#15);\n")
+    w.out.push_str("#10=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.));\n")
+    w.out.push_str("#11=(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.));\n")
+    w.out.push_str("#12=(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT());\n")
+    w.out.push_str("#13=(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT((#10,#11,#12)) REPRESENTATION_CONTEXT('','3D'));\n")
+    w.out.push_str("#14=PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,(#4));\n")
+    w
+}
+
+priv fn step_finish(move w: StepWriter, root_ax: u64, solid_ids: [u64]) -> Vec<u8> {
+    w.out.push_str("#15=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#$root_ax")
+    for sid in solid_ids {
+        w.out.push_str(",#$sid")
+    }
+    w.out.push_str("),#13);\nENDSEC;\nEND-ISO-10303-21;\n")
+    w.out.into_vec()
+}
+
+priv fn emit_solid_brep(
+    mut w: StepWriter, brep: Solid, name: str, unit_scale: f64, mut solid_ids: Vec<u64>,
+) fails { Error } {
+    if brep.faces.is_empty() { fail Error { msg: "STEP B-Rep export needs at least one face" } }
+    if !brep.has_analytic_surfaces() {
+        fail Error { msg: "STEP B-Rep export requires analytic surfaces" }
+    }
+    let vtx_ids = Map.new<u64, u64>()
+    let edge_ids = Map.new<u64, u64>()
+    let shell_groups = Vec.new<Vec<u64>>()
+    if !brep.shells.is_empty() {
+        for sh in brep.shells {
+            let list = Vec.new<u64>()
+            for fi in sh.faces {
+                if fi >= 0i64 && fi.to_u64() < brep.faces.len() { list.push(fi.to_u64()) }
+            }
+            if !list.is_empty() { shell_groups.push(move list) }
+        }
+    }
+    if shell_groups.is_empty() {
+        let all = Vec.with_capacity<u64>(brep.faces.len())
+        for fi in 0u64..brep.faces.len() { all.push(fi) }
+        shell_groups.push(move all)
+    }
+
+    for fgroup in shell_groups {
+        let face_step_ids = Vec.with_capacity<u64>(fgroup.len())
+        for fi in fgroup {
+            let face = brep.faces[fi]
+            let tf = scale_tf(resolve_face_transform(brep, face), unit_scale)
+            let tf_s = if std.f64.abs(tf.scale) > 1.0e-12 { tf.scale } else { 1.0 }
+            let sf = brep.surfaces[face.surface_idx.to_u64()]
+            let (sf_id, is_sphere) = w.surface_entity(sf, tf)?
+            let bound_ids = Vec.new<u64>()
+            if face.loops.is_empty() {
+                if is_sphere {
+                    let scale = std.f64.abs(tf_s)
+                    let pole = v3_norm(apply_tf_vec(tf, sf.axis), model.types.Vec3.z_axis())
+                    let center = apply_tf_point(tf, sf.origin)
+                    let south = v3_sub(center, v3_scale(pole, std.f64.abs(sf.radius) * scale))
+                    let vp = w.vertex(south)?
+                    let vl = w.alloc()
+                    w.out.push_str("#$vl=VERTEX_LOOP('',#$vp);\n")
+                    let fb = w.alloc()
+                    w.out.push_str("#$fb=FACE_BOUND('',#$vl,.T.);\n")
+                    bound_ids.push(fb)
+                } else if sf.kind is .Torus {
+                    bound_ids.push(w.emit_torus_seam_bound(sf, tf)?)
+                }
+            } else {
+                for li in face.loops {
+                    if li < 0i64 || li.to_u64() >= brep.loops.len() { continue }
+                    let lp = brep.loops[li.to_u64()]
+                    let oe_ids = Vec.new<u64>()
+                    let apex_v = -1i64
+                    for ci in lp.coedges {
+                        if ci < 0i64 || ci.to_u64() >= brep.coedges.len() { continue }
+                        let ce = brep.coedges[ci.to_u64()]
+                        if ce.edge_idx < 0i64 || ce.edge_idx.to_u64() >= brep.edges.len() { continue }
+                        let ei = ce.edge_idx.to_u64()
+                        let edge = brep.edges[ei]
+                        if edge.curve_idx < 0i64 || edge.curve_idx.to_u64() >= brep.curves.len() {
+                            if lp.coedges.len() == 1u64 && edge.start_vertex >= 0i64 && edge.start_vertex == edge.end_vertex {
+                                apex_v = edge.start_vertex
+                            }
+                            continue
+                        }
+                        let ec_id = 0u64
+                        if edge_ids.lookup(ei) is .Some(found) {
+                            ec_id = found
+                        } else {
+                            let sv_i = edge.start_vertex.to_u64()
+                            let ev_i = edge.end_vertex.to_u64()
+                            if edge.start_vertex < 0i64 || sv_i >= brep.vertices.len() || edge.end_vertex < 0i64 || ev_i >= brep.vertices.len() {
+                                fail Error { msg: "STEP export edge references missing vertex" }
+                            }
+                            let sv_id = match vtx_ids.lookup(sv_i) {
+                                .Some(id) => id,
+                                .None => {
+                                    let p = apply_tf_point(tf, brep.vertices[sv_i].position)
+                                    let id = w.vertex(p)?
+                                    vtx_ids.insert(sv_i, id)
+                                    id
+                                }
+                            }
+                            let ev_id = match vtx_ids.lookup(ev_i) {
+                                .Some(id) => id,
+                                .None => {
+                                    let p = apply_tf_point(tf, brep.vertices[ev_i].position)
+                                    let id = w.vertex(p)?
+                                    vtx_ids.insert(ev_i, id)
+                                    id
+                                }
+                            }
+                            let curve = brep.curves[edge.curve_idx.to_u64()]
+                            let c_id = match curve.kind {
+                                .Straight => w.line_curve(apply_tf_point(tf, curve.origin), apply_tf_vec(tf, curve.dir))?,
+                                .Ellipse => w.circle_or_ellipse(
+                                    apply_tf_point(tf, curve.origin),
+                                    apply_tf_vec(tf, curve.dir),
+                                    v3_scale(apply_tf_vec(tf, curve.major_axis), tf_s),
+                                    curve.ratio,
+                                )?,
+                                .IntCurve => {
+                                    if curve.spline == 0u64 || curve.spline > brep.intcurves.len() {
+                                        fail Error { msg: "Missing B-spline data for STEP export" }
+                                    }
+                                    w.bspline_curve(brep.intcurves[curve.spline - 1u64], tf)?
+                                }
+                                _ => fail Error { msg: "Unsupported curve for STEP B-Rep export" },
+                            }
+                            let created = w.alloc()
+                            let sense_str = if edge.sense { ".T." } else { ".F." }
+                            w.out.push_str("#$created=EDGE_CURVE('',#$sv_id,#$ev_id,#$c_id,$sense_str);\n")
+                            edge_ids.insert(ei, created)
+                            ec_id = created
+                        }
+                        let oe = w.alloc()
+                        let oe_str = if ce.sense { ".T." } else { ".F." }
+                        w.out.push_str("#$oe=ORIENTED_EDGE('',*,*,#$ec_id,$oe_str);\n")
+                        oe_ids.push(oe)
+                    }
+                    if apex_v >= 0i64 {
+                        let vi = apex_v.to_u64()
+                        let vp = match vtx_ids.lookup(vi) {
+                            .Some(id) => id,
+                            .None => {
+                                let id = w.vertex(apply_tf_point(tf, brep.vertices[vi].position))?
+                                vtx_ids.insert(vi, id)
+                                id
+                            }
+                        }
+                        let vl = w.alloc()
+                        w.out.push_str("#$vl=VERTEX_LOOP('',#$vp);\n")
+                        let fb = w.alloc()
+                        w.out.push_str("#$fb=FACE_BOUND('',#$vl,.T.);\n")
+                        bound_ids.push(fb)
+                    } else if !oe_ids.is_empty() {
+                        let lp_id = w.alloc()
+                        w.out.push_str("#$lp_id=EDGE_LOOP('',(")
+                        for k in 0u64..oe_ids.len() {
+                            if k > 0u64 { w.out.push_byte(44u8) }
+                            w.out.push_str("#${oe_ids[k]}")
+                        }
+                        w.out.push_str("));\n")
+                        let fb = w.alloc()
+                        let kind = if bound_ids.is_empty() { "FACE_OUTER_BOUND" } else { "FACE_BOUND" }
+                        w.out.push_str("#$fb=$kind('',#$lp_id,.T.);\n")
+                        bound_ids.push(fb)
+                    }
+                }
+            }
+            let f_id = w.alloc()
+            w.out.push_str("#$f_id=ADVANCED_FACE('',(")
+            for k in 0u64..bound_ids.len() {
+                if k > 0u64 { w.out.push_byte(44u8) }
+                w.out.push_str("#${bound_ids[k]}")
+            }
+            let f_sense = if face.sense { ".T." } else { ".F." }
+            w.out.push_str("),#$sf_id,$f_sense);\n")
+            face_step_ids.push(f_id)
+        }
+        let sh_id = w.alloc()
+        w.out.push_str("#$sh_id=CLOSED_SHELL('',(")
+        for k in 0u64..face_step_ids.len() {
+            if k > 0u64 { w.out.push_byte(44u8) }
+            w.out.push_str("#${face_step_ids[k]}")
+        }
+        w.out.push_str("));\n")
+        let msb_id = w.alloc()
+        w.out.push_str("#$msb_id=MANIFOLD_SOLID_BREP(")
+        step_label(mut w.out, name)
+        w.out.push_str(",#$sh_id);\n")
+        solid_ids.push(msb_id)
+    }
+}
+
+pub fn write_step_brep_solids(solids: [Solid], name: str, unit_scale: f64) -> Vec<u8> fails { Error } {
+    if solids.is_empty() { fail Error { msg: "STEP B-Rep export needs at least one solid" } }
+    if !(unit_scale > 0.0 && std.f64.is_finite(unit_scale)) {
+        fail Error { msg: "STEP B-Rep export needs a positive finite scale" }
+    }
+    let w = step_begin(name)
+    let root_ax = w.axis2(model.types.Vec3.zero(), model.types.Vec3.z_axis(), model.types.Vec3 { x: 1.0, y: 0.0, z: 0.0 })?
+    let solid_ids = Vec.new<u64>()
+    for brep in solids {
+        emit_solid_brep(mut w, brep, name, unit_scale, mut solid_ids)?
+    }
+    step_finish(move w, root_ax, solid_ids.view_of())
+}
+
+pub fn Solid.write_step_brep(brep: Solid, name: str) -> Vec<u8> fails { Error } {
+    let w = step_begin(name)
+    let root_ax = w.axis2(model.types.Vec3.zero(), model.types.Vec3.z_axis(), model.types.Vec3 { x: 1.0, y: 0.0, z: 0.0 })?
+    let solid_ids = Vec.new<u64>()
+    emit_solid_brep(mut w, brep, name, 1.0, mut solid_ids)?
+    step_finish(move w, root_ax, solid_ids.view_of())
+}
+
+pub fn AcisModel.write_step_brep(model: AcisModel, name: str) -> Vec<u8> fails { Error } {
+    model.to_brep().write_step_brep(name)?
+}

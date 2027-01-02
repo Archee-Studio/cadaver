@@ -1,7 +1,40 @@
 namespace plot.viewport
 
+priv fn entry_lineweight(t: edit.ctb.PlotStyles, lw_code: u8) -> f64 {
+    if lw_code == 0u8 || lw_code == 255u8 { return -1.0 }
+    let tbl_idx = (lw_code - 1u8).to_u64()
+    if tbl_idx >= t.lineweights.len() { return -1.0 }
+    let w = t.lineweights[tbl_idx]
+    if t.apply_factor {
+        let sf = if t.scale_factor > 0.0 { t.scale_factor } else { 0.0 }
+        w = w * sf
+    }
+    if std.f64.is_finite(w) && w >= 0.0 { w } else { -1.0 }
+}
+
+priv fn entry_to_pen(t: edit.ctb.PlotStyles, entry: view edit.ctb.PlotStyle) -> PenStyle {
+    let has_rgb = entry.has_color_override
+    let rgb = if has_rgb {
+        (entry.color_r.to_u32() << 16u32) | (entry.color_g.to_u32() << 8u32) | entry.color_b.to_u32()
+    } else {
+        0u32
+    }
+    let scr = if entry.screening > 100u8 { 100u8 } else { entry.screening }
+    PenStyle {
+        color_rgb: rgb,
+        lineweight_mm: entry_lineweight(t, entry.lineweight),
+        screening: scr,
+        grayscale: (entry.color_policy & 2u8) != 0u8,
+        adaptive_lt: entry.adaptive_linetype,
+        end_style: LineEnd.from_code(entry.end_style),
+        join_style: LineJoin.from_code(entry.join_style),
+        use_object_color: !has_rgb,
+    }
+}
+
 pub fn StyleTable.from_ctb(t: edit.ctb.PlotStyles) -> StyleTable {
     let table = aci_table()
+    if !t.name.is_empty() { table.name = t.name.clone() }
     table.pens[6].color_rgb = 0u32
     let i = 1u64
     while i <= 255u64 && i < t.aci_entries.len() {
@@ -9,12 +42,43 @@ pub fn StyleTable.from_ctb(t: edit.ctb.PlotStyles) -> StyleTable {
         let idx = i - 1u64
         if t.color(aci) is .Some((r, g, b)) {
             table.pens[idx].color_rgb = (r.to_u32() << 16u32) | (g.to_u32() << 8u32) | b.to_u32()
+            table.pens[idx].grayscale = false
+        } else if (t.aci_entries[i].color_policy & 2u8) != 0u8 {
+            table.pens[idx].grayscale = true
         }
-        table.pens[idx].screening = t.aci_entries[i].screening
+        table.pens[idx].screening = if t.aci_entries[i].screening > 100u8 { 100u8 } else { t.aci_entries[i].screening }
         if t.lineweight(aci) is .Some(w) {
             if std.f64.is_finite(w) && w >= 0.0 { table.pens[idx].lineweight_mm = w }
         }
+        table.pens[idx].adaptive_lt = t.aci_entries[i].adaptive_linetype
+        table.pens[idx].end_style = LineEnd.from_code(t.aci_entries[i].end_style)
+        table.pens[idx].join_style = LineJoin.from_code(t.aci_entries[i].join_style)
         i = i + 1u64
+    }
+    table
+}
+
+pub fn StyleTable.from_stb(t: edit.ctb.PlotStyles) -> StyleTable {
+    let table = aci_table()
+    table.name = if t.name.is_empty() { "acad.stb" } else { t.name.clone() }
+    table.is_stb = true
+    table.named_pens = Vec.with_capacity<PenStyle>(t.named_entries.len())
+    table.named_index = Map.new<str, u32>()
+    table.default_named = .None
+    for row in t.named_index.entries() {
+        let raw_name = row.0
+        let entry_idx = row.1.to_u64()
+        if entry_idx >= t.named_entries.len() { continue }
+        let pen = entry_to_pen(t, t.named_entries[entry_idx])
+        let key = std.text.ascii_upper_str(raw_name)
+        if key == "NORMAL" { table.default_named = .Some(pen) }
+        if table.named_index.lookup(key) is .Some(existing) {
+            table.named_pens[existing.to_u64()] = pen
+        } else {
+            let slot = table.named_pens.len().to_u32()
+            table.named_pens.push(pen)
+            table.named_index.insert(key, slot)
+        }
     }
     table
 }
@@ -27,20 +91,44 @@ fn source_pen(
     .Some(pen)
 }
 
+priv fn source_style_name(d: model.doc.CadDocument, src: plot.render.SourceRange, layer_style: str) -> str {
+    if src.member != 0u64 && d.appearance.styles.lookup(src.member) is .Some(ms) && ms.plot == 3u8 {
+        let name = d.appearance.plot_name(ms)
+        if !name.is_empty() { return name }
+    }
+    if src.handle != 0u64 && d.appearance.styles.lookup(src.handle) is .Some(es) && es.plot == 3u8 {
+        let name = d.appearance.plot_name(es)
+        if !name.is_empty() { return name }
+    }
+    layer_style.clone()
+}
+
 priv fn entity_pen(
     d: model.doc.CadDocument, src: plot.render.SourceRange, pens: StyleTable, frozen: Map<u64, bool>,
 ) -> Option<PenStyle> {
     let aci = src.aci
     let rgb = src.rgb
+    let layer_style = ""
     if d.tables.layers.get_view(model.tables.LayerId { id: src.layer }) is .Some(layer) {
         if !layer.is_on || !layer.is_plottable || (layer.flags & 1u16) != 0u16 || model.blocks.key(layer.name) == "DEFPOINTS" { return .None }
         if frozen.lookup(layer.handle) is .Some(_) { return .None }
+        if pens.is_stb { layer_style = layer.plot_style.clone() }
         if aci == 256i16 {
             aci = layer.color_aci
             if rgb < 0i32 { rgb = layer.color_rgb }
         }
     }
     let lw = resolve_entity_lw_mm(d, src.layer, src.weight)
+    if pens.is_stb {
+        let style_name = source_style_name(d, src, layer_style)
+        let obj_rgb = if rgb >= 0i32 {
+            rgb.to_u32() & 0xFFFFFFu32
+        } else {
+            let id = if aci > 0i16 && aci <= 255i16 { aci.to_u8() } else { 7u8 }
+            if id == 7u8 { 0u32 } else { aci_rgb24(id) }
+        }
+        return .Some(pens.resolve_named_pen(style_name, obj_rgb, lw))
+    }
     if rgb >= 0i32 { return .Some(PenStyle { color_rgb: rgb.to_u32() & 0xFFFFFFu32, lineweight_mm: lw }) }
     let id = if aci > 0i16 && aci <= 255i16 { aci.to_u8() } else { 7u8 }
     .Some(pens.resolve_pen(id, lw))
@@ -118,15 +206,18 @@ pub fn paper_scene(d: model.doc.CadDocument, scene: plot.render.Scene, pens: Sty
         i = i + 1u64
         if (src.flags & 3u16) != 0u16 { continue }
         let pen = source_pen(d, src, pens, frozen) ?? continue
+        let stroke_style = pen.packed_stroke()
         let color = (pen.color_rgb << 8u32) | plot.render.layer_alpha(d, src.veil, src.layer)
         let end = if i < ranges.len() { ranges[i].first_segment } else { scene.segment_count() }
         let tri_end = if i < ranges.len() { ranges[i].first_triangle } else { scene.tri_idx.len() }
         let j = src.first_segment
         while j < end {
             let (x0, y0, x1, y1) = scene.segment(j)
+            let seg_idx = out.segment_count()
             if (src.flags & plot.render.ENDLESS) != 0u16 { out.push_stroke(x0, y0, x1, y1, color) }
             else { out.push_segment(x0, y0, x1, y1, color) }
             out.widths_mm.push(pen.lineweight_mm)
+            out.record_stroke_style(seg_idx, stroke_style)
             j = j + 1u64
         }
         j = src.first_triangle

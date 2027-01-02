@@ -23,12 +23,15 @@ fn preview(move bytes: Vec<u8>) -> Vec<u8> fails { sdk.Error } {
 | Plot | Open with `sdk.plot.open(move bytes)?` for styles and geometry. Use `drawing.svg(w, h)`, `drawing.pdf(w, h)` or `drawing.png(w, h, rgba)`. |
 | Export | `drawing.glb()?` writes a 3D model. `drawing.model(w, h)` prepares a scene for the renderer. |
 | Snapshot | `sdk.archive(slice)?` and `sdk.restore(json)?` preserve the [source bytes](../io/files.md#json). |
+| Build | `sdk.Draft.new()` constructs sheets in memory with layers, linetypes, text styles, blocks, inserts, points, lines, circles, arcs, lwpolylines, ellipses, solids, texts, mtexts, hatches, dimensions with picture blocks, leaders, xdata, units and paper limits. `sdk.build_draft_json(spec)?` builds from ordered JSON operations. |
 
 Use `blood show sdk.Drawing` for fields and signatures. Constants belong to the module that defines their meaning. Use `model.kind.LINE` for a kind ID and `aec.gravity.WORDS` for that catalog. Keep implementation limits private. Keep units in names when a number could mean bytes, records or pixels.
 
 ## Constraints
 
-`drawing.solve(joints)?` proposes line endpoints. Each `sdk.Joint { a: "A1", b: "B2" }` ties the end of A1 to the start of B2 under the same owner. Set `first` and `second` to 0 for start or 1 for end. Choose `axis` from `x`, `y`, `z`, `xy`, `xz`, `yz` or the default `xyz`. The result minimizes squared displacement along the chosen axes. A single solve scans the drawing once and stores only referenced lines. For incremental work keep `drawing.sketch()`, call `sketch.add(joint)?` and read `sketch.solve()`. Rebuild after editing the drawing.
+`drawing.solve(joints)?` proposes line endpoints using fast axis-aligned Union-Find averaging. Each `sdk.Joint { a: "A1", b: "B2" }` ties the end of A1 to the start of B2 under the same owner. Set `first` and `second` to 0 for start or 1 for end. Choose `axis` from `x`, `y`, `z`, `xy`, `xz`, `yz` or the default `xyz`. The result minimizes squared displacement along the chosen axes. A single solve scans the drawing once and stores only referenced lines. For incremental work keep `drawing.sketch()`, call `sketch.add(joint)?` and read `sketch.solve()`. Rebuild after editing the drawing.
+
+`drawing.solve_constraints(constraints, options)?` solves general 2D geometric constraints with damped Levenberg-Marquardt, analytical Jacobians, sparse row accumulation and connected-component decomposition so disconnected sub-sketches solve independently. Supported kinds on lines, circles, arcs and points are `coincident`, `fixed` (default target `(value, value2)`, or `mode`: `"current"`, `"x"`, `"y"`), `horizontal`, `vertical`, `distance` (line length or point-point), `parallel`, `perpendicular`, `equal_length`, `angle` (radians or `mode: "deg"`, `signed` true/false), `point_on_line`, `point_on_circle`, `concentric`, `radius`, `equal_radius` and `tangent` (line-circle or circle-circle with `mode`: `"external"`, `"internal"`, or auto). It returns convergence status, iteration count, `max_residual`, `variables`, `equations`, `rank`, `dof`, `components`, `over_constrained` and proposed `entities` without modifying the drawing. Over Wasm, call `drawing.solveConstraints(request)` with either a constraint array or `{ constraints, max_iterations, tolerance }`.
 
 ## Wasm
 

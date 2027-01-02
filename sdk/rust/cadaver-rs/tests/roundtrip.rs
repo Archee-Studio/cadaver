@@ -287,3 +287,324 @@ fn construct_and_stream() -> cadaver_rs::Result<()> {
     assert!(DwgReader::from_stream(Cursor::new(sample_dxf())).read().is_err());
     Ok(())
 }
+
+#[test]
+fn draft_engineering_sheet_roundtrip_and_readback() -> cadaver_rs::Result<()> {
+    use cadaver_rs::{DimKind, Draft, EntityStyle, PolyVertex, XDataTag};
+
+    let mut d = Draft::new();
+    d.units(4).paper_limits(420.0, 297.0)?;
+    d.linetype("DASHED", "Dashed line", &[6.0, -3.0])?;
+    d.layer("OUTLINE", 7, 0x00102030, "Continuous", 35, true)?;
+    d.layer("CENTER", 1, -1, "DASHED", 18, true)?;
+    d.layer("NOPLOT", 8, -1, "Continuous", 13, false)?;
+    d.style("LABEL", "arial.ttf", 0.0, 0.85)?;
+
+    d.begin_block("BOLT", [0.0, 0.0, 0.0])?;
+    d.circle_styled(
+        [0.0, 0.0, 0.0],
+        3.0,
+        EntityStyle {
+            layer: "OUTLINE".into(),
+            ..Default::default()
+        },
+    )?;
+    d.line_styled(
+        [-4.0, 0.0, 0.0],
+        [4.0, 0.0, 0.0],
+        EntityStyle {
+            layer: "CENTER".into(),
+            ..Default::default()
+        },
+    )?;
+    d.end_block();
+
+    d.insert(
+        "BOLT",
+        [20.0, 20.0, 0.0],
+        [1.0, 1.0, 1.0],
+        45.0,
+        EntityStyle {
+            layer: "OUTLINE".into(),
+            ..Default::default()
+        },
+    )?;
+
+    let plate = [
+        PolyVertex::new(0.0, 0.0),
+        PolyVertex::with_bulge(100.0, 0.0, 0.25),
+        PolyVertex::new(100.0, 60.0),
+        PolyVertex::new(0.0, 60.0),
+    ];
+    let plate_h = d.lwpolyline(
+        &plate,
+        true,
+        0.5,
+        EntityStyle {
+            layer: "OUTLINE".into(),
+            line_type: "DASHED".into(),
+            ..Default::default()
+        },
+    )?;
+    d.line_styled(
+        [0.0, 30.0, 0.0],
+        [100.0, 30.0, 0.0],
+        EntityStyle {
+            layer: "CENTER".into(),
+            line_type: "DASHED".into(),
+            invisible: true,
+            ..Default::default()
+        },
+    )?;
+    d.ellipse(
+        [75.0, 30.0, 0.0],
+        [8.0, 0.0, 0.0],
+        0.5,
+        0.0,
+        std::f64::consts::TAU,
+        EntityStyle {
+            layer: "OUTLINE".into(),
+            ..Default::default()
+        },
+    )?;
+    d.solid(
+        [5.0, 5.0, 0.0],
+        [15.0, 5.0, 0.0],
+        [5.0, 12.0, 0.0],
+        [15.0, 12.0, 0.0],
+        EntityStyle {
+            layer: "OUTLINE".into(),
+            color_aci: 3,
+            ..Default::default()
+        },
+    )?;
+    d.text_styled(
+        [50.0, 50.0, 0.0],
+        3.5,
+        "PLATE A",
+        0.0,
+        1,
+        2,
+        "LABEL",
+        EntityStyle {
+            layer: "OUTLINE".into(),
+            ..Default::default()
+        },
+    )?;
+    d.mtext(
+        [110.0, 50.0, 0.0],
+        "NOTE 1\nMAT: STEEL",
+        2.5,
+        40.0,
+        4,
+        1,
+        0.0,
+        "LABEL",
+        EntityStyle {
+            layer: "OUTLINE".into(),
+            ..Default::default()
+        },
+    )?;
+    d.hatch(
+        "ANSI31",
+        false,
+        1.0,
+        0.0,
+        vec![
+            vec![
+                PolyVertex::new(10.0, 10.0),
+                PolyVertex::new(35.0, 10.0),
+                PolyVertex::new(35.0, 25.0),
+                PolyVertex::new(10.0, 25.0),
+            ],
+            vec![
+                PolyVertex::new(18.0, 14.0),
+                PolyVertex::new(26.0, 14.0),
+                PolyVertex::new(26.0, 21.0),
+                PolyVertex::new(18.0, 21.0),
+            ],
+        ],
+        EntityStyle {
+            layer: "OUTLINE".into(),
+            color_aci: 8,
+            ..Default::default()
+        },
+    )?;
+    d.hatch(
+        "ANSI37",
+        false,
+        1.5,
+        0.0,
+        vec![vec![
+            PolyVertex::new(80.0, 5.0),
+            PolyVertex::new(95.0, 5.0),
+            PolyVertex::new(95.0, 15.0),
+            PolyVertex::new(80.0, 15.0),
+        ]],
+        EntityStyle {
+            layer: "OUTLINE".into(),
+            color_aci: 4,
+            ..Default::default()
+        },
+    )?;
+    let dim_h = d.dimension(
+        DimKind::Linear,
+        [0.0, 0.0, 0.0],
+        [100.0, 0.0, 0.0],
+        [50.0, -12.0, 0.0],
+        None,
+        "",
+        "Standard",
+        0.0,
+        EntityStyle {
+            layer: "CENTER".into(),
+            ..Default::default()
+        },
+    )?;
+    d.dimension(
+        DimKind::Aligned,
+        [0.0, 60.0, 0.0],
+        [100.0, 60.0, 0.0],
+        [50.0, 72.0, 0.0],
+        None,
+        "WIDTH <>",
+        "Standard",
+        0.0,
+        EntityStyle {
+            layer: "CENTER".into(),
+            ..Default::default()
+        },
+    )?;
+    d.dimension(
+        DimKind::Diameter,
+        [40.0, 30.0, 0.0],
+        [60.0, 30.0, 0.0],
+        [0.0, 0.0, 0.0],
+        None,
+        "",
+        "Standard",
+        0.0,
+        EntityStyle {
+            layer: "CENTER".into(),
+            ..Default::default()
+        },
+    )?;
+    d.dimension(
+        DimKind::Radius,
+        [50.0, 30.0, 0.0],
+        [50.0, 40.0, 0.0],
+        [0.0, 0.0, 0.0],
+        None,
+        "",
+        "Standard",
+        0.0,
+        EntityStyle {
+            layer: "CENTER".into(),
+            ..Default::default()
+        },
+    )?;
+    d.dimension(
+        DimKind::Angular,
+        [0.0, 0.0, 0.0],
+        [20.0, 0.0, 0.0],
+        [0.0, 20.0, 0.0],
+        None,
+        "",
+        "Standard",
+        0.0,
+        EntityStyle {
+            layer: "CENTER".into(),
+            ..Default::default()
+        },
+    )?;
+    d.leader(
+        &[[60.0, 30.0, 0.0], [110.0, 70.0, 0.0], [120.0, 70.0, 0.0]],
+        None,
+        "BORE 20",
+        2.5,
+        EntityStyle {
+            layer: "OUTLINE".into(),
+            ..Default::default()
+        },
+    )?;
+    d.xdata(
+        plate_h,
+        "PARTMETA",
+        vec![
+            XDataTag::string("FLANGE-01"),
+            XDataTag::real(12.5),
+            XDataTag::int16(7),
+            XDataTag::int32(42000),
+        ],
+    )?;
+    d.xdata(dim_h, "PARTMETA", vec![XDataTag::string("OVERALL")])?;
+
+    let (doc, handles) = d.finish_with_handles()?;
+    assert!(!handles.handles.is_empty());
+
+    let sum = doc.summary()?;
+    assert_eq!(sum.insunits, 4);
+    assert_eq!(sum.plimmax, [420.0, 297.0]);
+
+    let tbl = doc.tables()?;
+    assert_eq!(tbl.insunits, 4);
+    assert_eq!(tbl.plimmax, [420.0, 297.0]);
+    let dashed = tbl.line_types.iter().find(|lt| lt.name == "DASHED").expect("DASHED linetype");
+    assert_eq!(dashed.dashes, vec![6.0, -3.0]);
+    let outline = tbl.layers.iter().find(|l| l.name == "OUTLINE").expect("OUTLINE layer");
+    assert_eq!(outline.color_rgb, 0x00102030);
+    assert_eq!(outline.line_weight, 35);
+    assert!(outline.plottable);
+    let noplot = tbl.layers.iter().find(|l| l.name == "NOPLOT").expect("NOPLOT layer");
+    assert!(!noplot.plottable);
+    let label = tbl.text_styles.iter().find(|s| s.name == "LABEL").expect("LABEL style");
+    assert_eq!(label.width_factor, 0.85);
+
+    let ents = doc.entities(Some("LINE"), Some("CENTER"), 0, 100)?;
+    assert!(ents.entities.len() >= 2);
+    assert!(ents.entities.iter().any(|e| e["invisible"] == true && e["linetype"] == "DASHED"));
+
+    let txt = doc.entities(Some("TEXT"), Some("OUTLINE"), 0, 10)?;
+    assert_eq!(txt.entities[0]["halign"], 1);
+    assert_eq!(txt.entities[0]["valign"], 2);
+    assert_eq!(txt.entities[0]["style"], "LABEL");
+    assert!(txt.entities[0]["owner_handle"].is_string());
+
+    let mtxt = doc.entities(Some("MTEXT"), Some("OUTLINE"), 0, 10)?;
+    let note = mtxt
+        .entities
+        .iter()
+        .find(|e| e["value"].as_str().unwrap_or("").contains("NOTE 1"))
+        .expect("NOTE 1 mtext");
+    assert_eq!(note["width"], 40.0);
+    assert_eq!(note["attachment"], 4);
+    assert_eq!(note["drawing_dir"], 1);
+
+    let lw = doc.entities(Some("LWPOLYLINE"), Some("OUTLINE"), 0, 10)?;
+    assert_eq!(lw.entities[0]["const_width"], 0.5);
+    assert_eq!(lw.entities[0]["linetype"], "DASHED");
+
+    let audit = doc.audit(false)?;
+    assert_eq!(audit.errors, 0);
+
+    let png = doc.png(256, 192, 0xFFFFFFFF)?;
+    assert!(png.starts_with(b"\x89PNG"));
+
+    let dxf = doc.save("dxf")?;
+    let dxf_text = String::from_utf8_lossy(&dxf);
+    assert!(dxf_text.contains("PARTMETA"));
+    assert!(dxf_text.contains("FLANGE-01"));
+    assert!(dxf_text.contains("ANSI31"));
+    assert!(dxf_text.contains("ANSI37"));
+
+    let dwg = doc.save("dwg-ac32")?;
+    assert!(dwg.starts_with(b"AC1032"));
+    let from_dwg = DwgReader::from_bytes(&dwg)?;
+    assert_eq!(from_dwg.audit(false)?.errors, 0);
+    assert_eq!(from_dwg.summary()?.insunits, 4);
+
+    if let Ok(path) = std::env::var("CADAVER_WRITE_DRAFT_DXF") {
+        std::fs::write(path, &dxf).expect("write draft dxf");
+    }
+    Ok(())
+}
