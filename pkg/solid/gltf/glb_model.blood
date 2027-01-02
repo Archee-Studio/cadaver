@@ -74,6 +74,10 @@ priv fn group_key(p: Paint) -> str {
     "p${p.rgb}:${alpha(p)}:${p.layer}"
 }
 
+pub fn paint_key(p: Paint) -> str {
+    group_key(p)
+}
+
 priv fn y_up(p: model.types.Vec3) -> model.types.Vec3 {
     model.types.Vec3 { x: p.x, y: p.z, z: -p.y }
 }
@@ -94,6 +98,11 @@ priv fn project_uv(p: model.types.Vec3, n: model.types.Vec3) -> (f32, f32) {
 }
 
 @inline
+priv fn canon_f32(x: f32) -> f32 {
+    if x == 0.0f32 { 0.0f32 } else { x }
+}
+
+@inline
 priv fn next_pow2(n: u64) -> u64 {
     let p = 64u64
     while p < n { p = p << 1u64 }
@@ -101,33 +110,41 @@ priv fn next_pow2(n: u64) -> u64 {
 }
 
 @inline
-priv fn hash_bits(x: u32, y: u32, z: u32, nx: u32, ny: u32, nz: u32, u: u32, vv: u32) -> u64 {
-    let h = model.types.FNV_OFFSET
-    h = model.types.fnv1a_mix(h, x.to_u64() | (y.to_u64() << 32u64))
-    h = model.types.fnv1a_mix(h, z.to_u64() | (nx.to_u64() << 32u64))
-    h = model.types.fnv1a_mix(h, ny.to_u64() | (nz.to_u64() << 32u64))
-    h = model.types.fnv1a_mix(h, u.to_u64() | (vv.to_u64() << 32u64))
-    h ^ (h >> 32u64)
+@overflow(wrap)
+priv fn hash_normal(nx: u32, ny: u32, nz: u32) -> u64 {
+    let a = nx.to_u64() | (ny.to_u64() << 32u64)
+    let b = nz.to_u64()
+    ((a ^ 0x9E3779B97F4A7C15u64) * 0xBF58476D1CE4E5B9u64) ^ (b * 0x94D049BB133111EBu64)
 }
 
-priv fn Batch.rehash(mut b: Batch, new_cap: u64) {
-    let cap = next_pow2(new_cap)
-    let tab = Vec.with_capacity<u32>(cap)
-    let i = 0u64
-    while i < cap {
-        tab.push(0u32)
-        i = i + 1u64
-    }
-    let mask = cap - 1u64
+@inline
+@overflow(wrap)
+priv fn hash_with_normal(x: u32, y: u32, z: u32, nh: u64, u: u32, vv: u32) -> u64 {
+    let xy = x.to_u64() | (y.to_u64() << 32u64)
+    let zu = z.to_u64() | (u.to_u64() << 32u64)
+    let hv = nh ^ vv.to_u64()
+    let k = (xy * 0x9E3779B97F4A7C15u64) ^ (zu * 0xBF58476D1CE4E5B9u64) ^ hv
+    let m = (k ^ (k >> 30u64)) * 0x94D049BB133111EBu64
+    m ^ (m >> 29u64)
+}
+
+@overflow(wrap)
+priv fn rehash_into(b: Batch, mut tab: [u32], mask: u64) {
     let vi = 0u64
     let n = b.mesh.verts.len()
     let vs = b.mesh.verts.view_of()
+    let uvs = b.uv.view_of()
     while vi < n {
-        let uv = b.uv[vi]
-        let slot = hash_bits(
-            canonical(vs.x[vi]), canonical(vs.y[vi]), canonical(vs.z[vi]),
-            canonical(vs.nx[vi]), canonical(vs.ny[vi]), canonical(vs.nz[vi]),
-            canonical(uv.0), canonical(uv.1),
+        let uv = uvs[vi]
+        let nh = hash_normal(
+            std.f32.to_bits(vs.nx[vi]),
+            std.f32.to_bits(vs.ny[vi]),
+            std.f32.to_bits(vs.nz[vi]),
+        )
+        let slot = hash_with_normal(
+            std.f32.to_bits(vs.x[vi]), std.f32.to_bits(vs.y[vi]), std.f32.to_bits(vs.z[vi]),
+            nh,
+            std.f32.to_bits(uv.0), std.f32.to_bits(uv.1),
         ) & mask
         while tab[slot] != 0u32 {
             slot = (slot + 1u64) & mask
@@ -135,48 +152,45 @@ priv fn Batch.rehash(mut b: Batch, new_cap: u64) {
         tab[slot] = (vi + 1u64).to_u32()
         vi = vi + 1u64
     }
+}
+
+@overflow(wrap)
+priv fn Batch.rehash(mut b: Batch, new_cap: u64) {
+    let cap = next_pow2(new_cap)
+    let tab = Vec.filled<u32>(cap, 0u32)
+    rehash_into(b, mut tab.view_of_mut(), cap - 1u64)
     b.table = move tab
 }
 
-priv fn Batch.write(mut b: Batch, p: model.types.Vec3, n: model.types.Vec3, face: model.types.Vec3) {
-    let uv = project_uv(p, face)
-    let vx = p.x.to_f32()
-    let vy = p.y.to_f32()
-    let vz = p.z.to_f32()
-    let vnx = n.x.to_f32()
-    let vny = n.y.to_f32()
-    let vnz = n.z.to_f32()
-    let cx = canonical(vx)
-    let cy = canonical(vy)
-    let cz = canonical(vz)
-    let cnx = canonical(vnx)
-    let cny = canonical(vny)
-    let cnz = canonical(vnz)
-    let cu = canonical(uv.0)
-    let cv = canonical(uv.1)
-    if b.table.len() == 0u64 || (b.mesh.verts.len() + 1u64) * 10u64 >= b.table.len() * 7u64 {
-        let cap = if b.table.len() == 0u64 { 64u64 } else { b.table.len() * 2u64 }
-        b.rehash(cap)
-    }
-    let mask = b.table.len() - 1u64
-    let slot = hash_bits(cx, cy, cz, cnx, cny, cnz, cu, cv) & mask
+@inline
+@overflow(wrap)
+priv fn Batch.write_corner_in_table(
+    mut b: Batch,
+    mut tab: [u32],
+    mask: u64,
+    vx: f32, vy: f32, vz: f32, cx: u32, cy: u32, cz: u32,
+    vnx: f32, vny: f32, vnz: f32, cnx: u32, cny: u32, cnz: u32,
+    nh: u64,
+    u: f32, vv: f32, cu: u32, cv: u32,
+) {
+    let slot = hash_with_normal(cx, cy, cz, nh, cu, cv) & mask
     let vs = b.mesh.verts.view_of()
     let uvs = b.uv.view_of()
     let found = 0u32
     loop {
-        let entry = b.table[slot]
+        let entry = tab[slot]
         if entry == 0u32 {
             break
         }
         let idx = (entry - 1u32).to_u64()
-        if canonical(vs.x[idx]) == cx
-            && canonical(vs.y[idx]) == cy
-            && canonical(vs.z[idx]) == cz
-            && canonical(vs.nx[idx]) == cnx
-            && canonical(vs.ny[idx]) == cny
-            && canonical(vs.nz[idx]) == cnz
-            && canonical(uvs[idx].0) == cu
-            && canonical(uvs[idx].1) == cv {
+        if std.f32.to_bits(vs.x[idx]) == cx
+            && std.f32.to_bits(vs.y[idx]) == cy
+            && std.f32.to_bits(vs.z[idx]) == cz
+            && std.f32.to_bits(vs.nx[idx]) == cnx
+            && std.f32.to_bits(vs.ny[idx]) == cny
+            && std.f32.to_bits(vs.nz[idx]) == cnz
+            && std.f32.to_bits(uvs[idx].0) == cu
+            && std.f32.to_bits(uvs[idx].1) == cv {
             found = entry
             break
         }
@@ -187,11 +201,83 @@ priv fn Batch.write(mut b: Batch, p: model.types.Vec3, n: model.types.Vec3, face
         return
     }
     let index = b.mesh.verts.len().to_u32()
-    b.table[slot] = index + 1u32
+    tab[slot] = index + 1u32
     b.mesh.indices.push(index)
     b.mesh.bounds.expand_point(vx.to_f64(), vy.to_f64(), vz.to_f64())
     b.mesh.verts.push(move solid.mesh.Vertex { x: vx, y: vy, z: vz, nx: vnx, ny: vny, nz: vnz })
-    b.uv.push(uv)
+    b.uv.push((u, vv))
+}
+
+@inline
+@overflow(wrap)
+priv fn Batch.write_canon(
+    mut b: Batch,
+    vx: f32, vy: f32, vz: f32, cx: u32, cy: u32, cz: u32,
+    vnx: f32, vny: f32, vnz: f32, cnx: u32, cny: u32, cnz: u32,
+    nh: u64,
+    u: f32, vv: f32, cu: u32, cv: u32,
+) {
+    if b.table.len() == 0u64 || (b.mesh.verts.len() + 1u64) * 10u64 >= b.table.len() * 7u64 {
+        let cap = if b.table.len() == 0u64 { 64u64 } else { b.table.len() * 2u64 }
+        b.rehash(cap)
+    }
+    let mask = b.table.len() - 1u64
+    let tab = b.table.view_of_mut()
+    let slot = hash_with_normal(cx, cy, cz, nh, cu, cv) & mask
+    let vs = b.mesh.verts.view_of()
+    let uvs = b.uv.view_of()
+    let found = 0u32
+    loop {
+        let entry = tab[slot]
+        if entry == 0u32 {
+            break
+        }
+        let idx = (entry - 1u32).to_u64()
+        if std.f32.to_bits(vs.x[idx]) == cx
+            && std.f32.to_bits(vs.y[idx]) == cy
+            && std.f32.to_bits(vs.z[idx]) == cz
+            && std.f32.to_bits(vs.nx[idx]) == cnx
+            && std.f32.to_bits(vs.ny[idx]) == cny
+            && std.f32.to_bits(vs.nz[idx]) == cnz
+            && std.f32.to_bits(uvs[idx].0) == cu
+            && std.f32.to_bits(uvs[idx].1) == cv {
+            found = entry
+            break
+        }
+        slot = (slot + 1u64) & mask
+    }
+    if found != 0u32 {
+        b.mesh.indices.push(found - 1u32)
+        return
+    }
+    let index = b.mesh.verts.len().to_u32()
+    tab[slot] = index + 1u32
+    b.mesh.indices.push(index)
+    b.mesh.bounds.expand_point(vx.to_f64(), vy.to_f64(), vz.to_f64())
+    b.mesh.verts.push(move solid.mesh.Vertex { x: vx, y: vy, z: vz, nx: vnx, ny: vny, nz: vnz })
+    b.uv.push((u, vv))
+}
+
+@overflow(wrap)
+priv fn Batch.write(mut b: Batch, p: model.types.Vec3, n: model.types.Vec3, face: model.types.Vec3) {
+    let raw_uv = project_uv(p, face)
+    let vx = canon_f32(p.x.to_f32())
+    let vy = canon_f32(p.y.to_f32())
+    let vz = canon_f32(p.z.to_f32())
+    let vnx = canon_f32(n.x.to_f32())
+    let vny = canon_f32(n.y.to_f32())
+    let vnz = canon_f32(n.z.to_f32())
+    let cnx = std.f32.to_bits(vnx)
+    let cny = std.f32.to_bits(vny)
+    let cnz = std.f32.to_bits(vnz)
+    let nh = hash_normal(cnx, cny, cnz)
+    let u = canon_f32(raw_uv.0)
+    let vv = canon_f32(raw_uv.1)
+    b.write_canon(
+        vx, vy, vz, std.f32.to_bits(vx), std.f32.to_bits(vy), std.f32.to_bits(vz),
+        vnx, vny, vnz, cnx, cny, cnz, nh,
+        u, vv, std.f32.to_bits(u), std.f32.to_bits(vv),
+    )
 }
 
 priv fn normal(normals: [model.types.Vec3], i: u64, face: model.types.Vec3) -> model.types.Vec3 {
@@ -218,18 +304,22 @@ priv fn fits(p: model.types.Vec3) -> bool {
 
 priv fn Batch.append(mut b: Batch, points: [model.types.Vec3], normals: [model.types.Vec3], s: Settings, mut report: Summary) {
     let scale = s.metres()
+    let base = s.base
+    let bounds = report.bounds_mm
+    let tris = 0u64
+    let degen = 0u64
     let i = 0u64
     while i+2u64 < points.len() {
         let k = i
         i = i+3u64
-        let a = translation(solid.split.sub(points[k], s.base), scale)
-        let c = translation(solid.split.sub(points[k+1u64], s.base), scale)
-        let d = translation(solid.split.sub(points[k+2u64], s.base), scale)
+        let a = translation(solid.split.sub(points[k], base), scale)
+        let c = translation(solid.split.sub(points[k+1u64], base), scale)
+        let d = translation(solid.split.sub(points[k+2u64], base), scale)
         let cross = solid.split.cross(solid.split.sub(c, a), solid.split.sub(d, a))
         let longest = std.num.max(square(a,c), std.num.max(square(c,d), square(d,a)))
         let area = std.f64.sqrt(solid.split.dot(cross, cross))
         if !fits(a) || !fits(c) || !fits(d) || !(area > longest*1.0e-12) {
-            report.degenerate = report.degenerate+1u64
+            degen = degen+1u64
             continue
         }
         let inv_area = 1.0 / area
@@ -237,7 +327,9 @@ priv fn Batch.append(mut b: Batch, points: [model.types.Vec3], normals: [model.t
         let na = normal(normals, k, face)
         let nc = normal(normals, k+1u64, face)
         let nd = normal(normals, k+2u64, face)
-        for p in [a, c, d] { report.bounds_mm.expand_point(p.x*1000.0, -p.z*1000.0, p.y*1000.0) }
+        bounds.expand_point(a.x*1000.0, -a.z*1000.0, a.y*1000.0)
+        bounds.expand_point(c.x*1000.0, -c.z*1000.0, c.y*1000.0)
+        bounds.expand_point(d.x*1000.0, -d.z*1000.0, d.y*1000.0)
         if solid.split.dot(face, solid.split.add(solid.split.add(na, nc), nd)) < 0.0 {
             face = solid.split.scaled(face, -1.0)
             b.write(a, na, face)
@@ -248,8 +340,700 @@ priv fn Batch.append(mut b: Batch, points: [model.types.Vec3], normals: [model.t
             b.write(c, nc, face)
             b.write(d, nd, face)
         }
-        report.triangles = report.triangles+1u64
+        tris = tris+1u64
     }
+    report.bounds_mm = bounds
+    report.triangles = report.triangles+tris
+    report.degenerate = report.degenerate+degen
+}
+
+pub struct DirectState {
+    pub scale: f64
+    pub base_x: f64
+    pub base_y: f64
+    pub base_z: f64
+    pub bounds: model.types.BBox3 = model.types.BBox3.empty()
+    pub triangles: u64 = 0u64
+    pub degenerate: u64 = 0u64
+}
+
+pub fn DirectState.new(s: Settings) -> DirectState {
+    DirectState {
+        scale: s.metres(),
+        base_x: s.base.x,
+        base_y: s.base.y,
+        base_z: s.base.z,
+    }
+}
+
+@inline
+priv fn write_flat_corner(
+    mut b: Batch,
+    px: f64, py: f64, pz: f64,
+    vnx: f32, vny: f32, vnz: f32, cnx: u32, cny: u32, cnz: u32,
+    nh: u64,
+    axis: u32, sgn: f64,
+) {
+    let vx = canon_f32(px.to_f32())
+    let vy = canon_f32(py.to_f32())
+    let vz = canon_f32(pz.to_f32())
+    let u = 0.0f32
+    let vv = 0.0f32
+    if axis == 0u32 {
+        u = if sgn < 0.0 { vz } else { canon_f32(-vz) }
+        vv = canon_f32(-vy)
+    } else if axis == 1u32 {
+        u = vx
+        vv = if sgn < 0.0 { canon_f32(-vz) } else { vz }
+    } else {
+        u = if sgn < 0.0 { canon_f32(-vx) } else { vx }
+        vv = canon_f32(-vy)
+    }
+    b.write_canon(
+        vx, vy, vz, std.f32.to_bits(vx), std.f32.to_bits(vy), std.f32.to_bits(vz),
+        vnx, vny, vnz, cnx, cny, cnz, nh,
+        u, vv, std.f32.to_bits(u), std.f32.to_bits(vv),
+    )
+}
+
+@inline
+priv fn write_flat_corner_in_table(
+    mut b: Batch,
+    mut tab: [u32],
+    mask: u64,
+    px: f64, py: f64, pz: f64,
+    vnx: f32, vny: f32, vnz: f32, cnx: u32, cny: u32, cnz: u32,
+    nh: u64,
+    axis: u32, sgn: f64,
+) {
+    let vx = canon_f32(px.to_f32())
+    let vy = canon_f32(py.to_f32())
+    let vz = canon_f32(pz.to_f32())
+    let u = 0.0f32
+    let vv = 0.0f32
+    if axis == 0u32 {
+        u = if sgn < 0.0 { vz } else { canon_f32(-vz) }
+        vv = canon_f32(-vy)
+    } else if axis == 1u32 {
+        u = vx
+        vv = if sgn < 0.0 { canon_f32(-vz) } else { vz }
+    } else {
+        u = if sgn < 0.0 { canon_f32(-vx) } else { vx }
+        vv = canon_f32(-vy)
+    }
+    b.write_corner_in_table(
+        mut tab, mask,
+        vx, vy, vz, std.f32.to_bits(vx), std.f32.to_bits(vy), std.f32.to_bits(vz),
+        vnx, vny, vnz, cnx, cny, cnz, nh,
+        u, vv, std.f32.to_bits(u), std.f32.to_bits(vv),
+    )
+}
+
+@inline
+priv fn fits_xyz(x: f64, y: f64, z: f64) -> bool {
+    std.f64.abs(x) <= 3.4028234663852886e38 && std.f64.abs(y) <= 3.4028234663852886e38 && std.f64.abs(z) <= 3.4028234663852886e38
+}
+
+@inline
+priv fn sq_dist(ax: f64, ay: f64, az: f64, bx: f64, by: f64, bz: f64) -> f64 {
+    let dx = ax - bx
+    let dy = ay - by
+    let dz = az - bz
+    dx * dx + dy * dy + dz * dz
+}
+
+@inline
+priv fn Batch.append_direct_tri(
+    mut b: Batch,
+    x1: f64, y1: f64, z1: f64,
+    x2: f64, y2: f64, z2: f64,
+    x3: f64, y3: f64, z3: f64,
+    mut st: DirectState,
+) {
+    let scale = st.scale
+    let bx = st.base_x
+    let by = st.base_y
+    let bz = st.base_z
+    let ax = (x1 - bx) * scale
+    let ay = (z1 - bz) * scale
+    let az = -(y1 - by) * scale
+    let cx = (x2 - bx) * scale
+    let cy = (z2 - bz) * scale
+    let cz = -(y2 - by) * scale
+    let dx = (x3 - bx) * scale
+    let dy = (z3 - bz) * scale
+    let dz = -(y3 - by) * scale
+    let e1x = cx - ax
+    let e1y = cy - ay
+    let e1z = cz - az
+    let e2x = dx - ax
+    let e2y = dy - ay
+    let e2z = dz - az
+    let fx = e1y * e2z - e1z * e2y
+    let fy = e1z * e2x - e1x * e2z
+    let fz = e1x * e2y - e1y * e2x
+    let longest = std.num.max(sq_dist(ax, ay, az, cx, cy, cz), std.num.max(sq_dist(cx, cy, cz, dx, dy, dz), sq_dist(dx, dy, dz, ax, ay, az)))
+    let area = std.f64.sqrt(fx * fx + fy * fy + fz * fz)
+    if !fits_xyz(ax, ay, az) || !fits_xyz(cx, cy, cz) || !fits_xyz(dx, dy, dz) || !(area > longest * 1.0e-12) {
+        st.degenerate = st.degenerate + 1u64
+        return
+    }
+    let inv_area = 1.0 / area
+    let nx = fx * inv_area
+    let ny = fy * inv_area
+    let nz = fz * inv_area
+    let vnx = canon_f32(nx.to_f32())
+    let vny = canon_f32(ny.to_f32())
+    let vnz = canon_f32(nz.to_f32())
+    let cnx = std.f32.to_bits(vnx)
+    let cny = std.f32.to_bits(vny)
+    let cnz = std.f32.to_bits(vnz)
+    let nh = hash_normal(cnx, cny, cnz)
+    let anx = std.f64.abs(nx)
+    let any = std.f64.abs(ny)
+    let anz = std.f64.abs(nz)
+    let axis = 2u32
+    let sgn = sign(nz)
+    if anx >= any && anx >= anz {
+        axis = 0u32
+        sgn = sign(nx)
+    } else if any >= anz {
+        axis = 1u32
+        sgn = sign(ny)
+    }
+    st.bounds.expand_point(ax * 1000.0, -az * 1000.0, ay * 1000.0)
+    st.bounds.expand_point(cx * 1000.0, -cz * 1000.0, cy * 1000.0)
+    st.bounds.expand_point(dx * 1000.0, -dz * 1000.0, dy * 1000.0)
+    write_flat_corner(mut b, ax, ay, az, vnx, vny, vnz, cnx, cny, cnz, nh, axis, sgn)
+    write_flat_corner(mut b, cx, cy, cz, vnx, vny, vnz, cnx, cny, cnz, nh, axis, sgn)
+    write_flat_corner(mut b, dx, dy, dz, vnx, vny, vnz, cnx, cny, cnz, nh, axis, sgn)
+    st.triangles = st.triangles + 1u64
+}
+
+@inline
+priv fn Batch.append_direct_tri_in_table(
+    mut b: Batch,
+    mut tab: [u32],
+    mask: u64,
+    x1: f64, y1: f64, z1: f64,
+    x2: f64, y2: f64, z2: f64,
+    x3: f64, y3: f64, z3: f64,
+    mut st: DirectState,
+) {
+    let scale = st.scale
+    let bx = st.base_x
+    let by = st.base_y
+    let bz = st.base_z
+    let ax = (x1 - bx) * scale
+    let ay = (z1 - bz) * scale
+    let az = -(y1 - by) * scale
+    let cx = (x2 - bx) * scale
+    let cy = (z2 - bz) * scale
+    let cz = -(y2 - by) * scale
+    let dx = (x3 - bx) * scale
+    let dy = (z3 - bz) * scale
+    let dz = -(y3 - by) * scale
+    let e1x = cx - ax
+    let e1y = cy - ay
+    let e1z = cz - az
+    let e2x = dx - ax
+    let e2y = dy - ay
+    let e2z = dz - az
+    let fx = e1y * e2z - e1z * e2y
+    let fy = e1z * e2x - e1x * e2z
+    let fz = e1x * e2y - e1y * e2x
+    let longest = std.num.max(sq_dist(ax, ay, az, cx, cy, cz), std.num.max(sq_dist(cx, cy, cz, dx, dy, dz), sq_dist(dx, dy, dz, ax, ay, az)))
+    let area = std.f64.sqrt(fx * fx + fy * fy + fz * fz)
+    if !fits_xyz(ax, ay, az) || !fits_xyz(cx, cy, cz) || !fits_xyz(dx, dy, dz) || !(area > longest * 1.0e-12) {
+        st.degenerate = st.degenerate + 1u64
+        return
+    }
+    let inv_area = 1.0 / area
+    let nx = fx * inv_area
+    let ny = fy * inv_area
+    let nz = fz * inv_area
+    let vnx = canon_f32(nx.to_f32())
+    let vny = canon_f32(ny.to_f32())
+    let vnz = canon_f32(nz.to_f32())
+    let cnx = std.f32.to_bits(vnx)
+    let cny = std.f32.to_bits(vny)
+    let cnz = std.f32.to_bits(vnz)
+    let nh = hash_normal(cnx, cny, cnz)
+    let anx = std.f64.abs(nx)
+    let any = std.f64.abs(ny)
+    let anz = std.f64.abs(nz)
+    let axis = 2u32
+    let sgn = sign(nz)
+    if anx >= any && anx >= anz {
+        axis = 0u32
+        sgn = sign(nx)
+    } else if any >= anz {
+        axis = 1u32
+        sgn = sign(ny)
+    }
+    st.bounds.expand_point(ax * 1000.0, -az * 1000.0, ay * 1000.0)
+    st.bounds.expand_point(cx * 1000.0, -cz * 1000.0, cy * 1000.0)
+    st.bounds.expand_point(dx * 1000.0, -dz * 1000.0, dy * 1000.0)
+    write_flat_corner_in_table(mut b, mut tab, mask, ax, ay, az, vnx, vny, vnz, cnx, cny, cnz, nh, axis, sgn)
+    write_flat_corner_in_table(mut b, mut tab, mask, cx, cy, cz, vnx, vny, vnz, cnx, cny, cnz, nh, axis, sgn)
+    write_flat_corner_in_table(mut b, mut tab, mask, dx, dy, dz, vnx, vny, vnz, cnx, cny, cnz, nh, axis, sgn)
+    st.triangles = st.triangles + 1u64
+}
+
+pub fn Builder.push_direct_tri(
+    mut b: Builder,
+    slot: u64,
+    x1: f64, y1: f64, z1: f64,
+    x2: f64, y2: f64, z2: f64,
+    x3: f64, y3: f64, z3: f64,
+    mut st: DirectState,
+) {
+    b.batches[slot].append_direct_tri(x1, y1, z1, x2, y2, z2, x3, y3, z3, mut st)
+}
+
+pub fn Builder.finish_direct(mut b: Builder, st: DirectState) {
+    b.report.bounds_mm.expand(st.bounds)
+    b.report.triangles = b.report.triangles + st.triangles
+    b.report.degenerate = b.report.degenerate + st.degenerate
+}
+
+pub fn Builder.batch_count(b: Builder) -> u64 {
+    b.batches.len()
+}
+
+@derive(Copy)
+pub struct DirectBatchSpec {
+    pub offset: u64
+    pub count: u64
+    pub corners: u64
+}
+
+pub struct PackedGeometry {
+    pub vert_count: u64 = 0u64
+    pub idx_count: u64 = 0u64
+    pub u16_indices: bool = true
+    pub pos_bounds: model.types.BBox3 = model.types.BBox3.empty()
+    pub bounds_mm: model.types.BBox3 = model.types.BBox3.empty()
+    pub triangles: u64 = 0u64
+    pub degenerate: u64 = 0u64
+    pub pos_bytes: u64 = 0u64
+    pub norm_bytes: u64 = 0u64
+    pub uv_bytes: u64 = 0u64
+    pub idx_bytes: u64 = 0u64
+    pub bin: Vec<u8> = Vec.new<u8>()
+}
+
+pub struct PackedBatch {
+    pub paint: Paint
+    pub geom: PackedGeometry = PackedGeometry {}
+}
+
+@overflow(wrap)
+priv fn pack_direct_batch_with_table(
+    solids: model.entities.SolidRow.SoA,
+    order: [u32],
+    spec: DirectBatchSpec,
+    settings: Settings,
+    mut table: Vec<u32>,
+) -> PackedGeometry {
+    if spec.count == 0u64 || spec.corners == 0u64 {
+        return PackedGeometry {}
+    }
+    let tab_cap = next_pow2((spec.corners * 10u64) / 7u64 + 16u64)
+    if table.len() < tab_cap {
+        table = Vec.filled<u32>(tab_cap, 0u32)
+    } else {
+        let tab_z = table.view_of_mut()
+        let zi = 0u64
+        while zi < tab_cap {
+            tab_z[zi] = 0u32
+            zi = zi + 1u64
+        }
+    }
+    let mask = tab_cap - 1u64
+    let tab = table.view_of_mut()
+    let batch = Batch {
+        paint: Paint { layer: "", rgb: 0u32 },
+        mesh: solid.mesh.Buffer.with_capacity(spec.corners, spec.corners),
+        uv: Vec.with_capacity<(f32, f32)>(spec.corners),
+        table: Vec.new<u32>(),
+    }
+    let st = DirectState.new(settings)
+    let v = solids.view_of()
+    let start = spec.offset
+    let end = start + spec.count
+    let k = start
+    while k < end {
+        let i = order[k].to_u64()
+        let x1 = v.x1[i]
+        let y1 = v.y1[i]
+        let z1 = v.z1[i]
+        let x2 = v.x2[i]
+        let y2 = v.y2[i]
+        let z2 = v.z2[i]
+        let x3 = v.x3[i]
+        let y3 = v.y3[i]
+        let z3 = v.z3[i]
+        let x4 = v.x4[i]
+        let y4 = v.y4[i]
+        let z4 = v.z4[i]
+        batch.append_direct_tri_in_table(mut tab, mask, x1, y1, z1, x2, y2, z2, x3, y3, z3, mut st)
+        if x3 != x4 || y3 != y4 || z3 != z4 {
+            batch.append_direct_tri_in_table(mut tab, mask, x1, y1, z1, x3, y3, z3, x4, y4, z4, mut st)
+        }
+        k = k + 1u64
+    }
+    let vert_count = batch.mesh.verts.len()
+    let idx_count = batch.mesh.indices.len()
+    let u16_indices = vert_count <= 65535u64
+    let pos_bytes = vert_count * 12u64
+    let norm_bytes = vert_count * 12u64
+    let uv_bytes = batch.uv.len() * 8u64
+    let idx_bytes = idx_count * (if u16_indices { 2u64 } else { 4u64 })
+    let bin = if idx_count != 0u64 {
+        pack_part_data(batch.mesh, batch.uv.view_of())
+    } else {
+        Vec.new<u8>()
+    }
+    let pos_bounds = batch.mesh.bounds
+    PackedGeometry {
+        vert_count,
+        idx_count,
+        u16_indices,
+        pos_bounds,
+        bounds_mm: st.bounds,
+        triangles: st.triangles,
+        degenerate: st.degenerate,
+        pos_bytes,
+        norm_bytes,
+        uv_bytes,
+        idx_bytes,
+        bin: move bin,
+    }
+}
+
+pub fn pack_direct_ordered_parallel(
+    solids: model.entities.SolidRow.SoA,
+    order: [u32],
+    specs: [DirectBatchSpec],
+    settings: Settings,
+) -> Vec<PackedGeometry> needs { std.tasks.Tasks } {
+    let nb = specs.len()
+    let out = Vec.with_capacity<PackedGeometry>(nb)
+    let oi = 0u64
+    while oi < nb {
+        out.push(move PackedGeometry {})
+        oi = oi + 1u64
+    }
+    if nb == 0u64 { return move out }
+    let width = std.tasks.Tasks.width()
+    let active = Vec.with_capacity<u64>(nb)
+    let ai = 0u64
+    while ai < nb {
+        if specs[ai].count != 0u64 && specs[ai].corners != 0u64 {
+            active.push(ai)
+        }
+        ai = ai + 1u64
+    }
+    let na = active.len()
+    if na == 0u64 { return move out }
+    if width < 2u64 || na == 1u64 {
+        let table = Vec.new<u32>()
+        let k = 0u64
+        while k < na {
+            let bi = active[k]
+            out[bi] = pack_direct_batch_with_table(solids, order, specs[bi], settings, mut table)
+            k = k + 1u64
+        }
+        return move out
+    }
+    let workers = if width < na { width } else { na }
+    let active_view = active.view_of_mut()
+    let i = 1u64
+    while i < na {
+        let cur = active_view[i]
+        let cur_c = specs[cur].corners
+        let j = i
+        while j > 0u64 && specs[active_view[j - 1u64]].corners < cur_c {
+            active_view[j] = active_view[j - 1u64]
+            j = j - 1u64
+        }
+        active_view[j] = cur
+        i = i + 1u64
+    }
+    let loads = Vec.filled<u64>(workers, 0u64)
+    let buckets = Vec.with_capacity<Vec<u64>>(workers)
+    let wi = 0u64
+    while wi < workers {
+        buckets.push(move Vec.new<u64>())
+        wi = wi + 1u64
+    }
+    i = 0u64
+    while i < na {
+        let bi = active_view[i]
+        let best = 0u64
+        let best_load = loads[0u64]
+        let w = 1u64
+        while w < workers {
+            if loads[w] < best_load {
+                best = w
+                best_load = loads[w]
+            }
+            w = w + 1u64
+        }
+        buckets[best].push(bi)
+        loads[best] = loads[best] + specs[bi].corners
+        i = i + 1u64
+    }
+    let flat_assigned = Vec.with_capacity<u64>(na)
+    let bucket_starts = Vec.with_capacity<u64>(workers)
+    let bucket_ends = Vec.with_capacity<u64>(workers)
+    wi = 0u64
+    while wi < workers {
+        let bstart = flat_assigned.len()
+        let bk = buckets[wi].view_of()
+        let bki = 0u64
+        while bki < bk.len() {
+            flat_assigned.push(bk[bki])
+            bki = bki + 1u64
+        }
+        bucket_starts.push(bstart)
+        bucket_ends.push(flat_assigned.len())
+        wi = wi + 1u64
+    }
+    let flat_view = flat_assigned.view_of()
+    let results = Vec.with_capacity<Vec<PackedGeometry>>(workers)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Vec<PackedGeometry>, std.tasks.NoError>>()
+        wi = 0u64
+        while wi < workers {
+            let bstart = bucket_starts[wi]
+            let bend = bucket_ends[wi]
+            let t = fork {
+                let table = Vec.new<u32>()
+                let geoms = Vec.with_capacity<PackedGeometry>(bend - bstart)
+                let bi_i = bstart
+                while bi_i < bend {
+                    let bi = flat_view[bi_i]
+                    geoms.push(pack_direct_batch_with_table(solids, order, specs[bi], settings, mut table))
+                    bi_i = bi_i + 1u64
+                }
+                move geoms
+            }
+            Vec.push_linear(mut tasks, move t)
+            wi = wi + 1u64
+        }
+        Vec.drain_with(move tasks) { move t =>
+            results.push(std.tasks.Task.join_ok(move t))
+        }
+    }
+    let ri = 0u64
+    while ri < results.len() {
+        let bstart = bucket_starts[ri]
+        let bend = bucket_ends[ri]
+        let gi = 0u64
+        while bstart + gi < bend {
+            let bi = flat_view[bstart + gi]
+            out[bi] = std.mem.replace(mut results[ri][gi], PackedGeometry {})
+            gi = gi + 1u64
+        }
+        ri = ri + 1u64
+    }
+    move out
+}
+
+pub fn Builder.fill_direct_ordered(
+    mut b: Builder,
+    solids: model.entities.SolidRow.SoA,
+    order: [u32],
+    batch_offsets: [u64],
+    batch_counts: [u64],
+    batch_corners: [u64],
+) {
+    let num_batches = b.batches.len()
+    let max_tab_cap = 0u64
+    let bi = 0u64
+    while bi < num_batches {
+        if batch_counts[bi] != 0u64 {
+            let max_verts = b.batches[bi].mesh.verts.len() + batch_corners[bi]
+            let need = next_pow2((max_verts * 10u64) / 7u64 + 16u64)
+            if need > max_tab_cap { max_tab_cap = need }
+        }
+        bi = bi + 1u64
+    }
+    if max_tab_cap == 0u64 { return }
+    let table = Vec.filled<u32>(max_tab_cap, 0u32)
+    let st = DirectState.new(b.settings)
+    let v = solids.view_of()
+    let used_once = false
+    bi = 0u64
+    while bi < num_batches {
+        let count = batch_counts[bi]
+        if count == 0u64 {
+            bi = bi + 1u64
+            continue
+        }
+        let max_verts = b.batches[bi].mesh.verts.len() + batch_corners[bi]
+        let tab_cap = next_pow2((max_verts * 10u64) / 7u64 + 16u64)
+        let mask = tab_cap - 1u64
+        let tab = table.view_of_mut()
+        if used_once {
+            let zi = 0u64
+            while zi < tab_cap {
+                tab[zi] = 0u32
+                zi = zi + 1u64
+            }
+        }
+        used_once = true
+        if b.batches[bi].mesh.verts.len() > 0u64 {
+            rehash_into(b.batches[bi], mut tab, mask)
+        }
+        let start = batch_offsets[bi]
+        let end = start + count
+        let k = start
+        while k < end {
+            let i = order[k].to_u64()
+            let x1 = v.x1[i]
+            let y1 = v.y1[i]
+            let z1 = v.z1[i]
+            let x2 = v.x2[i]
+            let y2 = v.y2[i]
+            let z2 = v.z2[i]
+            let x3 = v.x3[i]
+            let y3 = v.y3[i]
+            let z3 = v.z3[i]
+            let x4 = v.x4[i]
+            let y4 = v.y4[i]
+            let z4 = v.z4[i]
+            b.batches[bi].append_direct_tri_in_table(mut tab, mask, x1, y1, z1, x2, y2, z2, x3, y3, z3, mut st)
+            if x3 != x4 || y3 != y4 || z3 != z4 {
+                b.batches[bi].append_direct_tri_in_table(mut tab, mask, x1, y1, z1, x3, y3, z3, x4, y4, z4, mut st)
+            }
+            k = k + 1u64
+        }
+        bi = bi + 1u64
+    }
+    b.finish_direct(st)
+}
+
+pub fn Builder.fill_direct_by_layer(mut b: Builder, solids: model.entities.SolidRow.SoA, layer_slots: [u64]) {
+    let n = solids.len()
+    if n == 0u64 { return }
+    let num_batches = b.batches.len()
+    if num_batches == 0u64 { return }
+    let v = solids.view_of()
+    if n > 4294967295u64 {
+        let st = DirectState.new(b.settings)
+        let i = 0u64
+        while i < n {
+            let slot = layer_slots[v.layer[i].to_u64()]
+            let x1 = v.x1[i]
+            let y1 = v.y1[i]
+            let z1 = v.z1[i]
+            let x2 = v.x2[i]
+            let y2 = v.y2[i]
+            let z2 = v.z2[i]
+            let x3 = v.x3[i]
+            let y3 = v.y3[i]
+            let z3 = v.z3[i]
+            let x4 = v.x4[i]
+            let y4 = v.y4[i]
+            let z4 = v.z4[i]
+            b.batches[slot].append_direct_tri(x1, y1, z1, x2, y2, z2, x3, y3, z3, mut st)
+            if x3 != x4 || y3 != y4 || z3 != z4 {
+                b.batches[slot].append_direct_tri(x1, y1, z1, x3, y3, z3, x4, y4, z4, mut st)
+            }
+            i = i + 1u64
+        }
+        b.finish_direct(st)
+        return
+    }
+    let batch_counts = Vec.filled<u64>(num_batches, 0u64)
+    let batch_corners = Vec.filled<u64>(num_batches, 0u64)
+    let i = 0u64
+    while i < n {
+        let slot = layer_slots[v.layer[i].to_u64()]
+        batch_counts[slot] = batch_counts[slot] + 1u64
+        let c = if v.x3[i] == v.x4[i] && v.y3[i] == v.y4[i] && v.z3[i] == v.z4[i] { 3u64 } else { 6u64 }
+        batch_corners[slot] = batch_corners[slot] + c
+        i = i + 1u64
+    }
+    let batch_offsets = Vec.filled<u64>(num_batches, 0u64)
+    let cursor = Vec.filled<u64>(num_batches, 0u64)
+    let acc = 0u64
+    let bi = 0u64
+    while bi < num_batches {
+        batch_offsets[bi] = acc
+        cursor[bi] = acc
+        acc = acc + batch_counts[bi]
+        bi = bi + 1u64
+    }
+    let order = Vec.filled<u32>(n, 0u32)
+    i = 0u64
+    while i < n {
+        let slot = layer_slots[v.layer[i].to_u64()]
+        let pos = cursor[slot]
+        order[pos] = i.to_u32()
+        cursor[slot] = pos + 1u64
+        i = i + 1u64
+    }
+    b.fill_direct_ordered(solids, order.view_of(), batch_offsets.view_of(), batch_counts.view_of(), batch_corners.view_of())
+}
+
+pub fn Builder.reserve_direct(mut b: Builder, move paint: Paint, max_verts: u64, corners: u64) -> Option<u64> {
+    if !(paint.opacity > 0.0) || corners == 0u64 { return .None }
+    let p = move paint
+    if p.opacity > 1.0 { p.opacity = 1.0 }
+    p.rgb = p.rgb & 0xFFFFFFu32
+    let key = group_key(p)
+    let slot = b.slots.lookup(key) ?? b.batches.len()
+    if slot == b.batches.len() {
+        b.slots.insert(move key, slot)
+        b.batches.push(move Batch {
+            paint: move p,
+            mesh: solid.mesh.Buffer.with_capacity(max_verts, corners),
+            uv: Vec.with_capacity<(f32, f32)>(max_verts),
+            table: Vec.new<u32>(),
+        })
+    } else {
+        if p.double_sided {
+            b.batches[slot].paint.double_sided = true
+        }
+        b.batches[slot].mesh.verts.reserve(max_verts)
+        b.batches[slot].mesh.indices.reserve(corners)
+        b.batches[slot].uv.reserve(max_verts)
+    }
+    .Some(slot)
+}
+
+pub fn Builder.reserve_exact(mut b: Builder, move paint: Paint, max_verts: u64, corners: u64) -> Option<u64> {
+    if !(paint.opacity > 0.0) || corners == 0u64 { return .None }
+    let p = move paint
+    if p.opacity > 1.0 { p.opacity = 1.0 }
+    p.rgb = p.rgb & 0xFFFFFFu32
+    let key = group_key(p)
+    let slot = b.slots.lookup(key) ?? b.batches.len()
+    let need_tab = next_pow2((max_verts * 10u64) / 7u64 + 16u64)
+    if slot == b.batches.len() {
+        b.slots.insert(move key, slot)
+        b.batches.push(move Batch {
+            paint: move p,
+            mesh: solid.mesh.Buffer.with_capacity(max_verts, corners),
+            uv: Vec.with_capacity<(f32, f32)>(max_verts),
+            table: Vec.filled<u32>(need_tab, 0u32),
+        })
+    } else {
+        if p.double_sided {
+            b.batches[slot].paint.double_sided = true
+        }
+        b.batches[slot].mesh.verts.reserve(max_verts)
+        b.batches[slot].mesh.indices.reserve(corners)
+        b.batches[slot].uv.reserve(max_verts)
+        if b.batches[slot].table.len() < need_tab {
+            b.batches[slot].rehash(need_tab)
+        }
+    }
+    .Some(slot)
 }
 
 pub fn Builder.reserve(mut b: Builder, move paint: Paint, corners: u64) {
@@ -263,14 +1047,11 @@ pub fn Builder.reserve(mut b: Builder, move paint: Paint, corners: u64) {
     if slot == b.batches.len() {
         b.slots.insert(move key, slot)
         let tab_cap = next_pow2(est_verts * 2u64)
-        let tab = Vec.with_capacity<u32>(tab_cap)
-        let ti = 0u64
-        while ti < tab_cap { tab.push(0u32); ti = ti + 1u64 }
         b.batches.push(move Batch {
             paint: move p,
             mesh: solid.mesh.Buffer.with_capacity(est_verts, corners),
             uv: Vec.with_capacity<(f32, f32)>(est_verts),
-            table: move tab,
+            table: Vec.filled<u32>(tab_cap, 0u32),
         })
     }
 }
@@ -309,14 +1090,11 @@ pub fn Builder.fill(mut b: Builder, points: [model.types.Vec3], normals: [model.
         let est_verts = if corners > 3u64 { (corners * 2u64) / 3u64 } else { corners }
         b.slots.insert(move key, slot)
         let tab_cap = next_pow2(est_verts * 2u64)
-        let tab = Vec.with_capacity<u32>(tab_cap)
-        let ti = 0u64
-        while ti < tab_cap { tab.push(0u32); ti = ti + 1u64 }
         b.batches.push(move Batch {
             paint: move p,
             mesh: solid.mesh.Buffer.with_capacity(est_verts, corners),
             uv: Vec.with_capacity<(f32, f32)>(est_verts),
-            table: move tab,
+            table: Vec.filled<u32>(tab_cap, 0u32),
         })
     } else if p.double_sided {
         b.batches[slot].paint.double_sided = true
