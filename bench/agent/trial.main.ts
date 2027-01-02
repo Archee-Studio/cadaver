@@ -41,7 +41,22 @@ const records = order.flatMap(handle => {
 });
 const source = [0, "SECTION", 2, "ENTITIES", ...records, 0, "ENDSEC", 0, "EOF", ""].join("\n");
 
-if (answer === undefined) {
+let grade;
+if (answer === "--check") {
+  mkdirSync(directory);
+  const input = file("plan.dxf");
+  const moved = file("moved.dxf");
+  const output = file("final.dwg");
+  writeFileSync(input, source);
+  const { entity_count, layer_count } = run("parity", input);
+  const selection = run("query", input, "0", "0", "10", "10", "--kind", "CIRCLE", "--layer", "PIPE", "--handles");
+  run("edit", input, moved, "move", "10", "0", "--revision", selection.revision,
+    ...selection.handles.flatMap((h: string) => ["--handle", h]));
+  run("convert", moved, output, "dwg-ac32");
+  const { errors, warnings } = run("audit", output);
+  run("render-png", output, file("preview.png"), "640", "360", "--renderer", "cpu");
+  grade = { entities: entity_count, layers: layer_count, hits: selection.hits, errors, warnings };
+} else if (answer === undefined) {
   mkdirSync(directory);
   copyFileSync(binary, file("cadaver"));
   writeFileSync(file("plan.dxf"), source);
@@ -99,7 +114,7 @@ function run(...args: string[]) {
 }
 
 equal(readFileSync(file("plan.dxf"), "utf8"), source, "source changed");
-deepStrictEqual(JSON.parse(answer), { entities: plan.size, layers: layers.size, hits, errors: 0, warnings: 0 });
+deepStrictEqual(grade ?? JSON.parse(answer), { entities: plan.size, layers: layers.size, hits, errors: 0, warnings: 0 });
 deepStrictEqual(entities(file("moved.dxf")), plan);
 const dwg = file("final.dwg");
 equal(readFileSync(dwg).toString("ascii", 0, 6), "AC1032");
@@ -116,7 +131,10 @@ try {
     return readFileSync(preview);
   }
   reference = png.equals(render(dwg));
-  if (!reference) ok(!png.equals(render(file("plan.dxf"))), "preview still shows the original drawing");
+  if (!reference) {
+    run("render-png", dwg, preview, "640", "360", "--renderer", "gpu");
+    ok(png.equals(readFileSync(preview)), "preview differs from both renderers");
+  }
 } finally {
   rmSync(scratch, { recursive: true });
 }

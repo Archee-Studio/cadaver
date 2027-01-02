@@ -393,9 +393,9 @@ pub fn from_step(data: [u8]) -> Scene fails { solid.drawing.Error } {
         if s.take(data, "TRIANGULATED_SURFACE_SET")? || s.take(data, "TRIANGULATED_FACE")? {
             if surfaces.len() >= 200000u64 { fail solid.drawing.Error { msg: "STEP exceeds the node budget" } }
             surfaces.push(start)
-        } else if s.take(data, "FACETED_BREP")? || s.take(data, "MANIFOLD_SOLID_BREP")? {
+        } else if s.take(data, "FACETED_BREP")? || s.take(data, "MANIFOLD_SOLID_BREP")? || s.take(data, "EXTRUDED_FACE_SOLID")? {
             if bodies.len() >= 200000u64 { fail solid.drawing.Error { msg: "STEP exceeds the node budget" } }
-            bodies.push(s)
+            bodies.push(start)
         } else if s.take(data, "MAPPED_ITEM")? || s.take(data, "NEXT_ASSEMBLY_USAGE_OCCURRENCE")? || s.take(data, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION")? {
             fail solid.drawing.Error { msg: "STEP assemblies require resolved placements" }
         }
@@ -563,13 +563,82 @@ priv fn Step.facet(mut s: Step, data: [u8], parts: Map<u64, Step>, mut mesh: Mes
     }
 }
 
+priv fn Step.offset(mut s: Step, data: [u8], parts: Map<u64, Step>) -> model.types.Vec3 fails { solid.drawing.Error } {
+    s.need(data, ",")?
+    let direction = s.link(data, parts)?
+    direction.need(data, "DIRECTION")?
+    direction.args(data)?
+    let axis = direction.point(data)?
+    direction.need(data, ")")?
+    direction.need(data, ";")?
+    s.need(data, ",")?
+    let depth = s.real(data)?
+    s.need(data, ")")?
+    s.need(data, ";")?
+    let scale = std.num.max(std.f64.abs(axis.x), std.num.max(std.f64.abs(axis.y), std.f64.abs(axis.z)))
+    if scale == 0.0 || depth <= 0.0 { fail solid.drawing.Error { msg: "STEP extrusion needs a direction and positive depth" } }
+    axis.divide(scale).normalize().scale(depth)
+}
+
+priv fn Mesh.extrude(mut mesh: Mesh, offset: model.types.Vec3, mut budget: Surfaces) fails { solid.drawing.Error } {
+    let n = mesh.positions.len()
+    let cap = mesh.groups[0u64].triangles
+    let points = Vec.with_capacity<model.types.Vec3>(cap.len())
+    for index in cap { points.push(mesh.positions[index.to_u64()]) }
+    let rim = solid.split.rim(points.view_of()) ?? fail solid.drawing.Error { msg: "STEP extrusion needs a bounded planar face" }
+    let normal = points[1u64].subtract(points[0u64]).cross(points[2u64].subtract(points[0u64]))
+    let rise = normal.normalize().dot(offset)
+    if rise == 0.0 || !std.f64.is_finite(rise) { fail solid.drawing.Error { msg: "STEP extrusion is parallel to its face" } }
+    budget.vertices = budget.vertices + n
+    budget.triangles = budget.triangles + cap.len() / 3u64 + 2u64 * rim.len()
+    if budget.vertices > 16000000u64 || budget.triangles > 4000000u64 { fail solid.drawing.Error { msg: "STEP exceeds the mesh budget" } }
+    for i in 0u64..n {
+        let p = mesh.positions[i].add(offset)
+        if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) || !std.f64.is_finite(p.z) { fail solid.drawing.Error { msg: "STEP extrusion exceeds coordinate range" } }
+        mesh.positions.push(p)
+    }
+    let delta = n.to_u32()
+    let sides = Vec.with_capacity<u32>(2u64 * cap.len() + 6u64 * rim.len())
+    let i = 0u64
+    while i < cap.len() {
+        let a = cap[i]
+        let b = cap[i + 1u64]
+        let c = cap[i + 2u64]
+        for v in [a,c,b,a + delta,b + delta,c + delta] { sides.push(v) }
+        i = i + 3u64
+    }
+    for edge in rim {
+        let a = cap[edge]
+        let b = cap[if edge % 3u64 == 2u64 { edge - 2u64 } else { edge + 1u64 }]
+        for v in [a,b,b + delta,a,b + delta,a + delta] { sides.push(v) }
+    }
+    if rise < 0.0 { sides.reverse() }
+    points.clear()
+    for index in sides { points.push(mesh.positions[index.to_u64()]) }
+    let check = solid.split.check_mesh(points.view_of())
+    if !check.closed() || !(check.volume > 0.0) || !std.f64.is_finite(check.volume) || !std.f64.is_finite(check.area) {
+        fail solid.drawing.Error { msg: "STEP extrusion does not form a closed solid" }
+    }
+    mesh.groups[0u64].triangles = move sides
+}
+
 priv fn Step.body(mut s: Step, data: [u8], parts: Map<u64, Step>, mut budget: Surfaces) -> Mesh fails { solid.drawing.Error } {
+    let extrusion = s.take(data, "EXTRUDED_FACE_SOLID")?
+    if !extrusion && !s.take(data, "FACETED_BREP")? { s.need(data, "MANIFOLD_SOLID_BREP")? }
     s.need(data, "(")?
     let mesh = Mesh.new(s.name(data)?)
     mesh.groups.push(Group { material: -1i64, triangles: Vec.new<u32>() })
     s.need(data, ",")?
     let shell = s.link(data, parts)?
     let ids = Map.new<Bits, u32>()
+    if extrusion {
+        let face = shell
+        if !face.take(data, "FACE_SURFACE")? && !face.take(data, "ADVANCED_FACE")? { fail face.error() }
+        let offset = s.offset(data, parts)?
+        shell.facet(data, parts, mut mesh, mut ids, mut budget)?
+        mesh.extrude(offset, mut budget)?
+        return mesh
+    }
     shell.need(data, "CLOSED_SHELL")?
     shell.args(data)?
     shell.need(data, "(")?

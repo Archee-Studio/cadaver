@@ -1,0 +1,146 @@
+namespace sdk
+
+@derive(std.Json)
+pub struct Joint {
+    pub a: str
+    pub b: str
+    pub first: u64 = 1u64
+    pub second: u64 = 0u64
+    pub axis: str = "xyz"
+}
+
+@derive(std.Json)
+pub struct Endpoint {
+    pub handle: str
+    pub end: u64
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+@derive(Copy)
+priv struct Group {
+    parent: u64
+    size: u64
+    mean: f64
+}
+
+@derive(Copy)
+priv struct Span {
+    owner: u64
+    a: model.types.Vec3
+    b: model.types.Vec3
+}
+
+pub struct Sketch {
+    spans: Vec<Span> = Vec.new<Span>()
+    lines: Map<u64, u64> = Map.new<u64, u64>()
+    nodes: Map<u64, u64> = Map.new<u64, u64>()
+    points: Vec<Endpoint> = Vec.new<Endpoint>()
+    groups: Vec<Group> = Vec.new<Group>()
+}
+
+pub fn Drawing.sketch(d: Drawing) -> Sketch {
+    let s = Sketch {}
+    let lines = d.doc.lines.view_of()
+    for i in 0u64..d.doc.lines.len() {
+        let h = lines.handle[i]
+        let id = if s.lines.lookup(h) is .Some(_) { d.doc.lines.len() } else { i }
+        s.lines.insert(h, id)
+        s.spans.push(Span { owner: lines.owner[i],
+            a: model.types.Vec3 { x: lines.x1[i], y: lines.y1[i], z: lines.z1[i] },
+            b: model.types.Vec3 { x: lines.x2[i], y: lines.y2[i], z: lines.z2[i] } })
+    }
+    move s
+}
+
+priv fn root(mut groups: Vec<Group>, at: u64) -> u64 {
+    let i = at
+    while groups[i].parent != i {
+        let next = groups[groups[i].parent].parent
+        groups[i].parent = next
+        i = next
+    }
+    i
+}
+
+priv fn join(mut groups: Vec<Group>, a: u64, b: u64) {
+    let x = root(mut groups, a)
+    let y = root(mut groups, b)
+    if x == y { return }
+    let (large, small) = if groups[x].size < groups[y].size { (y, x) } else { (x, y) }
+    let l = groups[large]
+    let r = groups[small]
+    let size = l.size + r.size
+    let weight = r.size.to_f64() / size.to_f64()
+    let mean = if (l.mean < 0.0) != (r.mean < 0.0) { l.mean * (1.0-weight) + r.mean * weight }
+        else { l.mean + (r.mean-l.mean) * weight }
+    groups[large] = Group { parent: large, size, mean }
+    groups[small].parent = large
+}
+
+priv fn endpoint(s: Sketch, i: u64, end: u64) -> model.types.Vec3 fails { Error } {
+    if end > 1u64 { fail Error { msg: "expected endpoint 0 or 1" } }
+    let p = if end == 0u64 { s.spans[i].a } else { s.spans[i].b }
+    if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) || !std.f64.is_finite(p.z) {
+        fail Error { msg: "nonfinite line" }
+    }
+    p
+}
+
+priv fn node(mut s: Sketch, handle: u64, i: u64, end: u64, p: model.types.Vec3) -> u64 {
+    let key = i*2u64 + end
+    if s.nodes.lookup(key) is .Some(n) { return n }
+    let n = s.groups.len()
+    s.nodes.insert(key, n)
+    for mean in [p.x, p.y, p.z] {
+        let parent = s.groups.len()
+        s.groups.push(Group { parent, size: 1u64, mean })
+    }
+    s.points.push(move Endpoint { handle: model.types.format_hex(handle), end, x: p.x, y: p.y, z: p.z })
+    n
+}
+
+pub fn Sketch.add(mut s: Sketch, c: Joint) fails { Error } {
+    let a = sdk.edit.handle_of(c.a) ?? fail Error { msg: "invalid first handle" }
+    let b = sdk.edit.handle_of(c.b) ?? fail Error { msg: "invalid second handle" }
+    let i = s.lines.lookup(a) ?? fail Error { msg: "missing first line" }
+    let j = s.lines.lookup(b) ?? fail Error { msg: "missing second line" }
+    if i >= s.spans.len() || j >= s.spans.len() { fail Error { msg: "ambiguous line" } }
+    if s.spans[i].owner != s.spans[j].owner { fail Error { msg: "different line owners" } }
+    if c.axis != "x" && c.axis != "y" && c.axis != "z" && c.axis != "xy" && c.axis != "xyz" {
+        fail Error { msg: "expected x, y, z, xy or xyz" }
+    }
+    let p = endpoint(s, i, c.first)?
+    let q = endpoint(s, j, c.second)?
+    let left = node(mut s, a, i, c.first, p)
+    let right = node(mut s, b, j, c.second, q)
+    for k in 0u64..c.axis.len() {
+        let axis = (c.axis.byte(k) - 120u8).to_u64()
+        join(mut s.groups, left + axis, right + axis)
+    }
+}
+
+priv fn update(mut s: Sketch) {
+    for i in 0u64..s.points.len() {
+        let x = root(mut s.groups, i*3u64)
+        let y = root(mut s.groups, i*3u64+1u64)
+        let z = root(mut s.groups, i*3u64+2u64)
+        s.points[i].x = s.groups[x].mean
+        s.points[i].y = s.groups[y].mean
+        s.points[i].z = s.groups[z].mean
+    }
+}
+
+pub fn Sketch.solve(mut s: Sketch) -> Vec<Endpoint> {
+    update(mut s)
+    s.points.clone()
+}
+
+pub fn Drawing.solve(d: Drawing, constraints: [Joint]) -> Vec<Endpoint> fails { Error } {
+    if constraints.is_empty() { return Vec.new<Endpoint>() }
+    let s = d.sketch()
+    for c in constraints { s.add(c)? }
+    update(mut s)
+    move s.points
+}

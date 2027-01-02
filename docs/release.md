@@ -1,6 +1,19 @@
 # Research preview
 
-[Download 0.0.4](https://github.com/Archee-Studio/cadaver/releases/tag/v0.0.4) for Apple silicon or Linux x86-64 and arm64. The limits below describe this checkout. Build this branch for the changes below.
+## Install
+
+Choose a [published preview](https://github.com/Archee-Studio/cadaver/releases). Check its archive against `checksums.txt`. Extract the CLI and run `cadaver --version` before opening a copy of your drawing.
+
+| Platform | Install from the 0.0.5 release |
+| --- | --- |
+| Apple silicon, Linux x86-64 or arm64 | `brew install archee-studio/tap/cadaver` or unpack the CLI tarball |
+| Debian or Ubuntu | `sudo apt install ./archee-cadaver_0.0.5_amd64.deb` (replace `amd64` with `arm64` on Arm) |
+| Fedora | `sudo dnf install ./archee-cadaver-0.0.5-1.x86_64.rpm` (use `aarch64` on Arm) |
+| Windows x64 | Unpack the ZIP or use `scoop bucket add archee https://github.com/Archee-Studio/scoop-bucket`, then `scoop install archee/cadaver` |
+| Python 3.14 | Run `python -m pip install` with the matching wheel path |
+| Browser or agent | Unpack the [Wasm bundle](sdk/blood.md#wasm) or run `npm install ./archee-studio-cadaver-0.0.5.tgz` |
+
+The Linux packages conflict with the WebDAV client named `cadaver`. Use the tarball in a separate folder if you need both. The WinGet manifest is for local installation.
 
 ## Known limits
 
@@ -21,7 +34,7 @@ Keep the original. Use another reader to check the copy. The last AutoCAD audit 
 - A cut-off DXF can open with what could be read and no warning. A damaged DWG can be refused. [`recover`](io/files.md#damaged-drawings) reports what it lost.
 - `audit` on an opened DWG loads reachable attached objects (`read_attached(true)`), matching `acadrust` clean status on 31/37 public drawings; unreferenced records remain outside the reachable walk.
 - An entity type Cadaver does not read survives DXF to DXF. DWG and R12 output from that DXF leave it out and count it. A custom entity from a DWG, such as an AutoCAD Mechanical callout, is written to DXF as a proxy with its stored picture and data. It has not been opened in AutoCAD yet.
-- Constraints are stored data to Cadaver. It does not solve them or run dynamic block actions, so an edit does not move what a constraint ties to it. A DWG conversion can leave constraint groups and dynamic block data out, and counts them.
+- Edits do not evaluate stored constraints or dynamic block actions. The [endpoint solver](sdk/blood.md#constraints) takes explicit ties and returns proposed positions. A DWG conversion can leave constraint groups and dynamic block data out, and counts them.
 - Extended block explode (`Explosion.insert_extended`) and dimension, hatch, leader, mesh, helix and table explosions work in DXF output. In-place DWG `explode` supports inserts, lightweight polylines, solids and 3D faces where the release can encode their parts.
 - Password protected R2004, R2010, R2013 and R2018 DWGs can be opened with `--password-file` (tested only with files Cadaver encrypted itself). Password protected R2007 drawings cannot be opened, and nothing is saved with a password.
 - Civil 3D and Architecture support varies by object and version. Connected grading edits, changes to existing sites, some style trees and rare fixtures remain partial (`just progress partial`).
@@ -43,7 +56,7 @@ Run `just version X.Y.Z` and include all version changes. `just check` verifies 
 
 The workflow packages the CLI and C library separately. macOS uses Metal with CPU fallback. Linux uses the CPU so the executable starts without graphics libraries. [wgpu](io/plot.md#on-the-graphics-card) is optional. The packaging check rejects glibc requirements above 2.35. The workflow tests the unpacked CLI in Debian, Ubuntu and Fedora containers. Windows CI builds a ZIP and tests the unpacked executable. Check the run before announcing Windows support.
 
-The draft includes Python 3.14 wheels for the three Unix targets, a Wasm bundle, a Homebrew formula and a Scoop manifest. Check `checksums.txt` before publishing. The [packages workflow](../.github/workflows/packages.yml) is a separate manual step on a published tag. Configure trusted publishers for the `pypi` and `crates` environments first. Bootstrap new crates if required. Select one registry or both. Wheels come from the release. Rust packages include the Blood source staged by [crates.ts](../.github/crates.ts).
+Verify the draft against `checksums.txt` and check every platform job before publishing. Then run `update` in the Homebrew tap and Scoop bucket. The [packages workflow](../.github/workflows/packages.yml) is a separate manual step on a published tag. Configure trusted publishers for `pypi`, `crates` and `npm`. Bootstrap new names where required. Choose a registry or `all`. Wheels come from the release. Rust packages include the Blood source staged by [crates.ts](../.github/crates.ts).
 
 To test the host archives locally, run
 

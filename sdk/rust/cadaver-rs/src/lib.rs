@@ -1,3 +1,8 @@
+#![doc = include_str!("../README.md")]
+
+mod draft;
+pub use draft::Draft;
+
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::CStr;
@@ -792,9 +797,33 @@ impl CadDocument {
     }
 }
 
+pub struct Reader<R> {
+    source: R,
+    dwg: bool,
+}
+
+impl<R: std::io::Read> Reader<R> {
+    pub fn read(&mut self) -> Result<Drawing> {
+        let mut bytes = Vec::new();
+        self.source.read_to_end(&mut bytes)
+            .map_err(|e| CadaverError::Parse(e.to_string()))?;
+        let drawing = open(&bytes)?;
+        if !matches!((self.dwg, drawing.format()),
+            (true, DrawingFormat::Dwg) | (false, DrawingFormat::Dxf | DrawingFormat::BinaryDxf))
+        {
+            return Err(CadaverError::Parse("unexpected drawing format".into()));
+        }
+        Ok(drawing)
+    }
+}
+
 pub struct DwgReader;
 
 impl DwgReader {
+    pub fn from_stream<R: std::io::Read>(source: R) -> Reader<R> {
+        Reader { source, dwg: true }
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> Result<CadDocument> {
         CadDocument::open_bytes(bytes)
     }
@@ -807,6 +836,10 @@ impl DwgReader {
 pub struct DxfReader;
 
 impl DxfReader {
+    pub fn from_reader<R: std::io::Read>(source: R) -> Result<Reader<R>> {
+        Ok(Reader { source, dwg: false })
+    }
+
     pub fn from_bytes(bytes: &[u8]) -> Result<CadDocument> {
         CadDocument::open_bytes(bytes)
     }

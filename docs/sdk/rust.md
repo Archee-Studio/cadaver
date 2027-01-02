@@ -1,6 +1,6 @@
 # Rust and C
 
-For Rust, point Cargo at a local checkout. [`cadaver-rs`](../../sdk/rust/cadaver-rs) wraps the C functions in [`cadaver-sys`](../../sdk/rust/cadaver-sys). Both run in your process. The API opens existing drawings from bytes. Code that constructs acadrust entities needs an adapter.
+For Rust, point Cargo at a local checkout. [`cadaver-rs`](../../sdk/rust/cadaver-rs) wraps the C functions in [`cadaver-sys`](../../sdk/rust/cadaver-sys). Both run in your process. `DwgReader::from_stream(reader).read()?` and `DxfReader::from_reader(reader)?.read()?` accept Rust readers. Both buffer the full file. This covers common acadrust read calls. The document, entity collections, writers and errors differ. Renaming the crate alone will not port code that uses those types.
 
 ```toml
 [dependencies]
@@ -23,6 +23,8 @@ doc.edit(
 let dwg = doc.save("dwg-ac32")?;
 let svg = doc.svg(1280, 720)?;
 ```
+
+For a new drawing, start with `let mut draft = cadaver_rs::Draft::new();`. Use `draft.line([0.; 3], [40., 0., 0.])?` and `draft.circle([0.; 3], 10.)?`, then `draft.finish()?`. Points, arcs in degrees and single-line ASCII text also work. The draft uses layer 0 and passes through R2000 DXF. Keep the [handles returned by each call](../../sdk/rust/cadaver-rs/src/draft.rs) for selection before conversion.
 
 `Drawing` implements Serde through the [file snapshot](../io/files.md#json). For the API reference, run `cargo doc --manifest-path sdk/rust/Cargo.toml --no-deps`.
 

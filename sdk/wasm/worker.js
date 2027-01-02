@@ -7,7 +7,7 @@ self.onmessage = async ({ data: { id, doc, name, args } }) => {
   try {
     let value;
     if (!engine && name === "start") {
-      engine = await cadaver(args[0]);
+      engine = await cadaver(...args);
     } else if (!doc && name === "open") {
       const drawing = engine.open(args[0]);
       drawings.set(id, drawing);

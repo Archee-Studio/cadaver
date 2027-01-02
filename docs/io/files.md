@@ -67,7 +67,7 @@ Check the JSON even on exit code 0. `not_written` counts omissions by type. `con
 
 **Dictionaries.** Modern DWG carries entity and table extended data, extension dictionaries, material maps and custom named dictionary entries. A DWG source also supplies drawing variables and scales. From R2004, saving at the source version can copy dictionary objects with their classes. When converting versions or importing DXF, Cadaver rebuilds supported associative and dynamic block records and annotation contexts. Hatch and multileader contexts can be lost, as can dimension contexts from DWG. Block draw order survives. References follow new handles and clear when the target is missing.
 
-**Unknown records.** A DWG saved at the original version can retain the stored record. In another modern DWG, a custom entity becomes `ACAD_PROXY_ENTITY` with its class, picture and data. An unknown custom object becomes `ACAD_PROXY_OBJECT`. A proxy with binary data can retain its class from DXF. Built-in records without an output representation, including some fields, render settings, page setups and cell style maps, can be lost.
+**Unknown records.** A DWG saved at the original version can retain the stored record. In another modern DWG, a custom entity becomes `ACAD_PROXY_ENTITY` with its class, picture and data. An unknown custom object becomes `ACAD_PROXY_OBJECT`. A proxy with binary data can retain its class from DXF. R11/R12 DWG and R12 DXF can carry a small opaque proxy without a preview as an empty block reference. Its `CADAVER` XDATA holds class names, bit lengths, payload and references. This preserves data without drawing a substitute. It does not restore the original object automatically. R10 has no XDATA. Built-in records without an output representation, including some fields, render settings, page setups and cell style maps, can be lost.
 
 **DXF output.** A DWG can supply named and extension dictionaries, variables, scales, groups, draw order, plot style names and supported annotation contexts. Check styles, dynamic blocks and associations in a second reader. DXF omissions have less complete reporting than DWG.
 
@@ -155,7 +155,7 @@ Call `Drawing.open_plot` and `Drawing.export_model` for the same result in Blood
 
 In Blood, use `solid.scene.read`, then `to_document` and `Drawing.from_import`. Supply the side files named by `obj_libraries` and `gltf_files` from the input folder or its subfolders.
 
-STEP (`.step` or `.stp`) uses the AP242 triangles in `TRIANGULATED_SURFACE_SET` and `TRIANGULATED_FACE`. Without triangles, `from_step` reads AP203 and AP214 faceted and manifold solids with planar faces and straight edges, including holes. Assemblies, mixed units and curved solids without tessellation are unsupported.
+STEP (`.step` or `.stp`) uses the AP242 triangles in `TRIANGULATED_SURFACE_SET` and `TRIANGULATED_FACE`. Without triangles, `from_step` reads AP203 and AP214 faceted and manifold solids with planar faces and straight edges, including holes. It also meshes `EXTRUDED_FACE_SOLID` from a planar straight-edged face, its holes, direction and depth. Assemblies, mixed units and untessellated curved solids remain unsupported.
 
 | Format | Unit | Up axis |
 | --- | --- | --- |
@@ -193,9 +193,9 @@ In Blood, build a `solid.scene.Scene` with a mesh reader or with `from_blocks`, 
 
 `cadaver query plan.dwg 0 0 100 100 --handles` returns hexadecimal handles and a revision. Pass both to `edit` with `--handle` and `--revision` to catch a changed input. The revision combines byte length and CRC32 of the unlocked drawing. It can collide.
 
-`query plan.dwg --text Pump` searches raw TEXT and MTEXT values, case sensitive. `query plan.dwg --near A1 5` ranks five nonzero lines under the same owner. A zero gap means two endpoints touch. A zero sine means parallel or opposed directions. Distances use drawing units.
+`query plan.dwg --text Pump` searches raw TEXT, MTEXT and ATTRIB values, case sensitive. `query plan.dwg --near A1 5` ranks five nonzero lines under the same owner. A zero gap means two endpoints touch. A zero sine means parallel or opposed directions. Distances use drawing units.
 
-`cadaver audit part.step` checks a mesh without exporting it. It reports triangle area, boundary edges, inconsistent winding, nonmanifold edges and degenerate triangles. Read signed volume only when `clean` is true. This test cannot detect every self-intersection or prove a solid is manufacturable.
+`cadaver audit part.step` checks a mesh without exporting it. It reports triangle area, boundary edges, inconsistent winding, nonmanifold edges, disconnected fans at one vertex (`pinched`) and degenerate triangles. Read signed volume only when `clean` is true. This test cannot detect every self-intersection or prove a solid is manufacturable.
 
 ## Editing from the command line
 
@@ -203,7 +203,7 @@ In Blood, build a `solid.scene.Scene` with a mesh reader or with `from_blocks`, 
 
 A DXF is edited as text. Only the groups an operation changes are rewritten, so linetypes, extended data and records Cadaver does not model stay byte for byte, and new handles move `$HANDSEED` forward. Changed numbers are written with every digit they need. Extended data follows the edit as AutoCAD defines it: a world position (1011) moves with the entity, a world displacement (1012) is scaled, rotated and mirrored, a world direction (1013) is rotated and mirrored, and a distance (1041) or scale factor (1042) is scaled. A deleted or exploded entity takes the objects its extension dictionary owns with it. In a DXF output a copy gets its own copy of them. A DWG input is first converted to DXF exactly as `convert` does, and is refused when that conversion would lose a record.
 
-A DWG edit preserves the selected handle. A copy gets a new one without its source reactors or extension dictionary. R10 to R12 patches cover the main record stream. They reject selected records with unsupported embedded data and size changes that could shift jumps, sequence ends or viewport references. Later releases update object and block records, the handle map and the next handle. R2007 repacks the affected sections.
+A DWG edit preserves the selected handle. A copy gets a new one without its source reactors or extension dictionary. R10 to R12 patches cover the main record stream. They reject selected records with unsupported embedded data and size changes that could shift jumps, sequence ends or viewport references. Later releases update object and block records, the handle map and the next handle. R2007 repacks the affected sections and moves stored annotation scales with the object.
 
 Lines, circles, arcs, points, ellipses, lightweight polylines, 2D and 3D polylines with their vertices, TEXT, MTEXT, inserts with their attributes, hatches, leaders, dimensions, solids, traces, 3D faces, rays, construction lines and splines can be rewritten. A copied hatch is no longer tied to the objects it was drawn from. A moved or rotated dimension takes the entities of its picture block with it, in DXF and in DWG. `explode` writes DWG for inserts, lightweight polylines, solids and 3D faces. Their parts keep the common properties of the source, and block members on layer `0` or set ByBlock take them from the insert. The result is read back and every entity has to match the DXF result of the same edit, or nothing is written. Use DXF for other explosions.
 

@@ -87,8 +87,30 @@ const scoop = {
 };
 writeFileSync(join(folder, "cadaver.json"), JSON.stringify(scoop, null, 4) + "\n");
 
+const winget = `PackageIdentifier: ArcheeStudio.Cadaver
+PackageVersion: ${version}
+PackageLocale: en-US
+Publisher: Archee Studio
+PackageName: Cadaver
+PackageUrl: ${HOME}
+License: MPL-2.0
+ShortDescription: ${ABOUT}
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: ${windows}\\cadaver.exe
+        PortableCommandAlias: cadaver
+    InstallerUrl: ${link(archive)}
+    InstallerSha256: ${sum(archive).toUpperCase()}
+ManifestType: singleton
+ManifestVersion: 1.9.0
+`;
+writeFileSync(join(folder, "ArcheeStudio.Cadaver.yaml"), winget);
+
 const archives = readdirSync(folder)
-  .filter((name) => /\.(tar\.gz|zip|whl)$/.test(name))
+  .filter((name) => /\.(tar\.gz|zip|whl|deb|rpm|tgz|yaml|json|rb)$/.test(name))
   .sort();
 const lines = archives.map((name) => `${sum(name)}  ${name}`).join("\n") + "\n";
 writeFileSync(join(folder, "checksums.txt"), lines);

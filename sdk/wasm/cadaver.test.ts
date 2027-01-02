@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { cadaver, worker } from "./cadaver.js";
+import { cadaver, worker, pool } from "./cadaver.js";
 
 const bytes = new TextEncoder().encode("0\nSECTION\n2\nENTITIES\n0\nLINE\n5\n20\n8\n0\n10\n1\n20\n2\n11\n4\n21\n6\n0\nENDSEC\n0\nEOF\n");
 const failure = (task: Promise<unknown>) => task.then(() => "", error => error.message);
@@ -102,4 +102,90 @@ test("restarting a worker reuses the compiled module with fresh memory", async (
   expect(await second.stats()).toEqual(initial);
   await using next = await second.open(bytes);
   expect(await next.png(480, 360, 0x181a1fff)).toEqual(plot);
+});
+
+test("bounded pool isolates edits and returns slots on failure and double disposal", async () => {
+  await using engine = await pool(await wasm(), { size: 2, maxInput: bytes.length, maxPixels: 1024 });
+  expect(await failure(engine.open(new Uint8Array(bytes.length + 1)))).toContain("budget");
+  expect(await failure(engine.open(new Uint8Array()))).toBeTruthy();
+  const [a, b] = await Promise.all([engine.open(bytes), engine.open(bytes)]);
+  expect(await failure(engine.open(bytes))).toContain("busy");
+  expect(await failure(a.png(33, 32))).toContain("budget");
+  expect(await failure(b.query([2, 0, 0], [1, 0, 0]))).toContain("XYZ");
+  expect(await failure(b.entities("", "", -1))).toContain("page");
+  await a.edit({ op: "move", args: [1, 2], handles: ["20"] });
+  expect((await a.entities("LINE")).entities[0].start).toEqual([2, 4, 0]);
+  expect((await b.entities("", "0")).entities[0].start).toEqual([1, 2, 0]);
+  await a.close();
+  await using c = await engine.open(bytes);
+  await a.close();
+  expect(await failure(engine.open(bytes))).toContain("busy");
+  expect((await c.entities("LINE", "", 1)).returned).toBe(0);
+  await b.close();
+});
+
+import { view } from "./view.js";
+
+test("line views pick the segment, cull by bounds and retain a snapshot", async () => {
+  using engine = await cadaver(await wasm());
+  using doc = engine.open(bytes);
+  using snapshot = await view(doc);
+  expect(snapshot.backend).toBe("cpu");
+  doc.edit({ op: "move", args: [10, 0], handles: ["20"] });
+  using moved = await view(doc);
+  expect(await snapshot.query(1, 6, 1, 6)).toEqual(["20"]);
+  expect(await snapshot.pick(1, 6, 1)).toBeNull();
+  expect(await snapshot.pick(2.5, 4, 0)).toBe("20");
+  expect(await moved.pick(2.5, 4, 0)).toBeNull();
+  expect(await moved.pick(12.5, 4, 0)).toBe("20");
+  snapshot.close();
+  expect(await failure(snapshot.pick(0, 0, 1))).toContain("closed");
+});
+
+test("stdio discovery returns handles and an image, without a file tool", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { dirname, join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "cadaver-"));
+  const file = join(dir, "line one.dxf");
+  try {
+    await Bun.write(file, bytes);
+    const frames = [
+      { id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } } },
+      { method: "notifications/initialized" },
+      { id: 2, method: "tools/list" },
+      ...["summary", "entities", "query", "audit", "png", "open", "png"].map((name, i) => ({
+        id: i + 3, method: "tools/call", params: { name, arguments:
+          name === "query" ? { min: [0, 0, -1], max: [10, 10, 1] } : i === 6 ? { width: 3000 } : {} },
+      })),
+    ];
+    const script = join(dirname(process.env.CADAVER_WASM ?? "dist/cadaver.wasm"), "mcp.js");
+    const run = Bun.spawnSync(["node", script, file], {
+      stdin: Buffer.from(frames.map(frame => JSON.stringify({ jsonrpc: "2.0", ...frame })).join("\n") + "\n"),
+    });
+    expect(run.exitCode).toBe(0);
+    const replies = run.stdout.toString().trim().split("\n").map(s => JSON.parse(s));
+    expect(replies.map(r => r.id)).toEqual([1,2,3,4,5,6,7,8,9]);
+    expect(replies[1].result.tools.map(t => t.name)).toEqual(["summary", "audit", "entities", "query", "png"]);
+    const value = i => JSON.parse(replies[i].result.content[0].text);
+    expect(value(2).entity_count).toBe(1);
+    expect(value(3).entities[0].handle).toBe("20");
+    expect(value(4)).toEqual(["20"]);
+    expect(value(5).checked_entities).toBe(1);
+    expect(replies[6].result.content[0].data).toStartWith("iVBOR");
+    expect(replies[7].error.code).toBe(-32602);
+    expect(replies[8].result.isError).toBe(true);
+  } finally { rmSync(dir, { recursive: true }); }
+});
+
+test("endpoint solver projects selected axes without editing and refreshes after a move", async () => {
+  await using engine = await worker(await wasm());
+  await using doc = await engine.open(bytes);
+  const tie = { a: "20", b: "20", axis: "x" };
+  const result = await doc.solve([tie, tie]);
+  expect(result.map(p => [p.end, p.x, p.y])).toEqual([[1, 2.5, 6], [0, 2.5, 2]]);
+  expect(await doc.bytes()).toEqual(bytes);
+  expect(await failure(doc.solve([{...tie, first: 2}]))).toContain("endpoint");
+  await doc.edit({ op: "move", args: [10, 0], handles: ["20"] });
+  expect((await doc.solve([tie, tie]))[0].x).toBe(12.5);
 });

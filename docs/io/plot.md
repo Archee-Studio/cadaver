@@ -169,7 +169,7 @@ just build cadaver wgpu
 LD_LIBRARY_PATH=examples/wgpu-plot/lib ./cadaver render-png plan.dwg plan.png 1600 1200 --renderer gpu
 ```
 
-PNG exports through the CLI and `Drawing.raster` accept 1 to 65,535 pixels per side and at most 268,435,456 pixels total. GPU exports upload the drawing once and draw tiles up to 4,096 pixels per side. Individual textures, including embedded pictures, still have a 16,384-pixel side limit. The host holds the full image.
+PNG exports through the CLI and `Drawing.raster` accept 1 to 65,535 pixels per side and at most 268,435,456 pixels total. GPU exports upload the drawing once and draw tiles up to 4,096 pixels per side. Large embedded pictures use tiles with a one-pixel filtering border. Direct device textures still have a 16,384-pixel side limit. The host holds the full image.
 
 GPU plots use a depth buffer and four samples per pixel. XY coordinates become 32-bit after centering the view. Stroke coverage, antialiasing and blending can differ from the CPU. For one export, device setup and pixel transfer can make the CPU faster.
 

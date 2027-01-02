@@ -254,3 +254,36 @@ fn short_calls() {
     let copy = cadaver_rs::open(&d.save("json").unwrap()).unwrap();
     assert_eq!(copy.bytes().unwrap(), d.bytes().unwrap());
 }
+
+#[test]
+fn construct_and_stream() -> cadaver_rs::Result<()> {
+    use cadaver_rs::Draft;
+    use std::io::Cursor;
+    let mut sketch = Draft::new();
+    let center = [0., 0., 0.];
+    assert!(sketch.text(center, 3., "pump\n0\nENDSEC").is_err());
+    assert!(sketch.circle(center, -1.).is_err());
+    assert!(sketch.line(center, [f64::NAN; 3]).is_err());
+    assert_eq!(sketch.line(center, [40., 0., 0.])?, 0x100);
+    sketch.circle(center, 10.)?;
+    sketch.arc(center, 12., [10., 50.])?;
+    sketch.point(center)?;
+    sketch.text(center, 2., "FLANGE")?;
+    let doc = sketch.finish()?;
+    assert_eq!(doc.entities(Some("TEXT"), None, 0, 1)?.returned, 1);
+    for fmt in [
+        "dwg-r10", "dwg-r11", "dwg-r12", "dwg-r13", "dwg-r14", "dwg-ac15",
+        "dwg-ac18", "dwg-ac21", "dwg-ac24", "dwg-ac27", "dwg-ac32",
+    ] {
+        let stream = Cursor::new(doc.save(fmt)?);
+        let copy = DwgReader::from_stream(stream).read()?;
+        assert_eq!(copy.summary()?.counts, doc.summary()?.counts, "{fmt}");
+    }
+    for fmt in ["dxf", "dxf-binary", "dxf-r12"] {
+        let stream = Cursor::new(doc.save(fmt)?);
+        let copy = DxfReader::from_reader(stream)?.read()?;
+        assert_eq!(copy.summary()?.counts, doc.summary()?.counts, "{fmt}");
+    }
+    assert!(DwgReader::from_stream(Cursor::new(sample_dxf())).read().is_err());
+    Ok(())
+}
