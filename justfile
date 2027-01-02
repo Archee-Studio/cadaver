@@ -54,5 +54,5 @@ version value:
 wasm out='dist':
     mkdir -p {{quote(out)}}
     blood build pkg/ffi --target wasm32-unknown-unknown --wasm-stack-size 8388608 --release --emit cdylib -o {{quote(out)}}/cadaver.wasm
-    cp sdk/wasm/cadaver.js LICENSE THIRD_PARTY_NOTICES.md {{quote(out)}}/
+    cp sdk/wasm/cadaver.js sdk/wasm/worker.js LICENSE THIRD_PARTY_NOTICES.md {{quote(out)}}/
     CADAVER_WASM={{quote(out)}}/cadaver.wasm bun test sdk/wasm

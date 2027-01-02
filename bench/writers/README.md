@@ -18,6 +18,10 @@ Medians across 8 alternating fresh processes pinned to logical CPU 2 on a 4-vCPU
 | `dxf` | 50,000 | 57.63 | 11.21 | 5.14× | 91.7 MiB | 26.7 MiB | 2.14B | 331.78M | 5.45M | 407.0K |
 | `dxf` | 100,000 | 147.31 | 25.15 | 5.86× | 174.8 MiB | 48.0 MiB | 4.27B | 666.18M | 11.65M | 793.3K |
 
+## Check a build
+
+Run `bun bench/writers/check.main.ts ./cadaver` with LibreDWG’s `dwgread` on PATH. It checks one drawing and eight edits for each of the eleven DWG targets. Exit codes 1 and 2 mean a failed check and a missing tool respectively.
+
 ## Reproduce
 
 ```sh

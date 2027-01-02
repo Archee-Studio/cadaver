@@ -83,10 +83,14 @@ fn full_roundtrip_edit_diff_save_render() {
         DwgVersion::Ac1014,
         DwgVersion::Ac1012,
         DwgVersion::R12,
+        DwgVersion::R11,
+        DwgVersion::R10,
     ] {
         let bytes = DwgWriter::to_bytes(&edited, dwg_ver).expect("save dwg");
         assert!(bytes.starts_with(b"AC"), "missing AC signature for {dwg_ver:?}");
         match dwg_ver {
+            DwgVersion::R10 => assert!(bytes.starts_with(b"AC1006")),
+            DwgVersion::R11 => assert!(bytes.starts_with(b"AC1009")),
             DwgVersion::Ac1024 => assert!(bytes.starts_with(b"AC1024")),
             DwgVersion::Ac1027 => assert!(bytes.starts_with(b"AC1027")),
             DwgVersion::Ac1032 => assert!(bytes.starts_with(b"AC1032")),

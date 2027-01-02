@@ -6,7 +6,7 @@ Decimal strings are parsed into a 64-bit significand and base-10 exponent, then 
 
 ## Window index
 
-[`Morton.build`](../pkg/model/bvh.blood) orders entity boxes by their centers. Each axis contributes 16 bits. The usual pair is XY. When X or Y is constant, Z can take its place. Ordered codes skip sorting and the second box array. One varying axis needs two byte passes, two axes need four. The tree splits on the highest differing bit and stores up to 16 boxes per leaf.
+[`Morton.build`](../../pkg/model/bvh.blood) orders entity boxes by their centers. Each axis contributes 16 bits. The usual pair is XY. When X or Y is constant, Z can take its place. Ordered codes skip sorting and the second box array. One varying axis needs two byte passes, two axes need four. The tree splits on the highest differing bit and stores up to 16 boxes per leaf.
 
 For n fixed-size bounds, construction takes Θ(n) time and space. Reading the bounds alone costs Ω(n). After construction a disjoint window or one containing the root takes Θ(1). Overlapping boxes can force Θ(n) visits. Subtree counts and next-node links keep traversal space at Θ(1). See [range counting](https://arxiv.org/pdf/1603.02063#page=16).
 
@@ -20,7 +20,7 @@ Tab order sorts by signed position and then input index. Ordered tabs take Θ(n)
 
 A triangle intersects each row at two edges. Evaluate both from their lower endpoint and fill pixel centers in a half-open interval. Adjacent triangles share the same crossing. For h clipped rows and p painted pixels, time is Θ(h + p) and scratch space Θ(1).
 
-For n glyphs with u distinct font, size and character combinations, atlas copies cost O(u b) for at most b pixels per bitmap. Lookup and placement take expected O(n) time. Each [GPU tile](plot.md#on-the-graphics-card) redraws the batch. Smaller render targets save device memory at the cost of extra draws.
+For n glyphs with u distinct font, size and character combinations, atlas copies cost O(u b) for at most b pixels per bitmap. Lookup and placement take expected O(n) time. Each [GPU tile](../io/plot.md#on-the-graphics-card) redraws the batch. Smaller render targets save device memory at the cost of extra draws.
 
 ## SIMD 2-stage DXF scanner (`pkg/dxf/simd.blood`)
 
@@ -85,7 +85,7 @@ a direct scan. A 5,007-vertex solid with a rectangular hole has filled area
 
 A child transform subtracts the block base point before scaling. Column and row spacing apply before rotation and the change of coordinate system. The caller supplies the outer transform. A copy stops after eight million visits or before overflowing a handle. Arrays above one million cells are skipped. Inspect `expansion_limit_hit`, `depth_limit_hit` and `cycle_detected` before using a partial result.
 
-With expected constant-time map operations and bounded names, the index costs O(B + N) time and space for B definitions and N input entities. Traversal adds O(V + P) time for V expanded member visits and P copied payload elements, and O(D) stack space for depth D. V can exceed N when references repeat. The [Linux benchmark](../bench/nested/README.md) includes indexing. The copy operation flattens base geometry.
+With expected constant-time map operations and bounded names, the index costs O(B + N) time and space for B definitions and N input entities. Traversal adds O(V + P) time for V expanded member visits and P copied payload elements, and O(D) stack space for depth D. V can exceed N when references repeat. The [Linux benchmark](../../bench/nested/README.md) includes indexing. The copy operation flattens base geometry.
 
 ## Conics under affine transforms
 
@@ -149,4 +149,4 @@ The model plot leaves paper layouts out. A layout plot keeps them.
 
 ## Catalogs
 
-Seven AEC catalogs hold 10,156 word positions. Direct indexing takes Θ(1). A second dictionary lookup saved space in a standalone build but slowed random reads. Tests check every [span and substitution](../pkg/aec/words_tests.blood). For R2007 and later, the writer counts UTF-16 units, then writes them directly. That costs Θ(b) time for b input bytes and Θ(1) temporary space beyond the output.
+Seven AEC catalogs hold 10,156 word positions. Direct indexing takes Θ(1). A second dictionary lookup saved space in a standalone build but slowed random reads. Tests check every [span and substitution](../../pkg/aec/words_tests.blood). For R2007 and later, the writer counts UTF-16 units, then writes them directly. That costs Θ(b) time for b input bytes and Θ(1) temporary space beyond the output.

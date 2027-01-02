@@ -216,6 +216,8 @@ impl From<u8> for DrawingFormat {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DwgVersion {
+    R10,
+    R11,
     R12,
     Ac1012,
     Ac1014,
@@ -230,6 +232,8 @@ pub enum DwgVersion {
 impl DwgVersion {
     pub fn as_format_str(self) -> &'static str {
         match self {
+            Self::R10 => "dwg-r10",
+            Self::R11 => "dwg-r11",
             Self::R12 => "dwg-r12",
             Self::Ac1012 => "dwg-r13",
             Self::Ac1014 => "dwg-r14",

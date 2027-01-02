@@ -1,5 +1,6 @@
 namespace dwg.write
 
+priv const R10_START: u32 = 0x512u32
 priv const HEADER_VARS_END: u64 = 0x6BDu64
 priv const ENTITIES_START: u32 = 0x6CFu32
 priv const ENTITIES_BEGIN: [u8; 16] = [
@@ -125,8 +126,8 @@ priv const TBL_VX_BEGIN: [u8; 16] = [
     0x2Bu8, 0x7Du8, 0x74u8, 0x55u8, 0x05u8, 0xF1u8, 0x44u8, 0x7Fu8,
 ]
 priv const TBL_VX_END: [u8; 16] = [
-    0x1Fu8, 0x35u8, 0xC9u8, 0x83u8, 0x11u8, 0x8Au8, 0x79u8, 0x0Du8,
-    0x48u8, 0x28u8, 0x8Bu8, 0xAAu8, 0xFAu8, 0x0Eu8, 0xBBu8, 0x80u8,
+    0x1Fu8, 0x35u8, 0xC9u8, 0x83u8, 0x31u8, 0x18u8, 0xA7u8, 0x90u8,
+    0xD4u8, 0x82u8, 0x8Bu8, 0xAAu8, 0xFAu8, 0x0Eu8, 0xBBu8, 0x80u8,
 ]
 
 @derive(Copy)
@@ -138,6 +139,9 @@ struct TableLocator {
 }
 
 struct HandleGen {
+    r10: bool = false
+    preferred: u64 = 0u64
+    reserved: Map<u64, u8> = Map.new<u64, u8>()
     next: u64 = 1u64
     paper: bool = false
     spaced: bool = true
@@ -337,7 +341,15 @@ priv fn is_layout_block(name: str) -> bool {
     false
 }
 
+priv fn reserve(mut hg: HandleGen, h: u64) {
+    if h == 0u64 || h > 0xFFFFFFFEFFFFFFFFu64 { return }
+    hg.reserved.insert(h, 1u8)
+    if h >= hg.next { hg.next = h + 1u64 }
+}
+
 priv fn alloc_handle(mut hg: HandleGen) -> u64 {
+    let wanted = std.mem.take(mut hg.preferred)
+    if wanted != 0u64 && hg.reserved.remove(wanted) is .Some(_) { return wanted }
     let h: u64 = hg.next
     hg.next = hg.next + 1u64
     h
@@ -673,7 +685,7 @@ priv fn begin_entity(
     let flag: u8 = flag_extra | 0x20u8
     let has_color: bool = color_aci != 256i16 && color_aci >= 0i16 && color_aci <= 255i16
     let has_elev: bool = !is3d && elevation != 0.0
-    let paper: bool = (hg.spaced && (ent_flags & 1u16) != 0u16) || hg.paper
+    let paper = !hg.r10 && ((hg.spaced && (ent_flags & 1u16) != 0u16) || hg.paper)
     let data = std.mem.take(mut hg.data)
     if has_color {
         flag = flag | 0x01u8
@@ -686,7 +698,8 @@ priv fn begin_entity(
         flag = flag | 0x40u8
     }
     if thickness != 0.0 { flag = flag | 8u8 }
-    if hg.linetype >= 0i16 { flag = flag | 2u8 }
+    let styled = hg.linetype >= 0i16 && (!hg.r10 || hg.linetype < 255i16 || hg.linetype == 32766i16)
+    if styled { flag = flag | 2u8 }
     rec.push(kind)
     rec.push(flag)
     push_u16_le(mut rec, 0u16)
@@ -702,7 +715,10 @@ priv fn begin_entity(
     if has_color {
         rec.push(color_aci.to_u8())
     }
-    if hg.linetype >= 0i16 { push_i16_le(mut rec, hg.linetype) }
+    if styled {
+        if hg.r10 { rec.push(if hg.linetype == 32766i16 { 255u8 } else { hg.linetype.to_u8() }) }
+        else { push_i16_le(mut rec, hg.linetype) }
+    }
     if has_elev {
         push_finite(mut rec, elevation)
     }
@@ -711,13 +727,13 @@ priv fn begin_entity(
     rec
 }
 
-priv fn finish_entity(mut out: Vec<u8>, mut rec: Vec<u8>) {
-    let total_sz: u64 = rec.len() + 2u64
+priv fn finish_entity(mut out: Vec<u8>, mut rec: Vec<u8>, r10: bool) {
+    let total_sz = rec.len() + (if r10 { 0u64 } else { 2u64 })
     if total_sz > 65535u64 {
         return
     }
     set_u16_le(mut rec, 2u64, total_sz.to_u16())
-    finalize_crc16(mut rec)
+    if !r10 { finalize_crc16(mut rec) }
     append_bytes(mut out, rec.view_of())
 }
 
@@ -777,7 +793,7 @@ priv fn emit_text_entity(
         push_finite(mut rec, layout.nz)
     }
     if (opts & 256u16) != 0u16 { rec.push(valign.to_u8()) }
-    finish_entity(mut out, mut rec)
+    finish_entity(mut out, mut rec, hg.r10)
 }
 
 priv fn emit_mtext_as_text(
@@ -920,11 +936,11 @@ priv fn encode_blocks_section(
             y = s.plan.records[slot].base_point.y
             z = s.plan.records[slot].base_point.z
         }
-        let brec: Vec<u8> = begin_entity(12u8, 0u8, 0i16, 4u16, 256i16, 0u16, z, 0.0, false, mut hg)
+        let brec: Vec<u8> = begin_entity(12u8, 0u8, 0i16, if hg.r10 { 0u16 } else { 4u16 }, 256i16, 0u16, z, 0.0, false, mut hg)
         push_finite(mut brec, x)
         push_finite(mut brec, y)
-        push_len_str(mut brec, name)
-        finish_entity(mut out, mut brec)
+        if !hg.r10 { push_len_str(mut brec, name) }
+        finish_entity(mut out, mut brec, hg.r10)
 
         if slots.lookup(name) is .Some(slot) {
             encode_entities(mut out, d, ext, tables, s, slot + 1u64, 0x40000000u32, mut hg)
@@ -932,7 +948,7 @@ priv fn encode_blocks_section(
         hg.paper = false
         hg.linetype = -1i16
         let erec: Vec<u8> = begin_entity(13u8, 0u8, 0i16, 0u16, 256i16, 0u16, 0.0, 0.0, false, mut hg)
-        finish_entity(mut out, mut erec)
+        finish_entity(mut out, mut erec, hg.r10)
         i = i + 1u64
     }
     (out, offsets)
@@ -980,7 +996,7 @@ priv fn emit_attribute(
         push_finite(mut rec, nz)
     }
     if (opts & 512u16) != 0u16 { rec.push(valign.to_u8()) }
-    finish_entity(mut out, mut rec)
+    finish_entity(mut out, mut rec, hg.r10)
 }
 
 priv fn emit_vertex(
@@ -1009,7 +1025,7 @@ priv fn emit_vertex(
     if vertex_flags != 0u16 { rec.push((vertex_flags & 255u16).to_u8()) }
     if tangent != 0.0 { push_finite(mut rec, tangent * DEG_TO_RAD) }
     for k in 0u64..4u64 { if face[k] != 0i16 { push_i16_le(mut rec, face[k]) } }
-    finish_entity(mut out, mut rec)
+    finish_entity(mut out, mut rec, hg.r10)
 }
 
 priv fn emit_polyline(
@@ -1057,12 +1073,13 @@ priv fn emit_polyline(
     if (opts & 64u16) != 0u16 { push_u16_le(mut rec, p.m_smooth[i]) }
     if (opts & 128u16) != 0u16 { push_u16_le(mut rec, p.n_smooth[i]) }
     if (opts & 256u16) != 0u16 { push_u16_le(mut rec, p.smooth_type[i].to_u16()) }
-    finish_entity(mut out, mut rec)
+    finish_entity(mut out, mut rec, hg.r10)
     let v = ext.poly_verts.view_of()
     let held = hg.linetype
     for k in first..first + count {
         let own = if v.layer[k] == model.extended.SAME_LAYER { layer_idx } else { map_layer_idx(tables, v.layer[k]) }
-        let style = linetype_index(d, ext, tables, v.handle[k])
+        hg.preferred = v.handle[k]
+        let style = linetype_index(d, ext, tables, hg.preferred)
         hg.linetype = if style >= 0i16 { style } else { held }
         emit_vertex(mut out, mut hg, own, p.color_aci[i], p.flags[i], v.x[k], v.y[k],
             if form == model.extended.POLY_2D { p.elevation[i] } else { v.z[k] },
@@ -1071,7 +1088,8 @@ priv fn emit_polyline(
     let f = ext.poly_faces.view_of()
     for k in face..face + faces {
         let own = if f.layer[k] == model.extended.SAME_LAYER { layer_idx } else { map_layer_idx(tables, f.layer[k]) }
-        let style = linetype_index(d, ext, tables, f.handle[k])
+        hg.preferred = f.handle[k]
+        let style = linetype_index(d, ext, tables, hg.preferred)
         hg.linetype = if style >= 0i16 { style } else { held }
         emit_vertex(mut out, mut hg, own, f.color_aci[k], p.flags[i], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 128u16, 0.0, false,
             [f.index1[k], f.index2[k], f.index3[k], f.index4[k]])
@@ -1082,7 +1100,7 @@ priv fn emit_polyline(
     let srec = begin_entity(17u8, 0u8, layer_idx, 0u16, p.color_aci[i], p.flags[i], 0.0, 0.0, false, mut hg)
     hg.linetype = linetype
     push_u32_le(mut srec, address)
-    finish_entity(mut out, mut srec)
+    finish_entity(mut out, mut srec, hg.r10)
 }
 
 priv fn push_xyz(mut rec: Vec<u8>, x: f64, y: f64, z: f64) {
@@ -1111,7 +1129,7 @@ priv fn emit_dimension(mut out: Vec<u8>, mut hg: HandleGen, ext: model.extended.
     if v.oblique[i] != 0.0 && kind == 0u8 { opts = opts | 512u16 }
     if v.text_rotation[i] != 0.0 { opts = opts | 1024u16 }
     if is_non_default_normal(v.nx[i], v.ny[i], v.nz[i]) { opts = opts | 0x4000u16 }
-    if style > 0i16 { opts = opts | 0x8000u16 }
+    if !hg.r10 && style > 0i16 { opts = opts | 0x8000u16 }
     let elevation = if kind == 3u8 { 0.0 } else { v.text_z[i] }
     let rec = begin_entity(23u8, 0u8, map_layer_idx(tables, v.layer[i]), opts, v.color_aci[i], v.flags[i], elevation, 0.0, false, mut hg)
     push_i16_le(mut rec, block)
@@ -1137,7 +1155,7 @@ priv fn emit_dimension(mut out: Vec<u8>, mut hg: HandleGen, ext: model.extended.
     if (opts & 1024u16) != 0u16 { push_finite(mut rec, v.text_rotation[i] * DEG_TO_RAD) }
     if (opts & 0x4000u16) != 0u16 { push_xyz(mut rec, v.nx[i], v.ny[i], v.nz[i]) }
     if (opts & 0x8000u16) != 0u16 { push_i16_le(mut rec, style) }
-    finish_entity(mut out, mut rec)
+    finish_entity(mut out, mut rec, hg.r10)
 }
 
 priv fn dimstyle_index(tables: R12TablesOut, name: str) -> i16 {
@@ -1191,7 +1209,7 @@ priv fn emit_r12_shape(mut out: Vec<u8>, mut hg: HandleGen, ext: model.extended.
     if (opts & 2u16) != 0u16 { rec.push(style_idx.to_u8()) }
     if (opts & 4u16) != 0u16 { push_finite(mut rec, s.rel_x_scale[i]) }
     if (opts & 8u16) != 0u16 { push_finite(mut rec, s.oblique[i] * DEG_TO_RAD) }
-    finish_entity(mut out, mut rec)
+    finish_entity(mut out, mut rec, hg.r10)
 }
 
 priv fn find_mview_range(values: [model.xdata.Value]) -> (u64, u64) {
@@ -1333,7 +1351,7 @@ priv fn emit_viewport(mut out: Vec<u8>, mut hg: HandleGen, d: model.doc.CadDocum
     push_finite(mut rec, v.width[i])
     push_finite(mut rec, v.height[i])
     push_i16_le(mut rec, v.vp_id[i])
-    finish_entity(mut out, mut rec)
+    finish_entity(mut out, mut rec, hg.r10)
 }
 
 priv fn encode_entities(
@@ -1357,7 +1375,8 @@ priv fn encode_entities(
         let owner = d.entity_owner(kind, idx)
         hg.paper = scope == 0u64 && model.blocks.is_paper(s.sheet, owner)
         hg.linetype = linetype_index(d, ext, tables, d.handle_at(ord))
-        hg.data = packed(d, tables, d.handle_at(ord))
+        hg.preferred = d.handle_at(ord)
+        if !hg.r10 { hg.data = packed(d, tables, hg.preferred) }
 
         if kind == model.kind.LINE {
             let layer_idx: i16 = map_layer_idx(tables, d.lines.view_of().layer[idx])
@@ -1375,7 +1394,7 @@ priv fn encode_entities(
                 push_finite(mut rec, p.ny[idx])
                 push_finite(mut rec, p.nz[idx])
             }
-            finish_entity(mut out, mut rec)
+            finish_entity(mut out, mut rec, hg.r10)
         } else if kind == model.kind.POINT {
             let layer_idx: i16 = map_layer_idx(tables, d.points.view_of().layer[idx])
             let p = d.points.view_of()
@@ -1391,7 +1410,7 @@ priv fn encode_entities(
                 push_finite(mut rec, p.nz[idx])
             }
             if (opts & 2u16) != 0u16 { push_finite(mut rec, p.x_axis_angle[idx] * DEG_TO_RAD) }
-            finish_entity(mut out, mut rec)
+            finish_entity(mut out, mut rec, hg.r10)
         } else if kind == model.kind.CIRCLE {
             let layer_idx: i16 = map_layer_idx(tables, d.circles.view_of().layer[idx])
             let nx: f64 = d.circles.view_of().nx[idx]
@@ -1408,7 +1427,7 @@ priv fn encode_entities(
                 push_finite(mut rec, ny)
                 push_finite(mut rec, nz)
             }
-            finish_entity(mut out, mut rec)
+            finish_entity(mut out, mut rec, hg.r10)
         } else if kind == model.kind.ARC {
             let layer_idx: i16 = map_layer_idx(tables, d.arcs.view_of().layer[idx])
             let nx: f64 = d.arcs.view_of().nx[idx]
@@ -1427,7 +1446,7 @@ priv fn encode_entities(
                 push_finite(mut rec, ny)
                 push_finite(mut rec, nz)
             }
-            finish_entity(mut out, mut rec)
+            finish_entity(mut out, mut rec, hg.r10)
         } else if kind == model.kind.TEXT {
             let layer_idx: i16 = map_layer_idx(tables, d.texts.view_of().layer[idx])
             let style_idx: i16 = map_style_idx(tables, d.texts.view_of().style[idx])
@@ -1465,7 +1484,7 @@ priv fn encode_entities(
                 push_finite(mut rec,p.ny[idx])
                 push_finite(mut rec,p.nz[idx])
             }
-            finish_entity(mut out, mut rec)
+            finish_entity(mut out, mut rec, hg.r10)
         } else if kind == model.kind.FACE3D {
             let layer_idx: i16 = map_layer_idx(tables, d.solids.view_of().layer[idx])
             let mask = d.solids.view_of().invisible_edges[idx]
@@ -1484,7 +1503,7 @@ priv fn encode_entities(
             push_finite(mut rec, d.solids.view_of().y4[idx])
             push_finite(mut rec, d.solids.view_of().z4[idx])
             if mask != 0u16 { push_u16_le(mut rec, mask) }
-            finish_entity(mut out, mut rec)
+            finish_entity(mut out, mut rec, hg.r10)
         } else if kind == model.kind.INSERT {
             let blk_idx: i16 = map_block_idx(tables, d.inserts.view_of().block_name[idx])
             if blk_idx >= 0i16 {
@@ -1524,11 +1543,12 @@ priv fn encode_entities(
                     push_finite(mut rec, pattern.ny)
                     push_finite(mut rec, pattern.nz)
                 }
-                finish_entity(mut out, mut rec)
+                finish_entity(mut out, mut rec, hg.r10)
                 if attached && s.attributes.get_view(original) is .Some(list) {
                     let a = ext.attribs.view_of()
                     for j in list {
-                        hg.linetype = linetype_index(d, ext, tables, a.handle[j])
+                        hg.preferred = a.handle[j]
+                        hg.linetype = linetype_index(d, ext, tables, hg.preferred)
                         emit_attribute(
                             mut out, mut hg, map_layer_idx(tables, a.layer[j]), a.color_aci[j], a.flags[j],
                             map_style_idx(tables, a.style[j]), a.x[j], a.y[j], a.z[j], a.height[j], a.value[j], "", false,
@@ -1539,7 +1559,7 @@ priv fn encode_entities(
                     hg.linetype = -1i16
                     let srec: Vec<u8> = begin_entity(17u8, 0u8, layer_idx, 0u16, 256i16, d.inserts.view_of().flags[idx], 0.0, 0.0, false, mut hg)
                     push_u32_le(mut srec, insert_addr)
-                    finish_entity(mut out, mut srec)
+                    finish_entity(mut out, mut srec, hg.r10)
                 }
             }
         } else if kind == model.kind.LWPOLYLINE {
@@ -1574,7 +1594,7 @@ priv fn encode_entities(
                     push_finite(mut prec, p.ny[idx])
                     push_finite(mut prec, p.nz[idx])
                 }
-                finish_entity(mut out, mut prec)
+                finish_entity(mut out, mut prec, hg.r10)
 
                 let vi: u64 = 0u64
                 while vi < safe_vlen {
@@ -1592,23 +1612,25 @@ priv fn encode_entities(
                     if (vopts & 1u16) != 0u16 { push_finite(mut vrec, sw) }
                     if (vopts & 2u16) != 0u16 { push_finite(mut vrec, ew) }
                     if (vopts & 4u16) != 0u16 { push_finite(mut vrec, bulge) }
-                    finish_entity(mut out, mut vrec)
+                    finish_entity(mut out, mut vrec, hg.r10)
                     vi = vi + 1u64
                 }
 
                 let srec: Vec<u8> = begin_entity(17u8, 0u8, layer_idx, 0u16, color_aci, eflags, 0.0, 0.0, false, mut hg)
                 push_u32_le(mut srec, poly_addr)
-                finish_entity(mut out, mut srec)
+                finish_entity(mut out, mut srec, hg.r10)
             }
         } else if kind == model.kind.RAW {
             if s.targets.lookup(d.handle_at(ord)) is .Some(t) {
                 if t.kind == model.kind.POLYLINE { emit_polyline(mut out, mut hg, d, ext, tables, t.row, base_addr) }
                 else if t.kind == model.kind.DIMENSION { emit_dimension(mut out, mut hg, ext, tables, t.row) }
                 else if t.kind == model.kind.SHAPE { emit_r12_shape(mut out, mut hg, ext, tables, t.row) }
-                else if t.kind == model.kind.VIEWPORT { emit_viewport(mut out, mut hg, d, ext, tables, frozen_indices(d, ext, tables, t.row).view_of(), t.row) }
+                else if !hg.r10 && t.kind == model.kind.VIEWPORT { emit_viewport(mut out, mut hg, d, ext, tables, frozen_indices(d, ext, tables, t.row).view_of(), t.row) }
             }
         }
     }
+    hg.preferred = 0u64
+    let _ = std.mem.take(mut hg.data)
     let defs = ext.attdefs.view_of()
     let count: u64 = match s.definitions.get_view(scope) { .Some(held) => held.len(), .None => 0u64 }
     let k = 0u64
@@ -1617,7 +1639,8 @@ priv fn encode_entities(
         k = k + 1u64
         let owner = defs.owner[i]
         hg.paper = scope == 0u64 && model.blocks.is_paper(s.sheet, owner)
-        hg.linetype = linetype_index(d, ext, tables, defs.handle[i])
+        hg.preferred = defs.handle[i]
+        hg.linetype = linetype_index(d, ext, tables, hg.preferred)
         emit_attribute(
             mut out, mut hg, map_layer_idx(tables, defs.layer[i]), defs.color_aci[i], defs.flags[i],
             map_style_idx(tables, defs.style[i]), defs.x[i], defs.y[i], defs.z[i], defs.height[i], defs.default_value[i], defs.prompt[i], true,
@@ -1628,55 +1651,57 @@ priv fn encode_entities(
     hg.linetype = -1i16
 }
 
-priv fn push_table_header(flags: u8, name: str) -> Vec<u8> {
+priv fn push_table_header(flags: u8, name: str, r10: bool) -> Vec<u8> {
     let rec: Vec<u8> = Vec.with_capacity<u8>(64u64)
     rec.push(flags)
     push_fixed_str(mut rec, name, 32u64)
-    push_i16_le(mut rec, -1i16)
+    if !r10 { push_i16_le(mut rec, -1i16) }
     rec
 }
 
-priv fn encode_block_table(tables: R12TablesOut, blk_offsets: Vec<u32>) -> Vec<u8> {
+priv fn encode_block_table(tables: R12TablesOut, blk_offsets: Vec<u32>, r10: bool) -> Vec<u8> {
     let out: Vec<u8> = Vec.new<u8>()
     let n: u64 = tables.blocks.len()
     let i: u64 = 0u64
     while i < n {
         let anonymous = tables.blocks[i].len() > 0u64 && tables.blocks[i].byte(0u64) == 42u8
-        let rec: Vec<u8> = push_table_header(if anonymous { 1u8 } else { 0u8 }, tables.blocks[i])
+        let rec: Vec<u8> = push_table_header(if anonymous { 1u8 } else { 0u8 }, tables.blocks[i], r10)
         let off: u32 = if i < blk_offsets.len() { blk_offsets[i] } else { 0u32 }
         push_u32_le(mut rec, off | 0x40000000u32)
-        push_i16_le(mut rec, i.to_i16())
-        push_i16_le(mut rec, 0i16)
-        finalize_crc16(mut rec)
+        if !r10 {
+            push_i16_le(mut rec, i.to_i16())
+            push_i16_le(mut rec, 0i16)
+            finalize_crc16(mut rec)
+        }
         append_bytes(mut out, rec.view_of())
         i = i + 1u64
     }
     out
 }
 
-priv fn encode_layer_table(tables: R12TablesOut) -> Vec<u8> {
+priv fn encode_layer_table(tables: R12TablesOut, r10: bool) -> Vec<u8> {
     let out: Vec<u8> = Vec.new<u8>()
     let n: u64 = tables.layers.len()
     let i: u64 = 0u64
     while i < n {
         let lay: LayerEntry = tables.layers[i]
-        let rec: Vec<u8> = push_table_header(lay.flags, lay.name)
+        let rec: Vec<u8> = push_table_header(lay.flags, lay.name, r10)
         push_i16_le(mut rec, lay.color_raw)
         push_i16_le(mut rec, lay.ltype_idx)
-        finalize_crc16(mut rec)
+        if !r10 { finalize_crc16(mut rec) }
         append_bytes(mut out, rec.view_of())
         i = i + 1u64
     }
     out
 }
 
-priv fn encode_style_table(tables: R12TablesOut) -> Vec<u8> {
+priv fn encode_style_table(tables: R12TablesOut, r10: bool) -> Vec<u8> {
     let out: Vec<u8> = Vec.new<u8>()
     let n: u64 = tables.styles.len()
     let i: u64 = 0u64
     while i < n {
         let st: StyleEntry = tables.styles[i]
-        let rec: Vec<u8> = push_table_header(st.flags, st.name)
+        let rec: Vec<u8> = push_table_header(st.flags, st.name, r10)
         push_finite(mut rec, st.height)
         push_finite(mut rec, st.width_factor)
         push_finite(mut rec, st.oblique_rad)
@@ -1684,20 +1709,20 @@ priv fn encode_style_table(tables: R12TablesOut) -> Vec<u8> {
         push_finite(mut rec, 0.2)
         push_fixed_str(mut rec, st.font, 64u64)
         append_zeros(mut rec, 64u64)
-        finalize_crc16(mut rec)
+        if !r10 { finalize_crc16(mut rec) }
         append_bytes(mut out, rec.view_of())
         i = i + 1u64
     }
     out
 }
 
-priv fn encode_ltype_table(tables: R12TablesOut) -> Vec<u8> {
+priv fn encode_ltype_table(tables: R12TablesOut, r10: bool) -> Vec<u8> {
     let out: Vec<u8> = Vec.new<u8>()
     let n: u64 = tables.ltypes.len()
     let i: u64 = 0u64
     while i < n {
         let lt: LTypeEntry = tables.ltypes[i]
-        let rec: Vec<u8> = push_table_header(lt.flags, lt.name)
+        let rec: Vec<u8> = push_table_header(lt.flags, lt.name, r10)
         push_fixed_str(mut rec, lt.description, 48u64)
         rec.push(65u8)
         rec.push(lt.dashes.len().to_u8())
@@ -1709,15 +1734,15 @@ priv fn encode_ltype_table(tables: R12TablesOut) -> Vec<u8> {
             push_finite(mut rec, if di < lt.dashes.len() { lt.dashes[di] } else { 0.0 })
             di = di + 1u64
         }
-        finalize_crc16(mut rec)
+        if !r10 { finalize_crc16(mut rec) }
         append_bytes(mut out, rec.view_of())
         i = i + 1u64
     }
     out
 }
 
-priv fn encode_vport_table(cx: f64, cy: f64, view_h: f64) -> Vec<u8> {
-    let rec: Vec<u8> = push_table_header(0u8, "*ACTIVE")
+priv fn encode_vport_table(cx: f64, cy: f64, view_h: f64, r10: bool) -> Vec<u8> {
+    let rec: Vec<u8> = push_table_header(0u8, "*ACTIVE", r10)
     push_finite(mut rec, 0.0)
     push_finite(mut rec, 0.0)
     push_finite(mut rec, 1.0)
@@ -1751,7 +1776,7 @@ priv fn encode_vport_table(cx: f64, cy: f64, view_h: f64) -> Vec<u8> {
     push_finite(mut rec, 0.5)
     push_finite(mut rec, 0.5)
     push_finite(mut rec, 0.5)
-    finalize_crc16(mut rec)
+    if !r10 { finalize_crc16(mut rec) }
     rec
 }
 
@@ -1760,7 +1785,7 @@ priv fn encode_appid_table(tables: R12TablesOut) -> Vec<u8> {
     let n: u64 = tables.appids.len()
     let i: u64 = 0u64
     while i < n {
-        let rec: Vec<u8> = push_table_header(0u8, tables.appids[i])
+        let rec: Vec<u8> = push_table_header(0u8, tables.appids[i], false)
         finalize_crc16(mut rec)
         append_bytes(mut out, rec.view_of())
         i = i + 1u64
@@ -1773,7 +1798,7 @@ priv fn encode_dimstyle_table(tables: R12TablesOut) -> Vec<u8> {
     let n: u64 = tables.dimstyles.len()
     let i: u64 = 0u64
     while i < n {
-        let rec: Vec<u8> = push_table_header(0u8, tables.dimstyles[i])
+        let rec: Vec<u8> = push_table_header(0u8, tables.dimstyles[i], false)
         push_finite(mut rec, 1.0)
         push_finite(mut rec, 0.18)
         push_finite(mut rec, 0.0625)
@@ -1823,7 +1848,7 @@ priv fn encode_vx_table(d: model.doc.CadDocument) -> Vec<u8> {
     while i < d.tables.vx.len() {
         let vx = d.tables.vx[i]
         let flags: u8 = (vx.flags & 0x7Fu16).to_u8()
-        let rec: Vec<u8> = push_table_header(flags, vx.name)
+        let rec: Vec<u8> = push_table_header(flags, vx.name, false)
         push_u16_le(mut rec, vx.legacy_viewport_entity_address)
         push_i16_le(mut rec, vx.legacy_viewport_index)
         push_i16_le(mut rec, vx.legacy_previous_entry_index)
@@ -1837,12 +1862,21 @@ priv fn encode_vx_table(d: model.doc.CadDocument) -> Vec<u8> {
 priv fn append_table_section(
     mut table_bytes: Vec<u8>,
     base_addr: u32,
+    r10: bool,
     idx: u64,
     begin: [u8; 16],
     end: [u8; 16],
     payload: Vec<u8>,
     count: u16,
 ) -> TableLocator {
+    if r10 {
+        let address = base_addr + table_bytes.len().to_u32()
+        append_bytes(mut table_bytes, payload.view_of())
+        return TableLocator {
+            record_size: RECORD_SIZES[idx] - (if idx == 0u64 { 8u16 } else { 4u16 }),
+            count, address,
+        }
+    }
     append_bytes(mut table_bytes, begin[0..16])
     let addr: u32 = base_addr + table_bytes.len().to_u32()
     append_bytes(mut table_bytes, payload.view_of())
@@ -2000,6 +2034,14 @@ priv fn write_r12_header(
 
     if legacy is .Some(state) { put_legacy(mut hdr, state) }
     put_variables(mut hdr, drafting, times, insbase)
+    if ent_start == R10_START {
+        hdr.truncate(R10_START.to_u64())
+        hdr[1u64] = 67u8
+        hdr[5u64] = 54u8
+        hdr[0x0Bu64] = 0u8
+        set_u16_le(mut hdr, 0x11u64, 158u16)
+        return move hdr
+    }
     finalize_crc16(mut hdr)
     append_bytes(mut hdr, ENTITIES_BEGIN[0..16])
     hdr
@@ -2047,21 +2089,30 @@ pub fn r12(d: model.doc.CadDocument) -> Vec<u8> {
 
 pub fn r12_extended(d: model.doc.CadDocument, ext: model.extended.Entities) -> Vec<u8> {
     let r11 = match d.legacy_header { .Some(h) => h.r11, .None => false }
-    let start = if r11 { ENTITIES_START - 2u32 } else { ENTITIES_START }
+    legacy(d, ext, if r11 { 11u8 } else { 12u8 })
+}
+
+pub fn legacy(d: model.doc.CadDocument, ext: model.extended.Entities, release: u8) -> Vec<u8> {
+    let r10 = release == 10u8
+    let start = if r10 { R10_START } else if release == 11u8 { ENTITIES_START - 2u32 } else { ENTITIES_START }
     let tables: R12TablesOut = build_r12_tables(d)
-    let hg: HandleGen = HandleGen { next: 1u64, spaced: d.entities_section_start == 0u32 }
+    let hg = HandleGen { r10, spaced: d.entities_section_start == 0u32 }
+    for ord in 0u64..d.order_kind.len() { reserve(mut hg, d.handle_at(ord)) }
+    for h in ext.attribs.view_of().handle { reserve(mut hg, h) }
+    for h in ext.attdefs.view_of().handle { reserve(mut hg, h) }
+    for h in ext.poly_verts.view_of().handle { reserve(mut hg, h) }
+    for h in ext.poly_faces.view_of().handle { reserve(mut hg, h) }
 
     let spaces = scopes(d, ext)
     let ent_bytes: Vec<u8> = Vec.with_capacity<u8>(d.order_kind.len() * 64u64 + 64u64)
     encode_entities(mut ent_bytes, d, ext, tables, spaces, 0u64, start, mut hg)
     hg.paper = false
     let ent_end: u32 = start + ent_bytes.len().to_u32()
-    let blk_start: u32 = ent_end + 32u32
 
     let (blk_bytes, blk_offsets): (Vec<u8>, Vec<u32>) = encode_blocks_section(d, ext, tables, spaces, mut hg)
     let blk_size: u32 = blk_bytes.len().to_u32()
-    let ext_start: u32 = blk_start + blk_size + 32u32
-    let tables_start: u32 = ext_start + 16u32
+    let gap = if r10 { 0u32 } else { 16u32 }
+    let tables_start = ent_end + gap
 
     let bb: model.types.BBox3 = model.doc.CadDocument.drawing_bbox(d)
     let min_x: f64 = if bb.valid { bb.min_x } else { 0.0 }
@@ -2085,48 +2136,52 @@ pub fn r12_extended(d: model.doc.CadDocument, ext: model.extended.Entities) -> V
     let table_bytes: Vec<u8> = Vec.new<u8>()
     let locators: [TableLocator; 10] = [TableLocator {}; 10]
     locators[0u64] = append_table_section(
-        mut table_bytes, tables_start, 0u64, TBL_BLOCK_BEGIN, TBL_BLOCK_END,
-        encode_block_table(tables, blk_offsets), tables.blocks.len().to_u16(),
+        mut table_bytes, tables_start, r10, 0u64, TBL_BLOCK_BEGIN, TBL_BLOCK_END,
+        encode_block_table(tables, blk_offsets, r10), tables.blocks.len().to_u16(),
     )
     locators[1u64] = append_table_section(
-        mut table_bytes, tables_start, 1u64, TBL_LAYER_BEGIN, TBL_LAYER_END,
-        encode_layer_table(tables), tables.layers.len().to_u16(),
+        mut table_bytes, tables_start, r10, 1u64, TBL_LAYER_BEGIN, TBL_LAYER_END,
+        encode_layer_table(tables, r10), tables.layers.len().to_u16(),
     )
     locators[2u64] = append_table_section(
-        mut table_bytes, tables_start, 2u64, TBL_STYLE_BEGIN, TBL_STYLE_END,
-        encode_style_table(tables), tables.styles.len().to_u16(),
+        mut table_bytes, tables_start, r10, 2u64, TBL_STYLE_BEGIN, TBL_STYLE_END,
+        encode_style_table(tables, r10), tables.styles.len().to_u16(),
     )
     locators[3u64] = append_table_section(
-        mut table_bytes, tables_start, 3u64, TBL_LTYPE_BEGIN, TBL_LTYPE_END,
-        encode_ltype_table(tables), tables.ltypes.len().to_u16(),
+        mut table_bytes, tables_start, r10, 3u64, TBL_LTYPE_BEGIN, TBL_LTYPE_END,
+        encode_ltype_table(tables, r10), tables.ltypes.len().to_u16(),
     )
     locators[4u64] = append_table_section(
-        mut table_bytes, tables_start, 4u64, TBL_VIEW_BEGIN, TBL_VIEW_END,
+        mut table_bytes, tables_start, r10, 4u64, TBL_VIEW_BEGIN, TBL_VIEW_END,
         empty_bytes, 0u16,
     )
     locators[5u64] = append_table_section(
-        mut table_bytes, tables_start, 5u64, TBL_UCS_BEGIN, TBL_UCS_END,
+        mut table_bytes, tables_start, r10, 5u64, TBL_UCS_BEGIN, TBL_UCS_END,
         empty_bytes, 0u16,
     )
     locators[6u64] = append_table_section(
-        mut table_bytes, tables_start, 6u64, TBL_VPORT_BEGIN, TBL_VPORT_END,
-        encode_vport_table(vcx, vcy, vh), 1u16,
+        mut table_bytes, tables_start, r10, 6u64, TBL_VPORT_BEGIN, TBL_VPORT_END,
+        encode_vport_table(vcx, vcy, vh, r10), 1u16,
     )
-    locators[7u64] = append_table_section(
-        mut table_bytes, tables_start, 7u64, TBL_APPID_BEGIN, TBL_APPID_END,
-        encode_appid_table(tables), tables.appids.len().to_u16(),
-    )
-    locators[8u64] = append_table_section(
-        mut table_bytes, tables_start, 8u64, TBL_DIMSTYLE_BEGIN, TBL_DIMSTYLE_END,
-        encode_dimstyle_table(tables), tables.dimstyles.len().to_u16(),
-    )
-    locators[9u64] = append_table_section(
-        mut table_bytes, tables_start, 9u64, TBL_VX_BEGIN, TBL_VX_END,
-        encode_vx_table(d), d.tables.vx.len().to_u16(),
-    )
+    if !r10 {
+        locators[7u64] = append_table_section(
+            mut table_bytes, tables_start, false, 7u64, TBL_APPID_BEGIN, TBL_APPID_END,
+            encode_appid_table(tables), tables.appids.len().to_u16(),
+        )
+        locators[8u64] = append_table_section(
+            mut table_bytes, tables_start, false, 8u64, TBL_DIMSTYLE_BEGIN, TBL_DIMSTYLE_END,
+            encode_dimstyle_table(tables), tables.dimstyles.len().to_u16(),
+        )
+        locators[9u64] = append_table_section(
+            mut table_bytes, tables_start, false, 9u64, TBL_VX_BEGIN, TBL_VX_END,
+            encode_vx_table(d), d.tables.vx.len().to_u16(),
+        )
+    }
 
-    let handle_seed: u64 = if d.handseed > hg.next { d.handseed } else { hg.next }
-    let aux_addr: u32 = tables_start + table_bytes.len().to_u32()
+    let handle_seed: u64 = if d.handseed > hg.next && d.handseed <= 0xFFFFFFFEFFFFFFFFu64 { d.handseed } else { hg.next }
+    let blk_start = tables_start + table_bytes.len().to_u32() + gap
+    let ext_start = blk_start + blk_size + gap * 2u32
+    let aux_addr = ext_start + gap
 
     let out: Vec<u8> = write_r12_header(
         d.legacy_header, d.visretain, d.drafting, d.times, d.insbase,
@@ -2134,13 +2189,14 @@ pub fn r12_extended(d: model.doc.CadDocument, ext: model.extended.Entities) -> V
         locators, handle_seed, min_x, min_y, min_z, max_x, max_y, max_z, vcx, vcy, vh,
     )
     append_bytes(mut out, ent_bytes.view_of())
-    append_bytes(mut out, ENTITIES_END[0..16])
-    append_bytes(mut out, BLOCK_ENTITIES_BEGIN[0..16])
+    if !r10 { append_bytes(mut out, ENTITIES_END[0..16]) }
+    append_bytes(mut out, table_bytes.view_of())
+    if !r10 { append_bytes(mut out, BLOCK_ENTITIES_BEGIN[0..16]) }
     append_bytes(mut out, blk_bytes.view_of())
+    if r10 { return move out }
     append_bytes(mut out, BLOCK_ENTITIES_END[0..16])
     append_bytes(mut out, EXTRA_ENTITIES_BEGIN[0..16])
     append_bytes(mut out, EXTRA_ENTITIES_END[0..16])
-    append_bytes(mut out, table_bytes.view_of())
     let aux: Vec<u8> = write_auxheader(start, ent_end, blk_start, ext_start, locators, handle_seed, aux_addr)
     append_bytes(mut out, aux.view_of())
     out

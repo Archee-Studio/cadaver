@@ -1,0 +1,103 @@
+namespace dwg.delta
+
+priv fn spans(d: model.doc.CadDocument) -> Map<u64, model.types.Span> {
+    let index = Map.new<u64, model.types.Span>()
+    for i in 0u64..d.order_kind.len() { index.insert(d.handle_at(i), d.span_at(i)) }
+    move index
+}
+
+priv fn checksum(mut bytes: Vec<u8>, start: u64, end: u64) {
+    let crc = bits.crc.crc16(bits.crc.CRC16_SEED, bytes[start..end])
+    bytes[end] = (crc & 255u16).to_u8()
+    bytes[end + 1u64] = (crc >> 8u16).to_u8()
+}
+
+priv fn address(mut bytes: Vec<u8>, at: u64, old: u64, next: u64) fails { Error } {
+    let original = dwg.headers.read_u32_le(bytes.view_of(), at).to_u64()
+    if original < old { return }
+    let updated = original - old + next
+    if updated > 0xFFFFFFFFu64 { fail Error { msg: "DWG address out of range" } }
+    dwg.write.set_u32_le(mut bytes, at, updated.to_u32())
+}
+
+priv fn seed(mut bytes: Vec<u8>, at: u64, value: u64) {
+    let old = 0u64
+    for i in 0u64..8u64 { old = (old << 8u64) | bytes[at + i].to_u64() }
+    if old >= value { return }
+    for i in 0u64..8u64 { bytes[at + i] = ((value >> ((7u64 - i) * 8u64)) & 255u64).to_u8() }
+}
+
+priv fn relocate(mut bytes: Vec<u8>, old: u64, next: u64, top: u64, r10: bool) fails { Error } {
+    let vars = dwg.headers.read_u16_le(bytes.view_of(), 17u64)
+    let tables = if !r10 { 10u64 } else if vars == 160u16 { 8u64 } else { 7u64 }
+    for at in [24u64, 28u64, 36u64] { address(mut bytes, at, old, next)? }
+    for i in 0u64..tables { address(mut bytes, dwg.r12.TABLE_OFFSETS[i] + 6u64, old, next)? }
+    seed(mut bytes, 0x4EEu64, top)
+    if r10 { return }
+    checksum(mut bytes, 0u64, if vars == 204u16 { 0x6BBu64 } else { 0x6BDu64 })
+    if bytes.len() < 170u64 { fail Error { msg: "missing auxiliary directory" } }
+    let aux = bytes.len() - 170u64
+    if dwg.headers.read_u16_le(bytes.view_of(), aux + 18u64) != 138u16 || dwg.headers.read_u16_le(bytes.view_of(), aux + 46u64) != 10u16 {
+        if next != old { fail Error { msg: "unsupported legacy DWG auxiliary directory" } }
+        return
+    }
+    for at in [24u64, 28u64, 32u64, 148u64] { address(mut bytes, aux + at, old, next)? }
+    for i in 0u64..10u64 { address(mut bytes, aux + 54u64 + i * 10u64, old, next)? }
+    seed(mut bytes, aux + 38u64, top)
+    checksum(mut bytes, aux + 16u64, aux + 152u64)
+}
+
+pub fn splice(raw: [u8], doc: model.doc.CadDocument, ext: model.extended.Entities, changes: [Listing], keep: bool, top: u64) -> Vec<u8> fails { Error } {
+    let original = try { dwg.read.bytes(raw)? } catch { dwg.read.Error { msg } => fail Error { msg } }
+    if !original.version.is_pre_r13() { fail Error { msg: "expected a DWG record stream" } }
+    let r10 = original.version == .AC1006
+    let r11 = match original.legacy_header { .Some(h) => h.r11, .None => false }
+    let start = dwg.headers.read_u32_le(raw, 20u64).to_u64()
+    let end = dwg.headers.read_u32_le(raw, 24u64).to_u64()
+    if start < (if r10 { 0x4F6u64 } else { 0x6BFu64 }) || start > end || end > raw.len() {
+        fail Error { msg: "invalid legacy DWG entity section" }
+    }
+    let old = spans(original)
+    let encoded = dwg.write.legacy(doc, ext, if r10 { 10u8 } else if r11 { 11u8 } else { 12u8 })
+    let updated = try { dwg.read.bytes(encoded.view_of())? } catch { dwg.read.Error { msg } => fail Error { msg } }
+    let next = spans(updated)
+    let positions = Map.new<u64, u64>()
+    let error = Error { msg: "the legacy DWG cannot keep this change; nothing was written" }
+    for i in 0u64..changes.len() {
+        let span = old.lookup(changes[i].head) ?? fail error
+        if span.start.to_u64() < start || span.end.to_u64() > end || span.end <= span.start { fail error }
+        positions.insert(span.start.to_u64(), i)
+    }
+    let out = Vec.with_capacity<u8>(raw.len())
+    append_range(mut out, raw, 0u64, start)
+    let at = start
+    let count = 0u64
+    let sensitive = false
+    while at < end {
+        if end - at < 4u64 { fail error }
+        let n = dwg.headers.read_u16_le(raw, at + 2u64).to_u64()
+        if n < 6u64 || n > end - at { fail error }
+        let kind = raw[at] & 127u8
+        if kind == 18u8 || kind == 17u8 || kind == 24u8 { sensitive = true }
+        if positions.lookup(at) is .Some(i) {
+            if (raw[at + 1u64] & 64u8) != 0u8 && n > 8u64 && (raw[at + 8u64] & 6u8) != 0u8 { fail error }
+            let span = old.lookup(changes[i].head) ?? fail error
+            if keep { append_range(mut out, raw, at, span.end.to_u64()) }
+            for h in changes[i].added {
+                let made = next.lookup(h) ?? fail error
+                if made.start == 0u32 || made.end <= made.start || made.end.to_u64() > encoded.len() { fail error }
+                append_range(mut out, encoded.view_of(), made.start.to_u64(), made.end.to_u64())
+            }
+            count = count + 1u64
+            at = span.end.to_u64()
+        } else {
+            append_range(mut out, raw, at, at + n)
+            at = at + n
+        }
+    }
+    let size = out.len()
+    if count != changes.len() || (size != end && sensitive) { fail error }
+    append_range(mut out, raw, end, raw.len())
+    relocate(mut out, end, size, top, r10)?
+    move out
+}

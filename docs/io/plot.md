@@ -1,6 +1,6 @@
 # Plotting
 
-`render-png`, `convert` to SVG, PDF or PNG, and `Drawing.open_plot` decode extended records. CPU plots use flat projections. Sheet viewports can remove hidden lines. See [known limits](release.md#known-limits).
+`render-png`, `convert` to SVG, PDF or PNG, and `Drawing.open_plot` decode extended records. CPU plots use flat projections. Sheet viewports can remove hidden lines. See [known limits](../release.md#known-limits).
 
 ## PNG and PDF export
 
@@ -12,7 +12,7 @@ PDF export measures the finished page commands, then makes room for the header i
 
 A plot shows model space. When model space is empty it shows the first paper layout that holds something, and `cadaver render-png` names that layout in a note and as `layout` in its JSON. Paper content is never drawn over model space. Invisible entities, layers that are off, frozen or marked not to plot, and the constraint dimensions of dynamic blocks are left out.
 
-A DIMENSION that references a populated block uses its stored lines, arrowheads and labels at the group 12 offset; others get approximate geometry. [DXF](dxf.md#tables) and [DWG tables](objects.md#table-entities) use their saved row heights, column widths and merged borders. Unsupported hatch edges and large solid fills can appear as outlines. A SECTIONOBJECT draws its two plan traces independently.
+A DIMENSION that references a populated block uses its stored lines, arrowheads and labels at the group 12 offset; others get approximate geometry. [DXF](dxf.md#tables) and [DWG tables](../model/objects.md#table-entities) use their saved row heights, column widths and merged borders. Unsupported hatch edges and large solid fills can appear as outlines. A SECTIONOBJECT draws its two plan traces independently.
 
 A visible ATTRIB is drawn once at its stored position, even for an array. A standalone ATTDEF shows its tag; in a block the attached values replace the definitions. Text and attribute labels respect alignment, fit, mirror flags, width, oblique angle and extrusion; text justified to its middle or bottom stands on the baseline its insertion point saved. ARCALIGNEDTEXT follows its plane and spacing in built-in strokes. RTEXT is left out. Cadaver never opens a file named by a label or evaluates a DIESEL expression.
 
@@ -109,7 +109,7 @@ MTEXT wraps with the advances of the font in use and honors width, tracking, obl
 
 `plot.mtext.decode_line` returns TEXT or attribute content with underline and overline ranges in Unicode character indices. It reads `%%d`, `%%c`, `%%p`, literal percent signs, one to three digit codes and the `%%u` and `%%o` toggles; unknown codes stay visible. `plot.mtext.explode(document, row, limit)` turns one MTEXT into TEXT and LINE entities with the plot's layout, a TEXT per line and per format change, and LINEs for underlines, overlines, strike-throughs and fraction bars. It drops letter tracking, uses built-in font widths, returns `.None` for a bad row or too many entities, and writes font names as text style names, so add missing styles before saving.
 
-The built-in font is Acadrust Stroke: cap height 72, descender 20, 202 glyphs over 277 paths, equal digit advances. `plot.shx.builtin_shx()` returns it compiled and `builtin_shp()` as source. See the [lettering benchmark](../bench/lettering/README.md).
+The built-in font is Acadrust Stroke: cap height 72, descender 20, 202 glyphs over 277 paths, equal digit advances. `plot.shx.builtin_shx()` returns it compiled and `builtin_shp()` as source. See the [lettering benchmark](../../bench/lettering/README.md).
 
 ## Shape files
 
@@ -143,11 +143,11 @@ JPEG covers baseline, extended and progressive Huffman files with 8 bits in gray
 
 ## Proxy graphics
 
-The plotter draws cached proxy polylines, filled polygons, center-defined circles and arcs, UTF-8 and Unicode labels, indexed colors and nested transforms, following bulges and closing edges along the centerline. Other records stay in the drawing. See [proxy records](entities.md#proxy-entities-and-objects).
+The plotter draws cached proxy polylines, filled polygons, center-defined circles and arcs, UTF-8 and Unicode labels, indexed colors and nested transforms, following bulges and closing edges along the centerline. Other records stay in the drawing. See [proxy records](../model/entities.md#proxy-entities-and-objects).
 
 ## Fills and solids
 
-`Drawing.open_plot` loads inline SAT and binary bodies. The top view follows face boundaries, removes repeated projected segments within a body and skips unreadable bodies; spheres and tori without trim loops get analytic rings. Curves use the drawing chord tolerance, at most 128 segments per ring. Set `scene.visual_style` before `Drawing.compile_into` to request fills; the shaded view uses front-facing mesh triangles and falls back to outlines when none project. These projections do not resolve occlusion between bodies, and tilted tori use approximate rings. See [solids](solids.md#tessellation).
+`Drawing.open_plot` loads inline SAT and binary bodies. The top view follows face boundaries, removes repeated projected segments within a body and skips unreadable bodies; spheres and tori without trim loops get analytic rings. Curves use the drawing chord tolerance, at most 128 segments per ring. Set `scene.visual_style` before `Drawing.compile_into` to request fills; the shaded view uses front-facing mesh triangles and falls back to outlines when none project. These projections do not resolve occlusion between bodies, and tilted tori use approximate rings. See [solids](../model/solids.md#tessellation).
 
 ## On the graphics card
 
@@ -173,7 +173,7 @@ PNG exports through the CLI and `Drawing.raster` accept 1 to 65,535 pixels per s
 
 GPU plots use a depth buffer and four samples per pixel. XY coordinates become 32-bit after centering the view. Stroke coverage, antialiasing and blending can differ from the CPU. For one export, device setup and pixel transfer can make the CPU faster.
 
-The CPU tessellates scene curves and text. A [Blood caller](sdk.md#gpu-rendering) can supply arcs, NURBS, glyphs, spheres and tori directly through `Batch`. For each sphere or torus, the GPU projects its bounding sphere and clips the rectangle to the tile. Only those pixels need a ray test. Picking and spatial queries still run on the CPU.
+The CPU tessellates scene curves and text. A [Blood caller](../sdk/blood.md#gpu-rendering) can supply arcs, NURBS, glyphs, spheres and tori directly through `Batch`. For each sphere or torus, the GPU projects its bounding sphere and clips the rectangle to the tile. Only those pixels need a ray test. Picking and spatial queries still run on the CPU.
 
 ### Check a card
 

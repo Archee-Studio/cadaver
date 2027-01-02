@@ -24,6 +24,8 @@ SAMPLE_DXF = (
 ).encode("ascii")
 
 DWG_VERSIONS = [
+    ("dwg-r10", b"AC1006"),
+    ("dwg-r11", b"AC1009"),
     ("dwg-r12", b"AC1009"),
     ("dwg-r13", b"AC1012"),
     ("dwg-r14", b"AC1014"),

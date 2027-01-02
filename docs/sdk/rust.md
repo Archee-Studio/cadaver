@@ -1,6 +1,6 @@
 # Rust and C
 
-For Rust, point Cargo at a local checkout. [`cadaver-rs`](../sdk/rust/cadaver-rs) wraps the C functions in [`cadaver-sys`](../sdk/rust/cadaver-sys). Both run in your process. The API opens existing drawings from bytes. Code that constructs acadrust entities needs an adapter.
+For Rust, point Cargo at a local checkout. [`cadaver-rs`](../../sdk/rust/cadaver-rs) wraps the C functions in [`cadaver-sys`](../../sdk/rust/cadaver-sys). Both run in your process. The API opens existing drawings from bytes. Code that constructs acadrust entities needs an adapter.
 
 ```toml
 [dependencies]
@@ -24,11 +24,11 @@ let dwg = doc.save("dwg-ac32")?;
 let svg = doc.svg(1280, 720)?;
 ```
 
-`Drawing` implements Serde through the [file snapshot](files.md#json). For the API reference, run `cargo doc --manifest-path sdk/rust/Cargo.toml --no-deps`.
+`Drawing` implements Serde through the [file snapshot](../io/files.md#json). For the API reference, run `cargo doc --manifest-path sdk/rust/Cargo.toml --no-deps`.
 
 ## PNG
 
-`doc.png(width, height, rgba)` uses the CPU. On macOS, `doc.gpu(width, height, rgba)` requests Metal and returns PNG bytes. Handle `CadaverError::Unsupported` to fall back explicitly. The C function is `cadaver_doc_gpu`. Both paths use [the same size limits](plot.md#on-the-graphics-card). Build the library and bindings from the same revision. The 0.0.4 archive predates this call.
+`doc.png(width, height, rgba)` uses the CPU. On macOS, `doc.gpu(width, height, rgba)` requests Metal and returns PNG bytes. Handle `CadaverError::Unsupported` to fall back explicitly. The C function is `cadaver_doc_gpu`. Both paths use [the same size limits](../io/plot.md#on-the-graphics-card). Build the library and bindings from the same revision. The 0.0.4 archive predates this call.
 
 ## C
 

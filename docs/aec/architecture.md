@@ -10,7 +10,7 @@
 
 ## Continuous walls
 
-`scan.arch.continuous_walls()` joins centered world XY walls in drawing order (ends within 1e-6 units, width and height within relative 1e-6). `model.arch.wall_outline(points, width)` gives a mitered plan polygon, and `store.set_continuous_wall(chain, points, width, height)` needs one point per joint plus both ends, checking everything first. See the [benchmark](../bench/walls/README.md).
+`scan.arch.continuous_walls()` joins centered world XY walls in drawing order (ends within 1e-6 units, width and height within relative 1e-6). `model.arch.wall_outline(points, width)` gives a mitered plan polygon, and `store.set_continuous_wall(chain, points, width, height)` needs one point per joint plus both ends, checking everything first. See the [benchmark](../../bench/walls/README.md).
 
 ## Editing an R2018 drawing
 

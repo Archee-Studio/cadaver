@@ -36,11 +36,11 @@ Change the documentation in the same pull request when a decision changes.
 
 | Changing | Read |
 | --- | --- |
-| how a file is read or written | [docs/files.md](docs/files.md) |
-| how a drawing plots | [docs/plot.md](docs/plot.md) |
-| what a record keeps | [docs/entities.md](docs/entities.md), [docs/solids.md](docs/solids.md) |
-| a record | [docs/records.md](docs/records.md) |
-| Civil 3D, Architecture or subassemblies | [docs/civil.md](docs/civil.md), [docs/architecture.md](docs/architecture.md), [docs/subassembly.md](docs/subassembly.md) |
+| how a file is read or written | [docs/io/files.md](docs/io/files.md) |
+| how a drawing plots | [docs/io/plot.md](docs/io/plot.md) |
+| what a record keeps | [docs/model/entities.md](docs/model/entities.md), [docs/model/solids.md](docs/model/solids.md) |
+| a record | [docs/model/records.md](docs/model/records.md) |
+| Civil 3D, Architecture or subassemblies | [docs/aec/civil.md](docs/aec/civil.md), [docs/aec/architecture.md](docs/aec/architecture.md), [docs/aec/subassembly.md](docs/aec/subassembly.md) |
 | anything ported from acadrust | [docs/port.md](docs/port.md), and run `just progress` |
 | a version or a release | [docs/release.md](docs/release.md) |
 

@@ -30,7 +30,7 @@ DXF from R2007 onward uses UTF-8. Earlier drawings declare their encoding in `$D
 
 For R13 through R2004, set `CadDocument.code_page` or `Doc.header.code_page` before writing. A legacy DXF read sets this field automatically. Full saves and edits use native bytes when they decode back to the original character. For an unavailable character the writer emits `\U+XXXX`, with two escapes for a surrogate pair. A literal backslash starting an escape is protected. MTEXT is split again at 250 bytes after encoding. The R12 ASCII exporter continues to use Unicode escapes for non-ASCII text.
 
-Each nonempty row in `bits/cjk_pages.blood` covers 256 codes. The first 64 bytes store sixteen groups of a 16-bit occupancy mask and an 8-bit count of preceding values. A population count below the queried bit locates the value in the packed tail. Each value takes three six-bit digits, least significant first, starting at ASCII 48 and skipping the backslash. This permits direct lookup in both directions without runtime table construction. See [third-party notices](../THIRD_PARTY_NOTICES.md) for the data sources.
+Each nonempty row in `bits/cjk_pages.blood` covers 256 codes. The first 64 bytes store sixteen groups of a 16-bit occupancy mask and an 8-bit count of preceding values. A population count below the queried bit locates the value in the packed tail. Each value takes three six-bit digits, least significant first, starting at ASCII 48 and skipping the backslash. This permits direct lookup in both directions without runtime table construction. See [third-party notices](../../THIRD_PARTY_NOTICES.md) for the data sources.
 
 ## Text and columns
 
@@ -123,7 +123,7 @@ Legacy DWG strings and escaped DXF layer names use the same decoder for Unicode 
 
 The extended reader returns plain SAT for inline text and SAB bytes for binary bodies. Use the byte span and `is_binary` flag of each `solid3ds` row. Group 3 continues a group 1 value without a newline. The reader removes the text encoding after joining continuations.
 
-Both DXF writers emit inline SAT for older 3D solids and associate R2013 and newer solid handles with binary bodies in ACDSDATA. An unrecognized binary payload stays binary. Conversion to an older release can retain a newer modeler version when a computed surface requires it. For strict conversion, call [the modeler version check](solids.md#acis-records) before export.
+Both DXF writers emit inline SAT for older 3D solids and associate R2013 and newer solid handles with binary bodies in ACDSDATA. An unrecognized binary payload stays binary. Conversion to an older release can retain a newer modeler version when a computed surface requires it. For strict conversion, call [the modeler version check](../model/solids.md#acis-records) before export.
 
 For ezdxf 1.4.5, use ASCII DXF for R2000 through R2010 solids. Its binary reader can drop the character following an encoded caret in the SAT end marker even when the document audit succeeds. Cadaver and acadrust both read these binary records. Converting them with `dxf.binary.to_ascii` before loading them in ezdxf preserves the marker.
 
