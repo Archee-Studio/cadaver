@@ -147,24 +147,26 @@ The plotter draws cached proxy polylines, filled polygons, center-defined circle
 
 ## On the graphics card
 
-`pkg/gpu` draws the same scene offscreen on the graphics card, with a depth buffer and 4x multisampling, as acadrust's `render_rgba` does. `examples/gpu-plot` writes it to a PNG:
+Both `render-png` and `convert ... png` accept `--renderer auto|cpu|gpu`. With `auto` (the default), a GPU build tries its graphics backend and falls back to the CPU if the device, allocation or draw fails. Use `cpu` for the original pixels. Use `gpu` to fail before writing output if the backend cannot draw. The JSON from `render-png` reports `metal`, `wgpu` or `cpu`. A software Vulkan adapter also reports `wgpu`.
 
 ```sh
-blood build gpu_plot.main --release -o gpu_plot
-./gpu_plot plan.dwg plan.png 1600 1200
+blood pkg fetch
+just build
+./cadaver render-png plan.dwg plan.png 1600 1200
+./cadaver convert plan.dxf plan.png png --renderer cpu
 ```
 
-The package is optional: `app` does not depend on it, so the `cadaver` command makes no foreign calls. `Device.Metal` draws on macOS. `Device.Wgpu` draws through the shared wgpu-native library v29.0.1.1, and its shader is `shader.wgsl`. Both call their library directly, without `std.Unsafe`. The camera, instances, atlas and buffers need no device.
+On macOS, `just build` uses Metal. Elsewhere it builds the CPU command. `just build cadaver cpu` and `blood build app --release -o cadaver` need no graphics library on any platform. All three entry points use the same commands in `app/command`. Only the GPU entry points depend on `pkg/gpu`.
 
-`pkg/gpu` names the wgpu functions but links no wgpu library, so a build or test that does not use `Device.Wgpu` does not need one. `examples/wgpu-plot` is the package that links it, on Linux and macOS. Download the [release](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1) for your computer, check its SHA-256 against the one on that page, and put its `lib` folder in `examples/wgpu-plot`, where git ignores it:
+For wgpu, download [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1) for your machine, check its SHA-256 against the release and extract its `lib` folder into `examples/wgpu-plot`. The shared library must be available when the process starts, even for CPU mode. Linux also needs a Vulkan driver for graphics. On macOS use `DYLD_LIBRARY_PATH` in place of `LD_LIBRARY_PATH`.
 
 ```sh
-blood build wgpu_plot.main --release -o wgpu_plot
-LD_LIBRARY_PATH=examples/wgpu-plot/lib ./wgpu_plot plan.dwg plan.png 1600 1200
+just build cadaver wgpu
+LD_LIBRARY_PATH=examples/wgpu-plot/lib ./cadaver render-png plan.dwg plan.png 1600 1200 --renderer gpu
 ```
 
-On macOS the variable is `DYLD_LIBRARY_PATH`. Linux also needs a Vulkan driver, and without one the program reports that there is no GPU device. An object the driver refuses for its size gives `TooLarge`, any other refusal gives `Refused` with the reason from wgpu, and neither ends the program.
+The GPU renders offscreen with a depth buffer and four samples per pixel. Both paths use the same margins and scene bounds. The GPU path subtracts the view center before reducing XY coordinates to 32 bits. Stroke widths, antialiasing and blending can differ from the CPU. A single export includes device setup, uploading geometry and copying pixels back. The CPU can be faster for that job.
 
-To use it in your own program, copy the `ffi` block of `examples/wgpu-plot/package.blood`, depend on `gpu` with `allow_ffi: true`, and provide `gpu.Wgpu`, `gpu.WgpuCallback`, `gpu.WgpuMemory` and then `gpu.Device.Wgpu`.
+The standalone examples still build as `gpu_plot.main` and `wgpu_plot.main`. See [the Blood SDK](sdk.md#gpu-rendering) to keep a drawing on the device across frames.
 
 The scene carries line segments and triangles, so circles, splines and text reach the card as segments at the chosen tolerance. `Batch` also takes arcs, NURBS, spheres, tori and glyph runs from a caller that has them. Picking, panning and a window belong to the caller.

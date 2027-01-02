@@ -10,7 +10,7 @@ Change the documentation in the same pull request when a decision changes.
 
 | Path | Holds |
 | --- | --- |
-| `app` | `cadaver`, the command a person or an agent types |
+| `app` | `cadaver`, the CPU entry and shared commands in `app/command` |
 | `pkg/bits` | bits, checksums and compression |
 | `pkg/model` | the drawing in memory |
 | `pkg/dwg`, `pkg/dxf` | the two file formats, read and written |
@@ -28,8 +28,8 @@ Change the documentation in the same pull request when a decision changes.
 | `bench` | Linux reader measurements, raw samples and reproduction steps |
 | `examples/headless-pipeline` | 100k-entity headless open, query, binary delta patch, diff, and plot showcase |
 | `examples/entity-atlas` | full CAD entity gallery matching acadrust's entity atlas |
-| `examples/gpu-plot` | a drawing drawn on the graphics card and saved as PNG, macOS only |
-| `examples/wgpu-plot` | the same through wgpu-native, and the only package that links it |
+| `examples/gpu-plot` | the Metal CLI entry and offscreen PNG example for macOS |
+| `examples/wgpu-plot` | the wgpu CLI entry and example, the only package that links wgpu-native |
 | `docs` | how each part works |
 
 ## Read before you change

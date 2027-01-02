@@ -10,8 +10,8 @@ test:
 lint:
     blood lint
 
-build:
-    blood build app --release
+build out='cadaver' backend=(if os() == "macos" { "metal" } else { "cpu" }):
+    blood build {{if backend == "metal" { "gpu_plot.cli.main" } else if backend == "wgpu" { "wgpu_plot.cli.main" } else if backend == "cpu" { "app" } else { error("Use metal, wgpu or cpu") } }} --release -o {{quote(out)}}
 
 install-blood:
     #!/usr/bin/env bash

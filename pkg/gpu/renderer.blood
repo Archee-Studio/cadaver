@@ -77,36 +77,51 @@ pub fn Renderer.new(config: Config) -> Renderer needs { Device } fails { Error }
     let samples = if config.samples >= 4u32 { 4u32 } else { 1u32 }
     let used = config
     used.samples = samples
+    let camera = Device.buffer(CAMERA_BYTES)?
+    errdefer Device.free(.Buffer(camera))
+    let picture = Device.pipeline(.Picture, used.format, samples)?
+    errdefer Device.free(.Pipeline(picture))
+    let fill = Device.pipeline(.Fill, used.format, samples)?
+    errdefer Device.free(.Pipeline(fill))
+    let surface = Device.pipeline(.Surface, used.format, samples)?
+    errdefer Device.free(.Pipeline(surface))
+    let stroke = Device.pipeline(.Stroke, used.format, samples)?
+    errdefer Device.free(.Pipeline(stroke))
+    let glyph = Device.pipeline(.Glyph, used.format, samples)?
+    errdefer Device.free(.Pipeline(glyph))
+    let strokes = Slot.new(STROKE_STRIDE)?
+    errdefer Device.free(.Buffer(strokes.buffer))
+    let fills = Slot.new(FILL_STRIDE)?
+    errdefer Device.free(.Buffer(fills.buffer))
+    let surfaces = Slot.new(SURFACE_STRIDE)?
+    errdefer Device.free(.Buffer(surfaces.buffer))
+    let glyphs = Slot.new(GLYPH_STRIDE * 6u64)?
+    errdefer Device.free(.Buffer(glyphs.buffer))
     Renderer {
-        config: used,
-        camera: Device.buffer(CAMERA_BYTES)?,
-        pipelines: [
-            Device.pipeline(.Picture, used.format, samples)?,
-            Device.pipeline(.Fill, used.format, samples)?,
-            Device.pipeline(.Surface, used.format, samples)?,
-            Device.pipeline(.Stroke, used.format, samples)?,
-            Device.pipeline(.Glyph, used.format, samples)?,
-        ],
-        strokes: Slot.new(STROKE_STRIDE)?,
-        fills: Slot.new(FILL_STRIDE)?,
-        surfaces: Slot.new(SURFACE_STRIDE)?,
-        glyphs: Slot.new(GLYPH_STRIDE * 6u64)?,
+        config: used, camera, strokes, fills, surfaces, glyphs,
+        pipelines: [picture, fill, surface, stroke, glyph],
         depth: Device.texture(.Depth, 1u32, 1u32, samples)?,
     }
 }
 
 pub fn Renderer.resize(mut r: Renderer, width: u32, height: u32) needs { Device } fails { Error } {
     if width > LIMIT || height > LIMIT { fail .TooLarge }
-    r.width = std.num.max(width, 1u32)
-    r.height = std.num.max(height, 1u32)
-    let depth = Device.texture(.Depth, r.width, r.height, r.config.samples)?
+    let w = std.num.max(width, 1u32)
+    let h = std.num.max(height, 1u32)
+    if r.width == w && r.height == h { return }
+    let depth = Device.texture(.Depth, w, h, r.config.samples)?
+    let color: Option<Texture> = if r.config.samples > 1u32 {
+        let texture = try { Device.texture(r.config.format, w, h, r.config.samples)? } catch {
+            e => { Device.free(.Texture(depth)); fail e }
+        }
+        .Some(texture)
+    } else { .None }
+    r.width = w
+    r.height = h
     Device.free(.Texture(r.depth))
     r.depth = depth
     if r.multisample is .Some(old) { Device.free(.Texture(old)) }
-    r.multisample = .None
-    if r.config.samples > 1u32 {
-        r.multisample = .Some(Device.texture(r.config.format, r.width, r.height, r.config.samples)?)
-    }
+    r.multisample = color
 }
 
 priv fn Renderer.drop_pictures(mut r: Renderer) needs { Device } {
@@ -132,13 +147,35 @@ pub fn Renderer.load(mut r: Renderer, batch: Batch) needs { Device } fails { Err
     }
     r.drop_pictures()
     for picture in batch.pictures {
-        if picture.width > LIMIT || picture.height > LIMIT { continue }
+        if picture.width > LIMIT || picture.height > LIMIT { fail .TooLarge }
         let texture = Device.texture(.Plain, picture.width, picture.height, 1u32)?
         Device.upload(texture, picture.width, picture.height, picture.pixels.view_of(), picture.width.to_u64() * 4u64)
-        let vertices = Device.buffer(picture.vertices.len())?
+        let vertices = try { Device.buffer(picture.vertices.len())? } catch {
+            e => { Device.free(.Texture(texture)); fail e }
+        }
         Device.write(vertices, picture.vertices.view_of())
         r.pictures.push(Shown { texture, vertices, count: picture.count })
     }
+}
+
+priv fn patch_fits(first: u64, count: u64, bytes: u64, stride: u64) -> bool {
+    first <= count && bytes % stride == 0u64 && bytes / stride <= count - first
+}
+
+pub fn Renderer.patch_geometry(mut r: Renderer, first_stroke: u64, first_vertex: u64, first_surface: u64, patch: Batch, bounds: model.types.BBox3) needs { Device } fails { Error } {
+    let strokes = patch.strokes.view_of()
+    let fills = patch.fills.view_of()
+    let surfaces = patch.surfaces.view_of()
+    if !patch_fits(first_stroke, r.strokes.count, strokes.len(), STROKE_STRIDE)
+        || !patch_fits(first_vertex, r.fills.count, fills.len(), FILL_STRIDE)
+        || !patch_fits(first_surface, r.surfaces.count, surfaces.len(), SURFACE_STRIDE)
+        || patch.glyphs.len() != 0u64 || patch.pictures.len() != 0u64 {
+        fail .Refused { msg: "An edit must fit the loaded geometry buffers" }
+    }
+    if !strokes.is_empty() { Device.write_at(r.strokes.buffer, first_stroke * STROKE_STRIDE, strokes) }
+    if !fills.is_empty() { Device.write_at(r.fills.buffer, first_vertex * FILL_STRIDE, fills) }
+    if !surfaces.is_empty() { Device.write_at(r.surfaces.buffer, first_surface * SURFACE_STRIDE, surfaces) }
+    r.range = Depth.of(bounds)
 }
 
 pub fn Renderer.prepare(mut r: Renderer, d: model.doc.CadDocument, scene: plot.render.Scene) needs { Device } fails { Error } {
@@ -189,4 +226,51 @@ pub fn Renderer.close(move r: Renderer) needs { Device } {
     Device.free(.Texture(r.depth))
     if r.atlas is .Some(t) { Device.free(.Texture(t)) }
     if r.multisample is .Some(t) { Device.free(.Texture(t)) }
+}
+
+priv fn raster_frame(doc: model.doc.CadDocument, scene: plot.render.Scene, options: sdk.RasterOptions, backend: str) -> sdk.RasterResult needs { Device } fails { Error } {
+    let w = options.width
+    let h = options.height
+    if w > LIMIT || h > LIMIT { fail .TooLarge }
+    if w == 0u32 || h == 0u32 { fail .Refused { msg: "The GPU needs a nonempty image" } }
+    let origin = model.types.Vec3 {}
+    let view = View {}
+    if !scene.is_blank() {
+        let fit = plot.raster.framing(scene, w, h, options.margin) ?? fail .Refused { msg: "No finite drawing bounds" }
+        origin.x = scene.bounds.min_x + fit.span_x * 0.5
+        origin.y = scene.bounds.min_y + fit.span_y * 0.5
+        view.height = h.to_f64() / fit.scale
+    }
+    let renderer = Renderer.new(Config { background: channels(options.background), px_per_mm: 96.0f32 / 25.4f32 })?
+    defer Renderer.close(move renderer)
+    let batch = Batch.relative(doc, scene, renderer.selection, renderer.config.background, origin)
+    renderer.load(batch)?
+    let image = renderer.image(view, w, h)?
+    sdk.RasterResult { frame: plot.raster.Framebuffer { width: w, height: h, pixels: move image.pixels }, backend: backend.clone() }
+}
+
+priv fn raster_error(e: Error) -> sdk.Error {
+    let msg = match e {
+        .NoDevice => "No GPU device",
+        .TooLarge => "Drawing exceeds GPU limits",
+        .Refused { msg } => msg.clone(),
+        .Failed { msg } => msg.clone(),
+    }
+    sdk.Error { msg }
+}
+
+pub layer MetalRaster: sdk.Accelerator needs { Mtl } {
+    fn draw(doc: model.doc.CadDocument, scene: plot.render.Scene, options: sdk.RasterOptions) -> sdk.RasterResult fails { sdk.Error } {
+        try {
+            provide { Device.Metal } { raster_frame(doc, scene, options, "metal")? }
+        } catch { e => fail raster_error(e) }
+    }
+}
+
+pub layer WgpuRaster: sdk.Accelerator needs { Wgpu, WgpuCallback, WgpuMemory } {
+    fn draw(doc: model.doc.CadDocument, scene: plot.render.Scene, options: sdk.RasterOptions) -> sdk.RasterResult fails { sdk.Error } {
+        try {
+            provide { Device.Wgpu } { raster_frame(doc, scene, options, "wgpu")? }
+        } catch { e => fail raster_error(e) }
+    }
 }

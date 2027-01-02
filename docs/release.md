@@ -52,7 +52,9 @@ Linux archives are built on `ubuntu-22.04` and `.github/package.sh` enforces a `
 
 Each draft includes CLI archives (`cadaver-<version>-<target>.tar.gz`), staticlib SDK archives (`libcadaver-<version>-<target>.tar.gz` containing `libcadaver.a` and `cadaver.h`), `.sha256` files, `checksums.txt`, and `cadaver.rb` for `homebrew-tap`. The packaging script unpacks each archive, checks the version and glibc ceiling, runs `convert`/`parity`/`audit`/`edit`, verifies `libcadaver.a` leaks no unprefixed `blood_*` symbols, and runs the Rust SDK test suite against the packaged archive.
 
-To reproduce a package locally with Blood installed, run from the repository root:
+The macOS CLI package uses Metal with CPU fallback. Linux packages retain the CPU build so they start without a shared graphics library. The [wgpu build](plot.md#on-the-graphics-card) is available from source.
+
+To reproduce a package locally with Blood and just installed, run from the repository root:
 
 ```sh
 blood pkg fetch

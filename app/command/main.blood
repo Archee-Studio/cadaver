@@ -1,4 +1,4 @@
-namespace cadaver
+namespace command
 
 priv fn push_f64_fixed6(mut out: std.bytes.Bytes, x: f64) {
     let tmp: str = ""
@@ -827,8 +827,9 @@ fn run_convert(
     font_dirs: [str],
     image_dirs: [str],
     sheet: str,
+    renderer: sdk.Renderer,
     held: [u8],
-) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, sdk.Error } {
+) -> u8 needs { sdk.Accelerator, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, sdk.Error } {
     let raw: Vec<u8> = source_bytes(in_path, held)?
     let protected = password != "" && sdk.dwg_signature(raw.view_of()) && dwg.security.is_protected(raw.view_of())
     raw = sdk.unlock(move raw, password)?
@@ -943,8 +944,8 @@ fn run_convert(
             scene.write_pdf(612.0, 792.0)
         } else {
             let bg = if scene.paper { 0xFFFFFFFFu32 } else { 0x181A1FFFu32 }
-            let fb = plot.raster.rasterize(scene, 1024u32, 768u32, bg, 16.0)
-            plot.raster.Framebuffer.into_png(move fb)
+            let result = drw.raster(scene, sdk.RasterOptions { width: 1024u32, height: 768u32, background: bg, renderer })?
+            plot.raster.Framebuffer.into_png(move result.frame)
         }
     } else if fmt == "dxf" || fmt == "dxf-binary" {
         sdk.Drawing.convert_dxf(move drw, fmt == "dxf-binary")?
@@ -963,7 +964,7 @@ fn run_convert(
     } else if fmt == "pdf" {
         drw.plot_pdf(612.0, 792.0)
     } else if fmt == "png" {
-        drw.plot_png(1024u32, 768u32, 0x181A1FFFu32)
+        drw.render_png(sdk.RasterOptions { width: 1024u32, height: 768u32, renderer })?
     } else if fmt == "glb-raw" {
         drw.export_glb()
     } else {
@@ -1465,7 +1466,8 @@ priv fn run_render_png(
     font_dirs: [str],
     image_dirs: [str],
     sheet: str,
-) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, sdk.Error } {
+    renderer: sdk.Renderer,
+) -> u8 needs { sdk.Accelerator, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, sdk.Error } {
     let raw: Vec<u8> = sdk.unlock(std.sys.Fs.read(in_path)?, password)?
     let sheet_source: Vec<u8> = if sheet != "" && sdk.dwg_signature(raw.view_of()) {
         let copy = Vec.with_capacity<u8>(raw.len())
@@ -1491,14 +1493,8 @@ priv fn run_render_png(
         named
     }
     let segments: u64 = plot.render.Scene.segment_count(scene)
-    let fb: plot.raster.Framebuffer = plot.raster.rasterize(
-        scene,
-        width,
-        height,
-        0x181A1FFFu32,
-        24.0,
-    )
-    let png: Vec<u8> = plot.raster.Framebuffer.into_png(move fb)
+    let result = drawing.raster(scene, sdk.RasterOptions { width, height, margin: 24.0, renderer })?
+    let png = plot.raster.Framebuffer.into_png(move result.frame)
     let png_bytes: u64 = png.len()
     write_output(out_path, png.view_of(), in_path == out_path)?
 
@@ -1513,6 +1509,8 @@ priv fn run_render_png(
     out.push_u64(segments)
     out.push_str(",\"bytes\":")
     out.push_u64(png_bytes)
+    out.push_str(",\"renderer\":")
+    model.json.push_string(mut out, result.backend)
     if scene.sheet_name != "" {
         out.push_str(",\"layout\":")
         model.json.push_string(mut out, scene.sheet_name)
@@ -1558,340 +1556,350 @@ priv fn run_export_glb(
     0u8
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        let args: Vec<str> = std.os.args()
-        if args.len() == 1u64 && args[0u64] == "--version" {
-            let version = std.bytes.of_str("cadaver ${model.release.VERSION}\n")
-            return try {
-                std.sys.Stdio.write_out(version.view_of())?
-                0u8
-            } catch { std.sys.IoError { .. } => 1u8 }
-        }
-        if cadaver.help.requested(args.view_of()) is .Some(page) {
-            let text = std.bytes.of_str("$page\n")
-            return try {
-                std.sys.Stdio.write_out(text.view_of())?
-                0u8
-            } catch { std.sys.IoError { .. } => 1u8 }
-        }
-        if args.len() < 2u64 {
-            std.sys.Stdio.eprintln(if args.len() == 1u64 && cadaver.help.known(args[0u64]) { cadaver.help.usage(args[0u64]) } else { cadaver.help.overview() })
-            return 2u8
-        }
-        let source = ""
-        let at = 0u64
-        while at < args.len() {
-            if args[at] == "--password-file" {
-                if !cadaver.help.takes_password(args[0u64]) || source != "" || at + 1u64 >= args.len() || args[at + 1u64] == "" {
-                    std.sys.Stdio.eprintln(cadaver.help.password_usage())
-                    return 2u8
-                }
-                source = args[at + 1u64].clone()
-                let rest = Vec.new<str>()
-                let i = 0u64
-                while i < args.len() {
-                    if i != at && i != at + 1u64 { rest.push(args[i].clone()) }
-                    i = i + 1u64
-                }
-                args = move rest
-            } else {
-                at = at + 1u64
+pub fn run() -> u8 needs { sdk.Accelerator, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let args: Vec<str> = std.os.args()
+    if args.len() == 1u64 && args[0u64] == "--version" {
+        let version = std.bytes.of_str("cadaver ${model.release.VERSION}\n")
+        return try {
+            std.sys.Stdio.write_out(version.view_of())?
+            0u8
+        } catch { std.sys.IoError { .. } => 1u8 }
+    }
+    if command.help.requested(args.view_of()) is .Some(page) {
+        let text = std.bytes.of_str("$page\n")
+        return try {
+            std.sys.Stdio.write_out(text.view_of())?
+            0u8
+        } catch { std.sys.IoError { .. } => 1u8 }
+    }
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln(if args.len() == 1u64 && command.help.known(args[0u64]) { command.help.usage(args[0u64]) } else { command.help.overview() })
+        return 2u8
+    }
+    let source = ""
+    let at = 0u64
+    while at < args.len() {
+        if args[at] == "--password-file" {
+            if !command.help.takes_password(args[0u64]) || source != "" || at + 1u64 >= args.len() || args[at + 1u64] == "" {
+                std.sys.Stdio.eprintln(command.help.password_usage())
+                return 2u8
             }
-        }
-        let font_dirs = Vec.new<str>()
-        let image_dirs = Vec.new<str>()
-        let sheet = ""
-        if args[0u64] == "convert" || args[0u64] == "render-png" {
+            source = args[at + 1u64].clone()
             let rest = Vec.new<str>()
             let i = 0u64
             while i < args.len() {
-                if args[i] == "--layout" {
-                    if i + 1u64 >= args.len() || args[i + 1u64] == "" || sheet != "" {
-                        std.sys.Stdio.eprintln("Use one --layout with a layout name.")
-                        return 2u8
-                    }
-                    sheet = args[i + 1u64].clone()
-                    i = i + 2u64
-                } else if args[i] == "--font-dir" || args[i] == "--image-dir" {
-                    if i + 1u64 >= args.len() || args[i + 1u64] == "" {
-                        std.sys.Stdio.eprintln("Use ${args[i]} with a folder.")
-                        return 2u8
-                    }
-                    if args[i] == "--font-dir" { font_dirs.push(args[i + 1u64].clone()) }
-                    else { image_dirs.push(args[i + 1u64].clone()) }
-                    i = i + 2u64
-                } else {
-                    rest.push(args[i].clone())
-                    i = i + 1u64
-                }
+                if i != at && i != at + 1u64 { rest.push(args[i].clone()) }
+                i = i + 1u64
             }
             args = move rest
+        } else {
+            at = at + 1u64
         }
-        if args.len() < 2u64 {
-            std.sys.Stdio.eprintln(if args.len() >= 1u64 && cadaver.help.known(args[0u64]) { cadaver.help.usage(args[0u64]) } else { cadaver.help.password_usage() })
-            return 2u8
-        }
-        let cmd: str = args[0]
-        let path: str = args[1]
-        if source == "-" && path == "-" {
-            std.sys.Stdio.eprintln("Standard input cannot carry both the drawing and the password.")
-            return 2u8
-        }
-        try {
-            let password = if source == "" { "" } else { read_password(source)? }
-            if cmd == "parity" {
-                provide { std.tasks.PoolTasks } {
-                    run_parity(path)?
-                }
-            } else if cmd == "thumbnail" {
-                if args.len() != 3u64 || path == args[2u64] {
-                    std.sys.Stdio.eprintln(cadaver.help.usage("thumbnail"))
+    }
+    let font_dirs = Vec.new<str>()
+    let image_dirs = Vec.new<str>()
+    let sheet = ""
+    let renderer: sdk.Renderer = .Auto
+    let specified = false
+    if args[0u64] == "convert" || args[0u64] == "render-png" {
+        let rest = Vec.new<str>()
+        let i = 0u64
+        while i < args.len() {
+            if args[i] == "--renderer" {
+                if specified || i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln("Use --renderer once with auto, cpu or gpu.")
                     return 2u8
                 }
-                run_thumbnail(path, args[2u64])?
-            } else if cmd == "properties" {
-                let handle = if args.len() == 3u64 { parse_hex_u64(args[2u64]) ?? 0u64 } else { 0u64 }
-                if args.len() > 3u64 || (args.len() == 3u64 && handle == 0u64) {
-                    std.sys.Stdio.eprintln(cadaver.help.usage("properties"))
-                    return 2u8
-                }
-                run_properties(path,handle)?
-            } else if cmd == "aec" {
-                run_aec(path)?
-            } else if cmd == "audit" {
-                run_audit(path, password)?
-            } else if cmd == "query" {
-                if args.len() < 6u64 {
-                    std.sys.Stdio.eprintln(cadaver.help.usage("query"))
-                    return 2u8
-                }
-                let q_kinds = Vec.new<str>()
-                let q_layers = Vec.new<str>()
-                let qi = 6u64
-                while qi < args.len() {
-                    if args[qi] == "--count-only" {
-                        qi = qi + 1u64
-                    } else if args[qi] == "--kind" {
-                        if qi + 1u64 >= args.len() || args[qi + 1u64] == "" {
-                            std.sys.Stdio.eprintln(cadaver.help.usage("query"))
-                            return 2u8
-                        }
-                        q_kinds.push(args[qi + 1u64].clone())
-                        qi = qi + 2u64
-                    } else if args[qi] == "--layer" {
-                        if qi + 1u64 >= args.len() || args[qi + 1u64] == "" {
-                            std.sys.Stdio.eprintln(cadaver.help.usage("query"))
-                            return 2u8
-                        }
-                        q_layers.push(args[qi + 1u64].clone())
-                        qi = qi + 2u64
-                    } else {
-                        std.sys.Stdio.eprintln(cadaver.help.usage("query"))
+                specified = true
+                renderer = match args[i + 1u64] {
+                    "cpu" => .Cpu,
+                    "gpu" => .Gpu,
+                    "auto" => .Auto,
+                    _ => {
+                        std.sys.Stdio.eprintln("Use --renderer with auto, cpu or gpu.")
                         return 2u8
                     }
                 }
-                provide { std.tasks.PoolTasks } {
-                    run_query(
-                        path,
-                        parse_f64_str(args[2]),
-                        parse_f64_str(args[3]),
-                        parse_f64_str(args[4]),
-                        parse_f64_str(args[5]),
-                        password,
-                        q_kinds.view_of(),
-                        q_layers.view_of(),
-                    )?
-                }
-            } else if cmd == "convert" {
-                if args.len() < 4u64 || args.len() % 2u64 != 0u64 {
-                    std.sys.Stdio.eprintln(cadaver.help.usage("convert"))
+                i = i + 2u64
+            } else if args[i] == "--layout" {
+                if i + 1u64 >= args.len() || args[i + 1u64] == "" || sheet != "" {
+                    std.sys.Stdio.eprintln("Use one --layout with a layout name.")
                     return 2u8
                 }
-                let ctb = ""
-                let viewport: Option<u64> = .None
-                let fonts = Vec.new<str>()
-                let xrefs = Vec.new<str>()
-                let underlays = Vec.new<str>()
-                let selected = Vec.new<u64>()
-                let k = 4u64
-                while k < args.len() {
-                    if args[k] == "--shx" {
-                        fonts.push(args[k + 1u64].clone())
-                    } else if args[k] == "--highlight" {
-                        let h = parse_hex_u64(args[k + 1u64]) ?? 0u64
-                        if h == 0u64 || (args[3] != "svg" && args[3] != "pdf" && args[3] != "png") {
-                            std.sys.Stdio.eprintln("Use --highlight with a nonzero hexadecimal handle and svg, pdf or png output.")
-                            return 2u8
-                        }
-                        selected.push(h)
-                    } else if args[k] == "--underlay" {
-                        if args[k + 1u64] == "" || (args[3] != "svg" && args[3] != "pdf" && args[3] != "png") {
-                            std.sys.Stdio.eprintln("Use --underlay with a DWF or PDF path and svg, pdf or png output.")
-                            return 2u8
-                        }
-                        underlays.push(args[k + 1u64].clone())
-                    } else if args[k] == "--xref" {
-                        if args[k + 1u64] == "" || (args[3] != "svg" && args[3] != "pdf" && args[3] != "png") {
-                            std.sys.Stdio.eprintln("Use --xref with a drawing path and svg, pdf or png output.")
-                            return 2u8
-                        }
-                        xrefs.push(args[k + 1u64].clone())
-                    } else if args[k] == "--ctb" {
-                        if ctb != "" || args[k + 1u64] == "" || (args[3] != "svg" && args[3] != "pdf" && args[3] != "png") {
-                            std.sys.Stdio.eprintln("Use one --ctb path with svg, pdf or png output.")
-                            return 2u8
-                        }
-                        ctb = args[k + 1u64].clone()
-                    } else {
-                        let index = std.num.parse_u64(args[k + 1u64]) ?? 0x100000000u64
-                        if args[k] != "--viewport" || viewport is .Some(_) || index >= 0x100000000u64 || (args[3] != "svg" && args[3] != "pdf" && args[3] != "png") {
-                            std.sys.Stdio.eprintln("Use --shx with a shape file or --viewport with a zero-based index and svg, pdf or png output.")
-                            return 2u8
-                        }
-                        viewport = .Some(index)
-                    }
-                    k = k + 2u64
-                }
-                if sheet != "" && (viewport is .Some(_) || (args[3] != "svg" && args[3] != "pdf" && args[3] != "png")) {
-                    std.sys.Stdio.eprintln("Use --layout without --viewport and with svg, pdf or png output.")
+                sheet = args[i + 1u64].clone()
+                i = i + 2u64
+            } else if args[i] == "--font-dir" || args[i] == "--image-dir" {
+                if i + 1u64 >= args.len() || args[i + 1u64] == "" {
+                    std.sys.Stdio.eprintln("Use ${args[i]} with a folder.")
                     return 2u8
                 }
-                provide { std.tasks.PoolTasks } {
-                    run_convert(path, args[2], args[3], viewport, fonts.view_of(), xrefs.view_of(), underlays.view_of(), selected.view_of(), ctb, password, font_dirs.view_of(), image_dirs.view_of(), sheet, Vec.new<u8>().view_of())?
-                }
-            } else if cmd == "recover" {
-                if args.len() != 3u64 && args.len() != 4u64 {
-                    std.sys.Stdio.eprintln(cadaver.help.usage("recover"))
-                    return 2u8
-                }
-                let fmt = if args.len() == 4u64 { args[3].clone() } else { recovered_format(args[2]) }
-                return provide { std.tasks.PoolTasks } {
-                    run_recover(RecoverRequest { in_path: path.clone(), out_path: args[2].clone(), format: fmt, password })?
-                }
-            } else if cmd == "bench" {
-                let iters: u64 = if args.len() >= 3u64 {
-                    std.num.parse_u64(args[2]) ?? 10u64
-                } else {
-                    10u64
-                }
-                run_bench(path, iters)?
-            } else if cmd == "bench-dwg" {
-                let iters: u64 = if args.len() >= 3u64 {
-                    std.num.parse_u64(args[2]) ?? 10u64
-                } else {
-                    10u64
-                }
-                run_bench_dwg(path, iters)?
-            } else if cmd == "render" {
-                let iters: u64 = if args.len() >= 3u64 {
-                    std.num.parse_u64(args[2]) ?? 10u64
-                } else {
-                    10u64
-                }
-                run_render(path, iters)?
-            } else if cmd == "edit" {
-                if args.len() < 4u64 {
-                    std.sys.Stdio.eprintln(cadaver.help.usage("edit"))
-                    return 2u8
-                }
-                let words = Vec.new<str>()
-                let i = 3u64
-                while i < args.len() { words.push(args[i].clone()); i = i + 1u64 }
-                let request = try { sdk.edit.parse(words.view_of())? }
-                catch { sdk.Error { msg } => {
-                    std.sys.Stdio.eprintln("$msg\n${cadaver.help.usage("edit")}")
-                    return 2u8
-                } }
-                run_edit(path, args[2], move request, password)?
-            } else if cmd == "diff" {
-                if args.len() < 3u64 {
-                    std.sys.Stdio.eprintln(cadaver.help.usage("diff"))
-                    return 2u8
-                }
-                run_diff(path, args[2])?
-            } else if cmd == "roundtrip" {
-                if args.len() < 3u64 {
-                    std.sys.Stdio.eprintln(cadaver.help.usage("roundtrip"))
-                    return 2u8
-                }
-                run_roundtrip(path, args[2])?
-            } else if cmd == "bench-simd" {
-                let iters: u64 = if args.len() >= 3u64 {
-                    std.num.parse_u64(args[2]) ?? 5u64
-                } else {
-                    5u64
-                }
-                provide { std.tasks.PoolTasks } {
-                    run_bench_simd(path, iters)?
-                }
-            } else if cmd == "patch-dwg" {
-                if args.len() < 7u64 {
-                    std.sys.Stdio.eprintln(cadaver.help.usage("patch-dwg"))
-                    return 2u8
-                }
-                let handle: u64 = match parse_hex_u64(args[3]) {
-                    .Some(h) => h
-                    .None => {
-                        std.sys.Stdio.eprintln("invalid handle hex: ${args[3]}")
-                        return 2u8
-                    }
-                }
-                let dx: f64 = parse_f64_str(args[4])
-                let dy: f64 = parse_f64_str(args[5])
-                let dz: f64 = parse_f64_str(args[6])
-                run_patch_dwg(path, args[2], handle, dx, dy, dz)?
-            } else if cmd == "render-png" {
-                if args.len() < 3u64 {
-                    std.sys.Stdio.eprintln(cadaver.help.usage("render-png"))
-                    return 2u8
-                }
-                let width_u64: u64 = if args.len() >= 4u64 {
-                    std.num.parse_u64(args[3]) ?? 0u64
-                } else {
-                    1024u64
-                }
-                let height_u64: u64 = if args.len() >= 5u64 {
-                    std.num.parse_u64(args[4]) ?? 0u64
-                } else {
-                    768u64
-                }
-                if width_u64 == 0u64 || height_u64 == 0u64 || width_u64 > 65535u64 || height_u64 > 65535u64 {
-                    std.sys.Stdio.eprintln("render-png width and height must be integers between 1 and 65535")
-                    return 2u8
-                }
-                run_render_png(path, args[2], width_u64.to_u32(), height_u64.to_u32(), password, font_dirs.view_of(), image_dirs.view_of(), sheet)?
-            } else if cmd == "export-glb" {
-                if args.len() < 3u64 {
-                    std.sys.Stdio.eprintln(cadaver.help.usage("export-glb"))
-                    return 2u8
-                }
-                run_export_glb(path, args[2])?
+                if args[i] == "--font-dir" { font_dirs.push(args[i + 1u64].clone()) }
+                else { image_dirs.push(args[i + 1u64].clone()) }
+                i = i + 2u64
             } else {
-                std.sys.Stdio.eprintln("unknown subcommand: $cmd")
-                2u8
+                rest.push(args[i].clone())
+                i = i + 1u64
             }
-        } catch {
-            std.sys.IoError { path: p, kind: _ } => {
-                std.sys.Stdio.eprintln("io error: $p")
-                1u8
+        }
+        args = move rest
+    }
+    if args.len() < 2u64 {
+        std.sys.Stdio.eprintln(if args.len() >= 1u64 && command.help.known(args[0u64]) { command.help.usage(args[0u64]) } else { command.help.password_usage() })
+        return 2u8
+    }
+    let cmd: str = args[0]
+    let path: str = args[1]
+    if specified && cmd == "convert" && (args.len() < 4u64 || args[3] != "png") {
+        std.sys.Stdio.eprintln("Use --renderer with PNG output.")
+        return 2u8
+    }
+    if source == "-" && path == "-" {
+        std.sys.Stdio.eprintln("Standard input cannot carry both the drawing and the password.")
+        return 2u8
+    }
+    try {
+        let password = if source == "" { "" } else { read_password(source)? }
+        if cmd == "parity" {
+            run_parity(path)?
+        } else if cmd == "thumbnail" {
+            if args.len() != 3u64 || path == args[2u64] {
+                std.sys.Stdio.eprintln(command.help.usage("thumbnail"))
+                return 2u8
             }
-            sdk.Error { msg } => {
-                std.sys.Stdio.eprintln("engine error: $msg")
-                1u8
+            run_thumbnail(path, args[2u64])?
+        } else if cmd == "properties" {
+            let handle = if args.len() == 3u64 { parse_hex_u64(args[2u64]) ?? 0u64 } else { 0u64 }
+            if args.len() > 3u64 || (args.len() == 3u64 && handle == 0u64) {
+                std.sys.Stdio.eprintln(command.help.usage("properties"))
+                return 2u8
             }
-            dwg.read.Error { msg } => {
-                std.sys.Stdio.eprintln("dwg error: $msg")
-                1u8
+            run_properties(path,handle)?
+        } else if cmd == "aec" {
+            run_aec(path)?
+        } else if cmd == "audit" {
+            run_audit(path, password)?
+        } else if cmd == "query" {
+            if args.len() < 6u64 {
+                std.sys.Stdio.eprintln(command.help.usage("query"))
+                return 2u8
             }
-            dwg.parallel.Error { msg } => {
-                std.sys.Stdio.eprintln("par_dwg error: $msg")
-                1u8
+            let q_kinds = Vec.new<str>()
+            let q_layers = Vec.new<str>()
+            let qi = 6u64
+            while qi < args.len() {
+                if args[qi] == "--count-only" {
+                    qi = qi + 1u64
+                } else if args[qi] == "--kind" {
+                    if qi + 1u64 >= args.len() || args[qi + 1u64] == "" {
+                        std.sys.Stdio.eprintln(command.help.usage("query"))
+                        return 2u8
+                    }
+                    q_kinds.push(args[qi + 1u64].clone())
+                    qi = qi + 2u64
+                } else if args[qi] == "--layer" {
+                    if qi + 1u64 >= args.len() || args[qi + 1u64] == "" {
+                        std.sys.Stdio.eprintln(command.help.usage("query"))
+                        return 2u8
+                    }
+                    q_layers.push(args[qi + 1u64].clone())
+                    qi = qi + 2u64
+                } else {
+                    std.sys.Stdio.eprintln(command.help.usage("query"))
+                    return 2u8
+                }
             }
-            dwg.delta.Error { msg } => {
-                std.sys.Stdio.eprintln("delta error: $msg")
-                1u8
+            run_query(
+                path,
+                parse_f64_str(args[2]),
+                parse_f64_str(args[3]),
+                parse_f64_str(args[4]),
+                parse_f64_str(args[5]),
+                password,
+                q_kinds.view_of(),
+                q_layers.view_of(),
+            )?
+        } else if cmd == "convert" {
+            if args.len() < 4u64 || args.len() % 2u64 != 0u64 {
+                std.sys.Stdio.eprintln(command.help.usage("convert"))
+                return 2u8
             }
+            let ctb = ""
+            let viewport: Option<u64> = .None
+            let fonts = Vec.new<str>()
+            let xrefs = Vec.new<str>()
+            let underlays = Vec.new<str>()
+            let selected = Vec.new<u64>()
+            let k = 4u64
+            while k < args.len() {
+                if args[k] == "--shx" {
+                    fonts.push(args[k + 1u64].clone())
+                } else if args[k] == "--highlight" {
+                    let h = parse_hex_u64(args[k + 1u64]) ?? 0u64
+                    if h == 0u64 || (args[3] != "svg" && args[3] != "pdf" && args[3] != "png") {
+                        std.sys.Stdio.eprintln("Use --highlight with a nonzero hexadecimal handle and svg, pdf or png output.")
+                        return 2u8
+                    }
+                    selected.push(h)
+                } else if args[k] == "--underlay" {
+                    if args[k + 1u64] == "" || (args[3] != "svg" && args[3] != "pdf" && args[3] != "png") {
+                        std.sys.Stdio.eprintln("Use --underlay with a DWF or PDF path and svg, pdf or png output.")
+                        return 2u8
+                    }
+                    underlays.push(args[k + 1u64].clone())
+                } else if args[k] == "--xref" {
+                    if args[k + 1u64] == "" || (args[3] != "svg" && args[3] != "pdf" && args[3] != "png") {
+                        std.sys.Stdio.eprintln("Use --xref with a drawing path and svg, pdf or png output.")
+                        return 2u8
+                    }
+                    xrefs.push(args[k + 1u64].clone())
+                } else if args[k] == "--ctb" {
+                    if ctb != "" || args[k + 1u64] == "" || (args[3] != "svg" && args[3] != "pdf" && args[3] != "png") {
+                        std.sys.Stdio.eprintln("Use one --ctb path with svg, pdf or png output.")
+                        return 2u8
+                    }
+                    ctb = args[k + 1u64].clone()
+                } else {
+                    let index = std.num.parse_u64(args[k + 1u64]) ?? 0x100000000u64
+                    if args[k] != "--viewport" || viewport is .Some(_) || index >= 0x100000000u64 || (args[3] != "svg" && args[3] != "pdf" && args[3] != "png") {
+                        std.sys.Stdio.eprintln("Use --shx with a shape file or --viewport with a zero-based index and svg, pdf or png output.")
+                        return 2u8
+                    }
+                    viewport = .Some(index)
+                }
+                k = k + 2u64
+            }
+            if sheet != "" && (viewport is .Some(_) || (args[3] != "svg" && args[3] != "pdf" && args[3] != "png")) {
+                std.sys.Stdio.eprintln("Use --layout without --viewport and with svg, pdf or png output.")
+                return 2u8
+            }
+            run_convert(path, args[2], args[3], viewport, fonts.view_of(), xrefs.view_of(), underlays.view_of(), selected.view_of(), ctb, password, font_dirs.view_of(), image_dirs.view_of(), sheet, renderer, Vec.new<u8>().view_of())?
+        } else if cmd == "recover" {
+            if args.len() != 3u64 && args.len() != 4u64 {
+                std.sys.Stdio.eprintln(command.help.usage("recover"))
+                return 2u8
+            }
+            let fmt = if args.len() == 4u64 { args[3].clone() } else { recovered_format(args[2]) }
+            return run_recover(RecoverRequest { in_path: path.clone(), out_path: args[2].clone(), format: fmt, password })?
+        } else if cmd == "bench" {
+            let iters: u64 = if args.len() >= 3u64 {
+                std.num.parse_u64(args[2]) ?? 10u64
+            } else {
+                10u64
+            }
+            run_bench(path, iters)?
+        } else if cmd == "bench-dwg" {
+            let iters: u64 = if args.len() >= 3u64 {
+                std.num.parse_u64(args[2]) ?? 10u64
+            } else {
+                10u64
+            }
+            run_bench_dwg(path, iters)?
+        } else if cmd == "render" {
+            let iters: u64 = if args.len() >= 3u64 {
+                std.num.parse_u64(args[2]) ?? 10u64
+            } else {
+                10u64
+            }
+            run_render(path, iters)?
+        } else if cmd == "edit" {
+            if args.len() < 4u64 {
+                std.sys.Stdio.eprintln(command.help.usage("edit"))
+                return 2u8
+            }
+            let words = Vec.new<str>()
+            let i = 3u64
+            while i < args.len() { words.push(args[i].clone()); i = i + 1u64 }
+            let request = try { sdk.edit.parse(words.view_of())? }
+            catch { sdk.Error { msg } => {
+                std.sys.Stdio.eprintln("$msg\n${command.help.usage("edit")}")
+                return 2u8
+            } }
+            run_edit(path, args[2], move request, password)?
+        } else if cmd == "diff" {
+            if args.len() < 3u64 {
+                std.sys.Stdio.eprintln(command.help.usage("diff"))
+                return 2u8
+            }
+            run_diff(path, args[2])?
+        } else if cmd == "roundtrip" {
+            if args.len() < 3u64 {
+                std.sys.Stdio.eprintln(command.help.usage("roundtrip"))
+                return 2u8
+            }
+            run_roundtrip(path, args[2])?
+        } else if cmd == "bench-simd" {
+            let iters: u64 = if args.len() >= 3u64 {
+                std.num.parse_u64(args[2]) ?? 5u64
+            } else {
+                5u64
+            }
+            run_bench_simd(path, iters)?
+        } else if cmd == "patch-dwg" {
+            if args.len() < 7u64 {
+                std.sys.Stdio.eprintln(command.help.usage("patch-dwg"))
+                return 2u8
+            }
+            let handle: u64 = match parse_hex_u64(args[3]) {
+                .Some(h) => h
+                .None => {
+                    std.sys.Stdio.eprintln("invalid handle hex: ${args[3]}")
+                    return 2u8
+                }
+            }
+            let dx: f64 = parse_f64_str(args[4])
+            let dy: f64 = parse_f64_str(args[5])
+            let dz: f64 = parse_f64_str(args[6])
+            run_patch_dwg(path, args[2], handle, dx, dy, dz)?
+        } else if cmd == "render-png" {
+            if args.len() < 3u64 {
+                std.sys.Stdio.eprintln(command.help.usage("render-png"))
+                return 2u8
+            }
+            let width_u64: u64 = if args.len() >= 4u64 {
+                std.num.parse_u64(args[3]) ?? 0u64
+            } else {
+                1024u64
+            }
+            let height_u64: u64 = if args.len() >= 5u64 {
+                std.num.parse_u64(args[4]) ?? 0u64
+            } else {
+                768u64
+            }
+            if width_u64 == 0u64 || height_u64 == 0u64 || width_u64 > 65535u64 || height_u64 > 65535u64 {
+                std.sys.Stdio.eprintln("render-png width and height must be integers between 1 and 65535")
+                return 2u8
+            }
+            run_render_png(path, args[2], width_u64.to_u32(), height_u64.to_u32(), password, font_dirs.view_of(), image_dirs.view_of(), sheet, renderer)?
+        } else if cmd == "export-glb" {
+            if args.len() < 3u64 {
+                std.sys.Stdio.eprintln(command.help.usage("export-glb"))
+                return 2u8
+            }
+            run_export_glb(path, args[2])?
+        } else {
+            std.sys.Stdio.eprintln("unknown subcommand: $cmd")
+            2u8
+        }
+    } catch {
+        std.sys.IoError { path: p, kind: _ } => {
+            std.sys.Stdio.eprintln("io error: $p")
+            1u8
+        }
+        sdk.Error { msg } => {
+            std.sys.Stdio.eprintln("engine error: $msg")
+            1u8
+        }
+        dwg.read.Error { msg } => {
+            std.sys.Stdio.eprintln("dwg error: $msg")
+            1u8
+        }
+        dwg.parallel.Error { msg } => {
+            std.sys.Stdio.eprintln("par_dwg error: $msg")
+            1u8
+        }
+        dwg.delta.Error { msg } => {
+            std.sys.Stdio.eprintln("delta error: $msg")
+            1u8
         }
     }
 }
