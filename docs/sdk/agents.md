@@ -52,7 +52,7 @@ codex mcp add cadaver -- node "$PWD/node_modules/@archee-studio/cadaver/mcp.js" 
 codex mcp list
 ```
 
-Ask for `summary` in a new session. The [tools](blood.md#mcp) use a startup snapshot. Use `preview` to test a change. Pass its `revision` to CLI `edit --revision` when saving a copy. Restart the server after edits. Other shell permissions still apply.
+Ask for `summary` in a new session. The [tools](blood.md#mcp) use a startup snapshot and stay strictly read-only on disk. Use `entities` with `compact` or `fields`, `query` with `compact` or `count_only`, and `preview` with `diff` or `compact` to keep context small. Use `solve_constraints` to evaluate 2D geometric constraints and `draft_preview` to test new drawing specs (with optional PNG preview) in memory. Pass `preview`'s `revision` to CLI `edit --revision` when saving a copy. Restart the server after edits. Other shell permissions still apply.
 
 User settings follow you across projects. Remove the entry with `codex mcp remove cadaver` using your CLI name. In OpenCode, remove `mcp.servers.cadaver` from `opencode.json`. Keep local paths out of Git.
 
