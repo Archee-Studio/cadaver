@@ -29,6 +29,19 @@ To build this branch, install Blood 0.0.30 and just, then run `blood pkg fetch &
 
 [Limits](docs/release.md) · [Read and write by version](docs/io/files.md) · [Editing](docs/io/files.md#editing-from-the-command-line) · [Layouts and viewports](docs/io/plot.md#layouts-and-viewports) · [Blood](docs/sdk/blood.md) · [Wasm and MCP](docs/sdk/blood.md#wasm) · [Rust and C](docs/sdk/rust.md) · [Python](docs/sdk/python.md) · [Benchmarks](docs/dev/benchmarks.md)
 
+## For agents
+
+One [skill](plugin/skills/cadaver/SKILL.md) teaches your agent to look, edit a copy, check it and say what was lost. Install the command line first.
+
+| Agent | Install |
+| --- | --- |
+| Claude Code | `claude plugin install cadaver --marketplace Archee-Studio/cadaver` |
+| Codex | `codex plugin marketplace add Archee-Studio/cadaver && codex plugin add cadaver@cadaver` |
+| OpenCode | `opencode plugin add 'github:Archee-Studio/cadaver#main::path:plugin'` |
+| Antigravity | `agy plugin install https://github.com/Archee-Studio/cadaver/tree/main/plugin` |
+| Muse Code | `muse plugins marketplace add cadaver https://github.com/Archee-Studio/cadaver && muse plugins install cadaver@cadaver` |
+| Grok Build | `grok plugin install Archee-Studio/cadaver#plugin --trust` |
+
 ## Somebody has to open it.
 
 For more than a thousand years, doctors learned the human body from Galen, who had mostly cut up animals. Then Vesalius opened cadavers himself, looked, and drew what was there. His book came out in 1543, and medicine stopped guessing.

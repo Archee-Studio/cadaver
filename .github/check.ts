@@ -7,9 +7,9 @@ import { bindings, sync, manifests, source, versionedManifest, versionSource } f
 const root = join(import.meta.dir, "..");
 const read = (path: string) => readFileSync(join(root, path), "utf8");
 const allowed = new Set([
-  ".gitattributes", ".github", ".gitignore", "AGENTS.md", "LICENSE", "README.md", "SECURITY.md",
+  ".agents", ".claude-plugin", ".gitattributes", ".github", ".gitignore", "AGENTS.md", "LICENSE", "README.md", "SECURITY.md",
   "THIRD_PARTY_NOTICES.md", "VERSION", "app", "bench", "docs", "examples", "justfile",
-  "package.lock", "pkg", "sdk", "workspace.blood",
+  "package.lock", "pkg", "plugin", "sdk", "workspace.blood",
 ]);
 const problems: string[] = portProblems();
 
@@ -26,6 +26,10 @@ if (read(source) !== versionSource(version)) problems.push(`Run just version ${v
 for (const path of bindings) {
   const text = read(path);
   if (!text.includes(`"${version}"`) || sync(text, version) !== text) problems.push(`Run just version ${version} to sync ${path}`);
+}
+const plugin = JSON.parse(read("plugin/plugin.json"));
+for (const [key, value] of Object.entries(JSON.parse(read("plugin/.claude-plugin/plugin.json")))) {
+  if (!Bun.deepEquals(plugin[key], value)) problems.push(`plugin/plugin.json and plugin/.claude-plugin/plugin.json disagree on ${key}`);
 }
 for (const path of manifests) {
   const text = read(path);

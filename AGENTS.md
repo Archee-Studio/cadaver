@@ -25,6 +25,7 @@ Change the documentation in the same pull request when a decision changes.
 | `sdk/rust` | thin safe Rust wrapper crates (`cadaver-sys`, `cadaver-rs`) linking `libcadaver.a` in-process |
 | `sdk/python` | native Python 3.14 extension (`PyO3` + `maturin`) wrapping `cadaver-rs` with GIL release |
 | `pkg/aec` | Civil 3D and AEC static catalog tables shared by `dwg` and `civil` |
+| `plugin` | the plugin for six coding agents. `skills/cadaver/SKILL.md` is its only instruction text, and the two catalogs in `.claude-plugin` and `.agents/plugins` point to it |
 | `bench` | Linux reader measurements, raw samples and reproduction steps |
 | `examples/headless-pipeline` | 100k-entity headless open, query, binary delta patch, diff, and plot showcase |
 | `examples/entity-atlas` | full CAD entity gallery matching acadrust's entity atlas |

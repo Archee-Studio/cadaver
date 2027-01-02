@@ -8,7 +8,7 @@ export const source = "pkg/model/release.blood";
 export const manifests = ["app/package.blood", ...readdirSync(join(root, "pkg")).sort().map((name) => `pkg/${name}/package.blood`)];
 
 export const bindings = [
-  "sdk/wasm/package.json",
+  "sdk/wasm/package.json", "plugin/package.json", "plugin/plugin.json", "plugin/.claude-plugin/plugin.json",
   "sdk/python/Cargo.toml", "sdk/python/pyproject.toml",
   "sdk/rust/cadaver-sys/Cargo.toml", "sdk/rust/cadaver-rs/Cargo.toml",
 ];
