@@ -1,6 +1,6 @@
 # Civil 3D
 
-`civil.record.scan` reads the Civil and Architecture objects of a DWG; `cadaver aec drawing.dwg` prints record and feature counts, whose totals overlap. Decoded `civil` surfaces name their source entity; `records` holds record spans into `scan.object_bytes`, and a recognized class can have a span when its layout cannot be decoded. See [labels and tables](civil-labels.md), [Architecture](architecture.md) and [subassembly packages](subassembly.md).
+`civil.record.scan` reads the Civil and Architecture objects of a DWG; `cadaver aec drawing.dwg` prints record and feature counts, whose totals overlap. Decoded `civil` surfaces name their source entity; `records` holds record spans into `scan.object_bytes`, and a recognized class can have a span when its layout cannot be decoded. See [labels and tables](labels.md), [Architecture](architecture.md) and [subassembly packages](subassembly.md).
 
 Support varies by object and version. External terrain files and arbitrary corridor assemblies are not read, and native editing is partial. Writers take a `dwg.write.NamedObjects` (bodies go in `.aec`) and `objects` writes R2018; patch functions take R2018 drawing bytes and return new ones. Source handles are unique and nonzero, references must point to supplied objects, and a failed operation changes nothing. Keep the original drawing for history, styles, proxy graphics and anything not listed here.
 
@@ -173,7 +173,7 @@ R2018 edits: `civil.pipe.rename_part`; `set_ends` (refused for moving a connecte
 
 ## Stormwater and drainage
 
-`civil.pond.body` creates a pond, underground storage or channel with 3D preview from at least three points (open outlines close); read `scan.network.controls`. `install_style` and `set_style` (zero clears) handle pond styles. `add_control` attaches `civil.pond.Drainage` items (identity, basic analysis for ponds and storage, depth-area-volume, outlet, connector then connection, stage storage, mesh, volume; one each). Mesh, stage and volume records are templates that compute no hydraulics. `install_root` (four handles) and `install_versions` (one per kind) write schemas (`scan.network.schemas`, `component_versions`, control `context`). `set_connector` takes own connector or zero; `remove_bodies` removes an unreferenced staged family. `civil.catchment.add`, `rename` and `add_catchment` are under [labels](civil-labels.md).
+`civil.pond.body` creates a pond, underground storage or channel with 3D preview from at least three points (open outlines close); read `scan.network.controls`. `install_style` and `set_style` (zero clears) handle pond styles. `add_control` attaches `civil.pond.Drainage` items (identity, basic analysis for ponds and storage, depth-area-volume, outlet, connector then connection, stage storage, mesh, volume; one each). Mesh, stage and volume records are templates that compute no hydraulics. `install_root` (four handles) and `install_versions` (one per kind) write schemas (`scan.network.schemas`, `component_versions`, control `context`). `set_connector` takes own connector or zero; `remove_bodies` removes an unreferenced staged family. `civil.catchment.add`, `rename` and `add_catchment` are under [labels](labels.md).
 
 ## Mass haul and plan production
 

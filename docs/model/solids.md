@@ -1,6 +1,6 @@
 # Solids, surfaces and meshes
 
-For file behavior see [files](files.md) and [DXF](dxf.md).
+For file behavior see [files](../io/files.md) and [DXF](../io/dxf.md).
 
 ## Reading and saving bodies
 
@@ -53,7 +53,7 @@ let bytes = solid.brep.AcisModel.write_sab(body, false)?
 
 | Function in `solid.brep` | Does |
 | --- | --- |
-| `split_bodies` | one model per body, following pointers without crossing roots; see the [benchmark](../bench/bodies/README.md) |
+| `split_bodies` | one model per body, following pointers without crossing roots; see the [benchmark](../../bench/bodies/README.md) |
 | `validate` | lists out-of-range references against the record count |
 | `subtype_index` | token spans of subtypes, empty for an unclosed one; rebuild after edits |
 | `complete_links` | fills null vertex-to-edge and edge-to-coedge links, leaving short records and set links |

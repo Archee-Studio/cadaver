@@ -1,21 +1,20 @@
 # Files
 
-| DWG | Code | Read | Convert to | Edit in place |
-| --- | --- | --- | --- | --- |
-| R10 | AC1006 | Yes | No | No |
-| R11 and R12 | AC1009 | Yes | `dwg-r12` | No |
-| R13 | AC1012 | Yes | `dwg-r13` | No |
-| R14 | AC1014 | Yes | `dwg-r14` | No |
-| 2000 | AC1015 | Yes | `dwg-ac15` | No |
-| 2004 | AC1018 | Yes | `dwg-ac18` | Yes |
-| 2007 | AC1021 | Yes | `dwg-ac21` | No |
-| 2010 | AC1024 | Yes | `dwg-ac24` | Yes |
-| 2013 | AC1027 | Yes | `dwg-ac27` | Yes |
-| 2018 | AC1032 | Yes | `dwg-ac32` | Yes |
+Cadaver reads, writes and edits these DWG releases. The input selects the reader. Use a target only when converting. A DWG edit keeps the input release and [refuses changes it cannot preserve](#editing-from-the-command-line).
+
+| Release | File header | Conversion target |
+| --- | --- | --- |
+| R10 | AC1006 | `dwg-r10` |
+| R11, R12 | AC1009 | `dwg-r11`, `dwg-r12` |
+| R13, R14 | AC1012, AC1014 | `dwg-r13`, `dwg-r14` |
+| 2000, 2004, 2007 | AC1015, AC1018, AC1021 | `dwg-ac15`, `dwg-ac18`, `dwg-ac21` |
+| 2010, 2013, 2018 | AC1024, AC1027, AC1032 | `dwg-ac24`, `dwg-ac27`, `dwg-ac32` |
+
+R11 and R12 share a signature. Their writers emit 204 and 205 header variables respectively. R10 output omits viewports and extended data and flattens paper space.
 
 DXF reads text and binary from R12 through R2018. Use `dxf` for text, `dxf-binary` for binary, `dxf-delta` for source edits or `dxf-r12` for legacy text. Only R12 has a dedicated DXF version switch.
 
-[Known limits](release.md#known-limits) lists what a save can lose. See also [plotting](plot.md), [records and library calls](entities.md), [solids](solids.md) and [DXF](dxf.md).
+[Known limits](../release.md#known-limits) lists what a save can lose. See also [plotting](plot.md), [records and library calls](../model/entities.md), [solids](../model/solids.md) and [DXF](dxf.md).
 
 Start with `cadaver parity plan.dwg` for the version, entity counts and bounds. A damaged file can open in part. Use [recovery](#damaged-drawings) if the counts look wrong.
 
@@ -38,7 +37,7 @@ The snapshot preserves file bytes. UTF-8 DXF stores ordered code and value pairs
 
 `cadaver recover IN OUT [FORMAT]` reads what is left of a damaged DWG or DXF and writes a new drawing. The format follows the name of `OUT`: `.dwg` gives R2018 DWG, anything else text DXF, and `FORMAT` takes any name `convert` does. It prints a JSON report with what was damaged, how many objects were read, what was lost by kind and what was rebuilt. A partial result always comes with a warning line. An undamaged drawing goes through the same path as `convert` and the report says it is complete.
 
-Only whole records are kept. In DWG every object carries a checksum, so an object with a wrong one is dropped and never guessed. When the handle map is damaged, objects are found by scanning, and how many were lost cannot be known. For R2004, R2010, R2013 and R2018 the data pages are found by their headers when the page map is gone. A polyline with a lost vertex, a block reference whose block is lost and an entity whose block is lost are left out whole. An entity whose layer is lost moves to layer 0, and lost styles read as their defaults.
+Only whole records are kept. Where DWG records carry checksums, recovery drops records whose checksums fail. When the handle map is damaged, objects are found by scanning, and how many were lost cannot be known. For R2004, R2010, R2013 and R2018 the data pages are found by their headers when the page map is gone. A polyline with a lost vertex, a block reference whose block is lost and an entity whose block is lost are left out whole. An entity whose layer is lost moves to layer 0, and lost styles read as their defaults.
 
 Text DXF has no checksums. Recovery accepts a leading UTF-8 byte order mark and the full signed 64-bit range for groups 160 to 169. Boolean groups 290 to 299 must contain 0 or 1. Recovery reports missing section and table endings, unmatched endings and missing table starts. Records with a broken group code, a number that does not parse or unreadable bytes are dropped, and so is the last record of a cut file. A byte changed into another valid byte cannot be noticed there, nor in R10, so the report says `"checksums":false` for both.
 
@@ -99,7 +98,7 @@ A text DXF written from a text DXF keeps the extended data and the extension dic
 
 An R2018 DWG written from an R2018 DWG with no solids keeps the data store section `AcDb:AcDsPrototype_1b` byte for byte. With solids, the section is built from them.
 
-R2018 output rebuilds dimension associations (`Entities.dimension_links`) and remaps them to the new handles. A link without its dimension or target, or with a number that is not finite, is left out and the drawing is still written. A snap on a line without length may hold no usable position along it; it is written as the start of the line. See [records](entities.md#dimensions).
+R2018 output rebuilds dimension associations (`Entities.dimension_links`) and remaps them to the new handles. A link without its dimension or target, or with a number that is not finite, is left out and the drawing is still written. A snap on a line without length may hold no usable position along it; it is written as the start of the line. See [records](../model/entities.md#dimensions).
 
 ## Properties an entity sets for itself
 
@@ -190,15 +189,23 @@ A drawing gives the faces of the GLB model export as one object per block name u
 
 In Blood, build a `solid.scene.Scene` with a mesh reader or with `from_blocks`, then call `write_glb`, `write_gltf`, `write_binary_fbx`, `write_fbx` (ASCII), `write_obj`, `write_collada`, `write_step` or `write_stl`.
 
+## Selection
+
+`cadaver query plan.dwg 0 0 100 100 --handles` returns hexadecimal handles and a revision. Pass both to `edit` with `--handle` and `--revision` to catch a changed input. The revision combines byte length and CRC32 of the unlocked drawing. It can collide.
+
+`query plan.dwg --text Pump` searches raw TEXT and MTEXT values, case sensitive. `query plan.dwg --near A1 5` ranks five nonzero lines under the same owner. A zero gap means two endpoints touch. A zero sine means parallel or opposed directions. Distances use drawing units.
+
+`cadaver audit part.step` checks a mesh without exporting it. It reports triangle area, boundary edges, inconsistent winding, nonmanifold edges and degenerate triangles. Read signed volume only when `clean` is true. This test cannot detect every self-intersection or prove a solid is manufacturable.
+
 ## Editing from the command line
 
 `cadaver edit in.dwg out.dxf move 10 0 --layer WALL` changes a selection and leaves the rest alone. Operations are `move`, `copy`, `rotate`, `rotate3d`, `mirror`, `scale`, `explode` and `delete`. The selection is a list of `--handle` values, or everything matching `--layer` and `--kind`. The answer is JSON with each old handle and the handles that now hold its geometry. `explode` takes lightweight and 2D or 3D polylines, solids, 3D faces, MTEXT, inserts without attributes or arrays, multilines, wipeouts, circles, splines, ellipses, helixes, patterned hatches, meshes, polyface and polygon meshes, leaders, multileaders and dimensions. Ellipses and helixes become a spline, and a dimension becomes the entities of its picture block.
 
 A DXF is edited as text. Only the groups an operation changes are rewritten, so linetypes, extended data and records Cadaver does not model stay byte for byte, and new handles move `$HANDSEED` forward. Changed numbers are written with every digit they need. Extended data follows the edit as AutoCAD defines it: a world position (1011) moves with the entity, a world displacement (1012) is scaled, rotated and mirrored, a world direction (1013) is rotated and mirrored, and a distance (1041) or scale factor (1042) is scaled. A deleted or exploded entity takes the objects its extension dictionary owns with it. In a DXF output a copy gets its own copy of them. A DWG input is first converted to DXF exactly as `convert` does, and is refused when that conversion would lose a record.
 
-An R2004, R2010, R2013 or R2018 DWG input can be written back as DWG with `move`, `copy`, `rotate`, `rotate3d`, `mirror`, `scale`, `delete` and `explode`. The drawing is not written again from the model. Cadaver changes the object records of the selection, the block records that list copied or deleted entities, the handle map and, for a copy, `$HANDSEED`. A changed record keeps its handle. A copy takes a new handle after the last one, without the reactors and extension dictionary of its source. Extended data and the objects of a deleted entity are treated as in a DXF. Every other record keeps its bytes. A record that grew is appended to the object section and its old bytes are cleared, so only the pages that changed are compressed again.
+A DWG edit preserves the selected handle. A copy gets a new one without its source reactors or extension dictionary. R10 to R12 patches cover the main record stream. They reject selected records with unsupported embedded data and size changes that could shift jumps, sequence ends or viewport references. Later releases update object and block records, the handle map and the next handle. R2007 repacks the affected sections.
 
-Lines, circles, arcs, points, ellipses, lightweight polylines, 2D and 3D polylines with their vertices, TEXT, MTEXT, inserts with their attributes, hatches, leaders, dimensions, solids, traces, 3D faces, rays, construction lines and splines can be rewritten. A copied hatch is no longer tied to the objects it was drawn from. A moved or rotated dimension takes the entities of its picture block with it, in DXF and in DWG. Any entity can be deleted. `explode` writes DWG for inserts, lightweight polylines, solids and 3D faces. Their parts keep the common properties of the source, and block members on layer `0` or set ByBlock take them from the insert. The result is read back and every entity has to match the DXF result of the same edit, or nothing is written. R2007, drawings older than R2004 and the other explosions need a DXF output.
+Lines, circles, arcs, points, ellipses, lightweight polylines, 2D and 3D polylines with their vertices, TEXT, MTEXT, inserts with their attributes, hatches, leaders, dimensions, solids, traces, 3D faces, rays, construction lines and splines can be rewritten. A copied hatch is no longer tied to the objects it was drawn from. A moved or rotated dimension takes the entities of its picture block with it, in DXF and in DWG. `explode` writes DWG for inserts, lightweight polylines, solids and 3D faces. Their parts keep the common properties of the source, and block members on layer `0` or set ByBlock take them from the insert. The result is read back and every entity has to match the DXF result of the same edit, or nothing is written. Use DXF for other explosions.
 
 Anything that cannot be changed faithfully is refused with its handle before a file is touched. That includes tables, whose drawn pictures would not follow, a dimension for anything but `move`, `rotate` and `delete`, or one whose picture block is shared or missing, arc length and jogged radius dimensions in a DWG output, a layout viewport for anything but `move` and `delete`, text with its own extrusion or thickness, MTEXT in columns and MPOLYGON.
 

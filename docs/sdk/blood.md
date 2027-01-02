@@ -1,6 +1,6 @@
 # Blood SDK
 
-Add `Dep { name: "sdk", caps: [] }` to your package. The host reads files and supplies fonts, images and references. The [SDK](../pkg/sdk/package.blood) works in memory.
+Add `Dep { name: "sdk", caps: [] }` to your package. The host reads files and supplies fonts, images and references. The [SDK](../../pkg/sdk/package.blood) works in memory.
 
 ## Quickstart
 
@@ -17,39 +17,40 @@ fn preview(move bytes: Vec<u8>) -> Vec<u8> fails { sdk.Error } {
 | Recover a damaged file | `sdk.recover(slice)?` returns the drawing and a loss report. |
 | Inspect | `drawing.audit()`, `drawing.inventory()`, `drawing.layout_names()` |
 | Count or select | `drawing.count(box)` builds an index once. `drawing.query(box, kinds, layers)` scans for handles. Empty filters accept everything. |
-| Edit | [`sdk.edit.run`](../pkg/sdk/edit.blood) applies a request to bytes. Compare the result with `sdk.Drawing.diff(before, after, tolerance)`. |
-| Save | `sdk.save(move drawing, "dwg-ac32")?` needs `std.tasks.Tasks`. Check [version limits](files.md) before converting. |
+| Inspect geometry | `drawing.near(handle, limit)?` ranks lines by endpoint gap. `drawing.tangent(line, circle)` returns a signed radial gap when the perpendicular foot lies on the segment in the same XY plane. |
+| Edit | [`sdk.edit.run`](../../pkg/sdk/edit.blood) applies a request to bytes. Compare the result with `sdk.Drawing.diff(before, after, tolerance)`. |
+| Save | `drawing.save("dwg-ac32")?` needs `std.tasks.Tasks`. Check [version limits](../io/files.md) before converting. |
 | Plot | Open with `sdk.plot.open(move bytes)?` for styles and geometry. Use `drawing.svg(w, h)`, `drawing.pdf(w, h)` or `drawing.png(w, h, rgba)`. |
 | Export | `drawing.glb()?` writes a 3D model. `drawing.model(w, h)` prepares a scene for the renderer. |
-| Snapshot | `sdk.archive(slice)?` and `sdk.restore(json)?` preserve the [source bytes](files.md#json). |
+| Snapshot | `sdk.archive(slice)?` and `sdk.restore(json)?` preserve the [source bytes](../io/files.md#json). |
 
 Use `blood show sdk.Drawing` for fields and signatures. Constants belong to the module that defines their meaning. Use `model.kind.LINE` for a kind ID and `aec.gravity.WORDS` for that catalog. Keep implementation limits private. Keep units in names when a number could mean bytes, records or pixels.
 
 ## Wasm
 
-Run `just wasm dist` with Blood 0.0.30, a Wasm linker and Bun. Serve the two files together. The [JavaScript wrapper](../sdk/wasm/cadaver.js) accepts buffers.
+Run `just wasm dist` with Blood 0.0.30, a Wasm linker and Bun. Serve the Wasm file and both JavaScript files together. The [JavaScript wrapper](../../sdk/wasm/cadaver.js) accepts buffers.
 
 ```js
-import { cadaver } from "./cadaver.js";
+import { worker } from "./cadaver.js";
 
-const engine = await cadaver(await (await fetch("./cadaver.wasm")).arrayBuffer());
+const engine = await worker(await (await fetch("./cadaver.wasm")).arrayBuffer());
 try {
-  const drawing = engine.open(await file.arrayBuffer());
-  console.log(drawing.summary());
-  const png = drawing.png(640, 480);
-  drawing.close();
+  const drawing = await engine.open(await file.arrayBuffer());
+  console.log(await drawing.summary());
+  const png = await drawing.png(640, 480);
+  await drawing.close();
 } finally {
-  engine.close();
+  await engine.close();
 }
 ```
 
-Here `file` is a browser File. Run large drawings in a worker. Calls are synchronous and buffers cross the Wasm boundary. The module imports no host services and renders on the CPU. See the [edit and query test](../sdk/wasm/cadaver.test.ts).
+Here `file` is a browser File. Use `await engine.stats()` to check open drawings and memory. Closing the worker frees its Wasm memory. For synchronous drawing calls on the current thread, import `cadaver` instead. Both render on the CPU. See the [edit and query test](../../sdk/wasm/cadaver.test.ts).
 
 ## GPU rendering
 
 `drawing.png` uses the CPU. For automatic fallback, use `drawing.render_png(sdk.RasterOptions { width: 1600u32, height: 1200u32 })`. It needs `sdk.Accelerator` and can fail with `sdk.Error`. The options also take `background` (RGBA), `margin` in pixels and `renderer` (`.Auto`, `.Cpu` or `.Gpu`). For a compiled scene, `drawing.raster(scene, options)` returns the framebuffer in `frame` and the renderer name in `backend`.
 
-Provide `sdk.Accelerator.Offline` in an application without graphics libraries. A graphics host depends on `gpu` with `allow_ffi: true`. Follow the [Metal entry](../examples/gpu-plot/cli.blood) or [wgpu entry](../examples/wgpu-plot/cli.blood) and the [wgpu link settings](../examples/wgpu-plot/package.blood). Metal hosts link Objective-C, Foundation and Metal as in the [example manifest](../examples/gpu-plot/package.blood). The [host SDKs](rust-sdk.md) expose Metal separately on macOS.
+Provide `sdk.Accelerator.Offline` in an application without graphics libraries. A graphics host depends on `gpu` with `allow_ffi: true`. Follow the [Metal entry](../../examples/gpu-plot/cli.blood) or [wgpu entry](../../examples/wgpu-plot/cli.blood) and the [wgpu link settings](../../examples/wgpu-plot/package.blood). Metal hosts link Objective-C, Foundation and Metal as in the [example manifest](../../examples/gpu-plot/package.blood). The [host SDKs](rust.md) expose Metal separately on macOS.
 
 For repeated frames, provide `gpu.Device.Metal` or `gpu.Device.Wgpu` inside the corresponding services. Create one `gpu.Renderer`, defer `gpu.Renderer.close(move renderer)` and call `renderer.prepare(drawing.doc, scene)` once. Call `renderer.render(target, view)` for a device texture or `renderer.image(view, width, height)` for CPU pixels. A camera change reuses the geometry. Equal image dimensions also reuse the depth and multisample textures.
 

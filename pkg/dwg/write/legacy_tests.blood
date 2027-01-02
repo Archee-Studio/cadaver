@@ -138,3 +138,67 @@ test "R12 DWG keeps mirrored and tilted text" {
     assert held.layout[0u64].generation == 2i16 && held.layout[0u64].nz == -1.0
     assert held.halign[0u64] == 1i16 && held.ax[0u64] == 5.0 && held.ay[0u64] == 6.0
 }
+
+test "legacy releases use distinct headers and retain entity handles" {
+    let d = model.doc.CadDocument.new()
+    let _ = d.push_line(model.entities.LineRow { handle: 0x1234u64, x1: 3.0, y1: 2.0, z1: -1.0, x2: 11.0, y2: 9.0, z2: 7.0 })
+    let _ = d.push_circle(model.entities.CircleRow { handle: 0x51u64, cx: 11.0, cy: 9.0, radius: 3.0 })
+    d.appearance.set_linetype(0x1234u64, "ByBlock")
+    d.legacy_header = .Some(model.header.Legacy { r11: true, ad1009: true, snap_angle: 0.25 })
+    for (version, count, start) in [(10u8, 158u8, 0x512u32), (11u8, 204u8, 0x6CDu32), (12u8, 205u8, 0x6CFu32)] {
+        let bytes = legacy(d, model.extended.Entities.new(), version)
+        if version != 10u8 {
+            let end = dwg.headers.read_u32_le(bytes.view_of(), 0x18u64)
+            let first = dwg.headers.read_u32_le(bytes.view_of(), TABLE_OFFSETS[0u64] + 6u64)
+            let vx = dwg.headers.read_u32_le(bytes.view_of(), TABLE_OFFSETS[9u64] + 6u64).to_u64()
+            assert first == end + 32u32
+            for i in 0u64..16u64 { assert (bytes[vx + i] ^ bytes[vx - 16u64 + i]) == 255u8 }
+        }
+        assert bytes[0x11u64] == count
+        assert dwg.headers.read_u32_le(bytes.view_of(), 0x14u64) == start
+        let back = dwg.r12.read(bytes.view_of())?
+        assert back.lines.len() == 1u64 && back.circles.len() == 1u64
+        assert back.lines.view_of().handle[0u64] == 0x1234u64 && back.circles.view_of().handle[0u64] == 0x51u64
+        assert back.lines.view_of().z1[0u64] == -1.0 && back.lines.view_of().z2[0u64] == 7.0
+        assert back.handseed > 0x1234u64
+        assert back.appearance.style(0x1234u64).linetype == model.appearance.BYBLOCK
+        assert (back.version == .AC1006) == (version == 10u8)
+        let state = back.legacy_header ?? model.header.Legacy {}
+        assert state.snap_angle == 0.25 && state.r11 == (version == 11u8)
+    }
+}
+
+test "R10 table rows sit between model entities and blocks without sentinels" {
+    let d = model.doc.CadDocument.new()
+    let _ = d.tables.block_records.alloc(model.tables.BlockRecord { handle: 0x20u64, name: "VALVE", base_point: model.types.Vec3 { x: 2.0, y: 5.0 } })
+    let _ = d.push_line(model.entities.LineRow { handle: 0x90u64, owner: 0x20u64, x2: 4.0 })
+    let _ = d.push_insert(model.entities.InsertRow { handle: 0x91u64, block_name: "VALVE", x: 9.0, y: 7.0 })
+    let bytes = legacy(d, model.extended.Entities.new(), 10u8)
+    let next = dwg.headers.read_u32_le(bytes.view_of(), 0x18u64)
+    let sizes = [37u8, 37u8, 194u8, 187u8, 149u8, 105u8, 249u8]
+    for i in 0u64..7u64 {
+        let off = TABLE_OFFSETS[i]
+        assert bytes[off] == sizes[i] && bytes[off + 1u64] == 0u8
+        assert dwg.headers.read_u32_le(bytes.view_of(), off + 6u64) == next
+        next = next + sizes[i].to_u32() * bytes[off + 2u64].to_u32()
+    }
+    assert dwg.headers.read_u32_le(bytes.view_of(), 0x1Cu64) == next
+    assert dwg.headers.read_u32_le(bytes.view_of(), 0x24u64).to_u64() == bytes.len()
+    let back = dwg.r12.read(bytes.view_of())?
+    assert back.inserts.len() == 1u64 && back.inserts.view_of().block_name[0u64] == "VALVE"
+    assert back.lines.len() == 1u64 && back.lines.view_of().owner[0u64] != 0u64
+}
+
+test "legacy handle reservations separate duplicates and generated records" {
+    let d = model.doc.CadDocument.new()
+    for h in [0u64, 2u64, 2u64, 1u64] {
+        let _ = d.push_line(model.entities.LineRow { handle: h, x2: 12.0 })
+    }
+    for v in [10u8, 11u8, 12u8] {
+        let bytes = legacy(d, model.extended.Entities.new(), v)
+        let back = dwg.r12.read(bytes.view_of())?
+        let handles = back.lines.view_of().handle
+        assert handles.len() == 4u64 && handles[1u64] == 2u64 && handles[3u64] == 1u64
+        assert handles[0u64] > 2u64 && handles[2u64] > 2u64 && handles[0u64] != handles[2u64]
+    }
+}

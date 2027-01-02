@@ -615,7 +615,7 @@ priv fn run_bench(path: str, iters: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio
 }
 
 priv fn open_for_plot(move raw: Vec<u8>) -> sdk.Drawing needs { std.sys.Fs } fails { sdk.Error } {
-    if !sdk.dwg_signature(raw.view_of()) { return sdk.Drawing.open_plot(move raw)? }
+    if !sdk.dwg_signature(raw.view_of()) { return sdk.plot.open(move raw)? }
     sdk.Drawing.open_plot_with_budget(move raw, dwg.extended.MeshBudget.from_system())?
 }
 
@@ -758,6 +758,13 @@ priv fn read_password(source: str) -> str needs { std.sys.Fs, std.sys.Stdio } fa
 
 priv fn run_audit(path: str, password: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, sdk.Error } {
     let raw: Vec<u8> = sdk.unlock(std.sys.Fs.read(path)?, password)?
+    let kind = model_kind(path)
+    if kind != "" {
+        let scene = read_scene(path, kind, raw.view_of())?
+        let report = try { scene.audit()? } catch { solid.drawing.Error { msg } => fail sdk.Error { msg } }
+        std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(report)}\n").view_of())?
+        return 0u8
+    }
     let drw: sdk.Drawing = sdk.Drawing.open_source(move raw, .None)?
     let rep: edit.audit.Report = drw.audit()
     let errs: u64 = edit.audit.Report.error_count(rep)
@@ -779,6 +786,22 @@ priv fn run_audit(path: str, password: str) -> u8 needs { std.sys.Fs, std.sys.St
     0u8
 }
 
+priv fn related(path: str, args: [str], password: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, sdk.Error } {
+    let near = args[2u64] == "--near"
+    if args.len() != 4u64 && !(near && args.len() == 5u64) { fail sdk.Error { msg: command.help.usage("query") } }
+    let raw = sdk.unlock(std.sys.Fs.read(path)?, password)?
+    let revision = sdk.revision(raw.view_of())
+    let drawing = open_read_only(raw.view_of())?
+    let rows = if near {
+        let id = sdk.edit.handle_of(args[3u64]) ?? fail sdk.Error { msg: "expected a line handle" }
+        let limit = if args.len() == 5u64 { std.num.parse_u64(args[4u64]) ?? 0u64 } else { 8u64 }
+        std.json.encode(drawing.near(id, limit)?)
+    } else { std.json.encode(drawing.find(args[3u64])?) }
+    let key = if near { "neighbors" } else { "handles" }
+    std.sys.Stdio.write_out(std.bytes.of_str("{\"revision\":\"$revision\",\"$key\":$rows}\n").view_of())?
+    0u8
+}
+
 priv fn run_query(
     path: str,
     min_x: f64,
@@ -794,6 +817,7 @@ priv fn run_query(
         fail sdk.Error { msg: "query expects a drawing file path, not '-'" }
     }
     let raw: Vec<u8> = sdk.unlock(std.sys.Fs.read(path)?, password)?
+    let revision = if list { sdk.revision(raw.view_of()) } else { "" }
     let drw: sdk.Drawing = open_read_only(raw.view_of())?
     raw = Vec.new<u8>()
     drw.doc.raw_source = Vec.new<u8>()
@@ -810,7 +834,7 @@ priv fn run_query(
             out.push_hex(found[i], 1u64, std.enc.Case.Upper)
             out.push_byte(34u8)
         }
-        out.push_byte(93u8)
+        out.push_str("],\"revision\":\"$revision\"")
     } else { out.push_u64(drw.query_bbox_filtered(q, kinds, layers)) }
     out.push_str("}\n")
     std.sys.Stdio.write_out(out.view_of())?
@@ -860,7 +884,7 @@ fn run_convert(
     }
     let protected = password != "" && sdk.dwg_signature(raw.view_of()) && dwg.security.is_protected(raw.view_of())
     raw = sdk.unlock(move raw, password)?
-    let modern_dwg = sdk.is_modern_dwg_format(fmt)
+    let target = dwg.write.target(fmt)
     if kind != "" && fmt != "dxf" && fmt != "dxf-binary" && fmt != "dwg-ac32" && fmt != "svg" && fmt != "pdf" && fmt != "png" && !export_kind(fmt) {
         fail sdk.Error { msg: "A mesh file converts to dxf, dxf-binary, dwg-ac32, svg, pdf, png, glb, gltf, step, stl, obj, dae, fbx or fbx-ascii" }
     }
@@ -871,15 +895,16 @@ fn run_convert(
         let size = write_mesh_file(move scene, in_path, out_path, fmt)?
         return report_written(out_path, fmt, size, sdk.Inventory {}, plot.legacy.Counts {}, [], [])?
     }
-    let shared = !modern_dwg && (sdk.dwg_format_version(fmt) is .Some(_))
-    let keeps_source = fmt == "dxf" || fmt == "dxf-binary" || fmt == "dxf-delta" || modern_dwg || shared
+    let text = fmt == "dxf" || fmt == "dxf-binary"
+    let flat = target.flat() || fmt == "dxf-r12"
+    let keeps_source = text || fmt == "dxf-delta" || target.mapped()
     let from_dwg = kind == "" && sdk.dwg_signature(raw.view_of())
     let drw: sdk.Drawing = if kind != "" {
         open_model(in_path, kind, raw.view_of())?
     } else if from_dwg && keeps_source {
         let budget: Option<dwg.extended.MeshBudget> = if fmt == "dxf-delta" { .None } else { .Some(dwg.extended.MeshBudget.from_system()) }
         sdk.Drawing.open_source(move raw, budget)?
-    } else if fmt == "svg" || fmt == "pdf" || fmt == "png" || export_kind(fmt) || modern_dwg || shared || fmt == "dwg-r12" || fmt == "dxf-r12" || ((fmt == "dxf" || fmt == "dxf-binary") && sdk.dwg_signature(raw.view_of())) {
+    } else if fmt == "svg" || fmt == "pdf" || fmt == "png" || export_kind(fmt) || target.valid() || flat {
         open_for_plot(move raw)?
     } else {
         sdk.open(move raw)?
@@ -888,29 +913,26 @@ fn run_convert(
     if drw.extended is .Some(ext) {
         for warning in edit.leaders.warnings(ext) { std.sys.Stdio.eprintln("warning: $warning") }
     }
-    if fmt == "dwg-ac32" { drw.doc.data_store = drw.source_data_store() }
-    let drawing_out = fmt == "dxf" || fmt == "dxf-binary" || fmt == "dxf-delta" || fmt == "dxf-r12" || modern_dwg || shared || fmt == "dwg-r12"
-    let keeps_attributes = modern_dwg || fmt == "dwg-r12" || fmt == "dxf-r12" || shared || fmt == "dxf" || fmt == "dxf-binary" || ((fmt == "dxf-delta" || fmt == "dxf-r12") && drw.format != .Dwg)
-    let r12 = fmt == "dwg-r12" || fmt == "dxf-r12"
-    let report = if r12 && ctb == "" && viewport is .None { drw.lower(fmt) } else { plot.legacy.Report {} }
+    let drawing_out = keeps_source || flat
+    let report = if flat && ctb == "" && viewport is .None { drw.lower(fmt) } else { plot.legacy.Report {} }
     let expected = drw.inventory()
     let unlisted = drw.unlisted()
-    let older = fmt == "dxf-r12" || shared || fmt == "dwg-r12"
-    let unheld = if older && !shared { drw.unheld(fmt) } else { sdk.Inventory {} }
-    let copies = if older && !shared && fmt != "dxf-r12" { drw.annotation_copies() } else { sdk.Inventory {} }
+    let unheld = if flat { drw.unheld(fmt) } else { sdk.Inventory {} }
+    let copies = if target.flat() { drw.annotation_copies() } else { sdk.Inventory {} }
     expected.total = expected.total - copies.total
-    let attributes = if drawing_out && !keeps_attributes && drw.format == .Dwg {
+    let attributes = if fmt == "dxf-delta" && drw.format == .Dwg {
         match drw.source_attributes() {
             .Some(count) => count,
             .None => dwg_attributes(reload(in_path, held, from_json)?, password)?,
         }
     } else { 0u64 }
-    if keeps_source {
+    if target.mapped() { drw.prepare(target) }
+    else if keeps_source {
         drw.keep_layouts()
-        if drw.format == .Dwg && (fmt == "dxf" || fmt == "dxf-binary") { drw.keep_objects() }
-        else if modern_dwg || fmt == "dwg-r12" || shared || ((fmt == "dxf" || fmt == "dxf-binary") && drw.has_layer_data()) { drw.keep_attached() }
-        if modern_dwg || shared || (drw.format == .Dwg && (fmt == "dxf" || fmt == "dxf-binary")) { drw.keep_styles() }
-        if modern_dwg || fmt == "dwg-ac21" { drw.fold_solid_history() }
+        if text && drw.format == .Dwg {
+            drw.keep_objects()
+            drw.keep_styles()
+        } else if text && drw.has_layer_data() { drw.keep_attached() }
         drw.source = .None
     }
     for file in fonts {
@@ -927,17 +949,17 @@ fn run_convert(
     }
     let missing = if font_dirs.len() > 0u64 && (fmt == "svg" || fmt == "pdf" || fmt == "png") { load_fonts(mut drw, font_dirs)? } else { Vec.new<str>() }
     let unseen = if image_dirs.len() > 0u64 && (fmt == "svg" || fmt == "pdf" || fmt == "png") { load_images(mut drw, image_dirs)? } else { Vec.new<str>() }
-    if modern_dwg || shared { drw.number_shapes() }
+    if target.mapped() { drw.number_shapes() }
     if export_kind(fmt) {
         if ctb != "" || viewport is .Some(_) { fail sdk.Error { msg: "Mesh outputs take no page options" } }
         let scene = drawing_scene(drw)?
         let size = write_mesh_file(move scene, in_path, out_path, fmt)?
         return report_written(out_path, fmt, size, sdk.Inventory {}, plot.legacy.Counts {}, [], [])?
     }
-    let wanted = if r12 && drw.needs_proof() { drw.kept() } else { 0u64 }
+    let wanted = if flat && drw.needs_proof() { drw.kept() } else { 0u64 }
     let counted = drawing_out && !expected.names.is_empty()
     let written = sdk.Written {}
-    let named = if modern_dwg || shared { drw.doc.named_dictionaries.clone() } else { Vec.new<(str, u64)>() }
+    let named = if target.mapped() { drw.doc.named_dictionaries.clone() } else { Vec.new<(str, u64)>() }
     let objects = if fmt == "dxf" || fmt == "dxf-binary" { drw.dxf_objects() } else { model.attached.Attached {} }
     let window = viewport
     let block = 0u64
@@ -979,12 +1001,10 @@ fn run_convert(
         drw.save_dxf_delta()?
     } else if fmt == "dxf-r12" {
         drw.save_dxf_r12()
-    } else if modern_dwg || shared {
+    } else if target.valid() {
         let saved = drw.save_dwg_parallel(fmt)?
-        written = drw.read_written(saved.view_of(), counted, named.view_of())?
+        if target.mapped() { written = drw.read_written(saved.view_of(), counted, named.view_of())? }
         saved
-    } else if fmt == "dwg-r12" {
-        drw.save_dwg_r12()
     } else if fmt == "svg" {
         drw.svg(1024u64, 768u64)
     } else if fmt == "pdf" {
@@ -998,14 +1018,14 @@ fn run_convert(
         return 2u8
     }
     let n: u64 = out_bytes.len()
-    let lost = if r12 && wanted > 0u64 {
+    let lost = if flat && wanted > 0u64 {
         let found = sdk.read(out_bytes.view_of())?.kept()
         let short = sdk.Inventory {}
         if found < wanted { short.add("ENTITY", wanted - found) }
         short
     } else if counted {
-        let found = if modern_dwg || shared { move written.inventory } else { sdk.read(out_bytes.view_of())?.inventory() }
-        if shared { expected.names_missing_from(found) } else { expected.missing_from(found) }
+        let found = if target.mapped() { move written.inventory } else { sdk.read(out_bytes.view_of())?.inventory() }
+        if target.mapped() && !target.version.is_r2010_plus() { expected.names_missing_from(found) } else { expected.missing_from(found) }
     } else {
         sdk.Inventory {}
     }
@@ -1704,6 +1724,8 @@ pub fn run() -> u8 needs { sdk.Accelerator, std.sys.Fs, std.sys.Stdio, std.sys.E
             run_aec(path)?
         } else if cmd == "audit" {
             run_audit(path, password)?
+        } else if cmd == "query" && args.len() >= 3u64 && (args[2u64] == "--near" || args[2u64] == "--text") {
+            related(path, args.view_of(), password)?
         } else if cmd == "query" {
             if args.len() < 6u64 {
                 std.sys.Stdio.eprintln(command.help.usage("query"))

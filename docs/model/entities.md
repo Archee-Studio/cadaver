@@ -1,6 +1,6 @@
 # Records and library calls
 
-What particular records keep and how to work on them from Blood. File behavior is in [files](files.md), plotting in [plotting](plot.md), bodies and meshes in [solids](solids.md).
+What particular records keep and how to work on them from Blood. File behavior is in [files](../io/files.md), plotting in [plotting](../io/plot.md), bodies and meshes in [solids](solids.md).
 
 ## Version notes
 
@@ -46,7 +46,7 @@ Readers keep miter offsets, start and break lengths, fill cuts and vertex vector
 
 ## Splines and helices
 
-SPLINE and HELIX share flags; group 70 records method, frame visibility and knot parameterization with closure and rational weights. Native saves mark fit geometry and repeat the first point to close a fit loop; a custom knot method with fit points alone falls back to chord spacing. `model.spline.clamped(entities, rows, index)` gives clamped knots and weighted controls for a cubic fit spline or periodic cubic, honoring chord, square-root and uniform spacing, tangents and closed seams. Coincident adjacent points leave the fit list; DXF export with a computed net keeps chord fits and omits others. See the [benchmark](../bench/splines/README.md). A HELIX keeps its spline in `helix_splines` plus axis, radius, pitch, turns, handedness and constraint, read from DXF and R2007 to R2018. A new helix with parameters only gets a bounded linear spline; an imported spline wins over sampling.
+SPLINE and HELIX share flags; group 70 records method, frame visibility and knot parameterization with closure and rational weights. Native saves mark fit geometry and repeat the first point to close a fit loop; a custom knot method with fit points alone falls back to chord spacing. `model.spline.clamped(entities, rows, index)` gives clamped knots and weighted controls for a cubic fit spline or periodic cubic, honoring chord, square-root and uniform spacing, tangents and closed seams. Coincident adjacent points leave the fit list; DXF export with a computed net keeps chord fits and omits others. See the [benchmark](../../bench/splines/README.md). A HELIX keeps its spline in `helix_splines` plus axis, radius, pitch, turns, handedness and constraint, read from DXF and R2007 to R2018. A new helix with parameters only gets a bounded linear spline; an imported spline wins over sampling.
 
 ## Editing and geometry calls
 
@@ -88,7 +88,7 @@ LIGHT keeps lamp color apart from entity color; hotspot and falloff are degrees 
 
 ## Numbering copies and diagnostics
 
-Each layout's annotation copies: the drawing reader shows one logical entity using the recomposition dictionary; `dwg.read.stored` or `dxf.read.stored` give physical records and `annotations` lists scale copies and column pieces. R2018 DWG puts the default in the object's place and the rest in the anonymous block, and R2018 DWG and DXF saves write them. R12 to R2007 writers leave the other copies out and count them in `not_written`; DXF saves from the stored readers list other extended copies in model space. [Checked DXF writes](dxf.md) preserve each record.
+Each layout's annotation copies: the drawing reader shows one logical entity using the recomposition dictionary; `dwg.read.stored` or `dxf.read.stored` give physical records and `annotations` lists scale copies and column pieces. R2018 DWG puts the default in the object's place and the rest in the anonymous block, and R2018 DWG and DXF saves write them. R12 to R2007 writers leave the other copies out and count them in `not_written`; DXF saves from the stored readers list other extended copies in model space. [Checked DXF writes](../io/dxf.md) preserve each record.
 
 ## Proxy entities and objects
 

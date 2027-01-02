@@ -58,7 +58,7 @@ The writer checks names ignoring ASCII case and rejects repeated ownership, cycl
 
 ## Dynamic blocks and dependencies
 
-`parameters` keeps definitions, expression headers, connections and states: alignment, base point, lookup, point, XY (X in the primary fields, Y in `details`), polar (distance then angle), user and constraint. Property tables keep both parameter handles per column, typed defaults, row IDs and cells; an unknown cell code invalidates the table. `decode` on a constraint dependency handle gives a `Component`: dependency, variable, action parameter, surface, annotation or dimension dependency, with persistent subentity IDs. Edge parameters expose curve kind and values, ASM and trimming body parameters their binary `modeler` (rejected without terminator). Array actions and parameters keep transforms, item locations and vectors or matrices; dimension associations snap references and paths; a subentity manager step IDs, arguments and values. See [dynamic block properties](dynamic-blocks.md).
+`parameters` keeps definitions, expression headers, connections and states: alignment, base point, lookup, point, XY (X in the primary fields, Y in `details`), polar (distance then angle), user and constraint. Property tables keep both parameter handles per column, typed defaults, row IDs and cells; an unknown cell code invalidates the table. `decode` on a constraint dependency handle gives a `Component`: dependency, variable, action parameter, surface, annotation or dimension dependency, with persistent subentity IDs. Edge parameters expose curve kind and values, ASM and trimming body parameters their binary `modeler` (rejected without terminator). Array actions and parameters keep transforms, item locations and vectors or matrices; dimension associations snap references and paths; a subentity manager step IDs, arguments and values. See [dynamic block properties](blocks.md).
 
 ## Materials and visual styles
 
@@ -78,7 +78,7 @@ For new drawings, build with `model.cells.TableStyle.from_settings`, `create_sty
 
 ## Table entities
 
-`dwg.extended.read` reads ACAD_TABLE from R2004 to R2018 (flat grid before R2010, linked content after) into the [same grid as DXF](dxf.md#tables). `dwg.write.encode` writes an INSERT-derived table with block record, Standard style and values. DWG to DXF writes a default style per referenced handle. A displayed cell uses its first content item: more items, live fields, custom styles, break ranges and per-edge formatting can lose detail. Limits are one million cells and 65,536 columns.
+`dwg.extended.read` reads ACAD_TABLE from R2004 to R2018 (flat grid before R2010, linked content after) into the [same grid as DXF](../io/dxf.md#tables). `dwg.write.encode` writes an INSERT-derived table with block record, Standard style and values. DWG to DXF writes a default style per referenced handle. A displayed cell uses its first content item: more items, live fields, custom styles, break ranges and per-edge formatting can lose detail. Limits are one million cells and 65,536 columns.
 
 For a row with nonzero `grid_index`, `table_grids[grid_index - 1]` holds display cells and, when available, full `content` (values, tooltips, styles, attributes, data links, merges); DXF keeps geometry in the grid's `geometry`. The DXF reader follows the extension dictionary and `ACAD_XREC_ROUNDTRIP`, checking content and geometry separately and reporting in `table_issues`. The DXF writer and DWG geometry converter create linked data for R2007 and later with copied fields, listed under `ACDB_RECOMPOSE_DATA`. Changing a display string replaces the cell's contents and cached field in both forms and keeps the rest; malformed or missing linked content stays.
 
@@ -209,7 +209,7 @@ DXF `put_mlinestyle` (degrees; same element count; true color needs AC1018, olde
 
 ## Civil action networks
 
-Put alignment, profile and intersection bodies in `NamedObjects.aec` and `NamedObjects.civil_actions`; the writer builds networks under `ACAD_ASSOCNETWORK`, equal priorities in insertion order. You supply the resulting geometry. `Objects.civil_association` reads them; missing, repeated or wrong-class targets fail. For building intersections see [Civil 3D](civil.md#alignments).
+Put alignment, profile and intersection bodies in `NamedObjects.aec` and `NamedObjects.civil_actions`; the writer builds networks under `ACAD_ASSOCNETWORK`, equal priorities in insertion order. You supply the resulting geometry. `Objects.civil_association` reads them; missing, repeated or wrong-class targets fail. For building intersections see [Civil 3D](../aec/civil.md#alignments).
 
 | CivilAction | Handles in order |
 | --- | --- |

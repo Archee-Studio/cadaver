@@ -25,9 +25,9 @@ cadaver audit moved.dxf
 
 [0.0.4 downloads](https://github.com/Archee-Studio/cadaver/releases/tag/v0.0.4) cover Apple silicon and Linux x86-64 and arm64. This is a research preview. Keep the original and check the copy in a second reader. A successful conversion can still list omissions under `not_written`.
 
-To build this branch, install Blood 0.0.30 and just, then run `blood pkg fetch && just build` and use `./cadaver`. [GPU options](docs/plot.md#on-the-graphics-card) apply to the source build.
+To build this branch, install Blood 0.0.30 and just, then run `blood pkg fetch && just build` and use `./cadaver`. [GPU options](docs/io/plot.md#on-the-graphics-card) apply to the source build.
 
-[Limits](docs/release.md) · [Read and write by version](docs/files.md) · [Editing](docs/files.md#editing-from-the-command-line) · [Layouts and viewports](docs/plot.md#layouts-and-viewports) · [Blood](docs/sdk.md) · [Wasm](docs/sdk.md#wasm) · [Rust and C](docs/rust-sdk.md) · [Python](docs/python-sdk.md) · [Benchmarks](docs/benchmarks.md)
+[Limits](docs/release.md) · [Read and write by version](docs/io/files.md) · [Editing](docs/io/files.md#editing-from-the-command-line) · [Layouts and viewports](docs/io/plot.md#layouts-and-viewports) · [Blood](docs/sdk/blood.md) · [Wasm](docs/sdk/blood.md#wasm) · [Rust and C](docs/sdk/rust.md) · [Python](docs/sdk/python.md) · [Benchmarks](docs/dev/benchmarks.md)
 
 ## Somebody has to open it.
 

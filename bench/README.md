@@ -17,7 +17,7 @@ The pool helped on DWG. The single-thread SIMD reader was faster on this DXF and
 
 The Rust reference was [acadrust 0.6.9](https://github.com/hakanaktt/acadrust/tree/198c1e27) with default features, rustc 1.100.1 and Cargo release settings. For each file start an Instant after reading into a byte vector, then time `DwgReader::from_stream(Cursor::new(bytes)).read()` or `DxfReader::from_reader(Cursor::new(bytes)).unwrap().read()` through the return of the document. Cadaver used `a5f2a914` with Blood 0.0.24 in release mode. The two libraries materialize different document structures.
 
-All runs returned 1,000,000 entities. In the Cadaver runs the FNV-1a hash over ordered little-endian 64-bit handles was `950D6CCB57D7B98D`, and at six decimal places the line endpoint coordinates summed to 7576005600.000000 and the circle centers and radii summed to 757930559.999561. See the [benchmarks overview](../docs/benchmarks.md) for a concise summary, caveats, and CLI reproduction.
+All runs returned 1,000,000 entities. In the Cadaver runs the FNV-1a hash over ordered little-endian 64-bit handles was `950D6CCB57D7B98D`, and at six decimal places the line endpoint coordinates summed to 7576005600.000000 and the circle centers and radii summed to 757930559.999561. See the [benchmarks overview](../docs/dev/benchmarks.md) for a concise summary, caveats, and CLI reproduction.
 
 ## Run it
 

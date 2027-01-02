@@ -88,10 +88,14 @@ function entities(path: string) {
   return found;
 }
 
-function run(...args: string[]) {
+function invoke(...args: string[]) {
   const result = Bun.spawnSync([resolve(binary), ...args]);
   equal(result.exitCode, 0, result.stderr.toString());
-  return JSON.parse(result.stdout.toString());
+  return result.stdout;
+}
+
+function run(...args: string[]) {
+  return JSON.parse(invoke(...args).toString());
 }
 
 equal(readFileSync(file("plan.dxf"), "utf8"), source, "source changed");
@@ -99,18 +103,28 @@ deepStrictEqual(JSON.parse(answer), { entities: plan.size, layers: layers.size, 
 deepStrictEqual(entities(file("moved.dxf")), plan);
 const dwg = file("final.dwg");
 equal(readFileSync(dwg).toString("ascii", 0, 6), "AC1032");
+const png = readFileSync(file("preview.png"));
+let reference = false;
 const scratch = mkdtempSync(resolve(directory) + "-grade-");
 try {
   const decoded = join(scratch, "decoded.dxf");
   run("convert", dwg, decoded, "dxf");
   deepStrictEqual(entities(decoded), plan);
+  const preview = join(scratch, "preview.png");
+  function render(path: string) {
+    run("render-png", path, preview, "640", "360", "--renderer", "cpu");
+    return readFileSync(preview);
+  }
+  reference = png.equals(render(dwg));
+  if (!reference) ok(!png.equals(render(file("plan.dxf"))), "preview still shows the original drawing");
 } finally {
   rmSync(scratch, { recursive: true });
 }
 const audit = run("audit", dwg);
 ok(audit.clean && audit.errors === 0 && audit.warnings === 0 && audit.checked_entities === plan.size, "audit failed");
-const png = readFileSync(file("preview.png"));
 equal(png.toString("hex", 0, 16), "89504e470d0a1a0a0000000d49484452");
 deepStrictEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [640, 360]);
 equal(png.subarray(-12).toString("hex"), "0000000049454e44ae426082");
-console.log(JSON.stringify({ seed: Number(seed), passed: true }));
+const help = Object.fromEntries(["parity", "query", "edit", "convert", "audit", "render-png"]
+  .map(command => [command, invoke(command, "--help").byteLength]));
+console.log(JSON.stringify({ seed: Number(seed), passed: true, reference, help }));
