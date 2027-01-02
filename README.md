@@ -2,6 +2,9 @@
 
 [![Awesome Blood](https://img.shields.io/badge/Awesome-Blood-7a1f2b)](https://ngmisl.github.io/awesome-blood/)
 [![Mentioned in Awesome Blood](https://awesome.re/mentioned-badge.svg)](https://github.com/devswha/awesome-blood)
+[![Blood check](https://raw.githubusercontent.com/conorbronsdon/awesome-blood/main/badges/Archee-Studio/cadaver.svg)](https://exploreblood.com/projects/Archee-Studio/cadaver/)
+[![Written in Blood](https://awesome-blood.com/badges/written-in-blood.svg)](https://awesome-blood.com/written-in-blood/Archee-Studio/cadaver/)
+[![Listed on Built with Blood](https://builtwithblood.com/badge/Archee-Studio/cadaver)](https://builtwithblood.com/p/Archee-Studio/cadaver)
 
 ## Why do you need a window to open a drawing?
 
