@@ -431,7 +431,7 @@ fn ObjectStream32.emit(mut os: ObjectStream32, obj_handle: u64, move b: ObjBuild
     if obj_handle != 0u64 {
         os.handle_map.push(dwg.sections.HandleEntry { handle: obj_handle, offset: pos })
     }
-    if os.pool.is_empty() {
+    if os.pool.is_empty() && b.main.buffer.len() <= 65536u64 && b.handle.buffer.len() <= 65536u64 {
         os.pool.push(move b)
     }
 }
@@ -1274,6 +1274,76 @@ priv fn design_units(units: i16, version: bits.version.Version, page: u16) -> Ve
     dwg.eed.encode_legacy(values.view_of(), dwg.eed.Names {}, page) ?? Vec.new<u8>()
 }
 
+@inline
+@overflow(wrap)
+priv fn push_hard_own_aligned(mut w: bits.stream.BitWriter, h: u64) {
+    if h == 0u64 {
+        w.buffer.push(0x30u8)
+        w.write_pos = w.write_pos + 1u64
+    } else if h < 0x100u64 {
+        w.buffer.push(0x31u8)
+        w.buffer.push(h.to_u8())
+        w.write_pos = w.write_pos + 2u64
+    } else if h < 0x10000u64 {
+        w.buffer.push(0x32u8)
+        w.buffer.push((h >> 8u64).to_u8())
+        w.buffer.push(h.to_u8())
+        w.write_pos = w.write_pos + 3u64
+    } else if h < 0x1000000u64 {
+        w.buffer.push(0x33u8)
+        w.buffer.push((h >> 16u64).to_u8())
+        w.buffer.push((h >> 8u64).to_u8())
+        w.buffer.push(h.to_u8())
+        w.write_pos = w.write_pos + 4u64
+    } else if h < 0x100000000u64 {
+        w.buffer.push(0x34u8)
+        w.buffer.push((h >> 24u64).to_u8())
+        w.buffer.push((h >> 16u64).to_u8())
+        w.buffer.push((h >> 8u64).to_u8())
+        w.buffer.push(h.to_u8())
+        w.write_pos = w.write_pos + 5u64
+    } else {
+        w.write_handle(REF_HARD_OWN, h)
+    }
+}
+
+@overflow(wrap)
+priv fn push_hard_own_batch(mut w: bits.stream.BitWriter, owned: [u64]) {
+    let oi: u64 = 0u64
+    let on: u64 = owned.len()
+    while oi < on {
+        push_hard_own_aligned(mut w, owned[oi])
+        oi = oi + 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn append_shard_entries(mut dst: Vec<dwg.sections.HandleEntry>, src: [dwg.sections.HandleEntry], base_off: u64) {
+    let hlen: u64 = src.len()
+    let hi: u64 = 0u64
+    while hi < hlen {
+        let entry = src[hi]
+        dst.push(dwg.sections.HandleEntry { handle: entry.handle, offset: entry.offset + base_off })
+        hi = hi + 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn sort_u64_small(mut xs: Vec<u64>) {
+    let n: u64 = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let v: u64 = xs[i]
+        let j: u64 = i
+        while j > 0u64 && xs[j - 1u64] > v {
+            xs[j] = xs[j - 1u64]
+            j = j - 1u64
+        }
+        xs[j] = v
+        i = i + 1u64
+    }
+}
+
 fn emit_block_header(
     mut os: ObjectStream32,
     br_handle: u64,
@@ -1316,7 +1386,16 @@ fn emit_block_header(
     bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_PTR, 0u64)
     bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_OWN, blk_handle)
     if b.version >= .AC1018 {
-        for owned in owned_entities { b.handle.write_handle(REF_HARD_OWN, owned) }
+        if owned_entities.len() > 16u64 {
+            let est: u64 = owned_entities.len() * 4u64 + 64u64
+            b.handle.buffer.reserve(est)
+            b.main.buffer.reserve(est + 256u64)
+        }
+        if b.handle.bit_shift == 0u8 && b.handle.write_pos == b.handle.buffer.len() {
+            push_hard_own_batch(mut b.handle, owned_entities)
+        } else {
+            for owned in owned_entities { b.handle.write_handle(REF_HARD_OWN, owned) }
+        }
     } else if plain {
         ob_ends(mut b, owned_entities)
     }
@@ -1730,7 +1809,7 @@ priv fn emit_solid_or_face3d(
 ) {
     let b: ObjBuilder32 = os.take_builder()
     let v = rows.view_of()
-    let tc = dwg.faces.code(rows,i)
+    let tc = if v.is_face3d[i] { 28i16 } else if v.is_trace[i] { 32i16 } else { 31i16 }
     b.invisible = ((v.flags[i]) & os.hidden_mask) != 0u16
     ob_entity_ext(mut b, tc, h, space_mode(owner), owner, lh, v.color_aci[i], v.color_rgb[i], v.line_weight[i], extension)
     dwg.faces.write(mut b.main,rows,i)
@@ -1802,12 +1881,17 @@ struct CompressedPage {
     pos: u64
     take: u64
     encoded: Vec<u8>
+    oda: u32
+    csum: u32
+    page_size: i64
+    compress_diff: u64
 }
 
 priv struct EntityShard {
     data: Vec<u8>
     handle_map: Vec<dwg.sections.HandleEntry>
     lwpoly_count: i32 = 0i32
+    paper_handles: Vec<u64> = Vec.new<u64>()
 }
 
 priv fn add_compressed_page(
@@ -1893,21 +1977,106 @@ pub fn add_section(
     })
 }
 
+priv fn write_data_page_header_into(
+    mut buf: Vec<u8>,
+    page_type: i32,
+    section_id: i32,
+    comp_size: u64,
+    page_size: i64,
+    offset: u64,
+    checksum: u32,
+    oda: u32,
+) {
+    push_i32_le(mut buf, page_type)
+    push_i32_le(mut buf, section_id)
+    push_i32_le(mut buf, comp_size.to_i32())
+    push_i32_le(mut buf, page_size.to_i32())
+    push_i64_le(mut buf, offset.to_i64())
+    push_u32_le(mut buf, checksum)
+    push_u32_le(mut buf, oda)
+}
+
+@overflow(wrap)
+priv fn mask_page_header_range(mut buf: Vec<u8>, start: u64, stream_pos: u64) {
+    let mask_val: u32 = 0x4164536Bu32 ^ stream_pos.to_u32()
+    let m0: u8 = (mask_val & 0xFFu32).to_u8()
+    let m1: u8 = ((mask_val >> 8u32) & 0xFFu32).to_u8()
+    let m2: u8 = ((mask_val >> 16u32) & 0xFFu32).to_u8()
+    let m3: u8 = ((mask_val >> 24u32) & 0xFFu32).to_u8()
+    let i: u64 = 0u64
+    while i < 32u64 {
+        buf[start + i] = buf[start + i] ^ m0
+        buf[start + i + 1u64] = buf[start + i + 1u64] ^ m1
+        buf[start + i + 2u64] = buf[start + i + 2u64] ^ m2
+        buf[start + i + 3u64] = buf[start + i + 3u64] ^ m3
+        i = i + 4u64
+    }
+}
+
+priv fn add_compressed_page_prehashed(
+    mut fw: FileWriter,
+    section_id: i32,
+    pos: u64,
+    take: u64,
+    encoded: [u8],
+    oda: u32,
+    csum: u32,
+    page_size: i64,
+    compress_diff: u64,
+    mut desc_pages: Vec<LocalPage>,
+) {
+    align_magic(mut fw)
+    let page_pos: u64 = fw.buf.len()
+    let page_num: i32 = fw.all_pages.len().to_i32() + 1i32
+    write_data_page_header_into(mut fw.buf, PAGE_TYPE_DATA_SECTION, section_id, encoded.len(), page_size, pos, csum, oda)
+    mask_page_header_range(mut fw.buf, page_pos, page_pos)
+    append_slice(mut fw.buf, encoded)
+    if compress_diff > 0u64 {
+        append_slice(mut fw.buf, fw.magic[0u64..compress_diff])
+    }
+    let actual_size: i64 = (fw.buf.len() - page_pos).to_i64()
+    let lp: LocalPage = LocalPage {
+        page_number: page_num,
+        offset: pos,
+        seeker: page_pos,
+        size: actual_size,
+        comp_size: encoded.len(),
+        decomp_size: take,
+        page_size: page_size,
+        checksum: csum,
+        oda: oda,
+        section_map_type: PAGE_TYPE_DATA_SECTION,
+        compression: 2i32,
+    }
+    desc_pages.push(lp.clone())
+    fw.all_pages.push(move lp)
+}
+
 priv fn add_section_precompressed(
     mut fw: FileWriter,
     name: str,
     total_len: u64,
     decomp_size: u64,
-    pages: Vec<CompressedPage>,
+    move pages: Vec<CompressedPage>,
+    tail_bytes: u64,
 ) {
     let section_id: i32 = fw.next_section_id
     fw.next_section_id = fw.next_section_id + 1i32
-    let desc_pages: Vec<LocalPage> = Vec.with_capacity<LocalPage>(pages.len())
+    let count: u64 = pages.len()
+    let extra: u64 = tail_bytes
     let pi: u64 = 0u64
-    while pi < pages.len() {
-        let cp = pages[pi]
-        add_compressed_page(mut fw, section_id, cp.pos, cp.take, cp.encoded, true, mut desc_pages)
+    while pi < count {
+        let cp_len = pages[pi].encoded.len()
+        extra = extra + 0x1Fu64 + 32u64 + cp_len + pages[pi].compress_diff
         pi = pi + 1u64
+    }
+    fw.buf.reserve(extra)
+    let desc_pages: Vec<LocalPage> = Vec.with_capacity<LocalPage>(count)
+    std.Vec.drain_with(move pages) { move cp =>
+        add_compressed_page_prehashed(
+            mut fw, section_id, cp.pos, cp.take, cp.encoded.view_of(),
+            cp.oda, cp.csum, cp.page_size, cp.compress_diff, mut desc_pages,
+        )
     }
     fw.descriptors.push(SectionDesc {
         name: name.clone(),
@@ -1919,7 +2088,41 @@ priv fn add_section_precompressed(
     })
 }
 
-priv fn compress_pages_parallel(data: [u8], decomp_size: u64, width: u64) -> Vec<CompressedPage> needs { std.tasks.Tasks } {
+priv fn build_compressed_page(
+    mut enc: bits.lz.Encoder,
+    data: [u8],
+    jp: u64,
+    jt: u64,
+    decomp_size: u64,
+    section_id: i32,
+    mut h0: Vec<u8>,
+) -> CompressedPage {
+    let chunk = data[jp..jp + jt]
+    let encoded = if jt == decomp_size {
+        enc.compress_ac18(chunk)
+    } else {
+        let padded = Vec.filled<u8>(decomp_size, 0u8)
+        std.Vec.copy_from_slice(mut padded, 0u64, chunk, 0u64, jt)
+        enc.compress_ac18(padded)
+    }
+    let oda: u32 = dwg.pages.adler32_checksum(0u32, encoded)
+    let compress_diff: u64 = dwg.pages.compression_padding(encoded.len())
+    let page_size: i64 = (encoded.len() + 32u64 + compress_diff).to_i64()
+    h0.clear()
+    write_data_page_header_into(mut h0, PAGE_TYPE_DATA_SECTION, section_id, encoded.len(), page_size, jp, 0u32, oda)
+    let csum: u32 = dwg.pages.adler32_checksum(oda, h0)
+    CompressedPage {
+        pos: jp,
+        take: jt,
+        encoded: move encoded,
+        oda: oda,
+        csum: csum,
+        page_size: page_size,
+        compress_diff: compress_diff,
+    }
+}
+
+priv fn compress_pages_parallel(data: [u8], decomp_size: u64, width: u64, section_id: i32) -> Vec<CompressedPage> needs { std.tasks.Tasks } {
     let total_len: u64 = data.len()
     let jobs: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
     let pos: u64 = 0u64
@@ -1934,19 +2137,12 @@ priv fn compress_pages_parallel(data: [u8], decomp_size: u64, width: u64) -> Vec
     let workers: u64 = if width < nj { width } else { nj }
     if workers <= 1u64 || nj < 4u64 {
         let enc = bits.lz.Encoder.new()
+        let h0 = Vec.with_capacity<u8>(32u64)
         let out = Vec.with_capacity<CompressedPage>(nj)
         let i = 0u64
         while i < nj {
             let (jp, jt) = jobs[i]
-            let chunk = data[jp..jp + jt]
-            let encoded = if jt == decomp_size {
-                enc.compress_ac18(chunk)
-            } else {
-                let padded = Vec.filled<u8>(decomp_size, 0u8)
-                std.Vec.copy_from_slice(mut padded, 0u64, chunk, 0u64, jt)
-                enc.compress_ac18(padded)
-            }
-            out.push(CompressedPage { pos: jp, take: jt, encoded: move encoded })
+            out.push(build_compressed_page(mut enc, data, jp, jt, decomp_size, section_id, mut h0))
             i = i + 1u64
         }
         return out
@@ -1960,19 +2156,12 @@ priv fn compress_pages_parallel(data: [u8], decomp_size: u64, width: u64) -> Vec
             let end = ((wi + 1u64) * nj) / workers
             let t = fork {
                 let enc = bits.lz.Encoder.new()
+                let h0 = Vec.with_capacity<u8>(32u64)
                 let local = Vec.with_capacity<CompressedPage>(end - start)
                 let ji = start
                 while ji < end {
                     let (jp, jt) = jobs[ji]
-                    let chunk = data[jp..jp + jt]
-                    let encoded = if jt == decomp_size {
-                        enc.compress_ac18(chunk)
-                    } else {
-                        let padded = Vec.filled<u8>(decomp_size, 0u8)
-                        std.Vec.copy_from_slice(mut padded, 0u64, chunk, 0u64, jt)
-                        enc.compress_ac18(padded)
-                    }
-                    local.push(CompressedPage { pos: jp, take: jt, encoded: move encoded })
+                    local.push(build_compressed_page(mut enc, data, jp, jt, decomp_size, section_id, mut h0))
                     ji = ji + 1u64
                 }
                 local
@@ -2230,9 +2419,18 @@ priv fn geometry_objects_versioned(d: model.doc.CadDocument, ext: model.extended
 }
 
 priv struct PrebuiltEntities {
-    data: Vec<u8>
-    handle_map: Vec<dwg.sections.HandleEntry>
+    shards: Vec<EntityShard>
+    total_bytes: u64
+    total_handles: u64
     lwpoly_count: i32
+    layer_handles: Vec<u64>
+    layer0_handle: u64
+    has_layer0: bool
+    ord_handles: Vec<u64>
+    all_supported: bool
+    has_paper: bool
+    needs_reorder: bool
+    next_h: u64
 }
 
 priv struct PreparedModern {
@@ -2260,7 +2458,6 @@ priv fn can_encode_parallel(
         && d.order_kind.len() >= 4096u64
         && blocks.records.is_empty()
         && d.attached.hosts.is_empty()
-        && d.tables.paper_space() == 0u64
         && d.appearance.styles.len() == 0u64
         && d.appearance.previews.len() == 0u64
         && d.appearance.values.len() == 0u64
@@ -2303,6 +2500,7 @@ priv fn layer_handle_fast(lut: [u64], id: u32, fallback: u64) -> u64 {
     if i < lut.len() { lut[i] } else { fallback }
 }
 
+@overflow(wrap)
 priv fn encode_entities_shard(
     d: model.doc.CadDocument,
     ord_handles: [u64],
@@ -2314,16 +2512,18 @@ priv fn encode_entities_shard(
     layer_lut: [u64],
     layer0_handle: u64,
     text_styles: TextStyles,
+    sheet: u64,
 ) -> EntityShard {
     let count = end - start
     let os = ObjectStream32 {
         version: version,
         page: page,
         hidden_mask: hmask,
-        data: Vec.with_capacity<u8>(count * 48u64 + 256u64),
+        data: Vec.with_capacity<u8>(count * 96u64 + 1024u64),
         handle_map: Vec.with_capacity<dwg.sections.HandleEntry>(count + 4u64),
     }
     let lwpoly_count: i32 = 0i32
+    let paper_handles: Vec<u64> = Vec.new<u64>()
     let lines_at = d.lines.view_of()
     let circles_at = d.circles.view_of()
     let arcs_at = d.arcs.view_of()
@@ -2343,7 +2543,13 @@ priv fn encode_entities_shard(
             let k: u8 = kind_at[oi]
             let idx: u64 = idx_at[oi].to_u64()
             let key = d.entity_owner(k, idx)
-            let owner = if key == model.blocks.R12_PAPER_SPACE { H_PAPER_SPACE_BR } else { H_MODEL_SPACE_BR }
+            let is_paper = model.blocks.is_paper(sheet, key)
+            let owner = if is_paper {
+                paper_handles.push(eh)
+                H_PAPER_SPACE_BR
+            } else {
+                H_MODEL_SPACE_BR
+            }
             if k == model.entities.KIND_LINE {
                 let lh: u64 = layer_handle_fast(layer_lut, lines_at.layer[idx], layer0_handle)
                 emit_line(mut os, eh, owner, 0u64, lh, d, idx)
@@ -2383,54 +2589,200 @@ priv fn encode_entities_shard(
         data: move os.data,
         handle_map: move os.handle_map,
         lwpoly_count: lwpoly_count,
+        paper_handles: move paper_handles,
     }
 }
 
+@overflow(wrap)
 priv fn prebuild_entities_parallel(
     d: model.doc.CadDocument,
     version: bits.version.Version,
     width: u64,
 ) -> PrebuiltEntities needs { std.tasks.Tasks } {
     let ent_count: u64 = d.order_kind.len()
-    let next_h: u64 = H_FIRST_LAYER
+    let max_layers: u64 = d.tables.layers.len()
+    let limit_h: u64 = H_FIRST_LAYER + ent_count * 4u64 + 65536u64
+    let layer_lut: Vec<u64> = Vec.filled<u64>(max_layers, 0u64)
+    let layer_handles: Vec<u64> = Vec.with_capacity<u64>(max_layers + 1u64)
     let has_layer0: bool = false
     let layer0_handle: u64 = 0u64
-    let max_layers: u64 = d.tables.layers.len()
-    let layer_lut: Vec<u64> = Vec.filled<u64>(max_layers, 0u64)
+    let direct: bool = true
+    let layer_seen: Map<u64, bool> = Map.new<u64, bool>()
+    let sorted_layers: Vec<u64> = Vec.with_capacity<u64>(max_layers)
+    let zero_layer_ids: Vec<u64> = Vec.new<u64>()
+    let zero_layer_slots: Vec<u64> = Vec.new<u64>()
+    let max_layer_h: u64 = H_FIRST_LAYER - 1u64
     let li: u64 = 0u64
     while li < max_layers {
         let lid = model.tables.LayerId { id: li.to_u32() }
         if d.tables.layers.get_view(lid) is .Some(l) {
-            let lh = next_h
-            next_h = next_h + 1u64
-            if l.name == "0" { has_layer0 = true; layer0_handle = lh }
-            layer_lut[li] = lh
+            let sh = l.handle
+            if sh == 0u64 {
+                zero_layer_ids.push(li)
+                zero_layer_slots.push(layer_handles.len())
+                layer_handles.push(0u64)
+            } else if sh >= H_FIRST_LAYER && sh <= limit_h && !layer_seen.contains(sh) {
+                layer_seen.insert(sh, true)
+                sorted_layers.push(sh)
+                if sh > max_layer_h { max_layer_h = sh }
+                if l.name == "0" { has_layer0 = true; layer0_handle = sh }
+                layer_lut[li] = sh
+                layer_handles.push(sh)
+            } else {
+                direct = false
+                break
+            }
         }
         li = li + 1u64
     }
-    if !has_layer0 {
-        layer0_handle = next_h
-        next_h = next_h + 1u64
+    let next_h: u64 = H_FIRST_LAYER
+    let ord_handles: Vec<u64> = Vec.with_capacity<u64>(ent_count)
+    let all_supported: bool = true
+    let needs_reorder: bool = false
+    let kind_at = d.order_kind.view_of()
+    let idx_at = d.order_index.view_of()
+    let solids_handles = d.solids.view_of().handle
+    if direct {
+        sort_u64_small(mut sorted_layers)
+        let sl_view = sorted_layers.view_of()
+        let slen: u64 = sl_view.len()
+        let lc: u64 = 0u64
+        let prev_ent_h: u64 = 0u64
+        let min_ent_h: u64 = 0u64
+        let oi: u64 = 0u64
+        while oi < ent_count {
+            let k: u8 = kind_at[oi]
+            if is_supported_entity_kind(k) {
+                let idx: u64 = idx_at[oi].to_u64()
+                let sh: u64 = if k == model.entities.KIND_SOLID || k == model.entities.KIND_FACE3D {
+                    solids_handles[idx]
+                } else {
+                    d.row_handle(k, idx)
+                }
+                if sh >= H_FIRST_LAYER && sh > prev_ent_h && sh <= limit_h {
+                    while lc < slen && sl_view[lc] < sh { lc = lc + 1u64 }
+                    if lc < slen && sl_view[lc] == sh {
+                        direct = false
+                        break
+                    }
+                    if min_ent_h == 0u64 { min_ent_h = sh }
+                    ord_handles.push(sh)
+                    prev_ent_h = sh
+                } else {
+                    direct = false
+                    break
+                }
+            } else {
+                all_supported = false
+                ord_handles.push(0u64)
+            }
+            oi = oi + 1u64
+        }
+        if direct {
+            let max_all_h: u64 = if prev_ent_h > max_layer_h { prev_ent_h } else { max_layer_h }
+            let sl_idx: u64 = 0u64
+            let low_cursor: u64 = H_FIRST_LAYER
+            let zi: u64 = 0u64
+            let zlen: u64 = zero_layer_ids.len()
+            while zi < zlen {
+                while sl_idx < slen && sl_view[sl_idx] < low_cursor { sl_idx = sl_idx + 1u64 }
+                while sl_idx < slen && sl_view[sl_idx] == low_cursor {
+                    low_cursor = low_cursor + 1u64
+                    sl_idx = sl_idx + 1u64
+                }
+                let zh: u64 = if min_ent_h == 0u64 || low_cursor < min_ent_h {
+                    let h = low_cursor
+                    low_cursor = low_cursor + 1u64
+                    h
+                } else {
+                    max_all_h = max_all_h + 1u64
+                    max_all_h
+                }
+                let zli: u64 = zero_layer_ids[zi]
+                layer_lut[zli] = zh
+                layer_handles[zero_layer_slots[zi]] = zh
+                if zh > max_layer_h { max_layer_h = zh }
+                if d.tables.layers.get_view(model.tables.LayerId { id: zli.to_u32() }) is .Some(zl) && zl.name == "0" {
+                    has_layer0 = true
+                    layer0_handle = zh
+                }
+                zi = zi + 1u64
+            }
+            if !has_layer0 {
+                while sl_idx < slen && sl_view[sl_idx] < low_cursor { sl_idx = sl_idx + 1u64 }
+                while sl_idx < slen && sl_view[sl_idx] == low_cursor {
+                    low_cursor = low_cursor + 1u64
+                    sl_idx = sl_idx + 1u64
+                }
+                layer0_handle = if min_ent_h == 0u64 || low_cursor < min_ent_h {
+                    let h = low_cursor
+                    low_cursor = low_cursor + 1u64
+                    h
+                } else {
+                    max_all_h = max_all_h + 1u64
+                    max_all_h
+                }
+                if layer0_handle > max_layer_h { max_layer_h = layer0_handle }
+            }
+            needs_reorder = min_ent_h != 0u64 && max_layer_h >= min_ent_h
+            next_h = max_all_h + 1u64
+            if !zero_layer_ids.is_empty() || !has_layer0 {
+                direct = false
+            } else if d.handseed < HANDLE_LIMIT && d.handseed > next_h {
+                next_h = d.handseed
+            }
+        }
+    }
+    if !direct {
+        layer_handles.clear()
+        ord_handles.clear()
+        has_layer0 = false
+        layer0_handle = 0u64
+        all_supported = true
+        needs_reorder = false
+        next_h = H_FIRST_LAYER
+        li = 0u64
+        while li < max_layers {
+            layer_lut[li] = 0u64
+            li = li + 1u64
+        }
+        li = 0u64
+        while li < max_layers {
+            let lid = model.tables.LayerId { id: li.to_u32() }
+            if d.tables.layers.get_view(lid) is .Some(l) {
+                let lh = next_h
+                next_h = next_h + 1u64
+                if l.name == "0" { has_layer0 = true; layer0_handle = lh }
+                layer_lut[li] = lh
+                layer_handles.push(lh)
+            }
+            li = li + 1u64
+        }
+        if !has_layer0 {
+            layer0_handle = next_h
+            next_h = next_h + 1u64
+        }
+        let oi: u64 = 0u64
+        while oi < ent_count {
+            if is_supported_entity_kind(kind_at[oi]) {
+                ord_handles.push(next_h)
+                next_h = next_h + 1u64
+            } else {
+                all_supported = false
+                ord_handles.push(0u64)
+            }
+            oi = oi + 1u64
+        }
     }
     li = 0u64
     while li < max_layers {
         if layer_lut[li] == 0u64 { layer_lut[li] = layer0_handle }
         li = li + 1u64
     }
-    let ord_handles: Vec<u64> = Vec.with_capacity<u64>(ent_count)
-    let kind_at = d.order_kind.view_of()
-    let oi: u64 = 0u64
-    while oi < ent_count {
-        if is_supported_entity_kind(kind_at[oi]) {
-            ord_handles.push(next_h)
-            next_h = next_h + 1u64
-        } else {
-            ord_handles.push(0u64)
-        }
-        oi = oi + 1u64
-    }
-    let text_styles = style_plan(d.tables, mut next_h)
+    let style_next: u64 = next_h
+    let text_styles = style_plan(d.tables, mut style_next)
     let hmask = hidden_mask(d)
+    let sheet = d.tables.paper_space()
     let workers: u64 = if width < 2u64 { 2u64 } else if width > 12u64 { 12u64 } else { width }
     let shards: Vec<EntityShard> = Vec.with_capacity<EntityShard>(workers)
     let ord_view = ord_handles.view_of()
@@ -2442,7 +2794,7 @@ priv fn prebuild_entities_parallel(
             let start = (wi * ent_count) / workers
             let end = ((wi + 1u64) * ent_count) / workers
             let t = fork {
-                encode_entities_shard(d, ord_view, start, end, version, 30u16, hmask, lut_view, layer0_handle, text_styles)
+                encode_entities_shard(d, ord_view, start, end, version, 30u16, hmask, lut_view, layer0_handle, text_styles, sheet)
             }
             Vec.push_linear(mut tasks, move t)
             wi = wi + 1u64
@@ -2454,32 +2806,28 @@ priv fn prebuild_entities_parallel(
     let total_bytes: u64 = 0u64
     let total_handles: u64 = 0u64
     let lwpoly_count: i32 = 0i32
+    let has_paper: bool = false
     let si: u64 = 0u64
     while si < shards.len() {
         total_bytes = total_bytes + shards[si].data.len()
         total_handles = total_handles + shards[si].handle_map.len()
         lwpoly_count = lwpoly_count + shards[si].lwpoly_count
-        si = si + 1u64
-    }
-    let data: Vec<u8> = Vec.with_capacity<u8>(total_bytes)
-    let handle_map: Vec<dwg.sections.HandleEntry> = Vec.with_capacity<dwg.sections.HandleEntry>(total_handles + 4u64)
-    si = 0u64
-    while si < shards.len() {
-        let base_off: u64 = data.len()
-        append_slice(mut data, shards[si].data.view_of())
-        let hlen: u64 = shards[si].handle_map.len()
-        let hi: u64 = 0u64
-        while hi < hlen {
-            let entry = shards[si].handle_map[hi]
-            handle_map.push(dwg.sections.HandleEntry { handle: entry.handle, offset: entry.offset + base_off })
-            hi = hi + 1u64
-        }
+        if !shards[si].paper_handles.is_empty() { has_paper = true }
         si = si + 1u64
     }
     PrebuiltEntities {
-        data: move data,
-        handle_map: move handle_map,
+        shards: move shards,
+        total_bytes: total_bytes,
+        total_handles: total_handles,
         lwpoly_count: lwpoly_count,
+        layer_handles: move layer_handles,
+        layer0_handle: layer0_handle,
+        has_layer0: has_layer0,
+        ord_handles: move ord_handles,
+        all_supported: all_supported,
+        has_paper: has_paper,
+        needs_reorder: needs_reorder,
+        next_h: next_h,
     }
 }
 
@@ -2512,19 +2860,26 @@ pub fn encode_parallel(d: model.doc.CadDocument, ext: model.extended.Entities, v
     }
     let prep = encode_geometry_prepare(d, objects, Map.new<u64, u64>(), move blocks, ext, move MapPlan {}, move DynamicPlan {}, move Associations {}, version, move pre)?
     if prep.early_done { return move prep.early_bytes }
-    let obj_pages = compress_pages_parallel(prep.objects.view_of(), DEFAULT_PAGE_SIZE, width)
-    finish_prepared_modern(move prep, move obj_pages)
+    let obj_pages = compress_pages_parallel(prep.objects.view_of(), DEFAULT_PAGE_SIZE, width, prep.fw.next_section_id)
+    let obj_len: u64 = prep.objects.len()
+    prep.objects = Vec.new<u8>()
+    finish_prepared_modern(move prep, obj_len, move obj_pages)
 }
 
-priv fn finish_prepared_modern(move prep: PreparedModern, move obj_pages: Vec<CompressedPage>) -> Vec<u8> {
+priv fn finish_prepared_modern(move prep: PreparedModern, obj_len: u64, move obj_pages: Vec<CompressedPage>) -> Vec<u8> {
     let fw = move prep.fw
-    add_section_precompressed(mut fw, SEC_OBJECTS, prep.objects.len(), DEFAULT_PAGE_SIZE, obj_pages)
+    let tail_bytes: u64 = prep.acds.len() + prep.ofs_sec.len() + prep.tpl_sec.len() + prep.handles_sec.len() + 65536u64
+    add_section_precompressed(mut fw, SEC_OBJECTS, obj_len, DEFAULT_PAGE_SIZE, move obj_pages, tail_bytes)
     if prep.has_acds {
         add_section(mut fw, "AcDb:AcDsPrototype_1b", prep.acds, true, DEFAULT_PAGE_SIZE)
+        prep.acds = Vec.new<u8>()
     }
     add_section(mut fw, SEC_OBJ_FREE_SPACE, prep.ofs_sec, true, DEFAULT_PAGE_SIZE)
+    prep.ofs_sec = Vec.new<u8>()
     add_section(mut fw, SEC_TEMPLATE, prep.tpl_sec, true, DEFAULT_PAGE_SIZE)
+    prep.tpl_sec = Vec.new<u8>()
     add_section(mut fw, SEC_HANDLES, prep.handles_sec, true, DEFAULT_PAGE_SIZE)
+    prep.handles_sec = Vec.new<u8>()
     let out = finalize_modern(move fw, prep.version)
     let page = bits.legacy.dwg_index(prep.code_page)
     out[0x13u64] = (page & 0xFFu16).to_u8()
@@ -2681,12 +3036,17 @@ priv fn encode_geometry(
     if prep.early_done { return move prep.early_bytes }
     let fw = move prep.fw
     add_section(mut fw, SEC_OBJECTS, prep.objects, true, DEFAULT_PAGE_SIZE)
+    prep.objects = Vec.new<u8>()
     if prep.has_acds {
         add_section(mut fw, "AcDb:AcDsPrototype_1b", prep.acds, true, DEFAULT_PAGE_SIZE)
+        prep.acds = Vec.new<u8>()
     }
     add_section(mut fw, SEC_OBJ_FREE_SPACE, prep.ofs_sec, true, DEFAULT_PAGE_SIZE)
+    prep.ofs_sec = Vec.new<u8>()
     add_section(mut fw, SEC_TEMPLATE, prep.tpl_sec, true, DEFAULT_PAGE_SIZE)
+    prep.tpl_sec = Vec.new<u8>()
     add_section(mut fw, SEC_HANDLES, prep.handles_sec, true, DEFAULT_PAGE_SIZE)
+    prep.handles_sec = Vec.new<u8>()
     let out = finalize_modern(move fw, prep.version)
     let page = bits.legacy.dwg_index(prep.code_page)
     out[0x13u64] = (page & 0xFFu16).to_u8()
@@ -2720,10 +3080,41 @@ priv fn encode_geometry_prepare(
         }
     }
     let ent_count: u64 = d.order_kind.len()
-    let os: ObjectStream32 = if pre is .Some(_) {
+    let has_pre: bool = false
+    let pre_shards: Vec<EntityShard> = Vec.new<EntityShard>()
+    let pre_lwpoly: i32 = 0i32
+    let pre_all_supported: bool = false
+    let pre_has_paper: bool = false
+    let pre_needs_reorder: bool = false
+    let pre_layer_handles: Vec<u64> = Vec.new<u64>()
+    let pre_layer0_handle: u64 = 0u64
+    let pre_has_layer0: bool = false
+    let pre_ord_handles: Vec<u64> = Vec.new<u64>()
+    let pre_next_h: u64 = H_FIRST_LAYER
+    let pre_total_bytes: u64 = 0u64
+    let pre_total_handles: u64 = 0u64
+    match move pre {
+        .Some(pe) => {
+            has_pre = true
+            pre_shards = move pe.shards
+            pre_lwpoly = pe.lwpoly_count
+            pre_all_supported = pe.all_supported
+            pre_has_paper = pe.has_paper
+            pre_needs_reorder = pe.needs_reorder
+            pre_layer_handles = move pe.layer_handles
+            pre_layer0_handle = pe.layer0_handle
+            pre_has_layer0 = pe.has_layer0
+            pre_ord_handles = move pe.ord_handles
+            pre_next_h = pe.next_h
+            pre_total_bytes = pe.total_bytes
+            pre_total_handles = pe.total_handles
+        }
+        .None => {}
+    }
+    let os: ObjectStream32 = if has_pre {
         let e = ObjectStream32 {
-            data: Vec.new<u8>(),
-            handle_map: Vec.new<dwg.sections.HandleEntry>(),
+            data: Vec.with_capacity<u8>(pre_total_bytes + pre_total_handles * 4u64 + 65536u64),
+            handle_map: Vec.with_capacity<dwg.sections.HandleEntry>(pre_total_handles + 256u64),
         }
         push_i32_le(mut e.data, 0x0DCAi32)
         e
@@ -2750,11 +3141,19 @@ priv fn encode_geometry_prepare(
 
     let li: u64 = 0u64
     let max_layers: u64 = d.tables.layers.len()
+    let pre_slot: u64 = 0u64
     while li < max_layers {
         let lid: model.tables.LayerId = model.tables.LayerId { id: li.to_u32() }
         if d.tables.layers.get_view(lid) is .Some(l) {
-            let lh: u64 = next_h
-            next_h = next_h + 1u64
+            let lh: u64 = if has_pre {
+                let h = pre_layer_handles[pre_slot]
+                pre_slot = pre_slot + 1u64
+                h
+            } else {
+                let h = next_h
+                next_h = next_h + 1u64
+                h
+            }
             if l.name == "0" {
                 has_layer0 = true
                 layer0_handle = lh
@@ -2773,9 +3172,18 @@ priv fn encode_geometry_prepare(
         }
         li = li + 1u64
     }
+    if has_pre {
+        has_layer0 = pre_has_layer0
+        layer0_handle = pre_layer0_handle
+    }
     if !has_layer0 {
-        let lh: u64 = next_h
-        next_h = next_h + 1u64
+        let lh: u64 = if has_pre {
+            pre_layer0_handle
+        } else {
+            let h = next_h
+            next_h = next_h + 1u64
+            h
+        }
         layer0_handle = lh
         layer_handles.push(lh)
         layer_names.push("0")
@@ -2787,56 +3195,52 @@ priv fn encode_geometry_prepare(
         layer_plot.push(true)
     }
 
-    let owned_ent_handles: Vec<u64> = Vec.with_capacity<u64>(ent_count)
+    let owned_ent_handles: Vec<u64> = if has_pre { Vec.new<u64>() } else { Vec.with_capacity<u64>(ent_count) }
     let paper = Vec.new<u64>()
     let sheet = d.tables.paper_space()
     let inserts = Map.new<u64, u64>()
-    let ord_handles: Vec<u64> = Vec.with_capacity<u64>(ent_count)
-    let oi: u64 = 0u64
-    while oi < ent_count {
-        let k: u8 = d.order_kind[oi]
-        let supported: bool = k == model.entities.KIND_LINE
-            || k == model.entities.KIND_CIRCLE
-            || k == model.entities.KIND_ARC
-            || k == model.entities.KIND_POINT
-            || k == model.entities.KIND_LWPOLYLINE
-            || k == model.entities.KIND_TEXT
-            || k == model.entities.KIND_MTEXT
-            || k == model.entities.KIND_INSERT
-            || k == model.entities.KIND_ELLIPSE
-            || k == model.entities.KIND_SOLID
-            || k == model.entities.KIND_FACE3D
-            || k == model.entities.KIND_RAY
-            || k == model.entities.KIND_XLINE
-        if supported {
-            let h: u64 = next_h
-            next_h = next_h + 1u64
-            if blocks.records.len() == 0u64 {
-                owned_ent_handles.push(h)
-            } else {
-                let idx = d.order_index[oi].to_u64()
-                let key = d.entity_owner(k, idx)
-                if blocks.by_handle.lookup(key) is .Some(index) {
-                    blocks.members[index].push(h)
-                } else if model.blocks.is_paper(sheet, key) {
-                    paper.push(h)
-                } else {
+    let ord_handles: Vec<u64> = if has_pre {
+        next_h = pre_next_h
+        move pre_ord_handles
+    } else {
+        let buf = Vec.with_capacity<u64>(ent_count)
+        let kind_view = d.order_kind.view_of()
+        let idx_view = d.order_index.view_of()
+        let oi: u64 = 0u64
+        while oi < ent_count {
+            let k: u8 = kind_view[oi]
+            let supported: bool = is_supported_entity_kind(k)
+            if supported {
+                let h: u64 = next_h
+                next_h = next_h + 1u64
+                if blocks.records.len() == 0u64 {
                     owned_ent_handles.push(h)
-                }
-                if k == model.entities.KIND_INSERT {
-                    if a.spatial_filters.len() > 0u64 || ext.attribs.len() > 0u64 {
-                        let original = d.inserts.view_of().handle[idx]
-                        if original != 0u64 { inserts.insert(original, h) }
+                } else {
+                    let idx = idx_view[oi].to_u64()
+                    let key = d.entity_owner(k, idx)
+                    if blocks.by_handle.lookup(key) is .Some(index) {
+                        blocks.members[index].push(h)
+                    } else if model.blocks.is_paper(sheet, key) {
+                        paper.push(h)
+                    } else {
+                        owned_ent_handles.push(h)
                     }
-                    let name = model.blocks.key(d.inserts.view_of().block_name[idx])
-                    if blocks.by_name.lookup(name) is .Some(index) { blocks.references[index].push(h) }
+                    if k == model.entities.KIND_INSERT {
+                        if a.spatial_filters.len() > 0u64 || ext.attribs.len() > 0u64 {
+                            let original = d.inserts.view_of().handle[idx]
+                            if original != 0u64 { inserts.insert(original, h) }
+                        }
+                        let name = model.blocks.key(d.inserts.view_of().block_name[idx])
+                        if blocks.by_name.lookup(name) is .Some(index) { blocks.references[index].push(h) }
+                    }
                 }
+                buf.push(h)
+            } else {
+                buf.push(0u64)
             }
-            ord_handles.push(h)
-        } else {
-            ord_handles.push(0u64)
+            oi = oi + 1u64
         }
-        oi = oi + 1u64
+        buf
     }
     let geometry = ObjectStream32 { data: Vec.new<u8>(), handle_map: Vec.new<dwg.sections.HandleEntry>() }
     geometry.version = version
@@ -3347,8 +3751,39 @@ priv fn encode_geometry_prepare(
     emit_ltype(mut os, H_LTYPE_BYLAYER, "ByLayer", "")
     emit_ltype(mut os, H_LTYPE_CONTINUOUS, "Continuous", "Solid line")
     emit_dimension_entries(mut os, dimension_styles, text_styles, d.tables, blocks, block_first, true)
-    let model_owned = separate_spaces(geometry, owned_ent_handles.view_of(), mut blocks, block_first, mut paper)
-    emit_block_header(mut os, H_MODEL_SPACE_BR, H_MODEL_SPACE_BLK, H_MODEL_SPACE_END, model.tables.BlockRecord { name: "*Model_Space" }, [], model_owned, H_LAYOUT_MODEL, if a.draw_order.len() > 0u64 || has_geo || associations.root != 0u64 { H_ORDER } else { 0u64 })
+    let model_ext = if a.draw_order.len() > 0u64 || has_geo || associations.root != 0u64 { H_ORDER } else { 0u64 }
+    let model_owned = Vec.new<u64>()
+    if has_pre && pre_has_paper {
+        let paper_set = Map.new<u64, bool>()
+        let si: u64 = 0u64
+        while si < pre_shards.len() {
+            for ph in pre_shards[si].paper_handles {
+                paper_set.insert(ph, true)
+                paper.push(ph)
+            }
+            si = si + 1u64
+        }
+        let combined = Vec.with_capacity<u64>(ord_handles.len() + owned_ent_handles.len())
+        for h in ord_handles { if h != 0u64 && !paper_set.contains(h) { combined.push(h) } }
+        for h in owned_ent_handles { combined.push(h) }
+        if blocks.records.is_empty() && geometry.homes.len() == 0u64 && geometry.paper.len() == 0u64 {
+            emit_block_header(mut os, H_MODEL_SPACE_BR, H_MODEL_SPACE_BLK, H_MODEL_SPACE_END, model.tables.BlockRecord { name: "*Model_Space" }, [], combined.view_of(), H_LAYOUT_MODEL, model_ext)
+        } else {
+            model_owned = separate_spaces(geometry, combined.view_of(), mut blocks, block_first, mut paper)
+            emit_block_header(mut os, H_MODEL_SPACE_BR, H_MODEL_SPACE_BLK, H_MODEL_SPACE_END, model.tables.BlockRecord { name: "*Model_Space" }, [], model_owned, H_LAYOUT_MODEL, model_ext)
+        }
+    } else if has_pre && pre_all_supported && owned_ent_handles.is_empty() && blocks.records.is_empty() && geometry.homes.len() == 0u64 && geometry.paper.len() == 0u64 && paper.is_empty() {
+        emit_block_header(mut os, H_MODEL_SPACE_BR, H_MODEL_SPACE_BLK, H_MODEL_SPACE_END, model.tables.BlockRecord { name: "*Model_Space" }, [], ord_handles.view_of(), H_LAYOUT_MODEL, model_ext)
+    } else if has_pre {
+        let combined = Vec.with_capacity<u64>(ord_handles.len() + owned_ent_handles.len())
+        for h in ord_handles { if h != 0u64 { combined.push(h) } }
+        for h in owned_ent_handles { combined.push(h) }
+        model_owned = separate_spaces(geometry, combined.view_of(), mut blocks, block_first, mut paper)
+        emit_block_header(mut os, H_MODEL_SPACE_BR, H_MODEL_SPACE_BLK, H_MODEL_SPACE_END, model.tables.BlockRecord { name: "*Model_Space" }, [], model_owned, H_LAYOUT_MODEL, model_ext)
+    } else {
+        model_owned = separate_spaces(geometry, owned_ent_handles.view_of(), mut blocks, block_first, mut paper)
+        emit_block_header(mut os, H_MODEL_SPACE_BR, H_MODEL_SPACE_BLK, H_MODEL_SPACE_END, model.tables.BlockRecord { name: "*Model_Space" }, [], model_owned, H_LAYOUT_MODEL, model_ext)
+    }
     emit_block_begin(mut os, H_MODEL_SPACE_BLK, H_MODEL_SPACE_BR, 2u8, "*Model_Space", layer0_handle)
     emit_block_end(mut os, H_MODEL_SPACE_END, H_MODEL_SPACE_BR, 2u8, layer0_handle)
     emit_block_header(mut os, H_PAPER_SPACE_BR, H_PAPER_SPACE_BLK, H_PAPER_SPACE_END, model.tables.BlockRecord { name: "*Paper_Space" }, [], paper, H_LAYOUT_PAPER, 0u64)
@@ -3446,21 +3881,18 @@ priv fn encode_geometry_prepare(
     }
 
     let lwpoly_count: i32 = 0i32
-    match move pre {
-        .Some(pe) => {
+    if has_pre {
+        lwpoly_count = pre_lwpoly
+        std.Vec.drain_with(move pre_shards) { move shard =>
             let base_off: u64 = os.data.len()
-            append_slice(mut os.data, pe.data.view_of())
-            let hi: u64 = 0u64
-            let hlen: u64 = pe.handle_map.len()
-            while hi < hlen {
-                let entry = pe.handle_map[hi]
-                os.handle_map.push(dwg.sections.HandleEntry { handle: entry.handle, offset: entry.offset + base_off })
-                hi = hi + 1u64
-            }
-            lwpoly_count = pe.lwpoly_count
+            append_slice(mut os.data, shard.data.view_of())
+            append_shard_entries(mut os.handle_map, shard.handle_map.view_of(), base_off)
         }
-        .None => {
-            oi = 0u64
+    } else {
+            let oi = 0u64
+            let kind_view = d.order_kind.view_of()
+            let idx_view = d.order_index.view_of()
+            let ord_view = ord_handles.view_of()
             let lines_at = d.lines.view_of()
             let circles_at = d.circles.view_of()
             let arcs_at = d.arcs.view_of()
@@ -3473,10 +3905,10 @@ priv fn encode_geometry_prepare(
             let solids_at = d.solids.view_of()
             let rays_at = d.rays.view_of()
             while oi < ent_count {
-                let eh: u64 = ord_handles[oi]
+                let eh: u64 = ord_view[oi]
                 if eh != 0u64 {
-                    let k: u8 = d.order_kind[oi]
-                    let idx: u64 = d.order_index[oi].to_u64()
+                    let k: u8 = kind_view[oi]
+                    let idx: u64 = idx_view[oi].to_u64()
                     let extension = if extensions.len() == 0u64 { 0u64 } else { extensions.lookup(d.handle_at(oi)) ?? 0u64 }
                     if extension == 0u64 { extension = vertex_dictionaries.lookup(eh) ?? 0u64 }
                     let owner = H_MODEL_SPACE_BR
@@ -3523,7 +3955,6 @@ priv fn encode_geometry_prepare(
                 }
                 oi = oi + 1u64
             }
-        }
     }
 
     let bbox: model.types.BBox3 = model.doc.CadDocument.drawing_bbox(d)
@@ -3536,7 +3967,7 @@ priv fn encode_geometry_prepare(
     for index in multiline_styles.entries {
         emit_mline_style(mut os, ext.mline_styles[index], multiline_styles.handles[index], line_types)?
     }
-    let reorder = map.properties || nested
+    let reorder = map.properties || nested || pre_needs_reorder
     if geometry.data.len() > 0u64 {
         let start = os.data.len()
         let previous = if os.handle_map.is_empty() { 0u64 } else { os.handle_map[os.handle_map.len() - 1u64].handle }
@@ -3690,6 +4121,8 @@ priv fn encode_geometry_prepare(
         }
     }
     let seed = carry_attached(mut os.data, mut os.handle_map, d, ext, version, os.page, ord_handles.view_of(), os.origins.view_of(), plan.names.view_of(), app_list.view_of(), app_first, layer_list(layer_names.view_of(), layer_handles.view_of()).view_of(), plan.seed, listed.view_of(), solid_histories(ext.solid3ds).view_of(), mut extra_classes)
+    ord_handles = Vec.new<u64>()
+    os.pool = Vec.new<ObjBuilder32>()
         if !extra_classes.is_empty() { classes_sec = write_classes_ac32(lwpoly_count, a, ext, associations, version, foreign.rows.view_of(), extra_classes.view_of()) }
     let dxf_ver: model.types.DxfVersion = dwg.convert.from_bits(version)
     let header_sec: Vec<u8> = write_header_ac32(version, d, blocks, block_first, seed, moved(current, plan.names.view_of()), bbox, plan.names.view_of())
@@ -3702,6 +4135,7 @@ priv fn encode_geometry_prepare(
     dwg.metadata.check_identifiers(d)?
     let tpl_sec: Vec<u8> = dwg.template.write(d,true)?
     let handles_sec: Vec<u8> = dwg.sections.write_handles(os.handle_map, 0i64)
+    os.handle_map = Vec.new<dwg.sections.HandleEntry>()
 
     let fw: FileWriter = FileWriter.new()
     add_section(mut fw, SEC_HEADER, header_sec, true, DEFAULT_PAGE_SIZE)

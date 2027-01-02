@@ -233,39 +233,19 @@ pub fn decode_latin1(bytes: [u8]) -> str {
     bits.cjk.decoded(move text)
 }
 
+priv fn surrogates(c: u32) -> (u16, u16) {
+    let v = c - 0x10000u32
+    ((0xD800u32 + (v >> 10u32)).to_u16(), (0xDC00u32 + (v & 0x3FFu32)).to_u16())
+}
+
 pub fn encode_utf16le(text: str) -> Vec<u16> {
-    let src: Vec<u8> = std.bytes.of_str(text)
-    let n: u64 = src.len()
-    let out: Vec<u16> = Vec.with_capacity<u16>(n)
-    let i: u64 = 0u64
-    while i < n {
-        let b0: u32 = src[i].to_u32()
-        if b0 < 0x80u32 {
-            out.push(b0.to_u16())
-            i = i + 1u64
-        } else if (b0 & 0xE0u32) == 0xC0u32 && i + 1u64 < n {
-            let b1: u32 = src[i + 1u64].to_u32()
-            let cp: u32 = ((b0 & 0x1Fu32) << 6u32) | (b1 & 0x3Fu32)
-            out.push(cp.to_u16())
-            i = i + 2u64
-        } else if (b0 & 0xF0u32) == 0xE0u32 && i + 2u64 < n {
-            let b1: u32 = src[i + 1u64].to_u32()
-            let b2: u32 = src[i + 2u64].to_u32()
-            let cp: u32 = ((b0 & 0x0Fu32) << 12u32) | ((b1 & 0x3Fu32) << 6u32) | (b2 & 0x3Fu32)
-            out.push(cp.to_u16())
-            i = i + 3u64
-        } else if (b0 & 0xF8u32) == 0xF0u32 && i + 3u64 < n {
-            let b1: u32 = src[i + 1u64].to_u32()
-            let b2: u32 = src[i + 2u64].to_u32()
-            let b3: u32 = src[i + 3u64].to_u32()
-            let cp: u32 = ((b0 & 0x07u32) << 18u32) | ((b1 & 0x3Fu32) << 12u32) | ((b2 & 0x3Fu32) << 6u32) | (b3 & 0x3Fu32)
-            let adj: u32 = cp - 0x10000u32
-            out.push((0xD800u32 + (adj >> 10u32)).to_u16())
-            out.push((0xDC00u32 + (adj & 0x3FFu32)).to_u16())
-            i = i + 4u64
-        } else {
-            out.push(0xFFFDu16)
-            i = i + 1u64
+    let out = Vec.with_capacity<u16>(text.len())
+    for c in text.chars() {
+        if c < 0x10000u32 { out.push(c.to_u16()) }
+        else {
+            let (high, low) = surrogates(c)
+            out.push(high)
+            out.push(low)
         }
     }
     out
@@ -1385,6 +1365,7 @@ pub fn BitWriter.into_bytes(move w: BitWriter) -> Vec<u8> {
     w.buffer
 }
 
+@overflow(wrap)
 pub fn BitWriter.write_bit(mut w: BitWriter, val: bool) {
     if w.bit_shift < 7u8 {
         if val {
@@ -1401,6 +1382,7 @@ pub fn BitWriter.write_bit(mut w: BitWriter, val: bool) {
     }
 }
 
+@overflow(wrap)
 pub fn BitWriter.write_2bits(mut w: BitWriter, val: u8) {
     let v: u8 = val & 3u8
     if w.bit_shift <= 5u8 {
@@ -1425,6 +1407,7 @@ pub fn BitWriter.write_3bits(mut w: BitWriter, val: u8) {
     BitWriter.write_bit(mut w, (val & 1u8) != 0u8)
 }
 
+@overflow(wrap)
 pub fn BitWriter.write_byte(mut w: BitWriter, val: u8) {
     if w.bit_shift == 0u8 {
         bw_emit_byte(mut w, val)
@@ -1473,24 +1456,60 @@ priv fn bw_write_word(mut w: BitWriter, value: u64) {
     w.write_pos = w.write_pos + 8u64
 }
 
+@overflow(wrap)
+priv fn bw_write_u16(mut w: BitWriter, value: u16) {
+    if w.write_pos != w.buffer.len() {
+        BitWriter.write_byte(mut w, (value & 0xFFu16).to_u8())
+        BitWriter.write_byte(mut w, ((value >> 8u16) & 0xFFu16).to_u8())
+        return
+    }
+    let out: u32 = value.to_u32()
+    if w.bit_shift != 0u8 {
+        let bs: u32 = w.bit_shift.to_u32()
+        let rs: u32 = 8u32 - bs
+        let low: u32 = (0xFFu32 >> bs) * 0x0101u32
+        out = w.last_byte.to_u32() | ((out << (8u32 + rs)) & (low ^ 0xFFFFu32)) | ((out >> bs) & low)
+        w.last_byte = (((value.to_u32() >> 8u32) << rs) & 0xFFu32).to_u8()
+    }
+    w.buffer.push_u16_le(out.to_u16())
+    w.write_pos = w.write_pos + 2u64
+}
+
+@overflow(wrap)
+priv fn bw_write_u32(mut w: BitWriter, value: u32) {
+    if w.write_pos != w.buffer.len() {
+        BitWriter.write_byte(mut w, (value & 0xFFu32).to_u8())
+        BitWriter.write_byte(mut w, ((value >> 8u32) & 0xFFu32).to_u8())
+        BitWriter.write_byte(mut w, ((value >> 16u32) & 0xFFu32).to_u8())
+        BitWriter.write_byte(mut w, ((value >> 24u32) & 0xFFu32).to_u8())
+        return
+    }
+    let out: u32 = value
+    if w.bit_shift != 0u8 {
+        let bs: u32 = w.bit_shift.to_u32()
+        let rs: u32 = 8u32 - bs
+        let low: u32 = (0xFFu32 >> bs) * 0x01010101u32
+        out = w.last_byte.to_u32() | ((value << (8u32 + rs)) & (low ^ 0xFFFFFFFFu32)) | ((value >> bs) & low)
+        w.last_byte = (((value >> 24u32) << rs) & 0xFFu32).to_u8()
+    }
+    w.buffer.push_u32_le(out)
+    w.write_pos = w.write_pos + 4u64
+}
+
 pub fn BitWriter.write_rus(mut w: BitWriter, val: u16) {
-    BitWriter.write_byte(mut w, (val & 0xFFu16).to_u8())
-    BitWriter.write_byte(mut w, ((val >> 8u16) & 0xFFu16).to_u8())
+    bw_write_u16(mut w, val)
 }
 
 pub fn BitWriter.write_rs(mut w: BitWriter, val: i16) {
-    BitWriter.write_rus(mut w, val.to_u16())
+    bw_write_u16(mut w, val.to_u16())
 }
 
 pub fn BitWriter.write_rul(mut w: BitWriter, val: u32) {
-    BitWriter.write_byte(mut w, (val & 0xFFu32).to_u8())
-    BitWriter.write_byte(mut w, ((val >> 8u32) & 0xFFu32).to_u8())
-    BitWriter.write_byte(mut w, ((val >> 16u32) & 0xFFu32).to_u8())
-    BitWriter.write_byte(mut w, ((val >> 24u32) & 0xFFu32).to_u8())
+    bw_write_u32(mut w, val)
 }
 
 pub fn BitWriter.write_rl(mut w: BitWriter, val: i32) {
-    BitWriter.write_rul(mut w, val.to_u32())
+    bw_write_u32(mut w, val.to_u32())
 }
 
 pub fn BitWriter.write_rull(mut w: BitWriter, val: u64) {
@@ -1554,6 +1573,7 @@ pub fn BitWriter.write_bd(mut w: BitWriter, val: f64) {
     }
 }
 
+@overflow(wrap)
 pub fn BitWriter.write_dd(mut w: BitWriter, val: f64, def: f64) {
     if val == def {
         BitWriter.write_2bits(mut w, 0u8)
@@ -1563,15 +1583,11 @@ pub fn BitWriter.write_dd(mut w: BitWriter, val: f64, def: f64) {
     let db: u64 = f64_to_u64_bits(def)
     if (vb & 0xFFFFFFFF00000000u64) == (db & 0xFFFFFFFF00000000u64) {
         BitWriter.write_2bits(mut w, 1u8)
-        BitWriter.write_rul(mut w, (vb & 0xFFFFFFFFu64).to_u32())
+        bw_write_u32(mut w, (vb & 0xFFFFFFFFu64).to_u32())
     } else if (vb & 0xFFFF000000000000u64) == (db & 0xFFFF000000000000u64) {
         BitWriter.write_2bits(mut w, 2u8)
-        BitWriter.write_byte(mut w, ((vb >> 32u64) & 0xFFu64).to_u8())
-        BitWriter.write_byte(mut w, ((vb >> 40u64) & 0xFFu64).to_u8())
-        BitWriter.write_byte(mut w, (vb & 0xFFu64).to_u8())
-        BitWriter.write_byte(mut w, ((vb >> 8u64) & 0xFFu64).to_u8())
-        BitWriter.write_byte(mut w, ((vb >> 16u64) & 0xFFu64).to_u8())
-        BitWriter.write_byte(mut w, ((vb >> 24u64) & 0xFFu64).to_u8())
+        bw_write_u16(mut w, ((vb >> 32u64) & 0xFFFFu64).to_u16())
+        bw_write_u32(mut w, (vb & 0xFFFFFFFFu64).to_u32())
     } else {
         BitWriter.write_2bits(mut w, 3u8)
         BitWriter.write_rd(mut w, val)
@@ -1733,19 +1749,37 @@ pub fn BitWriter.write_form(mut w: BitWriter, code: u8, base: u64, handle: u64, 
     }
 }
 
+priv fn BitWriter.utf16(mut w: BitWriter, text: str, terminated: bool) {
+    let n = 0u64
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if (b & 0xC0u8) != 0x80u8 { n = n + 1u64 }
+        if b >= 0xF0u8 { n = n + 1u64 }
+    }
+    if terminated { w.write_rs((n + 1u64).to_i16()) }
+    else { w.write_bs(n.to_i16()) }
+    if n == text.len() {
+        for i in 0u64..n { w.write_rus(text.byte(i).to_u16()) }
+    } else {
+        for c in text.chars() {
+            if c < 0x10000u32 { w.write_rus(c.to_u16()) }
+            else {
+                let (high, low) = surrogates(c)
+                w.write_rus(high)
+                w.write_rus(low)
+            }
+        }
+    }
+    if terminated { w.write_rus(0u16) }
+}
+
 pub fn BitWriter.write_text(mut w: BitWriter, text: str) {
     if text.len() == 0u64 {
-        BitWriter.write_bs(mut w, 0i16)
+        w.write_bs(0i16)
         return
     }
     if w.version.is_r2007_plus() {
-        let utf16: Vec<u16> = encode_utf16le(text)
-        BitWriter.write_bs(mut w, utf16.len().to_i16())
-        let i: u64 = 0u64
-        while i < utf16.len() {
-            BitWriter.write_rus(mut w, utf16[i])
-            i = i + 1u64
-        }
+        w.utf16(text, false)
     } else {
         let encoded = bits.legacy.encode(text, w.page)
         BitWriter.write_bs(mut w, encoded.len().to_i16())
@@ -1755,14 +1789,7 @@ pub fn BitWriter.write_text(mut w: BitWriter, text: str) {
 
 pub fn BitWriter.write_unicode(mut w: BitWriter, text: str) {
     if w.version.is_r2007_plus() {
-        let utf16: Vec<u16> = encode_utf16le(text)
-        BitWriter.write_rs(mut w, (utf16.len() + 1u64).to_i16())
-        let i: u64 = 0u64
-        while i < utf16.len() {
-            BitWriter.write_rus(mut w, utf16[i])
-            i = i + 1u64
-        }
-        BitWriter.write_rus(mut w, 0u16)
+        w.utf16(text, true)
     } else {
         let encoded = bits.legacy.encode(text, w.page)
         BitWriter.write_rs(mut w, encoded.len().to_i16())
@@ -1978,6 +2005,7 @@ pub fn BitCursor.seek(mut r: BitCursor, data: [u8], pos: u64) {
     }
 }
 
+@overflow(trap)
 @inline
 fn bc_require_bits(mut r: BitCursor, bits: u64) -> bool {
     if r.has_error { return false }
@@ -1995,6 +2023,7 @@ fn bc_require_bits(mut r: BitCursor, bits: u64) -> bool {
     }
 }
 
+@overflow(wrap)
 @inline
 fn bc_read_byte_unchecked(mut r: BitCursor, data: [u8]) -> u8 {
     let bs: u8 = r.bit_shift
@@ -2012,6 +2041,7 @@ fn bc_read_byte_unchecked(mut r: BitCursor, data: [u8]) -> u8 {
     }
 }
 
+@overflow(wrap)
 @inline
 pub fn BitCursor.read_bit(mut r: BitCursor, data: [u8]) -> bool {
     if !bc_require_bits(mut r, 1u64) { return false }
@@ -2028,6 +2058,7 @@ pub fn BitCursor.read_bit(mut r: BitCursor, data: [u8]) -> bool {
     }
 }
 
+@overflow(wrap)
 @inline
 pub fn BitCursor.read_2bits(mut r: BitCursor, data: [u8]) -> u8 {
     if !bc_require_bits(mut r, 2u64) { return 0u8 }
@@ -2052,6 +2083,7 @@ pub fn BitCursor.read_2bits(mut r: BitCursor, data: [u8]) -> u8 {
     }
 }
 
+@overflow(wrap)
 @inline
 pub fn BitCursor.read_3bits(mut r: BitCursor, data: [u8]) -> u8 {
     let b: u8 = if BitCursor.read_bit(mut r, data) { 1u8 } else { 0u8 }
@@ -2098,33 +2130,25 @@ pub fn BitCursor.read_rs(mut r: BitCursor, data: [u8]) -> i16 {
     BitCursor.read_rus(mut r, data).to_i16()
 }
 
+@overflow(wrap)
 @inline
 pub fn BitCursor.read_rul(mut r: BitCursor, data: [u8]) -> u32 {
     if !bc_require_bits(mut r, 32u64) { return 0u32 }
     let p: u64 = r.position
     let bs: u8 = r.bit_shift
+    let raw: u32 = std.bytes.load_u32_le(data, p)
+    let prev_byte: u8 = r.last_byte
+    r.last_byte = (raw >> 24u32).to_u8()
+    r.position = p + 4u64
     if bs == 0u8 {
-        let b0: u32 = data[p].to_u32()
-        let b1: u32 = data[p + 1u64].to_u32()
-        let b2: u32 = data[p + 2u64].to_u32()
-        let b3: u32 = data[p + 3u64].to_u32()
-        r.last_byte = b3.to_u8()
-        r.position = p + 4u64
-        b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+        raw
     } else {
         let sh: u32 = bs.to_u32()
         let rsh: u32 = 8u32 - sh
-        let c0: u32 = data[p].to_u32()
-        let c1: u32 = data[p + 1u64].to_u32()
-        let c2: u32 = data[p + 2u64].to_u32()
-        let c3: u32 = data[p + 3u64].to_u32()
-        let b0: u32 = ((r.last_byte.to_u32() << sh) | (c0 >> rsh)) & 0xFFu32
-        let b1: u32 = ((c0 << sh) | (c1 >> rsh)) & 0xFFu32
-        let b2: u32 = ((c1 << sh) | (c2 >> rsh)) & 0xFFu32
-        let b3: u32 = ((c2 << sh) | (c3 >> rsh)) & 0xFFu32
-        r.last_byte = c3.to_u8()
-        r.position = p + 4u64
-        b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+        let low: u32 = ((1u32 << sh) - 1u32) * 0x01010101u32
+        let hi: u32 = low ^ 0xFFFFFFFFu32
+        let prev: u32 = (prev_byte.to_u32() << sh) & 0xFFu32
+        prev | ((raw << (8u32 + sh)) & hi) | ((raw >> rsh) & low)
     }
 }
 
@@ -2133,48 +2157,25 @@ pub fn BitCursor.read_rl(mut r: BitCursor, data: [u8]) -> i32 {
     BitCursor.read_rul(mut r, data).to_i32()
 }
 
+@overflow(wrap)
 @inline
 pub fn BitCursor.read_rull(mut r: BitCursor, data: [u8]) -> u64 {
     if !bc_require_bits(mut r, 64u64) { return 0u64 }
     let p: u64 = r.position
     let bs: u8 = r.bit_shift
+    let raw: u64 = std.bytes.load_u64_le(data, p)
+    let prev_byte: u8 = r.last_byte
+    r.last_byte = (raw >> 56u64).to_u8()
+    r.position = p + 8u64
     if bs == 0u8 {
-        let b0: u64 = data[p].to_u64()
-        let b1: u64 = data[p + 1u64].to_u64()
-        let b2: u64 = data[p + 2u64].to_u64()
-        let b3: u64 = data[p + 3u64].to_u64()
-        let b4: u64 = data[p + 4u64].to_u64()
-        let b5: u64 = data[p + 5u64].to_u64()
-        let b6: u64 = data[p + 6u64].to_u64()
-        let b7: u64 = data[p + 7u64].to_u64()
-        r.last_byte = b7.to_u8()
-        r.position = p + 8u64
-        b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)
-            | (b4 << 32u64) | (b5 << 40u64) | (b6 << 48u64) | (b7 << 56u64)
+        raw
     } else {
         let sh: u64 = bs.to_u64()
         let rsh: u64 = 8u64 - sh
-        let prev: u64 = r.last_byte.to_u64()
-        let c0: u64 = data[p].to_u64()
-        let c1: u64 = data[p + 1u64].to_u64()
-        let c2: u64 = data[p + 2u64].to_u64()
-        let c3: u64 = data[p + 3u64].to_u64()
-        let c4: u64 = data[p + 4u64].to_u64()
-        let c5: u64 = data[p + 5u64].to_u64()
-        let c6: u64 = data[p + 6u64].to_u64()
-        let c7: u64 = data[p + 7u64].to_u64()
-        let b0: u64 = ((prev << sh) | (c0 >> rsh)) & 0xFFu64
-        let b1: u64 = ((c0 << sh) | (c1 >> rsh)) & 0xFFu64
-        let b2: u64 = ((c1 << sh) | (c2 >> rsh)) & 0xFFu64
-        let b3: u64 = ((c2 << sh) | (c3 >> rsh)) & 0xFFu64
-        let b4: u64 = ((c3 << sh) | (c4 >> rsh)) & 0xFFu64
-        let b5: u64 = ((c4 << sh) | (c5 >> rsh)) & 0xFFu64
-        let b6: u64 = ((c5 << sh) | (c6 >> rsh)) & 0xFFu64
-        let b7: u64 = ((c6 << sh) | (c7 >> rsh)) & 0xFFu64
-        r.last_byte = c7.to_u8()
-        r.position = p + 8u64
-        b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64)
-            | (b4 << 32u64) | (b5 << 40u64) | (b6 << 48u64) | (b7 << 56u64)
+        let low: u64 = ((1u64 << sh) - 1u64) * 0x0101010101010101u64
+        let hi: u64 = low ^ 0xFFFFFFFFFFFFFFFFu64
+        let prev: u64 = (prev_byte.to_u64() << sh) & 0xFFu64
+        prev | ((raw << (8u64 + sh)) & hi) | ((raw >> rsh) & low)
     }
 }
 
@@ -2236,6 +2237,7 @@ pub fn BitCursor.read_bd(mut r: BitCursor, data: [u8]) -> f64 {
     }
 }
 
+@overflow(wrap)
 @inline
 pub fn BitCursor.read_dd(mut r: BitCursor, data: [u8], def: f64) -> f64 {
     let code: u8 = BitCursor.read_2bits(mut r, data)
@@ -2251,19 +2253,27 @@ pub fn BitCursor.read_dd(mut r: BitCursor, data: [u8], def: f64) -> f64 {
         u64_to_f64_bits((bits & 0xFFFFFFFF00000000u64) | lo)
     } else {
         if !bc_require_bits(mut r, 48u64) { return def }
-        let b4: u64 = bc_read_byte_unchecked(mut r, data).to_u64()
-        let b5: u64 = bc_read_byte_unchecked(mut r, data).to_u64()
-        let b0: u64 = bc_read_byte_unchecked(mut r, data).to_u64()
-        let b1: u64 = bc_read_byte_unchecked(mut r, data).to_u64()
-        let b2: u64 = bc_read_byte_unchecked(mut r, data).to_u64()
-        let b3: u64 = bc_read_byte_unchecked(mut r, data).to_u64()
+        let p: u64 = r.position
+        let bs: u8 = r.bit_shift
+        let w0: u32 = std.bytes.load_u32_le(data, p)
+        let w1: u16 = std.bytes.load_u16_le(data, p + 4u64)
+        let raw: u64 = w0.to_u64() | (w1.to_u64() << 32u64)
+        let prev_byte: u8 = r.last_byte
+        r.last_byte = (w1 >> 8u16).to_u8()
+        r.position = p + 6u64
+        let val6: u64 = if bs == 0u8 {
+            raw
+        } else {
+            let sh: u64 = bs.to_u64()
+            let rsh: u64 = 8u64 - sh
+            let low: u64 = ((1u64 << sh) - 1u64) * 0x0101010101010101u64
+            let hi: u64 = low ^ 0xFFFFFFFFFFFFFFFFu64
+            let prev: u64 = (prev_byte.to_u64() << sh) & 0xFFu64
+            prev | ((raw << (8u64 + sh)) & hi) | ((raw >> rsh) & low)
+        }
         let patched: u64 = (bits & 0xFFFF000000000000u64)
-            | (b5 << 40u64)
-            | (b4 << 32u64)
-            | (b3 << 24u64)
-            | (b2 << 16u64)
-            | (b1 << 8u64)
-            | b0
+            | ((val6 & 0xFFFFu64) << 32u64)
+            | ((val6 >> 16u64) & 0xFFFFFFFFu64)
         u64_to_f64_bits(patched)
     }
 }
@@ -2350,6 +2360,7 @@ pub fn BitCursor.read_form(mut r: BitCursor, data: [u8], base: u64) -> (u64, Opt
     (resolve_handle(form.code, stored, base), .Some(form))
 }
 
+@overflow(wrap)
 @inline
 pub fn BitCursor.read_type(mut r: BitCursor, data: [u8]) -> i16 {
     if r.version.is_r2010_plus() {

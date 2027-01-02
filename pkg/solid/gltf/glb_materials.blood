@@ -11,36 +11,59 @@ priv fn rgb_hex(rgb: u32) -> str {
     out.to_str() ?? ""
 }
 
-priv fn names(batches: [Batch]) -> Vec<str> {
+priv fn paint_names(paints: [Paint], non_empty: [bool]) -> Vec<str> {
     let colors = Map.new<str, u32>()
-    for batch in batches {
-        if batch.mesh.indices.len() == 0u64 || batch.paint.tag != "" { continue }
-        let rgb = batch.paint.rgb
-        let old = colors.lookup(batch.paint.layer) ?? rgb
-        colors.insert(batch.paint.layer.clone(), if old == rgb { rgb } else { 0xFFFFFFFFu32 })
+    let i = 0u64
+    while i < paints.len() {
+        if non_empty[i] && paints[i].tag == "" {
+            let rgb = paints[i].rgb
+            let old = colors.lookup(paints[i].layer) ?? rgb
+            colors.insert(paints[i].layer.clone(), if old == rgb { rgb } else { 0xFFFFFFFFu32 })
+        }
+        i = i + 1u64
     }
-    let base = Vec.with_capacity<str>(batches.len())
+    let base = Vec.with_capacity<str>(paints.len())
     let uses = Map.new<str, u64>()
-    for batch in batches {
-        if batch.mesh.indices.len() == 0u64 || batch.paint.tag != "" {
-            base.push(batch.paint.tag.clone())
+    i = 0u64
+    while i < paints.len() {
+        if !non_empty[i] || paints[i].tag != "" {
+            base.push(paints[i].tag.clone())
+            i = i + 1u64
             continue
         }
-        let layer = batch.paint.layer.clone()
-        let name = if (colors.lookup(layer) ?? 0u32) == 0xFFFFFFFFu32 { "$layer${rgb_hex(batch.paint.rgb)}" } else { layer.clone() }
+        let layer = paints[i].layer.clone()
+        let name = if (colors.lookup(layer) ?? 0u32) == 0xFFFFFFFFu32 { "$layer${rgb_hex(paints[i].rgb)}" } else { layer.clone() }
         let count = uses.lookup(name) ?? 0u64
-        uses.insert(name.clone(), count+1u64)
+        uses.insert(name.clone(), count + 1u64)
         base.push(move name)
+        i = i + 1u64
     }
-    let i = 0u64
-    while i < batches.len() {
-        if batches[i].paint.tag == "" && (uses.lookup(base[i]) ?? 0u64) > 1u64 {
-            let pct = (alpha(batches[i].paint)*100u64+127u64)/255u64
+    i = 0u64
+    while i < paints.len() {
+        if paints[i].tag == "" && (uses.lookup(base[i]) ?? 0u64) > 1u64 {
+            let pct = (alpha(paints[i]) * 100u64 + 127u64) / 255u64
             base[i] = "${base[i]}@$pct%"
         }
-        i = i+1u64
+        i = i + 1u64
     }
     move base
+}
+
+priv fn names(batches: [Batch]) -> Vec<str> {
+    let paints = Vec.with_capacity<Paint>(batches.len())
+    let non_empty = Vec.with_capacity<bool>(batches.len())
+    for batch in batches {
+        paints.push(Paint {
+            layer: batch.paint.layer.clone(),
+            rgb: batch.paint.rgb,
+            opacity: batch.paint.opacity,
+            double_sided: batch.paint.double_sided,
+            tag: batch.paint.tag.clone(),
+            app: batch.paint.app.clone(),
+        })
+        non_empty.push(batch.mesh.indices.len() != 0u64)
+    }
+    paint_names(paints.view_of(), non_empty.view_of())
 }
 
 priv fn linear(channel: u32) -> f64 {
@@ -160,4 +183,94 @@ pub fn Builder.finish(move builder: Builder) -> Export fails { Error } {
         i = i + 1u64
     }
     Export { glb: move glb, report: move b.report }
+}
+
+pub fn finish_packed(s: Settings, move items: Vec<PackedBatch>, dropped: u64) -> Export fails { Error } {
+    if !std.f64.is_finite(s.base.x) || !std.f64.is_finite(s.base.y) || !std.f64.is_finite(s.base.z) || !std.f64.is_finite(s.chord_tolerance ?? 0.0) {
+        fail Error { msg: "invalid GLB base or chord tolerance" }
+    }
+    let packed = move items
+    let report = Summary { dropped }
+    let n = packed.len()
+    let i = 0u64
+    while i < n {
+        report.triangles = report.triangles + packed[i].geom.triangles
+        report.degenerate = report.degenerate + packed[i].geom.degenerate
+        if packed[i].geom.triangles > 0u64 {
+            report.bounds_mm.expand(packed[i].geom.bounds_mm)
+        }
+        i = i + 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"asset\":{\"version\":\"2.0\",\"generator\":\"Cadaver ${model.release.VERSION}\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"name\":\"model\",\"extras\":")
+    metadata(mut out, s, report)
+    if report.triangles == 0u64 {
+        out.push_str("}]}")
+        return Export { glb: container(move out, Vec.new<u8>())?, report: move report }
+    }
+    out.push_str(",\"mesh\":0}],\"meshes\":[{\"name\":\"model\",\"primitives\":[")
+    let label_paints = Vec.with_capacity<Paint>(n)
+    let non_empty = Vec.with_capacity<bool>(n)
+    i = 0u64
+    while i < n {
+        label_paints.push(Paint {
+            layer: packed[i].paint.layer.clone(),
+            rgb: packed[i].paint.rgb,
+            opacity: packed[i].paint.opacity,
+            double_sided: packed[i].paint.double_sided,
+            tag: packed[i].paint.tag.clone(),
+            app: packed[i].paint.app.clone(),
+        })
+        non_empty.push(packed[i].geom.idx_count != 0u64)
+        i = i + 1u64
+    }
+    let labels = paint_names(label_paints.view_of(), non_empty.view_of())
+    let views = std.bytes.Bytes.with_capacity(512u64)
+    let acc = std.bytes.Bytes.with_capacity(512u64)
+    let paints = std.bytes.Bytes.with_capacity(256u64)
+    let cursor = 0u64
+    i = 0u64
+    while i < n {
+        if packed[i].geom.idx_count != 0u64 {
+            if report.materials != 0u64 { out.push_byte(44u8); paints.push_byte(44u8) }
+            material(mut paints, packed[i].paint, labels[i])
+            emit_part_meta_raw(packed[i].geom.vert_count, packed[i].geom.idx_count, packed[i].geom.pos_bounds, true, report.materials, mut cursor, mut out, mut views, mut acc)
+            report.vertices = report.vertices + packed[i].geom.vert_count
+            report.materials = report.materials + 1u64
+        }
+        i = i + 1u64
+    }
+    out.push_str("]}],\"materials\":[")
+    out.push_bytes(paints.view_of())
+    out.push_str("],\"accessors\":[")
+    out.push_bytes(acc.view_of())
+    out.push_str("],\"bufferViews\":[")
+    out.push_bytes(views.view_of())
+    out.push_str("],\"buffers\":[{\"byteLength\":")
+    out.push_u64(cursor)
+    out.push_str("}]}")
+    while out.len() % 4u64 != 0u64 { out.push_byte(32u8) }
+    let total = 20u64 + out.len() + if cursor == 0u64 { 0u64 } else { 8u64 + cursor }
+    if total > 4294967295u64 { fail Error { msg: "assembly exceeds GLB size limit" } }
+    let glb_bytes = std.bytes.Bytes.with_capacity(total)
+    push_u32_bytes(mut glb_bytes, solid.mesh.GLB_MAGIC)
+    push_u32_bytes(mut glb_bytes, solid.mesh.GLB_VERSION)
+    push_u32_bytes(mut glb_bytes, total.to_u32())
+    push_u32_bytes(mut glb_bytes, out.len().to_u32())
+    push_u32_bytes(mut glb_bytes, solid.mesh.GLB_CHUNK_JSON)
+    glb_bytes.push_bytes(out.view_of())
+    if cursor > 0u64 {
+        push_u32_bytes(mut glb_bytes, cursor.to_u32())
+        push_u32_bytes(mut glb_bytes, solid.mesh.GLB_CHUNK_BIN)
+    }
+    let glb = glb_bytes.into_vec()
+    i = 0u64
+    while i < n {
+        if packed[i].geom.idx_count != 0u64 {
+            glb.push_bytes(packed[i].geom.bin.view_of())
+            packed[i].geom.bin = Vec.new<u8>()
+        }
+        i = i + 1u64
+    }
+    Export { glb: move glb, report: move report }
 }

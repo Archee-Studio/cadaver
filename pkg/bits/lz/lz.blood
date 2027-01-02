@@ -1,6 +1,7 @@
 namespace bits.lz
 
 const HASH_SIZE: u64 = 32768u64
+const AC18_HASH_SIZE: u64 = 8192u64
 
 pub struct Encoder {
     head: Vec<i32> = Vec.new<i32>()
@@ -13,9 +14,9 @@ pub fn Encoder.new() -> Encoder {
     Encoder {}
 }
 
-priv fn Encoder.start(mut e: Encoder, size: u64) -> i32 {
-    if e.head.is_empty() || size > 0x7FFFFFFFu64 - e.next {
-        e.head = Vec.filled<i32>(HASH_SIZE,-1i32)
+priv fn Encoder.start_sized(mut e: Encoder, size: u64, hash_size: u64) -> i32 {
+    if e.head.len() < hash_size || size > 0x7FFFFFFFu64 - e.next {
+        e.head = Vec.filled<i32>(hash_size,-1i32)
         e.next = 0u64
     }
     let base = e.next
@@ -23,8 +24,14 @@ priv fn Encoder.start(mut e: Encoder, size: u64) -> i32 {
     base.to_i32()
 }
 
+priv fn Encoder.start(mut e: Encoder, size: u64) -> i32 {
+    e.start_sized(size, HASH_SIZE)
+}
+
 const AC18_MAX_PREALLOC: u64 = 65536u64
 
+@overflow(wrap)
+@inline
 fn read_ext_length(src: [u8], mut si: u64) -> u64 {
     let total: u64 = 0u64
     let n: u64 = src.len()
@@ -41,6 +48,320 @@ fn read_ext_length(src: [u8], mut si: u64) -> u64 {
     total
 }
 
+@overflow(wrap)
+@inline
+fn copy_literals_slice(src: [u8], mut si: u64, mut dst: [u8], mut written: u64, count: u64, max_size: u64) {
+    let src_len: u64 = src.len()
+    if count == 0u64 || si >= src_len || written >= max_size { return }
+    let n: u64 = if count < src_len - si { count } else { src_len - si }
+    if n > max_size - written { n = max_size - written }
+    if n <= 3u64 {
+        dst[written] = src[si]
+        if n >= 2u64 { dst[written + 1u64] = src[si + 1u64] }
+        if n == 3u64 { dst[written + 2u64] = src[si + 2u64] }
+    } else if n < 8u64 {
+        std.bytes.store_u32_le_slice(mut dst, written, std.bytes.load_u32_le(src, si))
+        let k: u64 = 4u64
+        while k < n {
+            dst[written + k] = src[si + k]
+            k = k + 1u64
+        }
+    } else {
+        let k: u64 = 0u64
+        while k + 8u64 <= n {
+            std.bytes.store_u64_le_slice(mut dst, written + k, std.bytes.load_u64_le(src, si + k))
+            k = k + 8u64
+        }
+        if n - k >= 4u64 {
+            std.bytes.store_u32_le_slice(mut dst, written + k, std.bytes.load_u32_le(src, si + k))
+            k = k + 4u64
+        }
+        while k < n {
+            dst[written + k] = src[si + k]
+            k = k + 1u64
+        }
+    }
+    si = si + n
+    written = written + n
+}
+
+@overflow(wrap)
+@inline
+fn copy_match_slice(mut dst: [u8], mut written: u64, offset: u64, length: u64, max_size: u64) {
+    if written >= max_size || length == 0u64 { return }
+    let n: u64 = if length < max_size - written { length } else { max_size - written }
+    let distance: u64 = if offset < written { offset } else { written }
+    if distance > 0u64 {
+        let src_i: u64 = written - distance
+        if distance >= 8u64 && n >= 8u64 {
+            let k: u64 = 0u64
+            while k + 8u64 <= n {
+                std.bytes.store_u64_le_slice(mut dst, written + k, std.bytes.load_u64_le(dst, src_i + k))
+                k = k + 8u64
+            }
+            if n - k >= 4u64 {
+                std.bytes.store_u32_le_slice(mut dst, written + k, std.bytes.load_u32_le(dst, src_i + k))
+                k = k + 4u64
+            }
+            while k < n {
+                dst[written + k] = dst[src_i + k]
+                k = k + 1u64
+            }
+        } else if distance >= 4u64 && n >= 4u64 {
+            let k: u64 = 0u64
+            while k + 4u64 <= n {
+                std.bytes.store_u32_le_slice(mut dst, written + k, std.bytes.load_u32_le(dst, src_i + k))
+                k = k + 4u64
+            }
+            while k < n {
+                dst[written + k] = dst[src_i + k]
+                k = k + 1u64
+            }
+        } else if distance == 1u64 {
+            let fill: u8 = dst[src_i]
+            if n >= 8u64 {
+                let pat: u64 = fill.to_u64() * 0x0101010101010101u64
+                let k: u64 = 0u64
+                while k + 8u64 <= n {
+                    std.bytes.store_u64_le_slice(mut dst, written + k, pat)
+                    k = k + 8u64
+                }
+                while k < n {
+                    dst[written + k] = fill
+                    k = k + 1u64
+                }
+            } else {
+                let k: u64 = 0u64
+                while k < n {
+                    dst[written + k] = fill
+                    k = k + 1u64
+                }
+            }
+        } else {
+            let k: u64 = 0u64
+            while k < n {
+                dst[written + k] = dst[src_i + k]
+                k = k + 1u64
+            }
+        }
+    }
+    written = written + n
+}
+
+@overflow(wrap)
+pub fn decompress_ac18_into_slice(src: [u8], mut dst: [u8]) -> u64 {
+    let expected_len: u64 = dst.len()
+    let src_len: u64 = src.len()
+    if src_len == 0u64 || expected_len == 0u64 {
+        return 0u64
+    }
+    let written: u64 = 0u64
+    let si: u64 = 0u64
+    let first: u8 = src[si]
+    si = si + 1u64
+    let lit_count: u64 = if first == 0x00u8 {
+        read_ext_length(src, mut si) + 0x0Fu64 + 3u64
+    } else if first < 0x10u8 {
+        first.to_u64() + 3u64
+    } else if first > 0x11u8 {
+        first.to_u64() - 0x11u64
+    } else {
+        si = si - 1u64
+        0u64
+    }
+    copy_literals_slice(src, mut si, mut dst, mut written, lit_count, expected_len)
+
+    while si < src_len && written < expected_len {
+        let opcode: u8 = src[si]
+        si = si + 1u64
+        if opcode >= 0x40u8 {
+            let length: u64 = ((opcode >> 4u8).to_u64()) - 1u64
+            if si >= src_len { break }
+            let b1: u64 = src[si].to_u64()
+            si = si + 1u64
+            let op_u: u64 = opcode.to_u64()
+            let offset: u64 = (((op_u & 0x0Cu64) >> 2u64) | (b1 << 2u64)) + 1u64
+            let trailing: u64 = op_u & 0x03u64
+            copy_match_slice(mut dst, mut written, offset, length, expected_len)
+            copy_literals_slice(src, mut si, mut dst, mut written, trailing, expected_len)
+        } else if opcode >= 0x21u8 {
+            let length: u64 = (opcode & 0x1Fu8).to_u64() + 2u64
+            if si + 1u64 >= src_len { break }
+            let b1: u64 = src[si].to_u64()
+            si = si + 1u64
+            let b2: u64 = src[si].to_u64()
+            si = si + 1u64
+            let offset: u64 = ((b1 >> 2u64) | (b2 << 6u64)) + 1u64
+            let trailing: u64 = b1 & 0x03u64
+            copy_match_slice(mut dst, mut written, offset, length, expected_len)
+            copy_literals_slice(src, mut si, mut dst, mut written, trailing, expected_len)
+        } else if opcode == 0x20u8 {
+            let length: u64 = read_ext_length(src, mut si) + 0x21u64
+            if si + 1u64 >= src_len { break }
+            let b1: u64 = src[si].to_u64()
+            si = si + 1u64
+            let b2: u64 = src[si].to_u64()
+            si = si + 1u64
+            let offset: u64 = ((b1 >> 2u64) | (b2 << 6u64)) + 1u64
+            let trailing: u64 = b1 & 0x03u64
+            copy_match_slice(mut dst, mut written, offset, length, expected_len)
+            copy_literals_slice(src, mut si, mut dst, mut written, trailing, expected_len)
+        } else if opcode == 0x11u8 {
+            break
+        } else if opcode >= 0x10u8 {
+            let op_u: u64 = opcode.to_u64()
+            let len_bits: u64 = op_u & 0x07u64
+            let length: u64 = if len_bits == 0u64 {
+                read_ext_length(src, mut si) + 0x09u64
+            } else {
+                len_bits + 2u64
+            }
+            if si + 1u64 >= src_len { break }
+            let b1: u64 = src[si].to_u64()
+            si = si + 1u64
+            let b2: u64 = src[si].to_u64()
+            si = si + 1u64
+            let offset: u64 = ((b1 >> 2u64) | (b2 << 6u64) | ((op_u & 0x08u64) << 11u64)) + 0x4000u64
+            let trailing: u64 = b1 & 0x03u64
+            copy_match_slice(mut dst, mut written, offset, length, expected_len)
+            copy_literals_slice(src, mut si, mut dst, mut written, trailing, expected_len)
+        } else {
+            let count: u64 = if opcode == 0x00u8 {
+                read_ext_length(src, mut si) + 0x0Fu64 + 3u64
+            } else {
+                opcode.to_u64() + 3u64
+            }
+            copy_literals_slice(src, mut si, mut dst, mut written, count, expected_len)
+        }
+    }
+    written
+}
+
+@overflow(wrap)
+@inline
+fn copy_literals_spare(src: [u8], mut si: u64, mut w: std.bytes.SpareWriter, count: u64, max_size: u64) {
+    let written: u64 = w.written_len()
+    let src_len: u64 = src.len()
+    if count == 0u64 || si >= src_len || written >= max_size { return }
+    let n: u64 = if count < src_len - si { count } else { src_len - si }
+    if n > max_size - written { n = max_size - written }
+    if n <= 3u64 {
+        w.push(src[si])
+        if n >= 2u64 { w.push(src[si + 1u64]) }
+        if n == 3u64 { w.push(src[si + 2u64]) }
+    } else {
+        w.push_bytes(src[si..si + n])
+    }
+    si = si + n
+}
+
+@overflow(wrap)
+@inline
+fn copy_match_spare(mut w: std.bytes.SpareWriter, offset: u64, length: u64, max_size: u64) {
+    let written: u64 = w.written_len()
+    if written >= max_size || length == 0u64 { return }
+    let n: u64 = if length < max_size - written { length } else { max_size - written }
+    let distance: u64 = if offset < written { offset } else { written }
+    if distance == 0u64 {
+        w.fill(0u8, n)
+    } else if distance == 1u64 {
+        w.fill(w.last_byte(), n)
+    } else if distance >= n {
+        w.copy_within(distance, n)
+    } else {
+        let rem: u64 = n
+        while rem > 0u64 {
+            let chunk: u64 = if distance < rem { distance } else { rem }
+            w.copy_within(distance, chunk)
+            rem = rem - chunk
+        }
+    }
+}
+
+@overflow(wrap)
+fn decompress_ac18_spare(src: [u8], mut w: std.bytes.SpareWriter, expected_len: u64) {
+    let src_len: u64 = src.len()
+    let si: u64 = 0u64
+    let first: u8 = src[si]
+    si = si + 1u64
+    let lit_count: u64 = if first == 0x00u8 {
+        read_ext_length(src, mut si) + 0x0Fu64 + 3u64
+    } else if first < 0x10u8 {
+        first.to_u64() + 3u64
+    } else if first > 0x11u8 {
+        first.to_u64() - 0x11u64
+    } else {
+        si = si - 1u64
+        0u64
+    }
+    copy_literals_spare(src, mut si, mut w, lit_count, expected_len)
+
+    while si < src_len && w.written_len() < expected_len {
+        let opcode: u8 = src[si]
+        si = si + 1u64
+        if opcode >= 0x40u8 {
+            let length: u64 = ((opcode >> 4u8).to_u64()) - 1u64
+            if si >= src_len { break }
+            let b1: u64 = src[si].to_u64()
+            si = si + 1u64
+            let op_u: u64 = opcode.to_u64()
+            let offset: u64 = (((op_u & 0x0Cu64) >> 2u64) | (b1 << 2u64)) + 1u64
+            let trailing: u64 = op_u & 0x03u64
+            copy_match_spare(mut w, offset, length, expected_len)
+            copy_literals_spare(src, mut si, mut w, trailing, expected_len)
+        } else if opcode >= 0x21u8 {
+            let length: u64 = (opcode & 0x1Fu8).to_u64() + 2u64
+            if si + 1u64 >= src_len { break }
+            let b1: u64 = src[si].to_u64()
+            si = si + 1u64
+            let b2: u64 = src[si].to_u64()
+            si = si + 1u64
+            let offset: u64 = ((b1 >> 2u64) | (b2 << 6u64)) + 1u64
+            let trailing: u64 = b1 & 0x03u64
+            copy_match_spare(mut w, offset, length, expected_len)
+            copy_literals_spare(src, mut si, mut w, trailing, expected_len)
+        } else if opcode == 0x20u8 {
+            let length: u64 = read_ext_length(src, mut si) + 0x21u64
+            if si + 1u64 >= src_len { break }
+            let b1: u64 = src[si].to_u64()
+            si = si + 1u64
+            let b2: u64 = src[si].to_u64()
+            si = si + 1u64
+            let offset: u64 = ((b1 >> 2u64) | (b2 << 6u64)) + 1u64
+            let trailing: u64 = b1 & 0x03u64
+            copy_match_spare(mut w, offset, length, expected_len)
+            copy_literals_spare(src, mut si, mut w, trailing, expected_len)
+        } else if opcode == 0x11u8 {
+            break
+        } else if opcode >= 0x10u8 {
+            let op_u: u64 = opcode.to_u64()
+            let len_bits: u64 = op_u & 0x07u64
+            let length: u64 = if len_bits == 0u64 {
+                read_ext_length(src, mut si) + 0x09u64
+            } else {
+                len_bits + 2u64
+            }
+            if si + 1u64 >= src_len { break }
+            let b1: u64 = src[si].to_u64()
+            si = si + 1u64
+            let b2: u64 = src[si].to_u64()
+            si = si + 1u64
+            let offset: u64 = ((b1 >> 2u64) | (b2 << 6u64) | ((op_u & 0x08u64) << 11u64)) + 0x4000u64
+            let trailing: u64 = b1 & 0x03u64
+            copy_match_spare(mut w, offset, length, expected_len)
+            copy_literals_spare(src, mut si, mut w, trailing, expected_len)
+        } else {
+            let count: u64 = if opcode == 0x00u8 {
+                read_ext_length(src, mut si) + 0x0Fu64 + 3u64
+            } else {
+                opcode.to_u64() + 3u64
+            }
+            copy_literals_spare(src, mut si, mut w, count, expected_len)
+        }
+    }
+}
+
+@overflow(wrap)
 @inline
 fn copy_literals_ac18(src: [u8], mut si: u64, mut output: Vec<u8>, mut written: u64, count: u64, max_size: u64) {
     if count == 0u64 || si >= src.len() || written >= max_size { return }
@@ -58,6 +379,7 @@ fn copy_literals_ac18(src: [u8], mut si: u64, mut output: Vec<u8>, mut written: 
     written = written+n
 }
 
+@overflow(wrap)
 priv fn repeat_match(mut dst: Vec<u8>, start: u64, distance: u64, length: u64) {
     let source = start - distance
     if distance >= length {
@@ -83,6 +405,7 @@ priv fn repeat_match(mut dst: Vec<u8>, start: u64, distance: u64, length: u64) {
     }
 }
 
+@overflow(wrap)
 @inline
 fn copy_match_ac18(mut output: Vec<u8>, mut written: u64, offset: u64, length: u64, max_size: u64) {
     if written >= max_size || length == 0u64 { return }
@@ -131,13 +454,21 @@ fn copy_match_ac18(mut output: Vec<u8>, mut written: u64, offset: u64, length: u
     written = written + n
 }
 
+@overflow(wrap)
 pub fn decompress_ac18(src: [u8], expected_len: u64) -> Vec<u8> {
-    let cap: u64 = if expected_len < AC18_MAX_PREALLOC { expected_len } else { AC18_MAX_PREALLOC }
-    let written = 0u64
     let src_len: u64 = src.len()
     if src_len == 0u64 || expected_len == 0u64 {
         return Vec.new<u8>()
     }
+    if expected_len <= AC18_MAX_PREALLOC {
+        let output: Vec<u8> = Vec.with_capacity<u8>(expected_len)
+        let _w: u64 = std.Vec.write_spare_u8(mut output, expected_len) { mut w =>
+            decompress_ac18_spare(src, mut w, expected_len)
+        }
+        return output
+    }
+    let cap: u64 = AC18_MAX_PREALLOC
+    let written = 0u64
     let output = Vec.filled<u8>(cap,0u8)
     let si: u64 = 0u64
     let first: u8 = src[si]
@@ -221,6 +552,8 @@ pub fn decompress_ac18(src: [u8], expected_len: u64) -> Vec<u8> {
     output
 }
 
+@overflow(wrap)
+@inline
 fn ac18_write_len(mut dest: Vec<u8>, len_in: u64) {
     let rem: u64 = len_in
     while rem > 0xFFu64 {
@@ -230,6 +563,8 @@ fn ac18_write_len(mut dest: Vec<u8>, len_in: u64) {
     dest.push((rem & 0xFFu64).to_u8())
 }
 
+@overflow(wrap)
+@inline
 fn ac18_write_opcode(mut dest: Vec<u8>, opcode: u8, compression_offset: u64, threshold: u64) {
     if compression_offset <= threshold {
         dest.push(opcode | ((compression_offset - 2u64) & 0xFFu64).to_u8())
@@ -239,6 +574,8 @@ fn ac18_write_opcode(mut dest: Vec<u8>, opcode: u8, compression_offset: u64, thr
     }
 }
 
+@overflow(wrap)
+@inline
 fn ac18_write_literal_length(mut dest: Vec<u8>, source: [u8], start: u64, length: u64) {
     if length == 0u64 { return }
     if length <= 3u64 {
@@ -248,11 +585,11 @@ fn ac18_write_literal_length(mut dest: Vec<u8>, source: [u8], start: u64, length
         return
     }
     ac18_write_opcode(mut dest, 0u8, length - 1u64, 0x11u64)
-    let at = dest.len()
-    dest.resize_u8(at + length, 0u8)
-    std.Vec.copy_from_slice(mut dest, at, source, start, length)
+    std.Vec.push_bytes(mut dest, source[start..start + length])
 }
 
+@overflow(wrap)
+@inline
 fn ac18_apply_mask(mut dest: Vec<u8>, match_pos_in: u64, compression_offset: u64, mask: u64) {
     let match_position: u64 = match_pos_in
     let curr: u8 = 0u8
@@ -281,14 +618,13 @@ fn ac18_apply_mask(mut dest: Vec<u8>, match_pos_in: u64, compression_offset: u64
         }
         curr = c
     }
-    dest.push(curr)
-    dest.push(next)
+    std.Vec.push_u16_le(mut dest, curr.to_u16() | (next.to_u16() << 8u16))
 }
 
 @overflow(wrap)
 @inline
 fn ac18_hash_u32(w: u32) -> u64 {
-    ((w * 0x9E3779B1u32) >> 17u32).to_u64()
+    ((w * 0x9E3779B1u32) >> 19u32).to_u64()
 }
 
 pub fn compress_ac18(src: [u8]) -> Vec<u8> {
@@ -296,13 +632,12 @@ pub fn compress_ac18(src: [u8]) -> Vec<u8> {
     e.compress_ac18(src)
 }
 
+@overflow(wrap)
 pub fn Encoder.compress_ac18(mut e: Encoder, src: [u8]) -> Vec<u8> {
     let total_size: u64 = src.len()
     let dest: Vec<u8> = Vec.with_capacity<u8>(total_size + 16u64)
     if total_size == 0u64 {
-        dest.push(0x11u8)
-        dest.push(0x00u8)
-        dest.push(0x00u8)
+        std.Vec.push_u24_le(mut dest, 0x11u32)
         return dest
     }
     if total_size < 4u64 {
@@ -312,94 +647,66 @@ pub fn Encoder.compress_ac18(mut e: Encoder, src: [u8]) -> Vec<u8> {
             dest.push(src[i])
             i = i + 1u64
         }
-        dest.push(0x11u8)
-        dest.push(0x00u8)
-        dest.push(0x00u8)
+        std.Vec.push_u24_le(mut dest, 0x11u32)
         return dest
     }
-    let base = if total_size >= 24u64 { e.start(total_size) } else { 0i32 }
+    let base = if total_size >= 24u64 { e.start_sized(total_size, AC18_HASH_SIZE) } else { 0i32 }
     let total_offset: u64 = total_size
     let curr_offset: u64 = 0u64
     let curr_position: u64 = 4u64
     let compression_offset: u64 = 0u64
     let match_pos: u64 = 0u64
     let loop_limit: u64 = if total_offset > 0x13u64 { total_offset - 0x13u64 } else { 0u64 }
+    let limit8: u64 = if total_offset >= 8u64 { total_offset - 8u64 } else { 0u64 }
     let miss: u64 = 0u64
 
     while curr_position < loop_limit {
-        let cur_w: u32 = (std.bytes.load_u64_le(src, curr_position) & 0xFFFFFFFFu64).to_u32()
+        let cur_w: u32 = std.bytes.load_u32_le(src, curr_position)
         let value_index: u64 = ac18_hash_u32(cur_w)
         let value: i32 = e.head[value_index] - base
+        e.head[value_index] = base + curr_position.to_i32()
         let found: bool = false
         let chunk_offset: u64 = 0u64
         let chunk_match_pos: u64 = 0u64
-        let valid: bool = value >= 0i32
-        let mp: u64 = if valid { curr_position - value.to_u64() } else { 0xFFFFFFFFu64 }
 
-        if valid && mp <= 0xBFFFu64 {
+        if value >= 0i32 {
             let v: u64 = value.to_u64()
-            let ref_w: u32 = (std.bytes.load_u64_le(src, v) & 0xFFFFFFFFu64).to_u32()
-            if mp > 0x400u64 && (cur_w >> 24u32) != (ref_w >> 24u32) {
-                if miss >= 16u64 {
-                    e.head[value_index] = base + curr_position.to_i32()
-                    let step: u64 = 1u64 + (miss >> 5u64)
-                    miss = miss + 1u64
-                    curr_position = curr_position + step
-                    continue
-                }
-                value_index = (value_index & 0x7FFu64) ^ 0x401Fu64
-                value = e.head[value_index] - base
-                valid = value >= 0i32
-                mp = if valid { curr_position - value.to_u64() } else { 0xFFFFFFFFu64 }
-                if !valid || mp > 0xBFFFu64 {
-                    e.head[value_index] = base + curr_position.to_i32()
-                    let step: u64 = 1u64 + (miss >> 5u64)
-                    miss = miss + 1u64
-                    curr_position = curr_position + step
-                    continue
-                }
-                v = value.to_u64()
-                ref_w = (std.bytes.load_u64_le(src, v) & 0xFFFFFFFFu64).to_u32()
-                if mp > 0x400u64 && (cur_w >> 24u32) != (ref_w >> 24u32) {
-                    e.head[value_index] = base + curr_position.to_i32()
-                    let step: u64 = 1u64 + (miss >> 5u64)
-                    miss = miss + 1u64
-                    curr_position = curr_position + step
-                    continue
-                }
-            }
-            if (cur_w & 0xFFFFFFu32) == (ref_w & 0xFFFFFFu32) {
-                let off: u64 = 3u64
-                let idx: u64 = v + 3u64
-                let coff: u64 = curr_position + 3u64
-                while coff + 8u64 <= total_offset {
-                    let diff: u64 = std.bytes.load_u64_le(src, idx) ^ std.bytes.load_u64_le(src, coff)
-                    if diff != 0u64 {
-                        let matched: u64 = diff.trailing_zeros() >> 3u64
-                        off = off + matched
-                        idx = idx + matched
-                        coff = coff + matched
-                        break
+            let mp: u64 = curr_position - v
+            if mp <= 0xBFFFu64 {
+                let ref_w: u32 = std.bytes.load_u32_le(src, v)
+                let matched4: bool = cur_w == ref_w
+                if matched4 || (mp <= 0x400u64 && (cur_w & 0xFFFFFFu32) == (ref_w & 0xFFFFFFu32)) {
+                    let off: u64 = if matched4 { 4u64 } else { 3u64 }
+                    let idx: u64 = v + off
+                    let coff: u64 = curr_position + off
+                    while coff <= limit8 {
+                        let diff: u64 = std.bytes.load_u64_le(src, idx) ^ std.bytes.load_u64_le(src, coff)
+                        if diff != 0u64 {
+                            let matched: u64 = diff.trailing_zeros() >> 3u64
+                            off = off + matched
+                            idx = idx + matched
+                            coff = coff + matched
+                            break
+                        }
+                        off = off + 8u64
+                        idx = idx + 8u64
+                        coff = coff + 8u64
                     }
-                    off = off + 8u64
-                    idx = idx + 8u64
-                    coff = coff + 8u64
-                }
-                if coff + 8u64 > total_offset {
-                    while coff < total_offset && src[idx] == src[coff] {
-                        off = off + 1u64
-                        idx = idx + 1u64
-                        coff = coff + 1u64
+                    if coff > limit8 {
+                        while coff < total_offset && src[idx] == src[coff] {
+                            off = off + 1u64
+                            idx = idx + 1u64
+                            coff = coff + 1u64
+                        }
                     }
+                    found = true
+                    chunk_offset = off
+                    chunk_match_pos = mp
                 }
-                found = true
-                chunk_offset = off
-                chunk_match_pos = mp
             }
         }
-        e.head[value_index] = base + curr_position.to_i32()
         if !found {
-            let step: u64 = 1u64 + (miss >> 5u64)
+            let step: u64 = 1u64 + (miss >> 4u64)
             miss = miss + 1u64
             curr_position = curr_position + step
             continue
@@ -421,23 +728,24 @@ pub fn Encoder.compress_ac18(mut e: Encoder, src: [u8]) -> Vec<u8> {
         ac18_apply_mask(mut dest, match_pos, compression_offset, literal_length)
     }
     ac18_write_literal_length(mut dest, src, curr_offset, literal_length)
-    dest.push(0x11u8)
-    dest.push(0x00u8)
-    dest.push(0x00u8)
+    std.Vec.push_u24_le(mut dest, 0x11u32)
     dest
 }
 
+@overflow(wrap)
 @inline
 fn ac21_copy_1b(src: [u8], si: u64, mut dst: Vec<u8>, di: u64) {
     dst[di] = src[si]
 }
 
+@overflow(wrap)
 @inline
 fn ac21_copy_2b(src: [u8], si: u64, mut dst: Vec<u8>, di: u64) {
     dst[di] = src[si + 1u64]
     dst[di + 1u64] = src[si]
 }
 
+@overflow(wrap)
 @inline
 fn ac21_copy_3b(src: [u8], si: u64, mut dst: Vec<u8>, di: u64) {
     dst[di] = src[si + 2u64]
@@ -445,6 +753,7 @@ fn ac21_copy_3b(src: [u8], si: u64, mut dst: Vec<u8>, di: u64) {
     dst[di + 2u64] = src[si]
 }
 
+@overflow(wrap)
 @inline
 fn ac21_copy_4b(src: [u8], si: u64, mut dst: Vec<u8>, di: u64) {
     dst[di] = src[si]
@@ -453,18 +762,21 @@ fn ac21_copy_4b(src: [u8], si: u64, mut dst: Vec<u8>, di: u64) {
     dst[di + 3u64] = src[si + 3u64]
 }
 
+@overflow(wrap)
 @inline
 fn ac21_copy_8b(src: [u8], si: u64, mut dst: Vec<u8>, di: u64) {
     ac21_copy_4b(src, si, mut dst, di)
     ac21_copy_4b(src, si + 4u64, mut dst, di + 4u64)
 }
 
+@overflow(wrap)
 @inline
 fn ac21_copy_16b(src: [u8], si: u64, mut dst: Vec<u8>, di: u64) {
     ac21_copy_8b(src, si + 8u64, mut dst, di)
     ac21_copy_8b(src, si, mut dst, di + 8u64)
 }
 
+@overflow(wrap)
 fn ac21_copy_n_reordered(src: [u8], si: u64, mut dst: Vec<u8>, di: u64, length: u64) {
     if length == 0u64 { return }
     if length == 1u64 { ac21_copy_1b(src, si, mut dst, di); return }

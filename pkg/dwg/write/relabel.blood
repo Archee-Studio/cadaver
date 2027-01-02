@@ -10,12 +10,14 @@ fn named(names: [u64], h: u64) -> u64 {
     if h < names.len() { names[h] } else { h }
 }
 
+@overflow(wrap)
 priv fn keeps_numbers(d: model.doc.CadDocument, entities: [u64], origins: [(u64, u64)]) -> bool {
     for pair in origins {
         if pair.0 != pair.1 { return false }
     }
     let i = 0u64
-    while i < entities.len() {
+    let n = entities.len()
+    while i < n {
         let h = entities[i]
         if h != 0u64 {
             let source = d.handle_at(i)
@@ -75,6 +77,129 @@ priv fn relabeling(
     Relabeling { names, seed: next }
 }
 
+@overflow(wrap)
+priv fn copy_bits_fast(mut w: bits.stream.BitWriter, src: [u8], start_bit: u64, end_bit: u64) {
+    let pos: u64 = start_bit
+    if pos >= end_bit { return }
+    let rem_bit: u64 = pos & 7u64
+    if rem_bit != 0u64 {
+        let lead: u64 = 8u64 - rem_bit
+        if w.bit_shift == rem_bit.to_u8() && w.write_pos == w.buffer.len() && end_bit - pos >= lead {
+            let mask: u8 = ((1u32 << lead.to_u32()) - 1u32).to_u8()
+            w.buffer.push(w.last_byte | (src[pos >> 3u64] & mask))
+            w.write_pos = w.write_pos + 1u64
+            w.last_byte = 0u8
+            w.bit_shift = 0u8
+            pos = pos + lead
+        } else {
+            let stop: u64 = pos + lead
+            if stop > end_bit { stop = end_bit }
+            while pos < stop {
+                let b: bool = ((src[pos >> 3u64] >> (7u8 - (pos & 7u64).to_u8())) & 1u8) != 0u8
+                bits.stream.BitWriter.write_bit(mut w, b)
+                pos = pos + 1u64
+            }
+        }
+    }
+    let full_bytes: u64 = (end_bit - pos) >> 3u64
+    if full_bytes > 0u64 {
+        let bstart: u64 = pos >> 3u64
+        bits.stream.BitWriter.write_bytes(mut w, src[bstart..bstart + full_bytes])
+        pos = pos + (full_bytes << 3u64)
+    }
+    while pos < end_bit {
+        let b: bool = ((src[pos >> 3u64] >> (7u8 - (pos & 7u64).to_u8())) & 1u8) != 0u8
+        bits.stream.BitWriter.write_bit(mut w, b)
+        pos = pos + 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn payload_changes(bytes: [u8], wide: bool, names: [u64]) -> bool {
+    let at = 0u64
+    let size = bytes.len()
+    while at < size {
+        let code = bytes[at]
+        if code == 3u8 || code == 5u8 {
+            if at + 9u64 > size { return false }
+            let h = 0u64
+            let i = 1u64
+            while i < 9u64 {
+                h = (h << 8u64) | bytes[at + i].to_u64()
+                i = i + 1u64
+            }
+            if named(names, h) != h { return true }
+            at = at + 9u64
+        } else if code == 0u8 {
+            if at + 3u64 > size { return false }
+            at = at + (if wide { 3u64 + 2u64 * (bytes[at + 1u64].to_u64() | (bytes[at + 2u64].to_u64() << 8u64)) } else { 4u64 + bytes[at + 1u64].to_u64() })
+        } else if code == 4u8 {
+            if at + 2u64 > size { return false }
+            at = at + 2u64 + bytes[at + 1u64].to_u64()
+        } else if code == 2u8 { at = at + 2u64 }
+        else if code >= 10u8 && code <= 13u8 { at = at + 25u64 }
+        else if code >= 40u8 && code <= 42u8 { at = at + 9u64 }
+        else if code == 70u8 { at = at + 3u64 }
+        else if code == 71u8 { at = at + 5u64 }
+        else { return false }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn record_unchanged(
+    body: [u8], handle_bits: u64, version: bits.version.Version, names: [u64], raws: [u64],
+    mut scratch: Vec<u8>,
+) -> Option<bool> {
+    let r = bits.stream.BitCursor.slice(0u64, body.len(), version)
+    let _ = r.read_type(body)
+    let sized = version < .AC1024
+    let total = body.len() * 8u64
+    let split = if sized { r.read_rl(body).to_u64() }
+        else if handle_bits <= total { total - handle_bits } else { return .None }
+    let own = r.read_handle(body)
+    let done = r.bit_position()
+    if r.has_error || own.1 == 0u64 || split > total || split < done { return .None }
+    if named(names, own.1) != own.1 { return .Some(false) }
+    while !r.has_error {
+        let n = r.read_bs(body)
+        if n <= 0i16 { break }
+        let app = r.read_handle(body)
+        if named(names, app.1) != app.1 { return .Some(false) }
+        let count = n.to_u64()
+        if count > r.remaining() / 8u64 { return .None }
+        scratch.clear()
+        scratch.reserve(count)
+        let i = 0i16
+        while i < n {
+            scratch.push(r.read_byte(body))
+            i = i + 1i16
+        }
+        if payload_changes(scratch.view_of(), version >= .AC1021, names) { return .Some(false) }
+        done = r.bit_position()
+    }
+    if r.has_error || done > split { return .None }
+    for at in raws {
+        if at < done || at + 64u64 > split { continue }
+        r.seek(body, at)
+        let rv = r.read_rull(body)
+        if named(names, rv) != rv { return .Some(false) }
+    }
+    r.seek(body, split)
+    while r.remaining() >= 8u64 {
+        let (code, value) = r.read_handle(body)
+        if r.has_error { return .None }
+        if code >= 6u8 {
+            let target = bits.stream.resolve_handle(code, value, own.1)
+            if named(names, target) != target { return .Some(false) }
+        } else if named(names, value) != value {
+            return .Some(false)
+        }
+    }
+    .Some(true)
+}
+
+@overflow(wrap)
 priv fn relabel_payload(mut bytes: Vec<u8>, wide: bool, names: [u64]) {
     let at = 0u64
     let size = bytes.len()
@@ -110,9 +235,16 @@ priv fn relabel_payload(mut bytes: Vec<u8>, wide: bool, names: [u64]) {
     }
 }
 
-priv fn relabel_record(
+@overflow(wrap)
+priv fn relabel_record_into(
     body: [u8], handle_bits: u64, version: bits.version.Version, names: [u64], raws: [u64],
-) -> Option<(Vec<u8>, u64)> {
+    mut w: bits.stream.BitWriter, mut scratch: Vec<u8>,
+) -> Option<(u64, u64)> {
+    match record_unchanged(body, handle_bits, version, names, raws, mut scratch) {
+        .Some(true) => return .Some((0u64, 0u64)),
+        .Some(false) => {}
+        .None => return .None,
+    }
     let r = bits.stream.BitCursor.slice(0u64, body.len(), version)
     let _ = r.read_type(body)
     let sized = version < .AC1024
@@ -125,36 +257,39 @@ priv fn relabel_record(
     let done = r.bit_position()
     if r.has_error || own.1 == 0u64 || split > total || split < done { return .None }
     let new_own = named(names, own.1)
-    let w = bits.stream.BitWriter.new(version)
-    dwg.delta.copy_bit_range(mut w, body, 0u64, own_at)
+    bits.stream.BitWriter.clear(mut w)
+    w.version = version
+    copy_bits_fast(mut w, body, 0u64, own_at)
     w.write_handle(own.0, new_own)
     while !r.has_error {
         let before = r.bit_position()
         let n = r.read_bs(body)
         if n <= 0i16 { break }
-        dwg.delta.copy_bit_range(mut w, body, before, r.bit_position())
+        copy_bits_fast(mut w, body, before, r.bit_position())
         let app = r.read_handle(body)
         w.write_handle(app.0, named(names, app.1))
-        if n.to_u64() > r.remaining() / 8u64 { return .None }
-        let bytes = Vec.with_capacity<u8>(n.to_u64())
+        let count = n.to_u64()
+        if count > r.remaining() / 8u64 { return .None }
+        scratch.clear()
+        scratch.reserve(count)
         let i = 0i16
         while i < n {
-            bytes.push(r.read_byte(body))
+            scratch.push(r.read_byte(body))
             i = i + 1i16
         }
-        relabel_payload(mut bytes, version >= .AC1021, names)
-        w.write_bytes(bytes.view_of())
+        relabel_payload(mut scratch, version >= .AC1021, names)
+        w.write_bytes(scratch.view_of())
         done = r.bit_position()
     }
     if r.has_error || done > split { return .None }
     for at in raws {
         if at < done || at + 64u64 > split { continue }
-        dwg.delta.copy_bit_range(mut w, body, done, at)
+        copy_bits_fast(mut w, body, done, at)
         r.seek(body, at)
         w.write_rull(named(names, r.read_rull(body)))
         done = at + 64u64
     }
-    dwg.delta.copy_bit_range(mut w, body, done, split)
+    copy_bits_fast(mut w, body, done, split)
     let new_split = w.bit_position()
     r.seek(body, split)
     while r.remaining() >= 8u64 {
@@ -165,59 +300,86 @@ priv fn relabel_record(
         } else { w.write_handle(code, named(names, value)) }
     }
     w.pad_ones()
-    let out = w.into_bytes()
-    if sized { patch_raw_i32_at_bit(mut out, size_at, new_split.to_i32()) }
-    let bits = out.len() * 8u64 - new_split
-    .Some((move out, bits))
+    bits.stream.BitWriter.flush(mut w)
+    let merged_len = w.write_pos
+    if sized { patch_raw_i32_at_bit(mut w.buffer, size_at, new_split.to_i32()) }
+    let out_bits = merged_len * 8u64 - new_split
+    .Some((merged_len, out_bits))
 }
 
+@overflow(wrap)
 priv fn relabel_objects(
     mut data: Vec<u8>, mut entries: Vec<dwg.sections.HandleEntry>, version: bits.version.Version,
     names: [u64], raws: Map<u64, Vec<u64>>,
 ) {
     let measured = version >= .AC1024
-    let out = Vec.with_capacity<u8>(data.len() + data.len() / 16u64 + 64u64)
-    dwg.delta.append_range(mut out, data.view_of(), 0u64, 4u64)
-    let none = Vec.new<u64>()
+    let data_view = data.view_of()
+    let data_len = data_view.len()
+    let out = Vec.with_capacity<u8>(data_len + data_len / 16u64 + 64u64)
+    dwg.delta.append_range(mut out, data_view, 0u64, 4u64)
+    let has_raws = raws.len() > 0u64
+    let w = bits.stream.BitWriter.new(version)
+    let scratch = Vec.new<u8>()
+    let n_entries = entries.len()
     let i = 0u64
-    while i < entries.len() {
-        let at = entries[i].offset
-        let low = data[at].to_u64() | (data[at + 1u64].to_u64() << 8u64)
+    while i < n_entries {
+        let entry = entries[i]
+        let at = entry.offset
+        let low = data_view[at].to_u64() | (data_view[at + 1u64].to_u64() << 8u64)
         let size = low & 0x7FFFu64
         let start = at + 2u64
         if (low & 0x8000u64) != 0u64 {
-            size = size | ((data[start].to_u64() | (data[start + 1u64].to_u64() << 8u64)) << 15u64)
+            size = size | ((data_view[start].to_u64() | (data_view[start + 1u64].to_u64() << 8u64)) << 15u64)
             start = start + 2u64
         }
         let handle_bits = 0u64
         if measured {
             let shift = 0u64
             while true {
-                let byte = data[start]
+                let byte = data_view[start]
                 start = start + 1u64
                 handle_bits = handle_bits | ((byte & 127u8).to_u64() << shift)
                 if byte < 128u8 { break }
                 shift = shift + 7u64
             }
         }
-        let body = data[start..start + size]
-        let h = entries[i].handle
-        let list = raws.get_view(h) ?? none
+        let body = data_view[start..start + size]
+        let h = entry.handle
+        let list: [u64] = if has_raws {
+            match raws.get_view(h) {
+                .Some(v) => v.view_of(),
+                .None => [],
+            }
+        } else { [] }
         let pos = out.len()
-        match relabel_record(body, handle_bits, version, names, list.view_of()) {
+        match relabel_record_into(body, handle_bits, version, names, list, mut w, mut scratch) {
             .Some(pair) => {
-                dwg.delta.push_modular_short(mut out, pair.0.len())
-                if measured { dwg.delta.push_modular_char_unsigned(mut out, pair.1) }
-                dwg.delta.append_range(mut out, pair.0.view_of(), 0u64, pair.0.len())
+                if pair.0 == 0u64 {
+                    if start + size + 2u64 <= data_len {
+                        dwg.delta.append_range(mut out, data_view, at, start + size + 2u64)
+                    } else {
+                        dwg.delta.push_modular_short(mut out, size)
+                        if measured { dwg.delta.push_modular_char_unsigned(mut out, handle_bits) }
+                        dwg.delta.append_range(mut out, body, 0u64, size)
+                        let crc = bits.crc.crc16(bits.crc.CRC16_SEED, out[pos..out.len()])
+                        dwg.delta.push_u16_le(mut out, crc)
+                    }
+                } else {
+                    dwg.delta.push_modular_short(mut out, pair.0)
+                    if measured { dwg.delta.push_modular_char_unsigned(mut out, pair.1) }
+                    dwg.delta.append_range(mut out, w.buffer[0u64..pair.0], 0u64, pair.0)
+                    let crc = bits.crc.crc16(bits.crc.CRC16_SEED, out[pos..out.len()])
+                    dwg.delta.push_u16_le(mut out, crc)
+                }
             }
             .None => {
                 dwg.delta.push_modular_short(mut out, size)
                 if measured { dwg.delta.push_modular_char_unsigned(mut out, handle_bits) }
                 dwg.delta.append_range(mut out, body, 0u64, size)
+                let crc = bits.crc.crc16(bits.crc.CRC16_SEED, out[pos..out.len()])
+                dwg.delta.push_u16_le(mut out, crc)
             }
         }
-        let crc = bits.crc.crc16(bits.crc.CRC16_SEED, out[pos..out.len()])
-        dwg.delta.push_u16_le(mut out, crc)
         entries[i] = dwg.sections.HandleEntry { handle: named(names, h), offset: pos }
         i = i + 1u64
     }

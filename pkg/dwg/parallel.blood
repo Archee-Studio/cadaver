@@ -123,6 +123,7 @@ struct ShardCatalog {
     offsets: Vec<u64>
     raw_tcs: Vec<i16>
     res_tcs: Vec<i16>
+    metas: Vec<u64>
     table_positions: Vec<u64>
     n_lines: u64 = 0u64
     n_circles: u64 = 0u64
@@ -138,16 +139,58 @@ struct ShardCatalog {
     n_ents: u64 = 0u64
 }
 
+struct LayerLookup {
+    keys: Vec<u64>
+    vals: Vec<u32>
+    mask: u64
+    default_id: u32
+}
+
+@overflow(wrap)
+fn LayerLookup.from_map(m: Map<u64, u32>, default_id: u32) -> LayerLookup {
+    let count: u64 = m.len()
+    if count == 0u64 {
+        return LayerLookup {
+            keys: Vec.new<u64>(),
+            vals: Vec.new<u32>(),
+            mask: 0u64,
+            default_id: default_id,
+        }
+    }
+    let cap: u64 = 2u64
+    let need: u64 = count * 2u64
+    while cap < need {
+        cap = cap << 1u64
+    }
+    let mask: u64 = cap - 1u64
+    let keys: Vec<u64> = Vec.filled<u64>(cap, 0u64)
+    let vals: Vec<u32> = Vec.filled<u32>(cap, default_id)
+    m.for_each { k, v =>
+        if k != 0u64 {
+            let slot: u64 = ((k * 0x9E3779B97F4A7C15u64) >> 32u64) & mask
+            while keys[slot] != 0u64 && keys[slot] != k {
+                slot = (slot + 1u64) & mask
+            }
+            keys[slot] = k
+            vals[slot] = v
+        }
+    }
+    LayerLookup {
+        keys: keys,
+        vals: vals,
+        mask: mask,
+        default_id: default_id,
+    }
+}
+
 struct SharedDecodeInput {
     page: u16
     objects: Vec<u8>
     catalog: Vec<ShardCatalog>
     class_ent_keys: Vec<i16>
-    layer_keys: Vec<u64>
-    layer_vals: Vec<u32>
+    layers: LayerLookup
     style_keys: Vec<u64>
     style_vals: Vec<str>
-    default_layer_id: u32
     spaces: dwg.read.Spaces
     ver: model.types.DxfVersion
 }
@@ -334,6 +377,35 @@ fn extract_ac18_objects_parallel(
         return dwg.headers.unpack_pages(data,jobs.view_of(),total_size,is_compressed)
     }
 
+    let page_size: u64 = jobs[0u64].max_page_size
+    let uniform: bool = page_size > 0u64 && total_size > 0u64
+    if uniform {
+        let ji: u64 = 0u64
+        while ji < nj {
+            let j: dwg.headers.Ac18PageJob = jobs[ji]
+            if j.max_page_size != page_size || j.dst_start != ji * page_size || j.dst_start >= total_size {
+                uniform = false
+                break
+            }
+            ji = ji + 1u64
+        }
+    }
+
+    if uniform {
+        let jobs_view: [dwg.headers.Ac18PageJob] = jobs.view_of()
+        let result: Vec<u8> = std.Vec.zeroed_u8(total_size)
+        std.tasks.par_for_chunks_mut(mut result.slice_mut(0u64, total_size), page_size, |chunk_idx, mut dst| {
+            if chunk_idx < nj {
+                let job: dwg.headers.Ac18PageJob = jobs_view[chunk_idx]
+                let _n: u64 = bits.lz.decompress_ac18_into_slice(
+                    data[job.payload_start..job.payload_start + job.comp_size],
+                    mut dst,
+                )
+            }
+        })
+        return result
+    }
+
     let workers: u64 = if num_shards < nj { num_shards } else { nj }
     let shared_in: std.sync.Shared<SharedPageInput> = std.sync.Shared.new<SharedPageInput>(
         SharedPageInput {
@@ -366,7 +438,7 @@ fn extract_ac18_objects_parallel(
     }
     std.sync.Shared.release(move shared_in)
 
-    let result: Vec<u8> = Vec.filled<u8>(total_size, 0u8)
+    let result: Vec<u8> = std.Vec.zeroed_u8(total_size)
     let bi: u64 = 0u64
     let nb: u64 = batches.len()
     while bi < nb {
@@ -596,6 +668,7 @@ fn is_standalone_entity_type(tc: i16) -> bool {
     false
 }
 
+@overflow(wrap)
 fn read_modular_unsigned(data: [u8], offset: u64, width: u64, payload_bits: u64) -> (u64, u64, bool) {
     let value: u64 = 0u64
     let shift: u64 = 0u64
@@ -646,38 +719,162 @@ fn empty_object_record(ver: model.types.DxfVersion) -> ObjectRecord {
 }
 
 @inline
-fn read_object_type_prefix(data: [u8], pos: u64, size: u64, ver: model.types.DxfVersion) -> (i16, bool) {
-    let take: u64 = if size < 32u64 { size } else { 32u64 }
-    if take == 0u64 || pos > data.len() || take > data.len() - pos {
-        return (0i16, false)
+fn pack_record_meta(header_len: u64, size: u64, handle_bits: u64, type_end_bits: u64) -> u64 {
+    if header_len == 0u64 || header_len > 255u64
+        || size >= 0x1000000u64
+        || handle_bits >= 0x1000000u64
+        || type_end_bits > 255u64 {
+        return 0u64
     }
+    header_len | (size << 8u64) | (handle_bits << 32u64) | (type_end_bits << 56u64)
+}
+
+@overflow(wrap)
+@inline
+fn read_object_header_at(objects: [u8], offset: u64, ver: model.types.DxfVersion) -> (i16, u64, bool) {
+    let n: u64 = objects.len()
+    if offset >= n || n - offset < 2u64 {
+        return (0i16, 0u64, false)
+    }
+    let size: u64 = 0u64
+    let pos: u64 = offset
+    let word: u64 = objects[offset].to_u64() | (objects[offset + 1u64].to_u64() << 8u64)
+    if (word & 0x8000u64) == 0u64 {
+        size = word
+        pos = offset + 2u64
+    } else {
+        let ms: (u64, u64, bool) = read_modular_unsigned(objects, offset, 2u64, 15u64)
+        if !ms.2 {
+            return (0i16, 0u64, false)
+        }
+        size = ms.0
+        pos = offset + ms.1
+    }
+    let handle_bits: u64 = 0u64
+    if is_r2010_plus(ver) {
+        if pos >= n {
+            return (0i16, 0u64, false)
+        }
+        let b: u8 = objects[pos]
+        if (b & 0x80u8) == 0u8 {
+            handle_bits = b.to_u64()
+            pos = pos + 1u64
+        } else {
+            let mc: (u64, u64, bool) = read_modular_unsigned(objects, pos, 1u64, 7u64)
+            if !mc.2 {
+                return (0i16, 0u64, false)
+            }
+            handle_bits = mc.0
+            pos = pos + mc.1
+        }
+    }
+    if size == 0u64 || pos >= n || size > n - pos {
+        return (0i16, 0u64, false)
+    }
+    let take: u64 = if size < 32u64 { size } else { 32u64 }
     let br: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, take, dwg.convert.to_bits(ver))
-    let tc: i16 = bits.stream.BitCursor.read_type(mut br, data)
-    (tc, !br.has_error)
+    let tc: i16 = bits.stream.BitCursor.read_type(mut br, objects)
+    if br.has_error {
+        return (0i16, 0u64, false)
+    }
+    let meta: u64 = if is_r2007_plus(ver) {
+        pack_record_meta(pos - offset, size, handle_bits, bits.stream.BitCursor.bit_position(br))
+    } else {
+        0u64
+    }
+    (tc, meta, true)
 }
 
 @inline
-fn read_object_type_at(objects: [u8], offset: u64, ver: model.types.DxfVersion) -> (i16, bool) {
-    if offset >= objects.len() {
-        return (0i16, false)
-    }
-    let ms: (u64, u64, bool) = read_modular_unsigned(objects, offset, 2u64, 15u64)
-    if !ms.2 {
-        return (0i16, false)
-    }
-    let size: u64 = ms.0
-    let pos: u64 = offset + ms.1
-    if is_r2010_plus(ver) {
-        let mc: (u64, u64, bool) = read_modular_unsigned(objects, pos, 1u64, 7u64)
-        if !mc.2 {
-            return (0i16, false)
+priv fn build_r2007_record(
+    objects: [u8],
+    offset: u64,
+    pos: u64,
+    size: u64,
+    handle_bits: u64,
+    type_code: i16,
+    mut main_r: bits.stream.BitCursor,
+    ver: model.types.DxfVersion,
+) -> ObjectRecord {
+    let span_start: u32 = offset.to_u32()
+    let span_end: u32 = (pos + size).to_u32()
+    let data_start_bits: u64 = 0u64
+    let handle_start: u64 = 0u64
+    let total_data_bits: u64 = size * 8u64
+
+    if !is_r2010_plus(ver) {
+        let total_size_bits_i32: i32 = bits.stream.BitCursor.read_rl(mut main_r, objects)
+        if total_size_bits_i32 <= 0i32 || main_r.has_error {
+            return empty_object_record(ver)
         }
-        pos = pos + mc.1
+        data_start_bits = bits.stream.BitCursor.bit_position(main_r)
+        handle_start = total_size_bits_i32.to_u64()
+    } else {
+        data_start_bits = bits.stream.BitCursor.bit_position(main_r)
+        if main_r.has_error || handle_bits >= total_data_bits {
+            return empty_object_record(ver)
+        }
+        handle_start = total_data_bits - handle_bits
     }
-    if size == 0u64 || pos >= objects.len() || size > objects.len() - pos {
-        return (0i16, false)
+
+    if handle_start <= data_start_bits || handle_start > total_data_bits {
+        return empty_object_record(ver)
     }
-    read_object_type_prefix(objects, pos, size, ver)
+    let flag_position: u64 = handle_start - 1u64
+    let bits_ver: bits.version.Version = dwg.convert.to_bits(ver)
+    let flag_byte: u8 = objects[pos + (flag_position >> 3u64)]
+    let flag_mask: u8 = 128u8 >> (flag_position & 7u64).to_u8()
+    let text_r: bits.stream.BitCursor = bits.stream.BitCursor.empty(bits_ver)
+    if (flag_byte & flag_mask) != 0u8 {
+        text_r = bits.stream.BitCursor.slice(pos, size, bits_ver)
+        let main_data_end: u64 = bits.stream.BitCursor.seek_flag(mut text_r, objects, flag_position)
+        if text_r.has_error || main_data_end < data_start_bits {
+            return empty_object_record(ver)
+        }
+    } else {
+        text_r.is_empty = true
+        text_r.text_stream_end_pos = flag_position.to_i64()
+        text_r.position = pos + size
+    }
+
+    let handle_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, size, bits_ver)
+    bits.stream.BitCursor.seek(mut handle_r, objects, handle_start)
+
+    let mr: bits.stream.MergedCursor = bits.stream.MergedCursor.three(
+        move main_r,
+        move text_r,
+        move handle_r,
+        bits_ver,
+    )
+    ObjectRecord {
+        type_code: type_code,
+        mr: mr,
+        span_start: span_start,
+        span_end: span_end,
+        ok: true,
+    }
+}
+
+priv fn read_record_cached(
+    objects: [u8],
+    offset: u64,
+    raw_tc: i16,
+    meta: u64,
+    ver: model.types.DxfVersion,
+    page: u16,
+) -> ObjectRecord {
+    if meta == 0u64 || !is_r2007_plus(ver) {
+        return read_record_page(objects, offset, ver, page)
+    }
+    let header_len: u64 = meta & 0xFFu64
+    let size: u64 = (meta >> 8u64) & 0xFFFFFFu64
+    let handle_bits: u64 = (meta >> 32u64) & 0xFFFFFFu64
+    let type_end_bits: u64 = meta >> 56u64
+    let pos: u64 = offset + header_len
+    let bits_ver: bits.version.Version = dwg.convert.to_bits(ver)
+    let main_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, size, bits_ver)
+    bits.stream.BitCursor.seek(mut main_r, objects, type_end_bits)
+    build_r2007_record(objects, offset, pos, size, handle_bits, raw_tc, mut main_r, ver)
 }
 
 fn read_object_record_at(objects: [u8], offset: u64, ver: model.types.DxfVersion) -> ObjectRecord {
@@ -712,52 +909,7 @@ priv fn read_record_page(objects: [u8], offset: u64, ver: model.types.DxfVersion
     if is_r2007_plus(ver) {
         let main_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, size, dwg.convert.to_bits(ver))
         let type_code: i16 = bits.stream.BitCursor.read_type(mut main_r, objects)
-        let data_start_bits: u64 = 0u64
-        let handle_start: u64 = 0u64
-        let total_data_bits: u64 = size * 8u64
-
-        if !is_r2010_plus(ver) {
-            let total_size_bits_i32: i32 = bits.stream.BitCursor.read_rl(mut main_r, objects)
-            if total_size_bits_i32 <= 0i32 || main_r.has_error {
-                return empty_object_record(ver)
-            }
-            data_start_bits = bits.stream.BitCursor.bit_position(main_r)
-            handle_start = total_size_bits_i32.to_u64()
-        } else {
-            data_start_bits = bits.stream.BitCursor.bit_position(main_r)
-            if main_r.has_error || handle_bits >= total_data_bits {
-                return empty_object_record(ver)
-            }
-            handle_start = total_data_bits - handle_bits
-        }
-
-        if handle_start <= data_start_bits || handle_start > total_data_bits {
-            return empty_object_record(ver)
-        }
-        let flag_position: u64 = handle_start - 1u64
-
-        let text_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, size, dwg.convert.to_bits(ver))
-        let main_data_end: u64 = bits.stream.BitCursor.seek_flag(mut text_r, objects, flag_position)
-        if text_r.has_error || main_data_end < data_start_bits {
-            return empty_object_record(ver)
-        }
-
-        let handle_r: bits.stream.BitCursor = bits.stream.BitCursor.slice(pos, size, dwg.convert.to_bits(ver))
-        bits.stream.BitCursor.seek(mut handle_r, objects, handle_start)
-
-        let mr: bits.stream.MergedCursor = bits.stream.MergedCursor.three(
-            move main_r,
-            move text_r,
-            move handle_r,
-            dwg.convert.to_bits(ver),
-        )
-        return ObjectRecord {
-            type_code: type_code,
-            mr: mr,
-            span_start: span_start,
-            span_end: span_end,
-            ok: true,
-        }
+        return build_r2007_record(objects, offset, pos, size, handle_bits, type_code, mut main_r, ver)
     }
 
     let handle_start_bits: u64 = 0u64
@@ -1306,18 +1458,31 @@ fn contains_i16(keys: [i16], k: i16) -> bool {
     false
 }
 
+@overflow(wrap)
 @inline
-fn resolve_layer_id_flat(keys: [u64], vals: [u32], handle: u64, default_id: u32) -> u32 {
-    if handle == 0u64 { return default_id }
-    let i: u64 = 0u64
-    let n: u64 = keys.len()
-    while i < n {
-        if keys[i] == handle {
-            return vals[i]
-        }
-        i = i + 1u64
+fn resolve_layer_id_flat(tbl: LayerLookup, handle: u64) -> u32 {
+    if handle == 0u64 || tbl.keys.len() == 0u64 { return tbl.default_id }
+    let slot: u64 = ((handle * 0x9E3779B97F4A7C15u64) >> 32u64) & tbl.mask
+    let keys: [u64] = tbl.keys.view_of()
+    let k: u64 = keys[slot]
+    if k == handle {
+        return tbl.vals[slot]
     }
-    default_id
+    if k == 0u64 {
+        return tbl.default_id
+    }
+    slot = (slot + 1u64) & tbl.mask
+    while true {
+        let cur: u64 = keys[slot]
+        if cur == handle {
+            return tbl.vals[slot]
+        }
+        if cur == 0u64 {
+            return tbl.default_id
+        }
+        slot = (slot + 1u64) & tbl.mask
+    }
+    tbl.default_id
 }
 
 @inline
@@ -1339,18 +1504,17 @@ fn decode_entity_into_shard(
     offset: u64,
     raw_tc: i16,
     resolved_tc: i16,
+    meta: u64,
     ver: model.types.DxfVersion,
     page: u16,
-    layer_keys: [u64],
-    layer_vals: [u32],
+    layers: LayerLookup,
     style_keys: [u64],
     style_vals: [str],
-    default_layer_id: u32,
     spaces: dwg.read.Spaces,
     mut lw_scratch: LwScratch,
     mut shard: ShardEntities,
 ) {
-    let rec: ObjectRecord = read_record_page(objects, offset, ver, page)
+    let rec: ObjectRecord = read_record_cached(objects, offset, raw_tc, meta, ver, page)
     if !rec.ok {
         return
     }
@@ -1358,14 +1522,16 @@ fn decode_entity_into_shard(
     let ec: EntityCommon = read_common_entity_data(mut mr, objects, ver)
     if ec.attached { shard.attached_hosts.push(ec.handle) }
     if ec.binding.mode != 0u8 || ec.binding.shadow != 0u8 { shard.appearance.values.insert(ec.handle, ec.binding) }
-    shard.appearance.set_stored(ec.handle, ec.lt_kind, ec.lt_record, ec.lt_scale, ec.transparency, ec.book_record, ec.plot_kind, ec.plot_record)
+    if ec.lt_kind != 0u8 || ec.lt_scale != 1.0 || ec.transparency != 0u32 || ec.book_record != 0u64 || ec.plot_kind != 0u8 {
+        shard.appearance.set_stored(ec.handle, ec.lt_kind, ec.lt_record, ec.lt_scale, ec.transparency, ec.book_record, ec.plot_kind, ec.plot_record)
+    }
     if ec.preview_len >= 8u64 && ec.handle != 0u64 {
         let preview = mr.main
         preview.seek(objects, ec.preview_start)
         shard.appearance.previews.insert(ec.handle, dwg.objects.read_bytes_vec(mut preview, objects, ec.preview_len))
     }
     ec.owner_handle = spaces.owner(ec.entity_mode, ec.owner_handle)
-    let layer_id: u32 = resolve_layer_id_flat(layer_keys, layer_vals, ec.layer_handle, default_layer_id)
+    let layer_id: u32 = resolve_layer_id_flat(layers, ec.layer_handle)
     let span_start: u32 = rec.span_start
     let span_end: u32 = rec.span_end
 
@@ -1920,14 +2086,17 @@ fn decode_entity_into_shard(
     )
 }
 
+@overflow(wrap)
 fn scan_catalog_shard(inp: SharedCatalogInput, start: u64, end: u64) -> ShardCatalog {
     let cap: u64 = end - start
     let objects: [u8] = inp.objects.view_of()
+    let in_offsets: [u64] = inp.offsets.view_of()
     let class_keys: [i16] = inp.class_keys.view_of()
     let class_vals: [i16] = inp.class_vals.view_of()
     let offsets: Vec<u64> = Vec.with_capacity<u64>(cap)
     let raw_tcs: Vec<i16> = Vec.with_capacity<i16>(cap)
     let res_tcs: Vec<i16> = Vec.with_capacity<i16>(cap)
+    let metas: Vec<u64> = Vec.with_capacity<u64>(cap)
     let table_positions: Vec<u64> = Vec.new<u64>()
     let n_lines: u64 = 0u64
     let n_circles: u64 = 0u64
@@ -1943,10 +2112,10 @@ fn scan_catalog_shard(inp: SharedCatalogInput, start: u64, end: u64) -> ShardCat
     let n_ents: u64 = 0u64
     let i: u64 = start
     while i < end {
-        let off: u64 = inp.offsets[i]
-        let tc_pair: (i16, bool) = read_object_type_at(objects, off, inp.ver)
-        if tc_pair.1 {
-            let raw_tc: i16 = tc_pair.0
+        let off: u64 = in_offsets[i]
+        let hdr: (i16, u64, bool) = read_object_header_at(objects, off, inp.ver)
+        if hdr.2 {
+            let raw_tc: i16 = hdr.0
             let res_tc: i16 = if raw_tc >= 500i16 {
                 lookup_i16_i16(class_keys, class_vals, raw_tc)
             } else {
@@ -1956,6 +2125,7 @@ fn scan_catalog_shard(inp: SharedCatalogInput, start: u64, end: u64) -> ShardCat
             offsets.push(off)
             raw_tcs.push(raw_tc)
             res_tcs.push(res_tc)
+            metas.push(hdr.1)
             if is_table_type(res_tc) {
                 table_positions.push(pos)
             } else if res_tc == OBJ_LINE {
@@ -2001,6 +2171,7 @@ fn scan_catalog_shard(inp: SharedCatalogInput, start: u64, end: u64) -> ShardCat
         offsets: offsets,
         raw_tcs: raw_tcs,
         res_tcs: res_tcs,
+        metas: metas,
         table_positions: table_positions,
         n_lines: n_lines,
         n_circles: n_circles,
@@ -2017,21 +2188,24 @@ fn scan_catalog_shard(inp: SharedCatalogInput, start: u64, end: u64) -> ShardCat
     }
 }
 
+@overflow(wrap)
 fn decode_entity_shard(inp: SharedDecodeInput, shard_idx: u64) -> ShardEntities {
     let catalog = inp.catalog[shard_idx]
-    let end = catalog.offsets.len()
+    let cat_offsets: [u64] = catalog.offsets.view_of()
+    let cat_raw_tcs: [i16] = catalog.raw_tcs.view_of()
+    let cat_res_tcs: [i16] = catalog.res_tcs.view_of()
+    let cat_metas: [u64] = catalog.metas.view_of()
+    let end = cat_offsets.len()
     let shard = ShardEntities.from_catalog(shard_idx, catalog)
     let lw_scratch: LwScratch = LwScratch.new()
     let objects: [u8] = inp.objects.view_of()
     let class_ent_keys: [i16] = inp.class_ent_keys.view_of()
-    let layer_keys: [u64] = inp.layer_keys.view_of()
-    let layer_vals: [u32] = inp.layer_vals.view_of()
     let style_keys: [u64] = inp.style_keys.view_of()
     let style_vals: [str] = inp.style_vals.view_of()
     let i = 0u64
     while i < end {
-        let raw_tc = catalog.raw_tcs[i]
-        let res_tc: i16 = catalog.res_tcs[i]
+        let raw_tc = cat_raw_tcs[i]
+        let res_tc: i16 = cat_res_tcs[i]
         let is_ent: bool = is_standalone_entity_type(res_tc)
         if !is_ent && res_tc >= 500i16 {
             is_ent = contains_i16(class_ent_keys, raw_tc)
@@ -2039,16 +2213,15 @@ fn decode_entity_shard(inp: SharedDecodeInput, shard_idx: u64) -> ShardEntities 
         if is_ent {
             decode_entity_into_shard(
                 objects,
-                catalog.offsets[i],
+                cat_offsets[i],
                 raw_tc,
                 res_tc,
+                cat_metas[i],
                 inp.ver,
                 inp.page,
-                layer_keys,
-                layer_vals,
+                inp.layers,
                 style_keys,
                 style_vals,
-                inp.default_layer_id,
                 inp.spaces,
                 mut lw_scratch,
                 mut shard,
@@ -2059,7 +2232,8 @@ fn decode_entity_shard(inp: SharedDecodeInput, shard_idx: u64) -> ShardEntities 
     shard
 }
 
-fn merge_shard_into_doc(mut doc: model.doc.CadDocument, shard: ShardEntities) {
+@overflow(wrap)
+fn merge_shard_into_doc(mut doc: model.doc.CadDocument, move shard: ShardEntities) {
     std.Vec.append_copy(mut doc.attached.hosts, shard.attached_hosts)
     doc.appearance.merge(shard.appearance)
     let base_line: u32 = doc.lines.len().to_u32()
@@ -2083,91 +2257,94 @@ fn merge_shard_into_doc(mut doc: model.doc.CadDocument, shard: ShardEntities) {
     model.entities.LwPolyline.SoA.append(mut doc.lwpolylines, shard.lwpolylines, base_lwv)
 
     let i = 0u64
-    let nt: u64 = shard.texts.len()
+    let tv = shard.texts.view_of()
+    let nt: u64 = tv.handle.len()
     while i < nt {
         doc.texts.push(model.entities.TextRow {
-            handle: shard.texts.view_of().handle[i],
-            owner: shard.texts.view_of().owner[i],
-            layer: shard.texts.view_of().layer[i],
-            color_aci: shard.texts.view_of().color_aci[i],
-            color_rgb: shard.texts.view_of().color_rgb[i],
-            line_weight: shard.texts.view_of().line_weight[i],
-            flags: shard.texts.view_of().flags[i],
-            x: shard.texts.view_of().x[i],
-            y: shard.texts.view_of().y[i],
-            z: shard.texts.view_of().z[i],
-            ax: shard.texts.view_of().ax[i],
-            ay: shard.texts.view_of().ay[i],
-            az: shard.texts.view_of().az[i],
-            height: shard.texts.view_of().height[i],
-            rotation: shard.texts.view_of().rotation[i],
-            width_factor: shard.texts.view_of().width_factor[i],
-            oblique: shard.texts.view_of().oblique[i],
-            halign: shard.texts.view_of().halign[i],
-            valign: shard.texts.view_of().valign[i],
-            style: shard.texts.view_of().style[i].clone(),
-            value: shard.texts.view_of().value[i].clone(),
-            span_start: shard.texts.view_of().span_start[i],
-            span_end: shard.texts.view_of().span_end[i],
+            handle: tv.handle[i],
+            owner: tv.owner[i],
+            layer: tv.layer[i],
+            color_aci: tv.color_aci[i],
+            color_rgb: tv.color_rgb[i],
+            line_weight: tv.line_weight[i],
+            flags: tv.flags[i],
+            x: tv.x[i],
+            y: tv.y[i],
+            z: tv.z[i],
+            ax: tv.ax[i],
+            ay: tv.ay[i],
+            az: tv.az[i],
+            height: tv.height[i],
+            rotation: tv.rotation[i],
+            width_factor: tv.width_factor[i],
+            oblique: tv.oblique[i],
+            halign: tv.halign[i],
+            valign: tv.valign[i],
+            style: tv.style[i].clone(),
+            value: tv.value[i].clone(),
+            span_start: tv.span_start[i],
+            span_end: tv.span_end[i],
         })
         i = i + 1u64
     }
 
     i = 0u64
-    let nmt: u64 = shard.mtexts.len()
+    let mv = shard.mtexts.view_of()
+    let nmt: u64 = mv.handle.len()
     while i < nmt {
         doc.mtexts.push(model.entities.MText {
-            extension_dict: shard.mtexts.view_of().extension_dict[i],
-            handle: shard.mtexts.view_of().handle[i],
-            owner: shard.mtexts.view_of().owner[i],
-            layer: shard.mtexts.view_of().layer[i],
-            color_aci: shard.mtexts.view_of().color_aci[i],
-            color_rgb: shard.mtexts.view_of().color_rgb[i],
-            line_weight: shard.mtexts.view_of().line_weight[i],
-            flags: shard.mtexts.view_of().flags[i],
-            x: shard.mtexts.view_of().x[i],
-            y: shard.mtexts.view_of().y[i],
-            z: shard.mtexts.view_of().z[i],
-            height: shard.mtexts.view_of().height[i],
-            rect_width: shard.mtexts.view_of().rect_width[i],
-            frame: shard.mtexts.view_of().frame[i],
-            layout: shard.mtexts.view_of().layout[i],
-            background: shard.mtexts.view_of().background[i],
-            heights: shard.mtexts.view_of().heights[i].clone(),
-            rotation: shard.mtexts.view_of().rotation[i],
-            attachment: shard.mtexts.view_of().attachment[i],
-            drawing_dir: shard.mtexts.view_of().drawing_dir[i],
-            style: shard.mtexts.view_of().style[i].clone(),
-            value: shard.mtexts.view_of().value[i].clone(),
-            span_start: shard.mtexts.view_of().span_start[i],
-            span_end: shard.mtexts.view_of().span_end[i],
+            extension_dict: mv.extension_dict[i],
+            handle: mv.handle[i],
+            owner: mv.owner[i],
+            layer: mv.layer[i],
+            color_aci: mv.color_aci[i],
+            color_rgb: mv.color_rgb[i],
+            line_weight: mv.line_weight[i],
+            flags: mv.flags[i],
+            x: mv.x[i],
+            y: mv.y[i],
+            z: mv.z[i],
+            height: mv.height[i],
+            rect_width: mv.rect_width[i],
+            frame: mv.frame[i],
+            layout: mv.layout[i],
+            background: mv.background[i],
+            heights: mv.heights[i].clone(),
+            rotation: mv.rotation[i],
+            attachment: mv.attachment[i],
+            drawing_dir: mv.drawing_dir[i],
+            style: mv.style[i].clone(),
+            value: mv.value[i].clone(),
+            span_start: mv.span_start[i],
+            span_end: mv.span_end[i],
         })
         i = i + 1u64
     }
 
     i = 0u64
-    let ni: u64 = shard.inserts.len()
+    let iv = shard.inserts.view_of()
+    let ni: u64 = iv.handle.len()
     while i < ni {
         doc.inserts.push(model.entities.InsertRow {
-            handle: shard.inserts.view_of().handle[i],
-            owner: shard.inserts.view_of().owner[i],
-            layer: shard.inserts.view_of().layer[i],
-            color_aci: shard.inserts.view_of().color_aci[i],
-            color_rgb: shard.inserts.view_of().color_rgb[i],
-            line_weight: shard.inserts.view_of().line_weight[i],
-            flags: shard.inserts.view_of().flags[i],
-            x: shard.inserts.view_of().x[i],
-            y: shard.inserts.view_of().y[i],
-            z: shard.inserts.view_of().z[i],
-            sx: shard.inserts.view_of().sx[i],
-            sy: shard.inserts.view_of().sy[i],
-            sz: shard.inserts.view_of().sz[i],
-            rotation: shard.inserts.view_of().rotation[i],
-            pattern: shard.inserts.view_of().pattern[i],
-            block_handle: shard.inserts.view_of().block_handle[i],
-            block_name: shard.inserts.view_of().block_name[i].clone(),
-            span_start: shard.inserts.view_of().span_start[i],
-            span_end: shard.inserts.view_of().span_end[i],
+            handle: iv.handle[i],
+            owner: iv.owner[i],
+            layer: iv.layer[i],
+            color_aci: iv.color_aci[i],
+            color_rgb: iv.color_rgb[i],
+            line_weight: iv.line_weight[i],
+            flags: iv.flags[i],
+            x: iv.x[i],
+            y: iv.y[i],
+            z: iv.z[i],
+            sx: iv.sx[i],
+            sy: iv.sy[i],
+            sz: iv.sz[i],
+            rotation: iv.rotation[i],
+            pattern: iv.pattern[i],
+            block_handle: iv.block_handle[i],
+            block_name: iv.block_name[i].clone(),
+            span_start: iv.span_start[i],
+            span_end: iv.span_end[i],
         })
         i = i + 1u64
     }
@@ -2177,9 +2354,10 @@ fn merge_shard_into_doc(mut doc: model.doc.CadDocument, shard: ShardEntities) {
     model.entities.RayRow.SoA.append(mut doc.rays, shard.rays)
 
     i = 0u64
-    let nr: u64 = shard.raw_entities.len()
+    let rv = shard.raw_entities.view_of()
+    let nr: u64 = rv.len()
     while i < nr {
-        let r = shard.raw_entities[i]
+        let r = rv[i]
         doc.raw_entities.push(model.entities.RawEntity {
             type_name: r.type_name.clone(),
             handle: r.handle,
@@ -2200,11 +2378,53 @@ fn merge_shard_into_doc(mut doc: model.doc.CadDocument, shard: ShardEntities) {
     }
 
     std.Vec.append_copy(mut doc.order_kind, shard.order_kind)
+    let ok_view: [u8] = shard.order_kind.view_of()
+    let oi_view: [u32] = shard.order_index.view_of()
+    let no: u64 = ok_view.len()
+    if no == 0u64 { return }
+    let base_single: i64 = -1i64
+    if shard.solids.len() == no {
+        base_single = base_solid.to_i64()
+    } else if shard.lines.len() == no {
+        base_single = base_line.to_i64()
+    } else if shard.lwpolylines.len() == no {
+        base_single = base_lw.to_i64()
+    } else if shard.circles.len() == no {
+        base_single = base_circle.to_i64()
+    } else if shard.arcs.len() == no {
+        base_single = base_arc.to_i64()
+    } else if shard.points.len() == no {
+        base_single = base_point.to_i64()
+    } else if nt == no {
+        base_single = base_text.to_i64()
+    } else if nmt == no {
+        base_single = base_mtext.to_i64()
+    } else if ni == no {
+        base_single = base_insert.to_i64()
+    } else if shard.ellipses.len() == no {
+        base_single = base_ellipse.to_i64()
+    } else if shard.rays.len() == no {
+        base_single = base_ray.to_i64()
+    } else if nr == no {
+        base_single = base_raw.to_i64()
+    }
+    if base_single == 0i64 {
+        std.Vec.append_copy(mut doc.order_index, shard.order_index)
+        return
+    }
+    if base_single > 0i64 {
+        let b: u32 = base_single.to_u32()
+        i = 0u64
+        while i < no {
+            doc.order_index.push(oi_view[i] + b)
+            i = i + 1u64
+        }
+        return
+    }
     i = 0u64
-    let no: u64 = shard.order_kind.len()
     while i < no {
-        let kind: u8 = shard.order_kind[i]
-        let idx: u32 = shard.order_index[i]
+        let kind: u8 = ok_view[i]
+        let idx: u32 = oi_view[i]
         let rebased: u32 = if kind == model.entities.KIND_LINE {
             idx + base_line
         } else if kind == model.entities.KIND_CIRCLE {
@@ -2247,16 +2467,6 @@ fn read_dwg_sequential(data: [u8], limits: dwg.headers.Limits) -> model.doc.CadD
 
 fn is_paged_ac18_family(ver: model.types.DxfVersion) -> bool {
     ver == .AC1018 || ver == .AC1024 || ver == .AC1027 || ver == .AC1032
-}
-
-fn collect_map_u64_u32(m: Map<u64, u32>) -> (Vec<u64>, Vec<u32>) {
-    let keys: Vec<u64> = Vec.with_capacity<u64>(m.len())
-    let vals: Vec<u32> = Vec.with_capacity<u32>(m.len())
-    m.for_each { k, v =>
-        keys.push(k)
-        vals.push(v)
-    }
-    (keys, vals)
 }
 
 fn collect_map_u64_str(m: Map<u64, str>) -> (Vec<u64>, Vec<str>) {
@@ -2523,7 +2733,7 @@ pub fn read_limited(data: [u8], num_shards: u64, limits: dwg.headers.Limits) -> 
     dwg.read.bind_layer_alpha(mut doc.tables, layer_offsets.view_of(), objects_slice, sec.version, sec.code_page)
     dwg.read.bind_layer_colors(mut doc.tables, layer_offsets.view_of(), objects_slice, sec.version, handles)
     let spaces = dwg.read.bind_control(mut doc.tables, entries, control)
-    let (layer_keys, layer_vals): (Vec<u64>, Vec<u32>) = collect_map_u64_u32(layer_handle_map)
+    let layers: LayerLookup = LayerLookup.from_map(layer_handle_map, default_layer_id)
     let (style_keys, style_vals): (Vec<u64>, Vec<str>) = collect_map_u64_str(style_handle_map)
 
     let shared_dec: std.sync.Shared<SharedDecodeInput> = std.sync.Shared.new<SharedDecodeInput>(
@@ -2532,11 +2742,9 @@ pub fn read_limited(data: [u8], num_shards: u64, limits: dwg.headers.Limits) -> 
             objects: objects_vec,
             catalog: cat_shards,
             class_ent_keys: class_ent_keys,
-            layer_keys: layer_keys,
-            layer_vals: layer_vals,
+            layers: layers,
             style_keys: style_keys,
             style_vals: style_vals,
-            default_layer_id: default_layer_id,
             spaces,
             ver: sec.version,
         },
@@ -2577,14 +2785,18 @@ pub fn read_limited(data: [u8], num_shards: u64, limits: dwg.headers.Limits) -> 
     let sum_ellipses: u64 = 0u64
     let sum_solids: u64 = 0u64
     let sum_rays: u64 = 0u64
+    let sum_raw: u64 = 0u64
     let sum_ord: u64 = 0u64
+    let has_lw_ext_dict: bool = false
+    let has_shard_styles: bool = false
     let mi: u64 = 0u64
     while mi < ns_merge {
         sum_lines = sum_lines + shards[mi].lines.len()
         sum_circles = sum_circles + shards[mi].circles.len()
         sum_arcs = sum_arcs + shards[mi].arcs.len()
         sum_points = sum_points + shards[mi].points.len()
-        sum_lw = sum_lw + shards[mi].lwpolylines.len()
+        let lw_n: u64 = shards[mi].lwpolylines.len()
+        sum_lw = sum_lw + lw_n
         sum_lwv = sum_lwv + shards[mi].lw_verts.len()
         sum_texts = sum_texts + shards[mi].texts.len()
         sum_mtexts = sum_mtexts + shards[mi].mtexts.len()
@@ -2592,26 +2804,95 @@ pub fn read_limited(data: [u8], num_shards: u64, limits: dwg.headers.Limits) -> 
         sum_ellipses = sum_ellipses + shards[mi].ellipses.len()
         sum_solids = sum_solids + shards[mi].solids.len()
         sum_rays = sum_rays + shards[mi].rays.len()
+        sum_raw = sum_raw + shards[mi].raw_entities.len()
         sum_ord = sum_ord + shards[mi].order_kind.len()
+        if !has_shard_styles && shards[mi].appearance.styles.len() > 0u64 {
+            has_shard_styles = true
+        }
+        if !has_lw_ext_dict && lw_n > 0u64 && geometry_dependency == 0i16 && sec.version >= .AC1024 {
+            for ext_h in shards[mi].lwpolylines.view_of().extension_dict {
+                if ext_h != 0u64 {
+                    has_lw_ext_dict = true
+                    break
+                }
+            }
+        }
         mi = mi + 1u64
     }
-    doc.lines = model.entities.LineRow.SoA.with_capacity(sum_lines)
-    doc.circles = model.entities.CircleRow.SoA.with_capacity(sum_circles)
-    doc.arcs = model.entities.ArcRow.SoA.with_capacity(sum_arcs)
-    doc.points = model.entities.PointRow.SoA.with_capacity(sum_points)
-    doc.lwpolylines = model.entities.LwPolyline.SoA.with_capacity(sum_lw)
-    doc.lw_verts = model.entities.LwVertex.SoA.with_capacity(sum_lwv)
-    doc.texts = model.entities.TextRow.SoA.with_capacity(sum_texts)
-    doc.mtexts = model.entities.MText.SoA.with_capacity(sum_mtexts)
-    doc.inserts = model.entities.InsertRow.SoA.with_capacity(sum_inserts)
-    doc.ellipses = model.entities.EllipseRow.SoA.with_capacity(sum_ellipses)
-    doc.solids = model.entities.SolidRow.SoA.with_capacity(sum_solids)
-    doc.rays = model.entities.RayRow.SoA.with_capacity(sum_rays)
-    doc.order_kind = Vec.with_capacity<u8>(sum_ord)
-    doc.order_index = Vec.with_capacity<u32>(sum_ord)
+    let has_annot_apps: bool = false
+    let ai: u64 = 0u64
+    while ai < doc.tables.app_ids.len() {
+        if doc.tables.app_ids.get_view(model.tables.AppRef { id: ai.to_u32() }) is .Some(app) {
+            if app.name == "AcadAnnotativeDecomposition" || app.name == "AcadAnnotativeMTextDecomposition" {
+                has_annot_apps = true
+                break
+            }
+        }
+        ai = ai + 1u64
+    }
+    let need_ids_early: bool = sum_lw > 0u64 && (geometry_dependency != 0i16 || sec.version < .AC1024 || has_lw_ext_dict)
+    let need_objects_after_merge: bool = has_shard_styles
+        || doc.appearance.styles.len() > 0u64
+        || (hdr.vx_control_handle != 0u64 && sec.version <= .AC1015)
+        || sum_mtexts > 0u64
+        || (has_filters && sum_inserts > 0u64)
+        || has_annot_apps
+    let early_ids: Option<dwg.objects.VertexSources> = .None
+    sec.objects = match std.sync.Shared.try_unwrap(move shared_dec) {
+        .Ok(inp) => {
+            if need_ids_early {
+                let collected = dwg.objects.VertexSources {}
+                for catalog in inp.catalog {
+                    collected.collect(inp.objects.view_of(), inp.ver, geometry_dependency, catalog.raw_tcs.view_of(), catalog.offsets.view_of())
+                }
+                early_ids = .Some(move collected)
+            }
+            if need_objects_after_merge { move inp.objects } else { Vec.new<u8>() }
+        }
+        .Err(s) => {
+            if need_ids_early {
+                let collected = std.sync.Shared.with(s) { inp =>
+                    let c = dwg.objects.VertexSources {}
+                    for catalog in inp.catalog {
+                        c.collect(inp.objects.view_of(), inp.ver, geometry_dependency, catalog.raw_tcs.view_of(), catalog.offsets.view_of())
+                    }
+                    c
+                }
+                early_ids = .Some(move collected)
+            }
+            let bytes = if need_objects_after_merge {
+                std.sync.Shared.with(s) { inp => dwg.headers.clone_range(inp.objects.view_of(), 0u64, inp.objects.len()) }
+            } else {
+                Vec.new<u8>()
+            }
+            std.sync.Shared.release(move s)
+            bytes
+        }
+    }
+    if !need_objects_after_merge {
+        sec.handles = Vec.new<u8>()
+        handles = dwg.sections.HandleEntry.SoA.new()
+    }
+    if sum_lines > 0u64 { doc.lines = model.entities.LineRow.SoA.with_capacity(sum_lines) }
+    if sum_circles > 0u64 { doc.circles = model.entities.CircleRow.SoA.with_capacity(sum_circles) }
+    if sum_arcs > 0u64 { doc.arcs = model.entities.ArcRow.SoA.with_capacity(sum_arcs) }
+    if sum_points > 0u64 { doc.points = model.entities.PointRow.SoA.with_capacity(sum_points) }
+    if sum_lw > 0u64 { doc.lwpolylines = model.entities.LwPolyline.SoA.with_capacity(sum_lw) }
+    if sum_lwv > 0u64 { doc.lw_verts = model.entities.LwVertex.SoA.with_capacity(sum_lwv) }
+    if sum_texts > 0u64 { doc.texts = model.entities.TextRow.SoA.with_capacity(sum_texts) }
+    if sum_mtexts > 0u64 { doc.mtexts = model.entities.MText.SoA.with_capacity(sum_mtexts) }
+    if sum_inserts > 0u64 { doc.inserts = model.entities.InsertRow.SoA.with_capacity(sum_inserts) }
+    if sum_ellipses > 0u64 { doc.ellipses = model.entities.EllipseRow.SoA.with_capacity(sum_ellipses) }
+    if sum_solids > 0u64 { doc.solids = model.entities.SolidRow.SoA.with_capacity(sum_solids) }
+    if sum_rays > 0u64 { doc.rays = model.entities.RayRow.SoA.with_capacity(sum_rays) }
+    if sum_raw > 0u64 { doc.raw_entities = Vec.with_capacity<model.entities.RawEntity>(sum_raw) }
+    if sum_ord > 0u64 {
+        doc.order_kind = Vec.with_capacity<u8>(sum_ord)
+        doc.order_index = Vec.with_capacity<u32>(sum_ord)
+    }
 
-    for shard in shards {
-        merge_shard_into_doc(mut doc, shard)
+    std.Vec.drain_with(move shards) { move shard =>
+        merge_shard_into_doc(mut doc, move shard)
     }
 
     doc.adopt_members(lists.view_of())
@@ -2620,28 +2901,18 @@ pub fn read_limited(data: [u8], num_shards: u64, limits: dwg.headers.Limits) -> 
     doc.arrows.resolve(doc.tables)
     doc.drafting.name_symbols(doc.tables)
     doc.appearance.name_from(doc.tables)
-    if dwg.objects.needs_ids(doc, geometry_dependency) {
-        let ids = std.sync.Shared.with(shared_dec) { inp =>
-            let collected = dwg.objects.VertexSources {}
-            for catalog in inp.catalog {
-                collected.collect(inp.objects.view_of(), inp.ver, geometry_dependency, catalog.raw_tcs.view_of(), catalog.offsets.view_of())
-            }
-            collected
-        }
-        ids.restore(mut doc)
+    match move early_ids {
+        .Some(ids) => ids.restore(mut doc)
+        .None => {}
     }
-    sec.objects = match std.sync.Shared.try_unwrap(move shared_dec) {
-        .Ok(inp) => inp.objects
-        .Err(s) => {
-            let bytes = std.sync.Shared.with(s) { inp => dwg.headers.clone_range(inp.objects.view_of(),0u64,inp.objects.len()) }
-            std.sync.Shared.release(move s)
-            bytes
-        }
+    if need_objects_after_merge {
+        dwg.objects.books(sec.objects.view_of(), sec.version, handles, mut doc.appearance)
+        dwg.objects.plots(sec.objects.view_of(), sec.version, handles, mut doc.appearance)
+        doc.tables.vx = dwg.objects.vx_table(sec.objects.view_of(), sec.version, handles, hdr.vx_control_handle)
+        doc.tables.current_vx = hdr.vx_handle
+        dwg.read.restore_catalog(move sec, mut doc, has_filters, .Display)
+    } else {
+        doc.tables.current_vx = hdr.vx_handle
     }
-    dwg.objects.books(sec.objects.view_of(), sec.version, handles, mut doc.appearance)
-    dwg.objects.plots(sec.objects.view_of(), sec.version, handles, mut doc.appearance)
-    doc.tables.vx = dwg.objects.vx_table(sec.objects.view_of(), sec.version, handles, hdr.vx_control_handle)
-    doc.tables.current_vx = hdr.vx_handle
-    dwg.read.restore_catalog(move sec,mut doc,has_filters,.Display)
     doc
 }

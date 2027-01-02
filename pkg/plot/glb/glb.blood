@@ -240,8 +240,293 @@ priv fn ModelOutput.extended(mut sink: ModelOutput, mut input: plot.render.Scene
     merge_sources(mut input,split)
 }
 
+const NO_SLOT: u64 = 18446744073709551615u64
+
+@derive(Copy)
+struct DirectGroup {
+    layer: u32
+    rgb: u32
+    opacity: f32
+    tris: u64
+    rows: u64
+}
+
+priv fn solid_rgb(d: model.doc.CadDocument, raw_rgb: i32, raw_aci: i16, layer_id: u32) -> u32 {
+    if raw_rgb >= 0i32 { return raw_rgb.to_u32() }
+    let aci = raw_aci
+    if aci == 256i16 {
+        if d.tables.layers.get_view(model.tables.LayerId { id: layer_id }) is .Some(layer) {
+            if layer.color_rgb >= 0i32 { return layer.color_rgb.to_u32() }
+            aci = layer.color_aci
+        }
+    }
+    if aci < 1i16 || aci > 255i16 || aci == 7i16 { return 0xFFFFFFu32 }
+    let (r, g, b) = model.aci.to_rgb(aci.to_u8()) ?? return 0xFFFFFFu32
+    (r.to_u32() << 16u32) | (g.to_u32() << 8u32) | b.to_u32()
+}
+
+priv fn ModelOutput.collect_direct_solids(mut sink: ModelOutput, d: model.doc.CadDocument, plan: model.blocks.Plan) -> bool {
+    let n = d.solids.len()
+    if n == 0u64 { return true }
+    let has_blocks = !plan.by_handle.is_empty()
+    let has_paper = !sink.paper.is_empty()
+    let shift_flags = d.entities_section_start != 0u32
+    let n_layers = d.tables.layers.len()
+    let layer_visible = Vec.with_capacity<bool>(n_layers)
+    let layer_opacity = Vec.with_capacity<f32>(n_layers)
+    let layer_default_rgb = Vec.with_capacity<u32>(n_layers)
+    let layer_group = Vec.filled<u64>(n_layers, NO_SLOT)
+    let li = 0u64
+    while li < n_layers {
+        let vis = true
+        let opacity = 1.0f32
+        let drgb = 0xFFFFFFu32
+        if d.tables.layers.get_view(model.tables.LayerId { id: li.to_u32() }) is .Some(layer) {
+            if !layer.is_on || (layer.flags & 1u16) != 0u16 {
+                vis = false
+            } else if layer.transparency is .Some(alpha) {
+                if model.variables.Transparency.from_layer(alpha.to_u32()) is .Some(t) {
+                    opacity = opacity - t.alpha().to_f32() / 255.0f32
+                }
+            }
+            if layer.color_rgb >= 0i32 {
+                drgb = layer.color_rgb.to_u32()
+            } else {
+                let aci = layer.color_aci
+                if aci >= 1i16 && aci <= 255i16 && aci != 7i16 {
+                    if model.aci.to_rgb(aci.to_u8()) is .Some(c) {
+                        drgb = (c.0.to_u32() << 16u32) | (c.1.to_u32() << 8u32) | c.2.to_u32()
+                    }
+                }
+            }
+        }
+        layer_visible.push(vis)
+        layer_opacity.push(opacity)
+        layer_default_rgb.push(drgb)
+        li = li + 1u64
+    }
+    let groups = Vec.new<DirectGroup>()
+    let override_groups = Map.new<u64, u64>()
+    let v = d.solids.view_of()
+    let all_visible = true
+    let all_bylayer = true
+    let any_non_face3d = false
+    let any_filtered = false
+    let dropped_local = 0u64
+    let i = 0u64
+    while i < n {
+        if !v.is_face3d[i] {
+            any_non_face3d = true
+            dropped_local = dropped_local + 1u64
+            i = i + 1u64
+            continue
+        }
+        let owner = v.owner[i]
+        if owner != 0u64 {
+            if has_blocks && plan.by_handle.lookup(owner) is .Some(_) {
+                return false
+            }
+            if has_paper && sink.paper.contains(owner) {
+                any_filtered = true
+                i = i + 1u64
+                continue
+            }
+        }
+        let flags = if shift_flags { (v.flags[i] & 1u16) << 1u16 } else { v.flags[i] }
+        if (flags & 2u16) != 0u16 || (owner == 0u64 && (flags & 1u16) != 0u16) {
+            any_filtered = true
+            i = i + 1u64
+            continue
+        }
+        let lid_u32 = v.layer[i]
+        let lid = lid_u32.to_u64()
+        let opacity = 1.0f32
+        if lid < n_layers {
+            if !layer_visible[lid] {
+                all_visible = false
+                any_filtered = true
+                i = i + 1u64
+                continue
+            }
+            opacity = layer_opacity[lid]
+            if !(opacity > 0.0f32) {
+                all_visible = false
+                any_filtered = true
+                dropped_local = dropped_local + 1u64
+                i = i + 1u64
+                continue
+            }
+        } else {
+            all_visible = false
+            any_filtered = true
+        }
+        let tris = if v.x3[i] == v.x4[i] && v.y3[i] == v.y4[i] && v.z3[i] == v.z4[i] { 1u64 } else { 2u64 }
+        if v.color_rgb[i] < 0i32 && v.color_aci[i] == 256i16 && lid < n_layers {
+            let g = layer_group[lid]
+            if g == NO_SLOT {
+                g = groups.len()
+                layer_group[lid] = g
+                groups.push(move DirectGroup { layer: lid_u32, rgb: layer_default_rgb[lid], opacity, tris, rows: 1u64 })
+            } else {
+                groups[g].tris = groups[g].tris + tris
+                groups[g].rows = groups[g].rows + 1u64
+            }
+        } else {
+            all_bylayer = false
+            let rgb = solid_rgb(d, v.color_rgb[i], v.color_aci[i], lid_u32)
+            let key = (lid << 32u64) | (rgb.to_u64() & 0xFFFFFFu64)
+            let g = override_groups.lookup(key) ?? NO_SLOT
+            if g == NO_SLOT {
+                g = groups.len()
+                override_groups.insert(key, g)
+                groups.push(move DirectGroup { layer: lid_u32, rgb, opacity, tris, rows: 1u64 })
+            } else {
+                groups[g].tris = groups[g].tris + tris
+                groups[g].rows = groups[g].rows + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    sink.writer.report.dropped = sink.writer.report.dropped + dropped_local
+    let group_slots = Vec.filled<u64>(groups.len(), NO_SLOT)
+    let gi = 0u64
+    while gi < groups.len() {
+        let g = groups[gi]
+        let corners = g.tris * 3u64
+        let paint = solid.gltf.Paint {
+            layer: d.tables.layer_name(g.layer),
+            rgb: g.rgb,
+            opacity: g.opacity,
+            double_sided: true,
+        }
+        if sink.writer.reserve_direct(move paint, corners, corners) is .Some(slot) {
+            group_slots[gi] = slot
+        }
+        gi = gi + 1u64
+    }
+    let layer_batch_slots = Vec.filled<u64>(n_layers, NO_SLOT)
+    li = 0u64
+    while li < n_layers {
+        let g = layer_group[li]
+        if g != NO_SLOT {
+            layer_batch_slots[li] = group_slots[g]
+        }
+        li = li + 1u64
+    }
+    let num_batches = sink.writer.batch_count()
+    if num_batches == 0u64 { return true }
+    if n <= 4294967295u64 {
+        let batch_counts = Vec.filled<u64>(num_batches, 0u64)
+        let batch_corners = Vec.filled<u64>(num_batches, 0u64)
+        gi = 0u64
+        while gi < groups.len() {
+            let slot = group_slots[gi]
+            if slot != NO_SLOT {
+                batch_counts[slot] = batch_counts[slot] + groups[gi].rows
+                batch_corners[slot] = batch_corners[slot] + groups[gi].tris * 3u64
+            }
+            gi = gi + 1u64
+        }
+        let batch_offsets = Vec.filled<u64>(num_batches, 0u64)
+        let cursor = Vec.filled<u64>(num_batches, 0u64)
+        let total_rows = 0u64
+        let bi = 0u64
+        while bi < num_batches {
+            batch_offsets[bi] = total_rows
+            cursor[bi] = total_rows
+            total_rows = total_rows + batch_counts[bi]
+            bi = bi + 1u64
+        }
+        if total_rows == 0u64 { return true }
+        let order = Vec.filled<u32>(total_rows, 0u32)
+        if all_visible && all_bylayer && !any_non_face3d && !any_filtered {
+            i = 0u64
+            while i < n {
+                let slot = layer_batch_slots[v.layer[i].to_u64()]
+                let pos = cursor[slot]
+                order[pos] = i.to_u32()
+                cursor[slot] = pos + 1u64
+                i = i + 1u64
+            }
+        } else {
+            i = 0u64
+            while i < n {
+                if !v.is_face3d[i] { i = i + 1u64; continue }
+                let owner = v.owner[i]
+                if owner != 0u64 && has_paper && sink.paper.contains(owner) { i = i + 1u64; continue }
+                let flags = if shift_flags { (v.flags[i] & 1u16) << 1u16 } else { v.flags[i] }
+                if (flags & 2u16) != 0u16 || (owner == 0u64 && (flags & 1u16) != 0u16) { i = i + 1u64; continue }
+                let lid_u32 = v.layer[i]
+                let lid = lid_u32.to_u64()
+                if lid < n_layers && (!layer_visible[lid] || !(layer_opacity[lid] > 0.0f32)) {
+                    i = i + 1u64
+                    continue
+                }
+                let slot = if v.color_rgb[i] < 0i32 && v.color_aci[i] == 256i16 && lid < n_layers {
+                    layer_batch_slots[lid]
+                } else {
+                    let rgb = solid_rgb(d, v.color_rgb[i], v.color_aci[i], lid_u32)
+                    let key = (lid << 32u64) | (rgb.to_u64() & 0xFFFFFFu64)
+                    let g = override_groups.lookup(key) ?? NO_SLOT
+                    if g == NO_SLOT { NO_SLOT } else { group_slots[g] }
+                }
+                if slot != NO_SLOT {
+                    let pos = cursor[slot]
+                    order[pos] = i.to_u32()
+                    cursor[slot] = pos + 1u64
+                }
+                i = i + 1u64
+            }
+        }
+        sink.writer.fill_direct_ordered(d.solids, order.view_of(), batch_offsets.view_of(), batch_counts.view_of(), batch_corners.view_of())
+        return true
+    }
+    let st = solid.gltf.DirectState.new(sink.writer.settings)
+    i = 0u64
+    while i < n {
+        if !v.is_face3d[i] { i = i + 1u64; continue }
+        let owner = v.owner[i]
+        if owner != 0u64 && has_paper && sink.paper.contains(owner) { i = i + 1u64; continue }
+        let flags = if shift_flags { (v.flags[i] & 1u16) << 1u16 } else { v.flags[i] }
+        if (flags & 2u16) != 0u16 || (owner == 0u64 && (flags & 1u16) != 0u16) { i = i + 1u64; continue }
+        let lid_u32 = v.layer[i]
+        let lid = lid_u32.to_u64()
+        if lid < n_layers && (!layer_visible[lid] || !(layer_opacity[lid] > 0.0f32)) {
+            i = i + 1u64
+            continue
+        }
+        let slot = if v.color_rgb[i] < 0i32 && v.color_aci[i] == 256i16 && lid < n_layers {
+            layer_batch_slots[lid]
+        } else {
+            let rgb = solid_rgb(d, v.color_rgb[i], v.color_aci[i], lid_u32)
+            let key = (lid << 32u64) | (rgb.to_u64() & 0xFFFFFFu64)
+            let g = override_groups.lookup(key) ?? NO_SLOT
+            if g == NO_SLOT { NO_SLOT } else { group_slots[g] }
+        }
+        if slot == NO_SLOT { i = i + 1u64; continue }
+        let x1 = v.x1[i]
+        let y1 = v.y1[i]
+        let z1 = v.z1[i]
+        let x2 = v.x2[i]
+        let y2 = v.y2[i]
+        let z2 = v.z2[i]
+        let x3 = v.x3[i]
+        let y3 = v.y3[i]
+        let z3 = v.z3[i]
+        let x4 = v.x4[i]
+        let y4 = v.y4[i]
+        let z4 = v.z4[i]
+        sink.writer.push_direct_tri(slot, x1, y1, z1, x2, y2, z2, x3, y3, z3, mut st)
+        if x3 != x4 || y3 != y4 || z3 != z4 {
+            sink.writer.push_direct_tri(slot, x1, y1, z1, x3, y3, z3, x4, y4, z4, mut st)
+        }
+        i = i + 1u64
+    }
+    sink.writer.finish_direct(st)
+    true
+}
+
 priv fn ModelOutput.collect(mut sink: ModelOutput, d: model.doc.CadDocument, ext: Option<model.extended.Entities>, tol: f64) {
-    let input = plot.render.Scene.new()
     let i = 0u64
     while i < d.tables.block_records.len() {
         if d.tables.block_records.get_view(model.tables.BlockId { id:i.to_u32() }) is .Some(r) {
@@ -250,18 +535,318 @@ priv fn ModelOutput.collect(mut sink: ModelOutput, d: model.doc.CadDocument, ext
         }
         i = i+1u64
     }
+    let has_ext = match ext {
+        .Some(e) => !e.meshes.is_empty() || !e.polylines.is_empty() || !e.solid3ds.is_empty(),
+        .None => false,
+    }
+    let plan = model.blocks.Plan.from_tables(d.tables)
+    if !sink.tracks() && !has_ext {
+        if sink.collect_direct_solids(d, plan) { return }
+    }
+    let input = plot.render.Scene.new()
     sink.faces(mut input,d)
     if ext is .Some(e) { sink.extended(mut input,d,e,tol) }
     if !input.sources.is_empty() {
-        let plan = model.blocks.Plan.from_tables(d.tables)
         let out = plot.render.Scene.new()
         plot.render.walk_blocks(d,input,Vec.new<plot.render.Picture>(),mut plan,mut out,mut sink)
         sink.writer.report.dropped = sink.writer.report.dropped+out.skipped_inserts
     }
 }
 
+struct DirectPlan {
+    paints: Vec<solid.gltf.Paint>
+    order: Vec<u32>
+    specs: Vec<solid.gltf.DirectBatchSpec>
+    dropped: u64
+}
+
+priv fn build_direct_plan(d: model.doc.CadDocument, paper: Set<u64>, plan: model.blocks.Plan) -> Option<DirectPlan> {
+    let n = d.solids.len()
+    if n == 0u64 {
+        return .Some(move DirectPlan {
+            paints: Vec.new<solid.gltf.Paint>(),
+            order: Vec.new<u32>(),
+            specs: Vec.new<solid.gltf.DirectBatchSpec>(),
+            dropped: 0u64,
+        })
+    }
+    if n > 4294967295u64 { return .None }
+    let has_blocks = !plan.by_handle.is_empty()
+    let has_paper = !paper.is_empty()
+    let shift_flags = d.entities_section_start != 0u32
+    let n_layers = d.tables.layers.len()
+    let layer_visible = Vec.with_capacity<bool>(n_layers)
+    let layer_opacity = Vec.with_capacity<f32>(n_layers)
+    let layer_default_rgb = Vec.with_capacity<u32>(n_layers)
+    let layer_group = Vec.filled<u64>(n_layers, NO_SLOT)
+    let li = 0u64
+    while li < n_layers {
+        let vis = true
+        let opacity = 1.0f32
+        let drgb = 0xFFFFFFu32
+        if d.tables.layers.get_view(model.tables.LayerId { id: li.to_u32() }) is .Some(layer) {
+            if !layer.is_on || (layer.flags & 1u16) != 0u16 {
+                vis = false
+            } else if layer.transparency is .Some(alpha) {
+                if model.variables.Transparency.from_layer(alpha.to_u32()) is .Some(t) {
+                    opacity = opacity - t.alpha().to_f32() / 255.0f32
+                }
+            }
+            if layer.color_rgb >= 0i32 {
+                drgb = layer.color_rgb.to_u32()
+            } else {
+                let aci = layer.color_aci
+                if aci >= 1i16 && aci <= 255i16 && aci != 7i16 {
+                    if model.aci.to_rgb(aci.to_u8()) is .Some(c) {
+                        drgb = (c.0.to_u32() << 16u32) | (c.1.to_u32() << 8u32) | c.2.to_u32()
+                    }
+                }
+            }
+        }
+        layer_visible.push(vis)
+        layer_opacity.push(opacity)
+        layer_default_rgb.push(drgb)
+        li = li + 1u64
+    }
+    let groups = Vec.new<DirectGroup>()
+    let override_groups = Map.new<u64, u64>()
+    let v = d.solids.view_of()
+    let all_visible = true
+    let all_bylayer = true
+    let any_non_face3d = false
+    let any_filtered = false
+    let dropped_local = 0u64
+    let i = 0u64
+    while i < n {
+        if !v.is_face3d[i] {
+            any_non_face3d = true
+            dropped_local = dropped_local + 1u64
+            i = i + 1u64
+            continue
+        }
+        let owner = v.owner[i]
+        if owner != 0u64 {
+            if has_blocks && plan.by_handle.lookup(owner) is .Some(_) {
+                return .None
+            }
+            if has_paper && paper.contains(owner) {
+                any_filtered = true
+                i = i + 1u64
+                continue
+            }
+        }
+        let flags = if shift_flags { (v.flags[i] & 1u16) << 1u16 } else { v.flags[i] }
+        if (flags & 2u16) != 0u16 || (owner == 0u64 && (flags & 1u16) != 0u16) {
+            any_filtered = true
+            i = i + 1u64
+            continue
+        }
+        let lid_u32 = v.layer[i]
+        let lid = lid_u32.to_u64()
+        let opacity = 1.0f32
+        if lid < n_layers {
+            if !layer_visible[lid] {
+                all_visible = false
+                any_filtered = true
+                i = i + 1u64
+                continue
+            }
+            opacity = layer_opacity[lid]
+            if !(opacity > 0.0f32) {
+                all_visible = false
+                any_filtered = true
+                dropped_local = dropped_local + 1u64
+                i = i + 1u64
+                continue
+            }
+        } else {
+            all_visible = false
+            any_filtered = true
+        }
+        let tris = if v.x3[i] == v.x4[i] && v.y3[i] == v.y4[i] && v.z3[i] == v.z4[i] { 1u64 } else { 2u64 }
+        if v.color_rgb[i] < 0i32 && v.color_aci[i] == 256i16 && lid < n_layers {
+            let g = layer_group[lid]
+            if g == NO_SLOT {
+                g = groups.len()
+                layer_group[lid] = g
+                groups.push(move DirectGroup { layer: lid_u32, rgb: layer_default_rgb[lid], opacity, tris, rows: 1u64 })
+            } else {
+                groups[g].tris = groups[g].tris + tris
+                groups[g].rows = groups[g].rows + 1u64
+            }
+        } else {
+            all_bylayer = false
+            let rgb = solid_rgb(d, v.color_rgb[i], v.color_aci[i], lid_u32)
+            let key = (lid << 32u64) | (rgb.to_u64() & 0xFFFFFFu64)
+            let g = override_groups.lookup(key) ?? NO_SLOT
+            if g == NO_SLOT {
+                g = groups.len()
+                override_groups.insert(key, g)
+                groups.push(move DirectGroup { layer: lid_u32, rgb, opacity, tris, rows: 1u64 })
+            } else {
+                groups[g].tris = groups[g].tris + tris
+                groups[g].rows = groups[g].rows + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    let paints = Vec.new<solid.gltf.Paint>()
+    let batch_slots = Map.new<str, u64>()
+    let batch_counts = Vec.new<u64>()
+    let batch_corners = Vec.new<u64>()
+    let group_slots = Vec.filled<u64>(groups.len(), NO_SLOT)
+    let gi = 0u64
+    while gi < groups.len() {
+        let g = groups[gi]
+        let corners = g.tris * 3u64
+        if g.opacity > 0.0f32 && corners != 0u64 {
+            let opacity = if g.opacity > 1.0f32 { 1.0f32 } else { g.opacity }
+            let paint = solid.gltf.Paint {
+                layer: d.tables.layer_name(g.layer),
+                rgb: g.rgb & 0xFFFFFFu32,
+                opacity,
+                double_sided: true,
+            }
+            let key = solid.gltf.paint_key(paint)
+            let slot = batch_slots.lookup(key) ?? paints.len()
+            if slot == paints.len() {
+                batch_slots.insert(move key, slot)
+                paints.push(move paint)
+                batch_counts.push(g.rows)
+                batch_corners.push(corners)
+            } else {
+                paints[slot].double_sided = true
+                batch_counts[slot] = batch_counts[slot] + g.rows
+                batch_corners[slot] = batch_corners[slot] + corners
+            }
+            group_slots[gi] = slot
+        }
+        gi = gi + 1u64
+    }
+    let num_batches = paints.len()
+    if num_batches == 0u64 {
+        return .Some(move DirectPlan {
+            paints: Vec.new<solid.gltf.Paint>(),
+            order: Vec.new<u32>(),
+            specs: Vec.new<solid.gltf.DirectBatchSpec>(),
+            dropped: dropped_local,
+        })
+    }
+    let layer_batch_slots = Vec.filled<u64>(n_layers, NO_SLOT)
+    li = 0u64
+    while li < n_layers {
+        let g = layer_group[li]
+        if g != NO_SLOT {
+            layer_batch_slots[li] = group_slots[g]
+        }
+        li = li + 1u64
+    }
+    let specs = Vec.with_capacity<solid.gltf.DirectBatchSpec>(num_batches)
+    let cursor = Vec.filled<u64>(num_batches, 0u64)
+    let total_rows = 0u64
+    let bi = 0u64
+    while bi < num_batches {
+        specs.push(solid.gltf.DirectBatchSpec { offset: total_rows, count: batch_counts[bi], corners: batch_corners[bi] })
+        cursor[bi] = total_rows
+        total_rows = total_rows + batch_counts[bi]
+        bi = bi + 1u64
+    }
+    if total_rows == 0u64 {
+        return .Some(move DirectPlan {
+            paints: move paints,
+            order: Vec.new<u32>(),
+            specs: move specs,
+            dropped: dropped_local,
+        })
+    }
+    let order = Vec.filled<u32>(total_rows, 0u32)
+    if all_visible && all_bylayer && !any_non_face3d && !any_filtered {
+        i = 0u64
+        while i < n {
+            let slot = layer_batch_slots[v.layer[i].to_u64()]
+            let pos = cursor[slot]
+            order[pos] = i.to_u32()
+            cursor[slot] = pos + 1u64
+            i = i + 1u64
+        }
+    } else {
+        i = 0u64
+        while i < n {
+            if !v.is_face3d[i] { i = i + 1u64; continue }
+            let owner = v.owner[i]
+            if owner != 0u64 && has_paper && paper.contains(owner) { i = i + 1u64; continue }
+            let flags = if shift_flags { (v.flags[i] & 1u16) << 1u16 } else { v.flags[i] }
+            if (flags & 2u16) != 0u16 || (owner == 0u64 && (flags & 1u16) != 0u16) { i = i + 1u64; continue }
+            let lid_u32 = v.layer[i]
+            let lid = lid_u32.to_u64()
+            if lid < n_layers && (!layer_visible[lid] || !(layer_opacity[lid] > 0.0f32)) {
+                i = i + 1u64
+                continue
+            }
+            let slot = if v.color_rgb[i] < 0i32 && v.color_aci[i] == 256i16 && lid < n_layers {
+                layer_batch_slots[lid]
+            } else {
+                let rgb = solid_rgb(d, v.color_rgb[i], v.color_aci[i], lid_u32)
+                let key = (lid << 32u64) | (rgb.to_u64() & 0xFFFFFFu64)
+                let g = override_groups.lookup(key) ?? NO_SLOT
+                if g == NO_SLOT { NO_SLOT } else { group_slots[g] }
+            }
+            if slot != NO_SLOT {
+                let pos = cursor[slot]
+                order[pos] = i.to_u32()
+                cursor[slot] = pos + 1u64
+            }
+            i = i + 1u64
+        }
+    }
+    .Some(move DirectPlan {
+        paints: move paints,
+        order: move order,
+        specs: move specs,
+        dropped: dropped_local,
+    })
+}
+
 pub fn export(d: model.doc.CadDocument, ext: Option<model.extended.Entities>, settings: solid.gltf.Settings) -> solid.gltf.Export fails { solid.gltf.Error } {
     export_tagged(d, ext, settings, Vec.new<str>())?
+}
+
+pub fn export_parallel(d: model.doc.CadDocument, ext: Option<model.extended.Entities>, settings: solid.gltf.Settings) -> solid.gltf.Export needs { std.tasks.Tasks } fails { solid.gltf.Error } {
+    let has_ext = match ext {
+        .Some(e) => !e.meshes.is_empty() || !e.polylines.is_empty() || !e.solid3ds.is_empty(),
+        .None => false,
+    }
+    if has_ext || d.solids.len() == 0u64 || d.solids.len() > 4294967295u64 {
+        return export(d, ext, settings)?
+    }
+    let paper = Set.new<u64>()
+    let i = 0u64
+    while i < d.tables.block_records.len() {
+        if d.tables.block_records.get_view(model.tables.BlockId { id: i.to_u32() }) is .Some(r) {
+            let key = model.blocks.key(r.name)
+            if r.handle != 0u64 && key != "*MODEL_SPACE" && (key == "*PAPER_SPACE" || r.layout != 0u64) {
+                paper.insert(r.handle)
+            }
+        }
+        i = i + 1u64
+    }
+    let plan = model.blocks.Plan.from_tables(d.tables)
+    match build_direct_plan(d, paper, plan) {
+        .Some(dp) => {
+            let geoms = solid.gltf.pack_direct_ordered_parallel(d.solids, dp.order.view_of(), dp.specs.view_of(), settings)
+            let nb = dp.paints.len()
+            let packed = Vec.with_capacity<solid.gltf.PackedBatch>(nb)
+            let bi = 0u64
+            while bi < nb {
+                let paint = std.mem.replace(mut dp.paints[bi], solid.gltf.Paint { layer: "", rgb: 0u32 })
+                let geom = std.mem.replace(mut geoms[bi], solid.gltf.PackedGeometry {})
+                packed.push(move solid.gltf.PackedBatch { paint: move paint, geom: move geom })
+                bi = bi + 1u64
+            }
+            solid.gltf.finish_packed(settings, move packed, dp.dropped)?
+        }
+        .None => export(d, ext, settings)?
+    }
 }
 
 pub fn export_tagged(d: model.doc.CadDocument, ext: Option<model.extended.Entities>, settings: solid.gltf.Settings, move material_apps: Vec<str>) -> solid.gltf.Export fails { solid.gltf.Error } {
