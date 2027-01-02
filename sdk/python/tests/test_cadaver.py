@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import json
 import math
 from pathlib import Path
 import pytest
@@ -297,3 +298,98 @@ def test_short_calls():
     assert d.move(2, 0, handles=["20"])["selected"] == 1
     assert d.png(100, 100) == d.render_png(100, 100)
     assert cadaver.read(d.save("json")).bytes() == d.bytes()
+
+
+def test_build_draft_solve_constraints_and_geom2d() -> None:
+    spec = [
+        {"op": "units", "insunits": 4},
+        {"op": "layer", "name": "OUTLINE", "color_aci": 7},
+        {"op": "line", "layer": "OUTLINE", "p1": [0.0, 0.0, 0.0], "p2": [3.0, 0.0, 0.0]},
+        {"op": "line", "layer": "OUTLINE", "p1": [2.8, 0.5, 0.0], "p2": [3.2, 3.6, 0.0]},
+        {"op": "line", "layer": "OUTLINE", "p1": [2.9, 3.8, 0.0], "p2": [0.1, 0.2, 0.0]},
+    ]
+    doc, result = cadaver.build_draft(json.dumps(spec))
+    assert doc.entity_count == 3
+    handles = result["handles"]
+    assert len(handles) == len(spec)
+    line_handles = handles[2:]
+
+    solved = doc.solve_constraints(
+        json.dumps(
+            {
+                "constraints": [
+                    {"kind": "fixed", "a": line_handles[0], "first": 0, "value": 0.0, "value2": 0.0},
+                    {"kind": "horizontal", "a": line_handles[0]},
+                    {"kind": "distance", "a": line_handles[0], "value": 3.0},
+                    {"kind": "coincident", "a": line_handles[0], "first": 1, "b": line_handles[1], "second": 0},
+                    {"kind": "perpendicular", "a": line_handles[0], "b": line_handles[1]},
+                    {"kind": "distance", "a": line_handles[1], "value": 4.0},
+                    {"kind": "coincident", "a": line_handles[1], "first": 1, "b": line_handles[2], "second": 0},
+                    {"kind": "coincident", "a": line_handles[2], "first": 1, "b": line_handles[0], "second": 0},
+                ]
+            }
+        )
+    )
+    assert solved["converged"] is True
+    assert solved["dof"] == 0
+    assert solved["max_residual"] < 1e-9
+    by_h = {e["handle"]: e for e in solved["entities"]}
+    hyp = by_h[line_handles[2]]
+    assert math.hypot(hyp["x2"] - hyp["x1"], hyp["y2"] - hyp["y1"]) == pytest.approx(5.0, abs=1e-9)
+
+    rect_a = [{"x": 0.0, "y": 0.0}, {"x": 4.0, "y": 0.0}, {"x": 4.0, "y": 4.0}, {"x": 0.0, "y": 4.0}]
+    rect_b = [{"x": 2.0, "y": 0.0}, {"x": 6.0, "y": 0.0}, {"x": 6.0, "y": 4.0}, {"x": 2.0, "y": 4.0}]
+    union = cadaver.geom2d(json.dumps({"op": "union", "a": rect_a, "b": rect_b}))
+    assert union["area"] == pytest.approx(24.0, abs=1e-12)
+    diff = cadaver.geom2d(json.dumps({"op": "difference", "a": rect_a, "b": rect_b}).encode("utf-8"))
+    assert diff["area"] == pytest.approx(8.0, abs=1e-12)
+
+    fillet = cadaver.geom2d(
+        json.dumps(
+            {
+                "op": "fillet",
+                "line1": {"x1": 0.0, "y1": 0.0, "x2": 50.0, "y2": 0.0},
+                "line2": {"x1": 0.0, "y1": 0.0, "x2": 0.0, "y2": 50.0},
+                "radius": 10.0,
+            }
+        )
+    )
+    assert fillet["has_arc"] is True
+    arc = fillet["arc"]
+    assert math.hypot(fillet["line1"]["x1"] - arc["cx"], fillet["line1"]["y1"] - arc["cy"]) == pytest.approx(10.0, abs=1e-9)
+    assert math.hypot(fillet["line2"]["x1"] - arc["cx"], fillet["line2"]["y1"] - arc["cy"]) == pytest.approx(10.0, abs=1e-9)
+
+    offset = cadaver.geom2d(
+        json.dumps(
+            {
+                "op": "offset",
+                "points": [{"x": 0.0, "y": 0.0}, {"x": 10.0, "y": 0.0}, {"x": 10.0, "y": 10.0}, {"x": 0.0, "y": 10.0}],
+                "distance": 1.0,
+                "closed": True,
+            }
+        )
+    )
+    assert offset["closed"] is True
+    assert offset["area"] == pytest.approx(64.0, abs=1e-9)
+
+    quarter_arc = {
+        "degree": 2,
+        "knots": [0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        "controls": [
+            {"x": 1.0, "y": 0.0, "z": 0.0, "w": 1.0},
+            {"x": 1.0, "y": 1.0, "z": 0.0, "w": math.sqrt(0.5)},
+            {"x": 0.0, "y": 1.0, "z": 0.0, "w": 1.0},
+        ],
+    }
+    split = cadaver.geom2d(json.dumps({"op": "nurbs_split", "curve": quarter_arc, "u": 0.375}))
+    assert len(split["left"]["knots"]) == 6
+    assert len(split["right"]["knots"]) == 6
+
+    with pytest.raises(CadaverError):
+        cadaver.build_draft(json.dumps([{"op": "unknown_op"}]))
+
+    with pytest.raises(CadaverError):
+        cadaver.geom2d(json.dumps({"op": "unknown_op"}))
+
+    with pytest.raises(CadaverError):
+        doc.solve_constraints(b"not-json")

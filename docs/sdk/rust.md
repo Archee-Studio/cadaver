@@ -28,6 +28,15 @@ For a new drawing, start with `let mut draft = cadaver_rs::Draft::new();`. Use `
 
 `Drawing` implements Serde through the [file snapshot](../io/files.md#json). For the API reference, run `cargo doc --manifest-path sdk/rust/Cargo.toml --no-deps`.
 
+## 2D geometry
+
+`cadaver_rs::geom2d` wraps the stateless `cadaver_geom2d_json` C export with typed structs (`Point2`, `Point3`, `Segment2`, `Arc2`, `Circle2`, `BooleanOp`, `NurbsControl`, `NurbsCurve`):
+
+- Booleans: `geom2d::boolean(&a, &b, BooleanOp::Union | Intersection | Difference)?`
+- Modify ops: `geom2d::fillet`, `geom2d::chamfer`, `geom2d::offset`, `geom2d::trim`, `geom2d::extend`, `geom2d::break_line`, `geom2d::array_rect` and `geom2d::array_polar`
+- NURBS: `geom2d::nurbs_eval`, `geom2d::nurbs_split` and `geom2d::nurbs_intersect_2d`
+- Raw JSON: `geom2d::call_json_raw(request_json)?`
+
 ## PNG
 
 `doc.png(width, height, rgba)` uses the CPU. On macOS, `doc.gpu(width, height, rgba)` requests Metal and returns PNG bytes. Handle `CadaverError::Unsupported` to fall back explicitly. The C function is `cadaver_doc_gpu`. Both paths use [the same size limits](../io/plot.md#on-the-graphics-card). Build the library and bindings from the same revision. The 0.0.4 archive predates this call.

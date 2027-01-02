@@ -257,4 +257,13 @@ extern "C" {
         out_handles_len: usize,
         needed: *mut u64,
     ) -> i32;
+
+    pub fn cadaver_geom2d_json(
+        ctx: u64,
+        request_json_ptr: *const u8,
+        request_json_len: usize,
+        out_ptr: *mut u8,
+        out_len: usize,
+        needed: *mut u64,
+    ) -> i32;
 }
