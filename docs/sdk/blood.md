@@ -61,9 +61,9 @@ try {
 }
 ```
 
-Here `file` is a browser File. Use `await engine.stats()` to check open drawings and memory. Closing the worker frees its Wasm memory. For synchronous drawing calls on the current thread, import `cadaver` instead. Both render on the CPU. Try `await drawing.entities("LINE", "", 0, 10)`, `await drawing.solve([{a: "A1", b: "B2"}])`, or `await engine.draft([{op: "line", p1: [0, 0, 0], p2: [10, 0, 0]}])` (which returns `{ doc, handles }` in memory and respects `maxDrawings`).
+Here `file` is a browser File. Use `await engine.stats()` to check open drawings and memory. Closing the worker frees its Wasm memory. For synchronous drawing calls on the current thread, import `cadaver` instead. Both render on the CPU. Try `await drawing.entities("LINE", "", 0, 10)`, `await drawing.solve([{a: "A1", b: "B2"}])`, `await drawing.runLisp("(entmake ...)")`, `await engine.runScript("...")`, or `await engine.draft([{op: "line", p1: [0, 0, 0], p2: [10, 0, 0]}])` (which returns `{ doc, handles }` in memory and respects `maxDrawings`).
 
-`await pool(bytes, {size: 2})` shares one compiled module. Each open drawing reserves one worker until closed. A full pool rejects further opens. Defaults limit each input to 64 MiB and each PNG to 16,777,216 pixels. These limits do not cap total memory.
+`await pool(bytes, {size: 2})` shares one compiled module. Each open drawing reserves one worker until closed. Pass `queue: true` to wait for a free worker; by default a full pool rejects further opens. Defaults limit each input to 64 MiB and each PNG to 16,777,216 pixels. These limits do not cap total memory.
 
 Import `view` from `view.js`. `await view(drawing, device)` snapshots model XY lines. WebGPU culls bounds and rejects lines outside the pick radius before the CPU checks exact distances. Omit it for CPU selection. `await snapshot.query(left, bottom, right, top)` returns hex handles. `await snapshot.pick(x, y, radius)` returns the nearest line or null. Close and rebuild after edits. See [tests](../../sdk/wasm/cadaver.test.ts).
 

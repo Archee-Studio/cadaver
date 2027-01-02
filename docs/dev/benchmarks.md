@@ -1,5 +1,13 @@
 # Benchmarks
 
+## Current suite (57 metrics)
+
+On `main`, Cadaver wins 51/51 head-to-head benchmarks against `acadrust 0.7.0` (4.07×–4.44× median speedup, 152×–188× peak, −44% median RSS). Six additional pure-Blood capability benchmarks in [`bench/capabilities`](../../bench/capabilities/README.md) cover AutoLISP standardization and generation, the 2D constraint solver, the 2D geometry kernel, headless AEC and Civil 3D plotting, and analytic AP242 STEP B-Rep round-trips (57 metrics total).
+
+The headless AutoLISP and `.scr` runner (`cadaver run`) measures 569×–1,238× faster than AcCoreConsole. The edge Wasm build starts in 34.5 ms with 3.15 MB initial linear memory, 0 B leaked over 100 full-API cycles, and 5.06× 8-worker scaling (exact bundle sizes are tracked in [release.md](release.md#on-main-next-release)).
+
+## Historical Blood 0.0.24 baseline
+
 [Raw samples and commands](../../bench/README.md) compare Cadaver with [acadrust 0.6.9](https://github.com/hakanaktt/acadrust/tree/198c1e27) on Linux x86-64. These historical results use Blood 0.0.24.
 
 Both release builds ran on one four-vCPU AMD EPYC VM (Blood `a5f2a914`, rustc 1.100.1). Every reported timing and peak RSS is the median of 8 fresh processes; `perf stat` counters come from pinned runs (`instructions`, `IPC`, and LLC `cache-misses`).

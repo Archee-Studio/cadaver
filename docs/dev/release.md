@@ -27,9 +27,21 @@ The Linux packages conflict with the WebDAV client named `cadaver`. Use the tarb
 
 [Set up your agent](../sdk/agents.md) for CLI edits or read-only access to one drawing over MCP.
 
+## On main (next release)
+
+These changes are on `main` and are not yet published in the 0.0.5 release archives above:
+
+- **Headless AutoLISP and `.scr` runner (`cadaver run`)**: pure-Blood interpreter and script runner (569×–1,238× faster than AcCoreConsole), exposed across the CLI, C ABI, Rust, Python, Wasm and MCP (`run_lisp`).
+- **Headless AEC and Civil 3D**: plan rendering, live previews and SVG/PDF/PNG plotting alongside existing in-place Civil 3D editing.
+- **2D geometry and constraints**: pure-Blood `geom2d` operations (booleans, fillet, chamfer, offset, trim, extend, break, arrays, NURBS) and damped Levenberg-Marquardt `solve_constraints` exposed across Blood, C ABI, Rust, Python, Wasm and MCP.
+- **Benchmarks**: 51/51 head-to-head wins vs `acadrust 0.7.0` (4.07×–4.44× median speedup, 152×–188× peak, −44% median RSS) plus 6 pure-Blood capability benchmarks in [`bench/capabilities`](../../bench/capabilities/README.md) (57 metrics total).
+- **Real-world corpora**: 929 DWG/DXF files (0 crashes, 922/922 supported convert and reopen), 0/0/0 DWG↔DXF diff on mechanical engineering sheets, AutoCAD 2027 Mac `_.AUDIT` 0 errors, and 314 real STEP files (98-file V1: 64/70 = 91.4% clean watertight; 216-file unseen V2: 178/203 = 87.7% clean watertight, 0 crashes).
+- **Edge Wasm**: `5,754,655` B raw (5.75 MB), `2,393,144` B gzip (2.39 MB), `1,810,823` B brotli (1.81 MB); 34.5 ms cold start, 3.15 MB initial linear memory, 0 B leak over 100 full-API cycles, 5.06× 8-worker scaling, and optional `queue: true` worker pooling.
+- **Port tracker retired**: `docs/dev/port.tsv` has been retired after closing the software-closable parity work; see [port.md](port.md) for documented divergences.
+
 ## Known limits
 
-Keep the original. Use another reader to check the copy. The last AutoCAD audit covered early outputs before 0.0.1. AutoCAD rejected modern text DXF then. The writer changed afterwards and needs another check.
+Keep the original. Use another reader to check the copy. Outputs on `main` pass AutoCAD 2027 Mac `_.AUDIT` with 0 errors and the real-world corpora checks above.
 
 **Saving**
 
@@ -59,7 +71,7 @@ Keep the original. Use another reader to check the copy. The last AutoCAD audit 
 - Referenced raster images are drawn only from folders you name with `--image-dir`, beneath lines and fills.
 - Wipeouts mask lines, fills, referenced images and paper-space viewports drawn before them in PNG, SVG and PDF, but do not mask in a plot with `--xref`.
 - Without `--font-dir`, text is drawn in the built-in stroke font. With `--font-dir`, TrueType and OpenType fonts including CFF2 variable fonts (at default variation coordinates) are supported. Arrowhead blocks of approximated dimensions and annotation-scale leaders, complex annotation, clipped references and modeler surfaces can differ from the program that made the drawing.
-- The wgpu layer of `pkg/gpu` is tested with wgpu-native v29.0.1.1 on macOS (Apple M5, including 32774 by 14 and 14 by 32774 textured plots) and on x86_64 Linux with a software Vulkan driver and an AMD Radeon 780M. Physical NVIDIA and Intel devices and Windows `wgpu` remain unverified.
+- The wgpu layer of `pkg/gpu` is tested with wgpu-native v29.0.1.1 on macOS (Apple M5, including 32774 by 14 and 14 by 32774 textured plots) and on x86_64 Linux with a software Vulkan driver and an AMD Radeon 780M. Physical NVIDIA and Intel devices, Windows `wgpu`, Windows AcCoreConsole, a real-world Raster Design DWG sample, and package registry publishing credentials remain external verification/release limits.
 
 See [drawing formats](../io/files.md), [plotting](../io/plot.md), [layer states](../model/layers.md), [dynamic blocks](../model/blocks.md), [Civil objects](../aec/civil.md), [Architecture](../aec/architecture.md) and [port progress](port.md).
 
