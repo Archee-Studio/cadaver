@@ -101,6 +101,89 @@ priv fn preview_label(
     }
 }
 
+priv fn encoded_rgba(code: u32, base: u32) -> u32 {
+    let method = (code >> 24u32) & 0xFFu32
+    if method == 0xC2u32 {
+        let r = (code >> 16u32) & 0xFFu32
+        let g = (code >> 8u32) & 0xFFu32
+        let b = code & 0xFFu32
+        return (r << 24u32) | (g << 16u32) | (b << 8u32) | 255u32
+    }
+    if method == 0xC3u32 {
+        let idx = (code & 0xFFu32).to_i16()
+        if idx > 0i16 && idx < 256i16 { return aci_rgba(idx) }
+    }
+    base
+}
+
+priv fn circle3_params(p1: model.types.Vec3, p2: model.types.Vec3, p3: model.types.Vec3) -> Option<(model.types.Vec3, f64, model.types.Vec3)> {
+    let ax = p2.x - p1.x; let ay = p2.y - p1.y; let az = p2.z - p1.z
+    let bx = p3.x - p1.x; let by = p3.y - p1.y; let bz = p3.z - p1.z
+    let cx = ay * bz - az * by; let cy = az * bx - ax * bz; let cz = ax * by - ay * bx
+    let denom = 2.0 * (cx * cx + cy * cy + cz * cz)
+    if !(denom > 1e-18) || !std.f64.is_finite(denom) { return .None }
+    let a2 = ax * ax + ay * ay + az * az
+    let b2 = bx * bx + by * by + bz * bz
+    let ux = (b2 * (cy * az - cz * ay) - a2 * (cy * bz - cz * by)) / denom
+    let uy = (b2 * (cz * ax - cx * az) - a2 * (cz * bx - cx * bz)) / denom
+    let uz = (b2 * (cx * ay - cy * ax) - a2 * (cx * by - cy * bx)) / denom
+    let center = model.types.Vec3 { x: p1.x + ux, y: p1.y + uy, z: p1.z + uz }
+    let r = std.f64.sqrt(ux * ux + uy * uy + uz * uz)
+    let clen = std.f64.sqrt(cx * cx + cy * cy + cz * cz)
+    .Some((center, r, model.types.Vec3 { x: cx / clen, y: cy / clen, z: cz / clen }))
+}
+
+priv fn preview_mesh(rows: u32, cols: u32, vertices: [model.types.Vec3], m: model.transform.Mat4, rgba: u32, mut out: Scene) {
+    let r = rows.to_u64()
+    let c = cols.to_u64()
+    if r == 0u64 || c == 0u64 || r * c > vertices.len() { return }
+    let ri = 0u64
+    while ri < r {
+        let ci = 0u64
+        while ci < c {
+            let a = m.transform_point(vertices[ri * c + ci])
+            if ci + 1u64 < c {
+                let b = m.transform_point(vertices[ri * c + ci + 1u64])
+                preview_edge(a, b, rgba, mut out)
+            }
+            if ri + 1u64 < r {
+                let d = m.transform_point(vertices[(ri + 1u64) * c + ci])
+                preview_edge(a, d, rgba, mut out)
+            }
+            ci = ci + 1u64
+        }
+        ri = ri + 1u64
+    }
+}
+
+priv fn preview_shell(vertices: [model.types.Vec3], face_list: [i32], m: model.transform.Mat4, rgba: u32, mut out: Scene) {
+    let nv = vertices.len()
+    let i = 0u64
+    let n = face_list.len()
+    while i < n {
+        let raw = face_list[i]
+        i = i + 1u64
+        let count = (if raw < 0i32 { 0i32 - raw } else { raw }).to_u64()
+        if count < 2u64 || i + count > n { break }
+        let first_idx = face_list[i].to_u64()
+        if first_idx >= nv { i = i + count; continue }
+        let first = m.transform_point(vertices[first_idx])
+        let prev = first
+        let k = 1u64
+        let valid = true
+        while k < count {
+            let idx = face_list[i + k].to_u64()
+            if idx >= nv { valid = false; break }
+            let cur = m.transform_point(vertices[idx])
+            preview_edge(prev, cur, rgba, mut out)
+            prev = cur
+            k = k + 1u64
+        }
+        if valid && count >= 3u64 { preview_edge(prev, first, rgba, mut out) }
+        i = i + count
+    }
+}
+
 priv fn stroke_graphics(graphics: [u8], base: u32, tol: f64, mut out: Scene) {
     let rgba = base
     let fill = false
@@ -113,13 +196,39 @@ priv fn stroke_graphics(graphics: [u8], base: u32, tol: f64, mut out: Scene) {
         else if op is .LwPolyline { data } { preview_lw(data.view_of(), m, tol, rgba, mut out) }
         else if op is .PolylineWithNormal { vertices, normal: _ } { preview_path(vertices.view_of(), m, false, false, rgba, mut out) }
         else if op is .Polygon { points } { preview_path(points.view_of(), m, true, fill, rgba, mut out) }
+        else if op is .Mesh { rows, columns, vertices, traits: _ } { preview_mesh(rows, columns, vertices.view_of(), m, rgba, mut out) }
+        else if op is .Shell { vertices, face_list, traits: _ } { preview_shell(vertices.view_of(), face_list.view_of(), m, rgba, mut out) }
         else if op is .Fill { on } { fill = on }
         else if op is .FillOff { fill = false }
         else if op is .ColorIndex { color } { rgba = if color > 0u32 && color < 256u32 { aci_rgba(color.to_i16()) } else { base } }
+        else if op is .EncodedColor { color } { rgba = encoded_rgba(color, base) }
         else if op is .Circle { center, radius, normal } {
             preview_arc(center, radius, normal, model.types.Vec3.zero(), TAU, m, tol, rgba, mut out)
+        } else if op is .Circle3 { p1, p2, p3 } {
+            if circle3_params(p1, p2, p3) is .Some(info) {
+                let dir = model.types.Vec3 { x: p1.x - info.0.x, y: p1.y - info.0.y, z: p1.z - info.0.z }
+                preview_arc(info.0, info.1, info.2, dir, TAU, m, tol, rgba, mut out)
+            }
         } else if op is .CircularArc { center, radius, normal, start_direction, sweep_angle, arc_type: _ } {
             preview_arc(center, radius, normal, start_direction, sweep_angle, m, tol, rgba, mut out)
+        } else if op is .CircularArc3 { p1, p2, p3, arc_type: _ } {
+            if circle3_params(p1, p2, p3) is .Some(info) {
+                let d1 = model.types.Vec3 { x: p1.x - info.0.x, y: p1.y - info.0.y, z: p1.z - info.0.z }
+                let d2 = model.types.Vec3 { x: p2.x - info.0.x, y: p2.y - info.0.y, z: p2.z - info.0.z }
+                let d3 = model.types.Vec3 { x: p3.x - info.0.x, y: p3.y - info.0.y, z: p3.z - info.0.z }
+                let l1 = d1.to_ocs(info.2)
+                let l2 = d2.to_ocs(info.2)
+                let l3 = d3.to_ocs(info.2)
+                let a1 = std.f64.atan2(l1.y, l1.x)
+                let a2 = std.f64.atan2(l2.y, l2.x)
+                let a3 = std.f64.atan2(l3.y, l3.x)
+                let ccw2 = a2 - a1
+                while ccw2 < 0.0 { ccw2 = ccw2 + TAU }
+                let ccw3 = a3 - a1
+                while ccw3 < 0.0 { ccw3 = ccw3 + TAU }
+                let sweep = if ccw2 <= ccw3 { ccw3 } else { ccw3 - TAU }
+                preview_arc(info.0, info.1, info.2, d1, sweep, m, tol, rgba, mut out)
+            }
         } else if op is .UnicodeText { position, normal, direction, height, width_factor, oblique_angle, text } {
             preview_label(position, normal, direction, height, width_factor, oblique_angle, text, m, rgba, mut out)
         } else if op is .StyledUnicodeText { position, normal, direction, height, width_factor, oblique_angle, text } {
@@ -140,6 +249,7 @@ priv fn stroke_graphics(graphics: [u8], base: u32, tol: f64, mut out: Scene) {
 }
 
 fn stroke_proxies(d: model.doc.CadDocument, e: model.extended.Entities, figures: Set<u64>, tol: f64, mut out: Scene) {
+    let aec_idx = build_aec_index(e)
     for p in e.proxy_entities {
         if p.invisible || p.graphics.len() < 8u64 { continue }
         let base = source_color(d, p.handle, p.owner, 0u16, p.layer, p.color_aci, p.color_rgb, p.line_weight, mut out)
@@ -150,6 +260,9 @@ fn stroke_proxies(d: model.doc.CadDocument, e: model.extended.Entities, figures:
         if c.invisible || c.graphics.len() < 8u64 || figures.contains(c.handle) { continue }
         let base = source_color(d, c.handle, c.owner, 0u16, c.layer, c.color_aci, c.color_rgb, c.line_weight, mut out)
         if c.paper && out.collect_sources { out.sources[out.sources.len() - 1u64].flags = 1u16 }
+        if aec_idx.has_any && aec_idx.kinds.lookup(c.handle) is .Some(kind) {
+            if draw_aec_entity_proxy(kind, c.graphics.view_of(), base, tol, mut out) { continue }
+        }
         stroke_graphics(c.graphics.view_of(), base, tol, mut out)
     }
 }

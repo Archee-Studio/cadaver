@@ -177,7 +177,7 @@ test("stdio discovery returns handles and an image, without a file tool", async 
     const replies = run.stdout.toString().trim().split("\n").map(s => JSON.parse(s));
     expect(replies.map(r => r.id)).toEqual(Array.from({length: 17}, (_, i) => i + 1));
     expect(replies[1].result.tools.map(t => t.name)).toEqual([
-      "summary", "audit", "entities", "query", "preview", "png", "solve_constraints", "draft_preview", "geom2d",
+      "summary", "audit", "entities", "query", "preview", "png", "solve_constraints", "draft_preview", "geom2d", "run_lisp",
     ]);
     const value = i => JSON.parse(replies[i].result.content[0].text);
     expect(value(2).entity_count).toBe(1);
@@ -571,7 +571,11 @@ test("multi-step blind agent trial over MCP stdio achieves compact token budgets
 
     const toolList = replies1.find(r => r.id === 2).result.tools;
     for (const t of toolList) {
-      expect(t.annotations).toEqual({ readOnlyHint: true, openWorldHint: false });
+      if (t.name === "run_lisp") {
+        expect(t.annotations).toEqual({ readOnlyHint: false, destructiveHint: true, openWorldHint: false });
+      } else {
+        expect(t.annotations).toEqual({ readOnlyHint: true, openWorldHint: false });
+      }
       expect(t.inputSchema.additionalProperties).toBe(false);
     }
     expect(jsonOf(replies1, 3).entity_count).toBe(300);
@@ -848,7 +852,7 @@ test("MCP stdio geom2d evaluates booleans, fillet, offset and NURBS split withou
     const jsonOf = (id: number) => JSON.parse(replies.find(r => r.id === id).result.content[0].text);
 
     const toolList = replies.find(r => r.id === 2).result.tools;
-    expect(toolList.length).toBe(9);
+    expect(toolList.length).toBe(10);
     const geomTool = toolList.find((t: any) => t.name === "geom2d");
     expect(geomTool.annotations).toEqual({ readOnlyHint: true, openWorldHint: false });
     expect(geomTool.inputSchema.additionalProperties).toBe(false);
@@ -868,6 +872,111 @@ test("MCP stdio geom2d evaluates booleans, fillet, offset and NURBS split withou
     expect(replies.find(r => r.id === 9).result.isError).toBe(true);
     expect(replies.find(r => r.id === 10).result.isError).toBe(true);
     expect(new Uint8Array(await Bun.file(file).arrayBuffer())).toEqual(bytes);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test("Wasm and worker runLisp/runScript execute AutoLISP and .scr scripts", async () => {
+  await using engine = await cadaver(await wasm(), { maxDrawings: 2 });
+  const code = `(princ "wasm-ok") (entmake '((0 . "LAYER") (2 . "WALLS") (62 . 3))) (entmake '((0 . "LINE") (8 . "WALLS") (62 . 7) (10 0.0 0.0 0.0) (11 10.0 0.0 0.0))) (setq ss (ssget "X" '((0 . "LINE")))) (setq en (ssname ss 0)) (setq ed (entget en)) (entmod (subst (cons 62 1) (assoc 62 ed) ed)) (cdr (assoc 62 (entget en)))`;
+  const created = engine.runLisp(code);
+  expect(created.doc).not.toBeNull();
+  expect(created.result).toBe("1");
+  expect(created.output).toBe("wasm-ok");
+  expect(created.entities).toBe(1);
+  expect(created.layers).toBe(2);
+  expect(created.created).toBe(1);
+  expect(created.modified).toBe(1);
+  expect(created.dirty).toBe(true);
+
+  const preview = created.doc.previewLisp(`(entmake '((0 . "CIRCLE") (8 . "WALLS") (10 2 2 0) (40 . 1)))`, { diff: true });
+  expect(preview.entities).toBe(2);
+  expect(preview.diff.added).toBe(1);
+  expect(created.doc.summary().entity_count).toBe(1);
+
+  const scr = "; batch\n-LAYER M STEEL C 4 STEEL \n(entmake '((0 . \"LINE\") (8 . \"STEEL\") (10 0 0 0) (11 5 0 0)))\nMOVE ALL  0,0 2,3\n";
+  const sres = created.doc.runScript(scr);
+  expect(sres.entities).toBe(2);
+  expect(created.doc.summary().entity_count).toBe(2);
+  created.doc.close();
+
+  await using w = await worker(await wasm(), { maxDrawings: 2 });
+  const wr = await w.runLisp(`(princ "w") (+ 20 22)`);
+  expect(wr.result).toBe("42");
+  expect(wr.output).toBe("w");
+  expect(wr.doc).not.toBeNull();
+  const dry = await w.runScript(`(entmake '((0 . "POINT") (10 1 2 0)))`, { dryRun: true });
+  expect(dry.doc).toBeNull();
+  expect(dry.entities).toBe(1);
+  await wr.doc.close();
+});
+
+test("MCP stdio run_lisp supports dry_run preview, diff and revision-checked writes", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { dirname, join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "cadaver-mcp-lisp-"));
+  const file = join(dir, "drawing.dxf");
+  const outCopy = join(dir, "out.dxf");
+  try {
+    await Bun.write(file, bytes);
+    const script = join(dirname(process.env.CADAVER_WASM ?? "dist/cadaver.wasm"), "mcp.js");
+    const call = (id: number, name: string, args: unknown) => ({ id, method: "tools/call", params: { name, arguments: args } });
+    const runFrames = (frames: unknown[]) => {
+      const run = Bun.spawnSync(["node", script, file], {
+        stdin: Buffer.from(frames.map(f => JSON.stringify({ jsonrpc: "2.0", ...f })).join("\n") + "\n"),
+      });
+      expect(run.exitCode).toBe(0);
+      return run.stdout.toString().trim().split("\n").map(s => JSON.parse(s));
+    };
+
+    const r1 = runFrames([
+      { id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } } },
+      call(2, "run_lisp", { code: `(princ "preview") (entmake '((0 . "CIRCLE") (8 . "0") (10 2 2 0) (40 . 1)))`, diff: true }),
+      call(3, "run_lisp", { code: `(entmake '((0 . "POINT") (10 1 2 0)))`, dry_run: true, output_path: outCopy }),
+      call(4, "run_lisp", { code: `(entmake '((0 . "POINT") (10 1 2 0)))`, dry_run: false, revision: "stale", output_path: outCopy }),
+      call(5, "run_lisp", { code: `(entmake '((0 . "POINT") (10 1 2 0)))`, dry_run: false, output_path: outCopy }),
+    ]);
+    const p1 = JSON.parse(r1.find(r => r.id === 2).result.content[0].text);
+    expect(p1.dry_run).toBe(true);
+    expect(p1.output).toBe("preview");
+    expect(p1.entities).toBe(2);
+    expect(p1.diff.added).toBe(1);
+    expect(r1.find(r => r.id === 3).result.isError).toBe(true);
+    expect(r1.find(r => r.id === 4).result.isError).toBe(true);
+    expect(r1.find(r => r.id === 5).result.isError).toBe(true);
+    expect(new Uint8Array(await Bun.file(file).arrayBuffer())).toEqual(bytes);
+
+    const rev = p1.revision;
+    const r2 = runFrames([
+      { id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } } },
+      call(2, "run_lisp", { code: `; script\n(entmake '((0 . "CIRCLE") (8 . "0") (10 5 5 0) (40 . 2)))`, mode: "script", dry_run: false, revision: rev, output_path: outCopy }),
+      call(3, "summary", {}),
+    ]);
+    const wOut = JSON.parse(r2.find(r => r.id === 2).result.content[0].text);
+    expect(wOut.saved).toBe(true);
+    expect(wOut.output_path).toBe(outCopy);
+    expect(wOut.entities).toBe(2);
+    expect(JSON.parse(r2.find(r => r.id === 3).result.content[0].text).entity_count).toBe(1);
+    expect(new Uint8Array(await Bun.file(file).arrayBuffer())).toEqual(bytes);
+
+    await using eng = await cadaver(await wasm(), { maxDrawings: 1 });
+    const outDoc = eng.open(new Uint8Array(await Bun.file(outCopy).arrayBuffer()));
+    expect(outDoc.summary().entity_count).toBe(2);
+    outDoc.close();
+
+    const r3 = runFrames([
+      { id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "test", version: "1" } } },
+      call(2, "run_lisp", { code: `(entmake '((0 . "CIRCLE") (8 . "0") (10 5 5 0) (40 . 2)))`, dry_run: false, revision: rev, in_place: true }),
+      call(3, "summary", {}),
+      call(4, "run_lisp", { code: `(entmake '((0 . "POINT") (10 1 1 0)))`, dry_run: false, revision: rev, in_place: true }),
+    ]);
+    const ip = JSON.parse(r3.find(r => r.id === 2).result.content[0].text);
+    expect(ip.saved).toBe(true);
+    expect(ip.revision).not.toBe(rev);
+    expect(JSON.parse(r3.find(r => r.id === 3).result.content[0].text).entity_count).toBe(2);
+    expect(r3.find(r => r.id === 4).result.isError).toBe(true);
   } finally {
     rmSync(dir, { recursive: true });
   }

@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import zlib from "node:zlib";
@@ -9,9 +10,10 @@ if (!file || process.argv.length !== 3) throw new Error("Usage: cadaver-mcp draw
 const load = path => readFile(new URL(path, import.meta.url));
 const { version } = JSON.parse(await load("package.json"));
 const engine = await cadaver(await load("cadaver.wasm"), { maxDrawings: 2, maxPixels: 2048 ** 2 });
-const { doc, revision } = await readFile(file).then(bytes => ({
+const revisionOf = bytes => zlib.crc32 && `${bytes.length}-${zlib.crc32(bytes)}`;
+let { doc, revision } = await readFile(file).then(bytes => ({
   doc: engine.open(bytes),
-  revision: zlib.crc32 && `${bytes.length}-${zlib.crc32(bytes)}`,
+  revision: revisionOf(bytes),
 }));
 const numbers = (minItems, maxItems) => ({ type: "array", items: { type: "number" }, minItems, maxItems });
 const point = numbers(3, 3);
@@ -135,6 +137,13 @@ const draftOpSchema = obj({
   target_index: { type: "integer", minimum: -1 },
   target_handle: { type: "string" },
 }, ["op"]);
+const SAVE_FORMATS = [
+  "dxf", "dxf-binary", "dwg-ac15", "dwg-ac18", "dwg-ac21", "dwg-ac24", "dwg-ac27", "dwg-ac32",
+];
+function writeTool(name, description, properties = {}, required = []) {
+  return { name, description, inputSchema: obj(properties, required),
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false } };
+}
 function tool(name, description, properties = {}, required = []) {
   return { name, description, inputSchema: obj(properties, required),
     annotations: { readOnlyHint: true, openWorldHint: false } };
@@ -214,6 +223,17 @@ const tools = [
     u: { type: "number" },
     tolerance: { type: "number", exclusiveMinimum: 0 },
   }, ["op"]),
+  writeTool("run_lisp", "Execute AutoLISP or .scr script on the drawing. Defaults to dry_run: true (in-memory preview with optional diff). Set dry_run: false with matching revision and output_path or in_place: true to write atomically.", {
+    code: { type: "string" },
+    mode: { type: "string", enum: ["lisp", "script", "scr"] },
+    dry_run: { type: "boolean" },
+    diff: { type: "boolean" },
+    tolerance: { type: "number", minimum: 0 },
+    revision: { type: "string" },
+    output_path: { type: "string" },
+    in_place: { type: "boolean" },
+    format: { type: "string", enum: SAVE_FORMATS },
+  }, ["code"]),
 ];
 
 function valid(rule, value) {
@@ -444,6 +464,78 @@ function draftPreview({ spec, png = false, width = 800, height = 600, include_ha
   }
 }
 
+function atomicWrite(dest, bytes) {
+  const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmp, bytes);
+  try {
+    renameSync(tmp, dest);
+  } catch (error) {
+    try { unlinkSync(tmp); } catch {}
+    throw error;
+  }
+}
+
+function runLispTool({ code, mode = "lisp", dry_run = true, diff = false, tolerance = 1e-6, revision: expectedRev, output_path, in_place = false, format = "" }) {
+  if (dry_run) {
+    if (output_path !== undefined || in_place) {
+      throw new Error("output_path and in_place require dry_run: false");
+    }
+    const report = doc.previewLisp(code, { mode, diff, tolerance, format });
+    return { revision, dry_run: true, ...report };
+  }
+  if (!expectedRev || expectedRev !== revision) {
+    throw new Error("Revision mismatch; pass the current revision before writing");
+  }
+  if (in_place && output_path !== undefined) {
+    throw new Error("Specify either output_path or in_place, not both");
+  }
+  if (!in_place && output_path === undefined) {
+    throw new Error("Specify output_path or in_place: true when dry_run is false");
+  }
+  if (output_path !== undefined && (!output_path || output_path.includes("\0"))) {
+    throw new Error("Invalid output_path");
+  }
+  if (in_place) {
+    const diskBytes = readFileSync(file);
+    if (revisionOf(diskBytes) !== expectedRev) {
+      throw new Error("Drawing changed on disk since startup");
+    }
+  }
+  const dest = in_place ? file : output_path;
+  const { doc: copy, ...report } = engine.runLisp(code, { data: doc.bytes(), mode, dryRun: false, format });
+  let keepCopy = false;
+  try {
+    let targetFmt = format;
+    if (!targetFmt) {
+      const lower = dest.toLowerCase();
+      if (lower.endsWith(".dwg") && !report.format.startsWith("dwg")) targetFmt = "dwg-ac32";
+      else if (lower.endsWith(".dxf") && report.format.startsWith("dwg")) targetFmt = "dxf";
+    }
+    const savedBytes = targetFmt ? copy.save(targetFmt) : copy.bytes();
+    atomicWrite(dest, savedBytes);
+    const outRevision = revisionOf(savedBytes);
+    if (in_place) {
+      doc.close();
+      doc = copy;
+      revision = outRevision;
+      baseline = null;
+      loadedKinds.clear();
+      keepCopy = true;
+    }
+    return {
+      revision: in_place ? outRevision : revision,
+      output_revision: outRevision,
+      dry_run: false,
+      saved: true,
+      output_path: dest,
+      bytes_written: savedBytes.length,
+      ...report,
+    };
+  } finally {
+    if (!keepCopy) copy.close();
+  }
+}
+
 function invoke(name, args = {}) {
   const schema = tools.find(t => t.name === name)?.inputSchema;
   if (!schema || !args || typeof args !== "object" || Array.isArray(args) ||
@@ -462,6 +554,7 @@ function invoke(name, args = {}) {
     : name === "preview" ? preview(args)
     : name === "entities" ? entities(args)
     : name === "solve_constraints" ? solveConstraints(args)
+    : name === "run_lisp" ? runLispTool(args)
     : doc[name]();
   return { content: [{ type: "text", text: JSON.stringify(output) }] };
 }

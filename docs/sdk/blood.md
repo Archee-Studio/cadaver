@@ -69,7 +69,7 @@ Import `view` from `view.js`. `await view(drawing, device)` snapshots model XY l
 
 ## MCP
 
-Run `node dist/mcp.js drawing.dwg` or the installed `cadaver-mcp drawing.dwg` over stdio. The server reads one file at startup and never writes to disk. All tools carry `readOnlyHint: true` and `openWorldHint: false`:
+Run `node dist/mcp.js drawing.dwg` or the installed `cadaver-mcp drawing.dwg` over stdio. The server reads one file at startup and keeps tools read-only (`readOnlyHint: true`, `openWorldHint: false`) except `run_lisp`, which defaults to `dry_run: true` and writes atomically only when `dry_run: false` with a matching `revision`:
 
 - `summary` and `audit` inspect version, extents, entity counts and consistency.
 - `entities` pages through entities with hex handles. Pass `compact: true` for `handle`, `type`, `layer` and `bounds`, or `fields: [...]` to project specific fields.
@@ -77,6 +77,7 @@ Run `node dist/mcp.js drawing.dwg` or the installed `cadaver-mcp drawing.dwg` ov
 - `preview` tests one edit on a temporary copy (`doc.preview(op)`), checks `revision`, returns changed handles and audit counts, then closes the copy. Pass `diff: true` for `before_extents`, `after_extents`, `extents_delta` and `diff` counts (`added`, `removed`, `modified`, `unchanged`, `max_delta`), or `compact: true` to also omit the `changes` array.
 - `solve_constraints` exposes the 2D damped LM constraint solver without modifying the drawing. It returns `status`, `converged`, `iterations`, `max_residual`, `variables`, `equations`, `rank`, `dof`, `components`, `over_constrained` and proposed coordinates (default `changed_only: true`; pass `changed_only: false` for all referenced entities).
 - `draft_preview` builds a drawing spec array via `engine.draft(spec)` in memory, returns summary and audit status (plus optional `include_handles` and `include_audit_issues`), optionally renders a PNG preview (`png: true`, `width`, `height`), and closes the draft immediately.
+- `run_lisp` executes AutoLISP or `.scr` scripts (`mode: "lisp" | "script"`). Defaults to `dry_run: true` (optional `diff: true`) and returns `result`, `output`, `entities`, `layers`, `created`, `modified`, `deleted` and `dirty`. Passing `dry_run: false` with the current `revision` and either `output_path` or `in_place: true` writes atomically.
 - `png` plots the open drawing.
 
 Allow two drawings in the Wasm budget (`maxDrawings: 2`) for `preview` and `draft_preview`. Use the [CLI](../io/files.md) to write a copy to disk.

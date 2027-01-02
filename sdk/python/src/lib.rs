@@ -4,9 +4,9 @@ use std::sync::Mutex;
 
 use cadaver_rs::{
     build_draft_json as rs_build_draft_json, convert_bytes as rs_convert_bytes, geom2d as rs_geom2d,
-    patch_dwg_bytes as rs_patch_dwg_bytes, thumbnail_bytes as rs_thumbnail_bytes,
-    version as rs_version, CadDocument as RsDocument, CadaverError as RsError, DrawingFormat,
-    EditOp, EditSelection, Recover,
+    patch_dwg_bytes as rs_patch_dwg_bytes, run_lisp_with as rs_run_lisp_with,
+    thumbnail_bytes as rs_thumbnail_bytes, version as rs_version, CadDocument as RsDocument,
+    CadaverError as RsError, DrawingFormat, EditOp, EditSelection, LispMode, LispOptions, Recover,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::PyRuntimeError;
@@ -206,6 +206,14 @@ fn ffi_status_err(ctx: u64, code: i32) -> RsError {
         ffi_ext::CADAVER_ERR_PARSE => RsError::Parse(msg),
         ffi_ext::CADAVER_ERR_UNSUPPORTED => RsError::Unsupported(msg),
         _ => RsError::Internal(msg),
+    }
+}
+
+fn parse_lisp_mode(mode: &str) -> PyResult<LispMode> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "" | "lisp" => Ok(LispMode::Lisp),
+        "script" | "scr" => Ok(LispMode::Script),
+        other => Err(CadaverError::new_err(format!("unknown lisp mode: {other}"))),
     }
 }
 
@@ -658,6 +666,45 @@ impl CadDocument {
         json_bytes_to_py(py, &out)
     }
 
+    #[pyo3(signature = (code, *, mode="lisp", dry_run=false, format=None, name=None))]
+    fn run_lisp(
+        &self,
+        py: Python<'_>,
+        code: &str,
+        mode: &str,
+        dry_run: bool,
+        format: Option<String>,
+        name: Option<String>,
+    ) -> PyResult<Py<PyAny>> {
+        let opts = LispOptions {
+            mode: parse_lisp_mode(mode)?,
+            name,
+            dry_run,
+            format,
+        };
+        let result = self.with_doc_mut(py, |doc| doc.run_lisp_with(code, &opts))?;
+        serde_to_py(py, &result)
+    }
+
+    #[pyo3(signature = (script, *, dry_run=false, format=None, name=None))]
+    fn run_script(
+        &self,
+        py: Python<'_>,
+        script: &str,
+        dry_run: bool,
+        format: Option<String>,
+        name: Option<String>,
+    ) -> PyResult<Py<PyAny>> {
+        let opts = LispOptions {
+            mode: LispMode::Script,
+            name,
+            dry_run,
+            format,
+        };
+        let result = self.with_doc_mut(py, |doc| doc.run_lisp_with(script, &opts))?;
+        serde_to_py(py, &result)
+    }
+
     fn __repr__(&self) -> String {
         match self.inner.lock() {
             Ok(guard) => format!(
@@ -771,6 +818,53 @@ fn geom2d(py: Python<'_>, request_json: JsonInput<'_>) -> PyResult<Py<PyAny>> {
     json_bytes_to_py(py, &out)
 }
 
+#[pyfunction]
+#[pyo3(signature = (code, data=None, *, mode="lisp", dry_run=false, format=None, name=None))]
+fn run_lisp(
+    py: Python<'_>,
+    code: &str,
+    data: Option<&[u8]>,
+    mode: &str,
+    dry_run: bool,
+    format: Option<String>,
+    name: Option<String>,
+) -> PyResult<(Option<CadDocument>, Py<PyAny>)> {
+    let opts = LispOptions {
+        mode: parse_lisp_mode(mode)?,
+        name,
+        dry_run,
+        format,
+    };
+    let (doc, result) = py
+        .detach(|| rs_run_lisp_with(data, code, &opts))
+        .map_err(to_py_err)?;
+    let report = serde_to_py(py, &result)?;
+    Ok((doc.map(CadDocument::from_rs), report))
+}
+
+#[pyfunction]
+#[pyo3(signature = (script, data=None, *, dry_run=false, format=None, name=None))]
+fn run_script(
+    py: Python<'_>,
+    script: &str,
+    data: Option<&[u8]>,
+    dry_run: bool,
+    format: Option<String>,
+    name: Option<String>,
+) -> PyResult<(Option<CadDocument>, Py<PyAny>)> {
+    let opts = LispOptions {
+        mode: LispMode::Script,
+        name,
+        dry_run,
+        format,
+    };
+    let (doc, result) = py
+        .detach(|| rs_run_lisp_with(data, script, &opts))
+        .map_err(to_py_err)?;
+    let report = serde_to_py(py, &result)?;
+    Ok((doc.map(CadDocument::from_rs), report))
+}
+
 #[pymodule]
 fn _cadaver(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("CadaverError", py.get_type::<CadaverError>())?;
@@ -784,5 +878,7 @@ fn _cadaver(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(thumbnail_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(build_draft, m)?)?;
     m.add_function(wrap_pyfunction!(geom2d, m)?)?;
+    m.add_function(wrap_pyfunction!(run_lisp, m)?)?;
+    m.add_function(wrap_pyfunction!(run_script, m)?)?;
     Ok(())
 }

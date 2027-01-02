@@ -8,6 +8,8 @@ from ._cadaver import (
     open_bytes,
     patch_dwg_move,
     recover_bytes,
+    run_lisp,
+    run_script,
     thumbnail_bytes,
     version,
 )
@@ -27,6 +29,8 @@ __all__ = [
     "open_bytes",
     "patch_dwg_move",
     "recover_bytes",
+    "run_lisp",
+    "run_script",
     "thumbnail_bytes",
     "version",
 ]

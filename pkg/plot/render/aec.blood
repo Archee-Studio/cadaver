@@ -1,0 +1,995 @@
+namespace plot.render
+
+@derive(Copy, Eq)
+enum AecKind {
+    Wall,
+    Door,
+    Window,
+    Opening,
+    Slab,
+    Roof,
+    Stair,
+    Space,
+    ScheduleTable,
+    TinSurface,
+    Alignment,
+    Profile,
+    ProfileView,
+    Parcel,
+    Pipe,
+    Structure,
+    Other,
+}
+
+struct AecIndex {
+    kinds: Map<u64, AecKind>
+    hosts: Map<u64, Vec<u64>>
+    has_any: bool = false
+}
+
+struct AecLabel {
+    pos: model.types.Vec3
+    height: f64
+    width: f64
+    text: str
+}
+
+priv fn classify_aec_name(dxf: str, cpp: str) -> AecKind {
+    let du = std.text.ascii_upper_str(dxf)
+    let cu = std.text.ascii_upper_str(cpp)
+    if du == "AEC_WALL" || cu == "AECDBWALL" { return .Wall }
+    if du == "AEC_DOOR" || cu == "AECDBDOOR" { return .Door }
+    if du == "AEC_WINDOW" || cu == "AECDBWINDOW" { return .Window }
+    if du == "AEC_OPENING" || cu == "AECDBOPENING" { return .Opening }
+    if du == "AEC_SLAB" || cu == "AECDBSLAB" { return .Slab }
+    if du == "AEC_ROOF" || du == "AEC_ROOFSLAB" || cu == "AECDBROOF" || cu == "AECDBROOFSLAB" { return .Roof }
+    if du == "AEC_STAIR" || cu == "AECDBSTAIR" { return .Stair }
+    if du == "AEC_SPACE" || cu == "AECDBSPACE" { return .Space }
+    if du == "AEC_SCHEDULE_TABLE" || cu == "AECDBSCHEDULETABLE" { return .ScheduleTable }
+    if du == "AECC_TIN_SURFACE" || du == "AECC_GRID_SURFACE" || cu == "AECCDBSURFACETIN" || cu == "AECCDBSURFACEGRID" { return .TinSurface }
+    if du == "AECC_ALIGNMENT" || cu == "AECCDBALIGNMENT" { return .Alignment }
+    if du == "AECC_PROFILE" || cu == "AECCDBVALIGNMENT" { return .Profile }
+    if du == "AECC_PROFILE_VIEW" || cu == "AECCDBGRAPHPROFILE" { return .ProfileView }
+    if du == "AECC_PARCEL" || cu == "AECCDBFACE" { return .Parcel }
+    if du == "AECC_PIPE" || du == "AECC_PRESSUREPIPE" || cu == "AECCDBPIPE" || cu == "AECCDBPRESSUREPIPE" { return .Pipe }
+    if du == "AECC_STRUCTURE" || cu == "AECCDBSTRUCTURE" { return .Structure }
+    .Other
+}
+
+fn build_aec_index(e: model.extended.Entities) -> AecIndex {
+    let idx = AecIndex { kinds: Map.new<u64, AecKind>(), hosts: Map.new<u64, Vec<u64>>() }
+    if e.unread.is_empty() || e.unread_classes.is_empty() { return move idx }
+    let nclasses = e.unread_classes.len()
+    let wall_handles = Set.new<u64>()
+    let anchors = Vec.new<u64>()
+    let i = 0u64
+    while i < e.unread.len() {
+        let u = e.unread[i]
+        if u.handle != 0u64 && u.class_id >= 500i32 {
+            let slot = (u.class_id - 500i32).to_u64()
+            if slot < nclasses {
+                let cls = e.unread_classes[slot]
+                let kind = classify_aec_name(cls.dxf, cls.cpp)
+                if kind != .Other {
+                    idx.kinds.insert(u.handle, kind)
+                    idx.has_any = true
+                    if kind == .Wall { let _ = wall_handles.insert(u.handle) }
+                } else {
+                    let du = std.text.ascii_upper_str(cls.dxf)
+                    if du == "AEC_ANCHOR_OPENINGBASETOWALL" { anchors.push(i) }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    for ai in anchors {
+        let a = e.unread[ai]
+        if a.owner == 0u64 { continue }
+        let matched = Vec.new<u64>()
+        for r in a.references {
+            if r.handle != 0u64 && wall_handles.contains(r.handle) {
+                matched.push(r.handle)
+            }
+        }
+        if !matched.is_empty() { idx.hosts.insert(a.owner, move matched) }
+    }
+    move idx
+}
+
+priv fn dim_rgba(rgba: u32, alpha: u32) -> u32 {
+    let a = if alpha > 255u32 { 255u32 } else { alpha }
+    (rgba & 0xFFFFFF00u32) | a
+}
+
+priv fn plan_seg3(a: model.types.Vec3, b: model.types.Vec3, rgba: u32, mut out: Scene) {
+    if std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(b.x) && std.f64.is_finite(b.y) {
+        out.world_segment(a, b, rgba)
+    }
+}
+
+priv fn plan_seg2(ax: f64, ay: f64, bx: f64, by: f64, rgba: u32, mut out: Scene) {
+    if std.f64.is_finite(ax) && std.f64.is_finite(ay) && std.f64.is_finite(bx) && std.f64.is_finite(by) {
+        out.push_segment(ax, ay, bx, by, rgba)
+    }
+}
+
+priv fn plan_arc2(cx: f64, cy: f64, r: f64, start: f64, sweep: f64, n: u64, rgba: u32, mut out: Scene) {
+    if !(r > 0.0) || !std.f64.is_finite(r) || n == 0u64 { return }
+    let last_x = cx
+    let last_y = cy
+    let i = 0u64
+    while i <= n {
+        let (sn, cs) = std.f64.sin_cos(start + sweep * i.to_f64() / n.to_f64())
+        let px = cx + r * cs
+        let py = cy + r * sn
+        if i > 0u64 { plan_seg2(last_x, last_y, px, py, rgba, mut out) }
+        last_x = px
+        last_y = py
+        i = i + 1u64
+    }
+}
+
+priv fn plan_circle2(cx: f64, cy: f64, r: f64, rgba: u32, mut out: Scene) {
+    plan_arc2(cx, cy, r, 0.0, TAU, 24u64, rgba, mut out)
+}
+
+priv fn ring_bounds(pts: [model.types.Vec2]) -> Option<(f64, f64, f64, f64)> {
+    if pts.is_empty() { return .None }
+    let min_x = pts[0u64].x
+    let max_x = pts[0u64].x
+    let min_y = pts[0u64].y
+    let max_y = pts[0u64].y
+    for p in pts {
+        if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) { continue }
+        min_x = std.f64.min(min_x, p.x)
+        max_x = std.f64.max(max_x, p.x)
+        min_y = std.f64.min(min_y, p.y)
+        max_y = std.f64.max(max_y, p.y)
+    }
+    if !(max_x >= min_x && max_y >= min_y) { return .None }
+    .Some((min_x, min_y, max_x, max_y))
+}
+
+priv fn point_in_ring(x: f64, y: f64, pts: [model.types.Vec2]) -> bool {
+    let n = pts.len()
+    if n < 3u64 { return false }
+    let inside = false
+    let i = 0u64
+    let j = n - 1u64
+    while i < n {
+        let xi = pts[i].x
+        let yi = pts[i].y
+        let xj = pts[j].x
+        let yj = pts[j].y
+        let straddles = (yi > y) != (yj > y)
+        if straddles && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+            inside = !inside
+        }
+        j = i
+        i = i + 1u64
+    }
+    inside
+}
+
+priv fn polygon_area_centroid(pts: [model.types.Vec2]) -> (f64, model.types.Vec2) {
+    let n = pts.len()
+    if n < 3u64 {
+        let b = ring_bounds(pts) ?? return (0.0, model.types.Vec2 {})
+        return (0.0, model.types.Vec2 { x: (b.0 + b.2) * 0.5, y: (b.1 + b.3) * 0.5 })
+    }
+    let signed2 = 0.0
+    let cx = 0.0
+    let cy = 0.0
+    let i = 0u64
+    while i < n {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % n]
+        let cross = a.x * b.y - b.x * a.y
+        signed2 = signed2 + cross
+        cx = cx + (a.x + b.x) * cross
+        cy = cy + (a.y + b.y) * cross
+        i = i + 1u64
+    }
+    let area = std.f64.abs(signed2) * 0.5
+    if area > 1e-12 {
+        let center = model.types.Vec2 { x: cx / (3.0 * signed2), y: cy / (3.0 * signed2) }
+        if point_in_ring(center.x, center.y, pts) { return (area, center) }
+    }
+    let b = ring_bounds(pts) ?? return (area, pts[0u64])
+    (area, model.types.Vec2 { x: (b.0 + b.2) * 0.5, y: (b.1 + b.3) * 0.5 })
+}
+
+priv fn hatch_ring(pts: [model.types.Vec2], spacing: f64, angle: f64, rgba: u32, mut out: Scene) {
+    let n = pts.len()
+    if n < 3u64 || !(spacing > 1e-9) { return }
+    let (sn, cs) = std.f64.sin_cos(angle)
+    let rot_pts = Vec.with_capacity<model.types.Vec2>(n)
+    let min_v = 1e308
+    let max_v = -1e308
+    for p in pts {
+        let u = p.x * cs + p.y * sn
+        let v = 0.0 - p.x * sn + p.y * cs
+        if !std.f64.is_finite(u) || !std.f64.is_finite(v) { return }
+        rot_pts.push(model.types.Vec2 { x: u, y: v })
+        min_v = std.f64.min(min_v, v)
+        max_v = std.f64.max(max_v, v)
+    }
+    let span = max_v - min_v
+    if !(span > spacing * 0.5) { return }
+    let step = spacing
+    if span / step > 64.0 { step = span / 64.0 }
+    let v = min_v + step * 0.5
+    let lines = 0u64
+    let hits = Vec.new<f64>()
+    while v < max_v && lines < 96u64 {
+        hits.clear()
+        let i = 0u64
+        while i < n {
+            let a = rot_pts[i]
+            let b = rot_pts[(i + 1u64) % n]
+            let straddles = (a.y <= v && b.y > v) || (b.y <= v && a.y > v)
+            if straddles {
+                let t = (v - a.y) / (b.y - a.y)
+                hits.push(a.x + t * (b.x - a.x))
+            }
+            i = i + 1u64
+        }
+        hits.sort()
+        let k = 0u64
+        while k + 1u64 < hits.len() {
+            let u0 = hits[k]
+            let u1 = hits[k + 1u64]
+            if u1 - u0 > 1e-9 {
+                let x0 = u0 * cs - v * sn
+                let y0 = u0 * sn + v * cs
+                let x1 = u1 * cs - v * sn
+                let y1 = u1 * sn + v * cs
+                plan_seg2(x0, y0, x1, y1, rgba, mut out)
+            }
+            k = k + 2u64
+        }
+        v = v + step
+        lines = lines + 1u64
+    }
+}
+
+priv fn push_fixed_2(mut b: std.text.Builder, value: f64) {
+    let av = if std.f64.is_finite(value) && value > 0.0 { value } else { 0.0 }
+    let scaled = std.f64.round(av * 100.0).to_u64()
+    let whole = scaled / 100u64
+    let frac = scaled % 100u64
+    b.push_str("${whole}.")
+    if frac < 10u64 { b.push_str("0") }
+    b.push_str("${frac}")
+}
+
+priv fn format_area_tag(area: f64) -> str {
+    let b = std.text.Builder.with_capacity(24u64)
+    push_fixed_2(mut b, area)
+    b.push_str(" sq")
+    b.finish()
+}
+
+priv fn format_station(sta: f64) -> str {
+    let sign = if sta < 0.0 { "-" } else { "" }
+    let av = std.f64.abs(sta)
+    let total = std.f64.round(av).to_u64()
+    let hundreds = total / 100u64
+    let rem = total % 100u64
+    let pad = if rem < 10u64 { "0" } else { "" }
+    "$sign$hundreds+$pad$rem"
+}
+
+priv fn measure_text_w(text: str, height: f64, width_factor: f64) -> f64 {
+    if text == "" || !(height > 0.0) { return 0.0 }
+    let local = Scene.new()
+    plot.shx.stroke_text(text, 0.0, 0.0, height, 0.0, if width_factor > 0.0 { width_factor } else { 1.0 }, 0u32, mut local)
+}
+
+priv fn stroke_centered_text(text: str, cx: f64, cy: f64, height: f64, max_w: f64, rgba: u32, mut out: Scene) {
+    if text == "" || !(height > 0.0) { return }
+    let h = height
+    let w = measure_text_w(text, h, 1.0)
+    if max_w > 0.0 && w > max_w && w > 1e-9 {
+        let ratio = max_w / w
+        h = std.f64.max(h * ratio, height * 0.25)
+        w = measure_text_w(text, h, 1.0)
+    }
+    let _ = plot.shx.stroke_text(text, cx - w * 0.5, cy - h * 0.5, h, 0.0, 1.0, rgba, mut out)
+}
+
+priv fn stroke_left_text(text: str, x: f64, cy: f64, height: f64, max_w: f64, rgba: u32, mut out: Scene) {
+    if text == "" || !(height > 0.0) { return }
+    let h = height
+    let w = measure_text_w(text, h, 1.0)
+    if max_w > 0.0 && w > max_w && w > 1e-9 {
+        let ratio = max_w / w
+        h = std.f64.max(h * ratio, height * 0.25)
+    }
+    let _ = plot.shx.stroke_text(text, x, cy - h * 0.5, h, 0.0, 1.0, rgba, mut out)
+}
+
+fn clip_wall_spans(length: f64, openings: [(f64, f64)]) -> Vec<(f64, f64)> {
+    let out = Vec.new<(f64, f64)>()
+    if !(length > 1e-6) { return move out }
+    let cuts = Vec.new<(f64, f64)>()
+    for span in openings {
+        let a = std.f64.max(0.0, std.f64.min(span.0, span.1))
+        let b = std.f64.min(length, std.f64.max(span.0, span.1))
+        if b - a > 1e-5 { cuts.push((a, b)) }
+    }
+    if cuts.is_empty() {
+        out.push((0.0, length))
+        return move out
+    }
+    let i = 1u64
+    while i < cuts.len() {
+        let cur = cuts[i]
+        let j = i
+        while j > 0u64 && cuts[j - 1u64].0 > cur.0 {
+            cuts[j] = cuts[j - 1u64]
+            j = j - 1u64
+        }
+        cuts[j] = cur
+        i = i + 1u64
+    }
+    let cursor = 0.0
+    for c in cuts {
+        if c.0 > cursor + 1e-4 {
+            out.push((cursor, c.0))
+        }
+        if c.1 > cursor { cursor = c.1 }
+    }
+    if cursor < length - 1e-4 {
+        out.push((cursor, length))
+    }
+    move out
+}
+
+fn draw_wall_clipped(
+    start: model.types.Vec3, end: model.types.Vec3, right: f64, left: f64,
+    openings: [(f64, f64)], rgba: u32, mut out: Scene,
+) {
+    let dx = end.x - start.x
+    let dy = end.y - start.y
+    let length = std.f64.sqrt(dx * dx + dy * dy)
+    if !(length > 1e-9) { return }
+    let ux = dx / length
+    let uy = dy / length
+    let sx = 0.0 - uy
+    let sy = ux
+    let spans = clip_wall_spans(length, openings)
+    for sp in spans {
+        let r0 = model.types.Vec3 { x: start.x + ux * sp.0 + sx * right, y: start.y + uy * sp.0 + sy * right, z: start.z }
+        let r1 = model.types.Vec3 { x: start.x + ux * sp.1 + sx * right, y: start.y + uy * sp.1 + sy * right, z: start.z }
+        let l1 = model.types.Vec3 { x: start.x + ux * sp.1 + sx * left, y: start.y + uy * sp.1 + sy * left, z: start.z }
+        let l0 = model.types.Vec3 { x: start.x + ux * sp.0 + sx * left, y: start.y + uy * sp.0 + sy * left, z: start.z }
+        plan_seg3(r0, r1, rgba, mut out)
+        plan_seg3(l0, l1, rgba, mut out)
+        plan_seg3(r0, l0, rgba, mut out)
+        plan_seg3(r1, l1, rgba, mut out)
+    }
+}
+
+fn draw_wall_rings(rings: [Vec<model.types.Vec2>], rgba: u32, mut out: Scene) {
+    for ring in rings {
+        let n = ring.len()
+        if n < 3u64 { continue }
+        let i = 0u64
+        while i < n {
+            let a = ring[i]
+            let b = ring[(i + 1u64) % n]
+            plan_seg2(a.x, a.y, b.x, b.y, rgba, mut out)
+            i = i + 1u64
+        }
+    }
+}
+
+fn draw_door_plan(g: model.extended.Gap, rgba: u32, mut out: Scene) {
+    if !(g.width > 1e-6) { return }
+    let half = g.depth * 0.5
+    let lo_a = shifted(g.origin, g.across, 0.0 - half)
+    let hi_a = shifted(g.origin, g.across, half)
+    let end = shifted(g.origin, g.along, g.width)
+    let lo_b = shifted(end, g.across, 0.0 - half)
+    let hi_b = shifted(end, g.across, half)
+    plan_seg3(lo_a, hi_a, rgba, mut out)
+    plan_seg3(lo_b, hi_b, rgba, mut out)
+    let hinge = hi_a
+    let leaf_t = std.f64.max(std.f64.min(g.width * 0.05, g.depth * 0.45), g.width * 0.025)
+    let leaf_tip = shifted(hinge, g.across, g.width)
+    let leaf_in_base = shifted(hinge, g.along, leaf_t)
+    let leaf_in_tip = shifted(leaf_tip, g.along, leaf_t)
+    plan_seg3(hinge, leaf_tip, rgba, mut out)
+    plan_seg3(leaf_in_base, leaf_in_tip, rgba, mut out)
+    plan_seg3(leaf_tip, leaf_in_tip, rgba, mut out)
+    plan_seg3(hinge, leaf_in_base, rgba, mut out)
+    let n = 24u64
+    let last = shifted(hinge, g.along, g.width)
+    let i = 1u64
+    while i <= n {
+        let (sn, cs) = std.f64.sin_cos(1.5707963267948966 * i.to_f64() / n.to_f64())
+        let pt = shifted(shifted(hinge, g.along, g.width * cs), g.across, g.width * sn)
+        plan_seg3(last, pt, dim_rgba(rgba, 210u32), mut out)
+        last = pt
+        i = i + 1u64
+    }
+}
+
+fn draw_window_plan(g: model.extended.Gap, rgba: u32, mut out: Scene) {
+    if !(g.width > 1e-6) { return }
+    let half = g.depth * 0.5
+    let end = shifted(g.origin, g.along, g.width)
+    let lo_a = shifted(g.origin, g.across, 0.0 - half)
+    let hi_a = shifted(g.origin, g.across, half)
+    let lo_b = shifted(end, g.across, 0.0 - half)
+    let hi_b = shifted(end, g.across, half)
+    plan_seg3(lo_a, hi_a, rgba, mut out)
+    plan_seg3(lo_b, hi_b, rgba, mut out)
+    plan_seg3(lo_a, lo_b, rgba, mut out)
+    plan_seg3(hi_a, hi_b, rgba, mut out)
+    let frame_w = std.f64.min(g.width * 0.04, g.depth * 0.35)
+    if frame_w > 1e-5 && frame_w * 2.5 < g.width {
+        let fa = shifted(g.origin, g.along, frame_w)
+        let fb = shifted(end, g.along, 0.0 - frame_w)
+        plan_seg3(shifted(fa, g.across, 0.0 - half), shifted(fa, g.across, half), rgba, mut out)
+        plan_seg3(shifted(fb, g.across, 0.0 - half), shifted(fb, g.across, half), rgba, mut out)
+        let g0 = shifted(fa, g.across, 0.0 - g.depth * 0.12)
+        let g1 = shifted(fb, g.across, 0.0 - g.depth * 0.12)
+        let g2 = shifted(fa, g.across, g.depth * 0.12)
+        let g3 = shifted(fb, g.across, g.depth * 0.12)
+        let glass_rgba = dim_rgba(rgba, 220u32)
+        plan_seg3(g0, g1, glass_rgba, mut out)
+        plan_seg3(g2, g3, glass_rgba, mut out)
+        plan_seg3(fa, fb, glass_rgba, mut out)
+    } else {
+        plan_seg3(g.origin, end, dim_rgba(rgba, 220u32), mut out)
+    }
+}
+
+fn draw_opening_plan(g: model.extended.Gap, rgba: u32, mut out: Scene) {
+    if !(g.width > 1e-6) { return }
+    let half = g.depth * 0.5
+    let end = shifted(g.origin, g.along, g.width)
+    let lo_a = shifted(g.origin, g.across, 0.0 - half)
+    let hi_a = shifted(g.origin, g.across, half)
+    let lo_b = shifted(end, g.across, 0.0 - half)
+    let hi_b = shifted(end, g.across, half)
+    plan_seg3(lo_a, hi_a, rgba, mut out)
+    plan_seg3(lo_b, hi_b, rgba, mut out)
+    let dash_rgba = dim_rgba(rgba, 110u32)
+    let segs = 7u64
+    let i = 0u64
+    while i < segs {
+        if i % 2u64 == 0u64 {
+            let t0 = i.to_f64() / segs.to_f64()
+            let t1 = (i + 1u64).to_f64() / segs.to_f64()
+            plan_seg3(shifted(lo_a, g.along, g.width * t0), shifted(lo_a, g.along, g.width * t1), dash_rgba, mut out)
+            plan_seg3(shifted(hi_a, g.along, g.width * t0), shifted(hi_a, g.along, g.width * t1), dash_rgba, mut out)
+        }
+        i = i + 1u64
+    }
+}
+
+fn draw_stair_plan(
+    origin: model.types.Vec3, along: model.types.Vec3, across: model.types.Vec3,
+    run: f64, width: f64, height: f64, rgba: u32, mut out: Scene,
+) {
+    if !(run > 1e-6) || !(width > 1e-6) { return }
+    let half = width * 0.5
+    let end = shifted(origin, along, run)
+    let p0 = shifted(origin, across, 0.0 - half)
+    let p1 = shifted(end, across, 0.0 - half)
+    let p2 = shifted(end, across, half)
+    let p3 = shifted(origin, across, half)
+    plan_seg3(p0, p1, rgba, mut out)
+    plan_seg3(p1, p2, rgba, mut out)
+    plan_seg3(p2, p3, rgba, mut out)
+    plan_seg3(p3, p0, rgba, mut out)
+    let n = count(height / 175.0, 2u64, 64u64)
+    let i = 1u64
+    while i < n {
+        let at = shifted(origin, along, run * i.to_f64() / n.to_f64())
+        plan_seg3(shifted(at, across, 0.0 - half), shifted(at, across, half), dim_rgba(rgba, 210u32), mut out)
+        i = i + 1u64
+    }
+    let arrow_start = shifted(origin, along, run * 0.08)
+    let arrow_tip = shifted(origin, along, run * 0.90)
+    plan_seg3(arrow_start, arrow_tip, rgba, mut out)
+    let dot_r = std.f64.min(width * 0.06, run * 0.03)
+    plan_circle2(arrow_start.x, arrow_start.y, dot_r, rgba, mut out)
+    let head_len = std.f64.min(width * 0.25, run * 0.14)
+    let head_w = head_len * 0.55
+    let head_base = shifted(arrow_tip, along, 0.0 - head_len)
+    plan_seg3(arrow_tip, shifted(head_base, across, head_w), rgba, mut out)
+    plan_seg3(arrow_tip, shifted(head_base, across, 0.0 - head_w), rgba, mut out)
+}
+
+priv fn push_ring_from_vec3(pts: [model.types.Vec3], m: model.transform.Mat4, mut rings: Vec<Vec<model.types.Vec2>>) {
+    if pts.len() < 3u64 { return }
+    let ring = Vec.with_capacity<model.types.Vec2>(pts.len())
+    for p in pts {
+        let w = m.transform_point(p)
+        if !std.f64.is_finite(w.x) || !std.f64.is_finite(w.y) { return }
+        if !ring.is_empty() {
+            let prev = ring[ring.len() - 1u64]
+            if std.f64.abs(prev.x - w.x) < 1e-7 && std.f64.abs(prev.y - w.y) < 1e-7 { continue }
+        }
+        ring.push(model.types.Vec2 { x: w.x, y: w.y })
+    }
+    if ring.len() >= 2u64 {
+        let first = ring[0u64]
+        let last = ring[ring.len() - 1u64]
+        if std.f64.abs(first.x - last.x) < 1e-7 && std.f64.abs(first.y - last.y) < 1e-7 {
+            let _ = ring.pop() ?? model.types.Vec2 {}
+        }
+    }
+    if ring.len() >= 3u64 { rings.push(move ring) }
+}
+
+priv fn push_ring_from_lw(data: [u8], m: model.transform.Mat4, mut rings: Vec<Vec<model.types.Vec2>>) {
+    let path = model.preview.LwPath.decode(data) ?? return
+    if path.points.len() < 3u64 { return }
+    let z = path.elevation ?? 0.0
+    let normal = path.extrusion ?? model.types.Vec3.z_axis()
+    let basis = m.mul(model.transform.Mat4.from_mat3(model.transform.Mat3.arbitrary_axis(normal)))
+    let pts = Vec.with_capacity<model.types.Vec3>(path.points.len())
+    for p in path.points {
+        pts.push(basis.transform_point(model.types.Vec3 { x: p.x, y: p.y, z }))
+    }
+    push_ring_from_vec3(pts.view_of(), model.transform.Mat4.identity(), mut rings)
+}
+
+fn extract_proxy_rings(graphics: [u8]) -> Vec<Vec<model.types.Vec2>> {
+    let rings = Vec.new<Vec<model.types.Vec2>>()
+    if graphics.len() < 8u64 { return move rings }
+    let m = model.transform.Mat4.identity()
+    let stack = Vec.new<model.transform.Mat4>()
+    let ops = model.preview.Cursor.new(graphics)
+    while true {
+        let op = ops.next(graphics) ?? break
+        if op is .Polygon { points } { push_ring_from_vec3(points.view_of(), m, mut rings) }
+        else if op is .Polyline { points } { push_ring_from_vec3(points.view_of(), m, mut rings) }
+        else if op is .PolylineWithNormal { vertices, normal: _ } { push_ring_from_vec3(vertices.view_of(), m, mut rings) }
+        else if op is .LwPolyline { data } { push_ring_from_lw(data.view_of(), m, mut rings) }
+        else if op is .PushTransform { matrix } {
+            stack.push(m.clone())
+            m = m.mul(model.transform.Mat4 {
+                m00: matrix[0], m01: matrix[1], m02: matrix[2], m03: matrix[3],
+                m10: matrix[4], m11: matrix[5], m12: matrix[6], m13: matrix[7],
+                m20: matrix[8], m21: matrix[9], m22: matrix[10], m23: matrix[11],
+                m30: matrix[12], m31: matrix[13], m32: matrix[14], m33: matrix[15],
+            })
+        } else if op is .PopTransform { m = stack.pop() ?? model.transform.Mat4.identity() }
+    }
+    move rings
+}
+
+fn extract_proxy_labels(graphics: [u8]) -> Vec<AecLabel> {
+    let labels = Vec.new<AecLabel>()
+    if graphics.len() < 8u64 { return move labels }
+    let m = model.transform.Mat4.identity()
+    let stack = Vec.new<model.transform.Mat4>()
+    let ops = model.preview.Cursor.new(graphics)
+    while true {
+        let op = ops.next(graphics) ?? break
+        if op is .UnicodeText { position, normal: _, direction: _, height, width_factor, oblique_angle: _, text } {
+            if std.text.trim(text) != "" && std.f64.is_finite(height) && height > 0.0 {
+                let p = m.transform_point(position)
+                labels.push(AecLabel { pos: p, height, width: if width_factor > 0.0 { width_factor } else { 1.0 }, text: text.clone() })
+            }
+        } else if op is .StyledUnicodeText { position, normal: _, direction: _, height, width_factor, oblique_angle: _, text } {
+            if std.text.trim(text) != "" && std.f64.is_finite(height) && height > 0.0 {
+                let p = m.transform_point(position)
+                labels.push(AecLabel { pos: p, height, width: if width_factor > 0.0 { width_factor } else { 1.0 }, text: text.clone() })
+            }
+        } else if op is .LegacyText { position, normal: _, direction: _, height, width_factor, oblique_angle: _, text, styled: _ } {
+            let value = std.text.from_utf8_slice(text.view_of()) ?? ""
+            if std.text.trim(value) != "" && std.f64.is_finite(height) && height > 0.0 {
+                let p = m.transform_point(position)
+                labels.push(AecLabel { pos: p, height, width: if width_factor > 0.0 { width_factor } else { 1.0 }, text: value.clone() })
+            }
+        } else if op is .PushTransform { matrix } {
+            stack.push(m.clone())
+            m = m.mul(model.transform.Mat4 {
+                m00: matrix[0], m01: matrix[1], m02: matrix[2], m03: matrix[3],
+                m10: matrix[4], m11: matrix[5], m12: matrix[6], m13: matrix[7],
+                m20: matrix[8], m21: matrix[9], m22: matrix[10], m23: matrix[11],
+                m30: matrix[12], m31: matrix[13], m32: matrix[14], m33: matrix[15],
+            })
+        } else if op is .PopTransform { m = stack.pop() ?? model.transform.Mat4.identity() }
+    }
+    move labels
+}
+
+fn extract_proxy_gap(graphics: [u8]) -> Option<model.extended.Gap> {
+    let rings = extract_proxy_rings(graphics)
+    if rings.is_empty() { return .None }
+    let min_x = 1e308
+    let max_x = -1e308
+    let min_y = 1e308
+    let max_y = -1e308
+    for r in rings {
+        let b = ring_bounds(r.view_of()) ?? continue
+        min_x = std.f64.min(min_x, b.0)
+        min_y = std.f64.min(min_y, b.1)
+        max_x = std.f64.max(max_x, b.2)
+        max_y = std.f64.max(max_y, b.3)
+    }
+    let sx = max_x - min_x
+    let sy = max_y - min_y
+    if !(sx > 1e-6) || !(sy > 1e-6) || !std.f64.is_finite(sx) || !std.f64.is_finite(sy) { return .None }
+    let cx = (min_x + max_x) * 0.5
+    let cy = (min_y + max_y) * 0.5
+    if sx >= sy {
+        .Some(model.extended.Gap {
+            origin: model.types.Vec3 { x: min_x, y: cy, z: 0.0 },
+            along: model.types.Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+            across: model.types.Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+            width: sx, height: 0.0, depth: sy,
+        })
+    } else {
+        .Some(model.extended.Gap {
+            origin: model.types.Vec3 { x: cx, y: min_y, z: 0.0 },
+            along: model.types.Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+            across: model.types.Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+            width: sy, height: 0.0, depth: sx,
+        })
+    }
+}
+
+priv fn project_gap_to_wall(
+    start: model.types.Vec3, ux: f64, uy: f64, length: f64, wall_half: f64, g: model.extended.Gap,
+) -> Option<(f64, f64)> {
+    let dot = std.f64.abs(g.along.x * ux + g.along.y * uy)
+    if dot < 0.90 { return .None }
+    let a = g.origin
+    let b = shifted(g.origin, g.along, g.width)
+    let mx = (a.x + b.x) * 0.5 - start.x
+    let my = (a.y + b.y) * 0.5 - start.y
+    let perp = std.f64.abs(mx * (0.0 - uy) + my * ux)
+    let tol = std.f64.max(wall_half * 1.5 + g.depth * 0.5, 1.0)
+    if perp > tol { return .None }
+    let s0 = (a.x - start.x) * ux + (a.y - start.y) * uy
+    let s1 = (b.x - start.x) * ux + (b.y - start.y) * uy
+    let lo = std.f64.min(s0, s1)
+    let hi = std.f64.max(s0, s1)
+    if hi <= 1e-4 || lo >= length - 1e-4 { return .None }
+    .Some((std.f64.max(0.0, lo), std.f64.min(length, hi)))
+}
+
+fn draw_slab_plan(graphics: [u8], roof: bool, rgba: u32, tol: f64, mut out: Scene) -> bool {
+    let rings = extract_proxy_rings(graphics)
+    if rings.is_empty() { return false }
+    let hatch_col = dim_rgba(rgba, if roof { 115u32 } else { 85u32 })
+    for r in rings {
+        let n = r.len()
+        if n < 3u64 { continue }
+        let i = 0u64
+        while i < n {
+            let a = r[i]
+            let b = r[(i + 1u64) % n]
+            plan_seg2(a.x, a.y, b.x, b.y, rgba, mut out)
+            i = i + 1u64
+        }
+        let bounds = ring_bounds(r.view_of()) ?? continue
+        let span = std.f64.max(bounds.2 - bounds.0, bounds.3 - bounds.1)
+        let spacing = std.f64.max(span / 18.0, tol * 4.0)
+        hatch_ring(r.view_of(), spacing, 0.7853981633974483, hatch_col, mut out)
+        if roof {
+            hatch_ring(r.view_of(), spacing * 1.4, -0.7853981633974483, dim_rgba(rgba, 70u32), mut out)
+        }
+    }
+    true
+}
+
+fn draw_space_plan(graphics: [u8], rgba: u32, tol: f64, mut out: Scene) -> bool {
+    let rings = extract_proxy_rings(graphics)
+    if rings.is_empty() { return false }
+    let labels = extract_proxy_labels(graphics)
+    let best_idx = 0u64
+    let best_area = -1.0
+    let i = 0u64
+    while i < rings.len() {
+        let (a, _) = polygon_area_centroid(rings[i].view_of())
+        if a > best_area { best_area = a; best_idx = i }
+        i = i + 1u64
+    }
+    for r in rings {
+        let n = r.len()
+        if n < 3u64 { continue }
+        let xs = Vec.with_capacity<f64>(n)
+        let ys = Vec.with_capacity<f64>(n)
+        let k = 0u64
+        while k < n {
+            let a = r[k]
+            let b = r[(k + 1u64) % n]
+            plan_seg2(a.x, a.y, b.x, b.y, rgba, mut out)
+            xs.push(a.x)
+            ys.push(a.y)
+            k = k + 1u64
+        }
+        plot.geom.triangulate_polygon(xs.view_of(), ys.view_of(), dim_rgba(rgba, 28u32), mut out)
+    }
+    let primary = rings[best_idx].view_of()
+    let (area, center) = polygon_area_centroid(primary)
+    let bounds = ring_bounds(primary) ?? return true
+    let bw = bounds.2 - bounds.0
+    let bh = bounds.3 - bounds.1
+    let min_dim = std.f64.min(bw, bh)
+    let text_h = std.f64.max(min_dim * 0.11, tol * 2.0)
+    let room_name = "SPACE"
+    for l in labels {
+        let t = std.text.trim(l.text)
+        if t != "" && !std.text.ascii_upper_str(t).starts_with("AECDB") {
+            room_name = t
+            break
+        }
+    }
+    let area_text = format_area_tag(area)
+    let max_w = bw * 0.78
+    stroke_centered_text(room_name, center.x, center.y + text_h * 0.75, text_h, max_w, rgba, mut out)
+    stroke_centered_text(area_text, center.x, center.y - text_h * 0.75, text_h * 0.8, max_w, dim_rgba(rgba, 215u32), mut out)
+    true
+}
+
+priv fn count_preview_lines(graphics: [u8]) -> u64 {
+    let count = 0u64
+    let ops = model.preview.Cursor.new(graphics)
+    while true {
+        let op = ops.next(graphics) ?? break
+        if op is .Polyline { .. } || op is .Polygon { .. } || op is .LwPolyline { .. } || op is .PolylineWithNormal { .. } {
+            count = count + 1u64
+        }
+    }
+    count
+}
+
+fn draw_schedule_table_plan(graphics: [u8], rgba: u32, tol: f64, mut out: Scene) -> bool {
+    let labels = extract_proxy_labels(graphics)
+    if labels.is_empty() { return false }
+    if count_preview_lines(graphics) >= 4u64 {
+        stroke_graphics(graphics, rgba, tol, mut out)
+        return true
+    }
+    let max_h = 0.0
+    for l in labels { max_h = std.f64.max(max_h, l.height) }
+    let text_h = if max_h > 1e-6 { max_h } else { 1.5 }
+    let row_tol = text_h * 0.55
+    let order = Vec.with_capacity<u64>(labels.len())
+    for i in 0u64..labels.len() { order.push(i) }
+    let i = 1u64
+    while i < order.len() {
+        let cur = order[i]
+        let cy = labels[cur].pos.y
+        let cx = labels[cur].pos.x
+        let j = i
+        while j > 0u64 {
+            let prev = order[j - 1u64]
+            let py = labels[prev].pos.y
+            let px = labels[prev].pos.x
+            let swap = if std.f64.abs(py - cy) > row_tol { cy > py } else { cx < px }
+            if !swap { break }
+            order[j] = prev
+            j = j - 1u64
+        }
+        order[j] = cur
+        i = i + 1u64
+    }
+    let rows = Vec.new<Vec<u64>>()
+    let row_ys = Vec.new<f64>()
+    let max_cols = 0u64
+    for idx in order {
+        let y = labels[idx].pos.y
+        if rows.is_empty() || std.f64.abs(row_ys[row_ys.len() - 1u64] - y) > row_tol {
+            let line = Vec.new<u64>()
+            line.push(idx)
+            rows.push(move line)
+            row_ys.push(y)
+        } else {
+            rows[rows.len() - 1u64].push(idx)
+        }
+    }
+    for r in rows { if r.len() > max_cols { max_cols = r.len() } }
+    if max_cols == 0u64 { return false }
+    let pad_x = text_h * 0.85
+    let col_w = Vec.filled<f64>(max_cols, text_h * 4.0)
+    for r in rows {
+        let c = 0u64
+        while c < r.len() {
+            let l = labels[r[c]]
+            let w = measure_text_w(l.text, text_h, l.width) + pad_x * 2.0
+            if w > col_w[c] { col_w[c] = w }
+            c = c + 1u64
+        }
+    }
+    let row_h = text_h * 2.2
+    if row_ys.len() >= 2u64 {
+        let gap = row_ys[0u64] - row_ys[1u64]
+        if gap > row_h && gap < text_h * 8.0 { row_h = gap }
+    }
+    let total_w = 0.0
+    for w in col_w { total_w = total_w + w }
+    let total_h = row_h * rows.len().to_f64()
+    let left_x = labels[rows[0u64][0u64]].pos.x - pad_x
+    let top_y = row_ys[0u64] + row_h * 0.5 + text_h * 0.5
+    let bot_y = top_y - total_h
+    let right_x = left_x + total_w
+    let grid_col = dim_rgba(rgba, 220u32)
+    plan_seg2(left_x, top_y, right_x, top_y, rgba, mut out)
+    plan_seg2(right_x, top_y, right_x, bot_y, rgba, mut out)
+    plan_seg2(right_x, bot_y, left_x, bot_y, rgba, mut out)
+    plan_seg2(left_x, bot_y, left_x, top_y, rgba, mut out)
+    let r = 0u64
+    while r < rows.len() {
+        let y_top = top_y - row_h * r.to_f64()
+        let y_bot = y_top - row_h
+        if r == 0u64 && rows.len() > 1u64 {
+            plan_seg2(left_x, y_bot, right_x, y_bot, rgba, mut out)
+            plan_seg2(left_x, y_bot - text_h * 0.14, right_x, y_bot - text_h * 0.14, rgba, mut out)
+        } else if r + 1u64 < rows.len() {
+            plan_seg2(left_x, y_bot, right_x, y_bot, grid_col, mut out)
+        }
+        let x_cur = left_x
+        let c = 0u64
+        while c < rows[r].len() {
+            let cw = col_w[c]
+            let l = labels[rows[r][c]]
+            let cy = (y_top + y_bot) * 0.5
+            if r == 0u64 {
+                stroke_centered_text(l.text, x_cur + cw * 0.5, cy, text_h, cw - pad_x, rgba, mut out)
+            } else {
+                stroke_left_text(l.text, x_cur + pad_x, cy, text_h, cw - pad_x * 1.5, rgba, mut out)
+            }
+            x_cur = x_cur + cw
+            c = c + 1u64
+        }
+        r = r + 1u64
+    }
+    let col_x = left_x
+    let ci = 0u64
+    while ci + 1u64 < max_cols {
+        col_x = col_x + col_w[ci]
+        plan_seg2(col_x, top_y, col_x, bot_y, grid_col, mut out)
+        ci = ci + 1u64
+    }
+    true
+}
+
+priv fn nice_interval(total: f64, target: f64) -> f64 {
+    let raw = total / target
+    let steps: [f64; 10] = [1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 500.0]
+    for s in steps { if s >= raw { return s } }
+    1000.0
+}
+
+fn draw_alignment_plan(graphics: [u8], base: u32, tol: f64, mut out: Scene) {
+    let labels = extract_proxy_labels(graphics)
+    let before = out.segment_count()
+    stroke_graphics(graphics, base, tol, mut out)
+    if !labels.is_empty() { return }
+    let ops = model.preview.Cursor.new(graphics)
+    let path = Vec.new<model.types.Vec2>()
+    while true {
+        let op = ops.next(graphics) ?? break
+        if op is .Polyline { points } {
+            if points.len() >= 2u64 && points.len() > path.len() {
+                path.clear()
+                for p in points { path.push(model.types.Vec2 { x: p.x, y: p.y }) }
+            }
+        }
+    }
+    if path.len() < 2u64 || out.segment_count() == before { return }
+    let total = 0.0
+    let i = 1u64
+    while i < path.len() {
+        let dx = path[i].x - path[i - 1u64].x
+        let dy = path[i].y - path[i - 1u64].y
+        total = total + std.f64.sqrt(dx * dx + dy * dy)
+        i = i + 1u64
+    }
+    if !(total > 1e-3) { return }
+    let major = nice_interval(total, 6.0)
+    let tick_len = std.f64.max(total * 0.025, 1.0)
+    let text_h = tick_len * 1.1
+    let dist = 0.0
+    let next_sta = 0.0
+    let k = 1u64
+    while k < path.len() {
+        let a = path[k - 1u64]
+        let b = path[k]
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let seg = std.f64.sqrt(dx * dx + dy * dy)
+        if seg > 1e-9 {
+            let ux = dx / seg
+            let uy = dy / seg
+            let nx = 0.0 - uy
+            let ny = ux
+            while next_sta <= dist + seg + 1e-6 {
+                let t = std.f64.max(0.0, std.f64.min(1.0, (next_sta - dist) / seg))
+                let px = a.x + dx * t
+                let py = a.y + dy * t
+                plan_seg2(px - nx * tick_len, py - ny * tick_len, px + nx * tick_len, py + ny * tick_len, base, mut out)
+                stroke_centered_text(format_station(next_sta), px + nx * (tick_len * 2.1), py + ny * (tick_len * 2.1), text_h, 0.0, base, mut out)
+                next_sta = next_sta + major
+            }
+            dist = dist + seg
+        }
+        k = k + 1u64
+    }
+}
+
+fn draw_parcel_plan(graphics: [u8], base: u32, tol: f64, mut out: Scene) {
+    let labels = extract_proxy_labels(graphics)
+    stroke_graphics(graphics, base, tol, mut out)
+    if !labels.is_empty() { return }
+    let rings = extract_proxy_rings(graphics)
+    if rings.is_empty() { return }
+    let best = 0u64
+    let best_area = -1.0
+    let i = 0u64
+    while i < rings.len() {
+        let (a, _) = polygon_area_centroid(rings[i].view_of())
+        if a > best_area { best_area = a; best = i }
+        i = i + 1u64
+    }
+    if !(best_area > 1e-3) { return }
+    let (area, center) = polygon_area_centroid(rings[best].view_of())
+    let b = ring_bounds(rings[best].view_of()) ?? return
+    let min_dim = std.f64.min(b.2 - b.0, b.3 - b.1)
+    let text_h = std.f64.max(min_dim * 0.11, tol * 2.0)
+    let max_w = (b.2 - b.0) * 0.80
+    stroke_centered_text("PARCEL", center.x, center.y + text_h * 0.82, text_h, max_w, base, mut out)
+    stroke_centered_text(format_area_tag(area), center.x, center.y - text_h * 0.82, text_h * 0.85, max_w, dim_rgba(base, 225u32), mut out)
+}
+
+fn draw_pipe_plan(graphics: [u8], base: u32, tol: f64, mut out: Scene) {
+    stroke_graphics(graphics, base, tol, mut out)
+    let ops = model.preview.Cursor.new(graphics)
+    let poly_count = 0u64
+    let p0 = model.types.Vec3 {}
+    let p1 = model.types.Vec3 {}
+    let has_seg = false
+    while true {
+        let op = ops.next(graphics) ?? break
+        if op is .Polyline { points } {
+            poly_count = poly_count + 1u64
+            if points.len() == 2u64 { p0 = points[0u64]; p1 = points[1u64]; has_seg = true }
+        }
+    }
+    if poly_count == 1u64 && has_seg {
+        let dx = p1.x - p0.x
+        let dy = p1.y - p0.y
+        let len = std.f64.sqrt(dx * dx + dy * dy)
+        if len > 1e-6 {
+            let r = std.f64.max(len * 0.025, 0.25)
+            let nx = (0.0 - dy / len) * r
+            let ny = (dx / len) * r
+            plan_seg2(p0.x + nx, p0.y + ny, p1.x + nx, p1.y + ny, base, mut out)
+            plan_seg2(p0.x - nx, p0.y - ny, p1.x - nx, p1.y - ny, base, mut out)
+            plan_seg2(p0.x + nx, p0.y + ny, p0.x - nx, p0.y - ny, base, mut out)
+            plan_seg2(p1.x + nx, p1.y + ny, p1.x - nx, p1.y - ny, base, mut out)
+        }
+    }
+}
+
+fn draw_structure_plan(graphics: [u8], base: u32, tol: f64, mut out: Scene) {
+    stroke_graphics(graphics, base, tol, mut out)
+}
+
+fn draw_aec_entity_proxy(kind: AecKind, graphics: [u8], base: u32, tol: f64, mut out: Scene) -> bool {
+    if kind == .Slab { return draw_slab_plan(graphics, false, base, tol, mut out) }
+    if kind == .Roof { return draw_slab_plan(graphics, true, base, tol, mut out) }
+    if kind == .Space { return draw_space_plan(graphics, base, tol, mut out) }
+    if kind == .ScheduleTable { return draw_schedule_table_plan(graphics, base, tol, mut out) }
+    if kind == .Alignment { draw_alignment_plan(graphics, base, tol, mut out); return true }
+    if kind == .Parcel { draw_parcel_plan(graphics, base, tol, mut out); return true }
+    if kind == .Pipe { draw_pipe_plan(graphics, base, tol, mut out); return true }
+    if kind == .Structure { draw_structure_plan(graphics, base, tol, mut out); return true }
+    if kind == .TinSurface || kind == .Profile || kind == .ProfileView {
+        stroke_graphics(graphics, base, tol, mut out)
+        return true
+    }
+    false
+}

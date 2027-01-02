@@ -2,7 +2,9 @@
 
 mod draft;
 pub mod geom2d;
+mod lisp;
 pub use draft::{DimKind, Draft, DraftOp, DraftResult, EntityStyle, PolyVertex, XDataTag};
+pub use lisp::{run_lisp, run_lisp_json, run_lisp_with, run_script, LispMode, LispOptions, LispResult};
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
