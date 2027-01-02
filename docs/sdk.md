@@ -55,7 +55,8 @@ Package {
 
 - `Drawing.audit(mut drw) -> edit.audit.Report` (loads the attached object map automatically when needed)
 - `Drawing.diff(a, b, tol: f64) -> edit.diff.Diff`
-- `Drawing.query_bbox(mut drw, q: model.types.BBox3) -> u64`
+- `Drawing.query_bbox(mut drw, q: model.types.BBox3) -> u64` caches a spatial index for repeated searches and checks the remaining entity types separately.
+- `Drawing.query_bbox_filtered(mut drw, q: model.types.BBox3, kinds: [str], layers: [str]) -> u64` counts matches without building an index. Empty lists accept all kinds and layers. Both calls use estimated text bounds for TEXT and the origin for RAY and XLINE. Empty lightweight polylines have no bounds.
 - `Drawing.translate(mut drw, ord: u64, dx: f64, dy: f64, dz: f64)`
 - `Drawing.save_dxf_full(drw)`, `save_dxf_delta(drw)`, `save_dxf_binary(drw)`, `save_dxf_r12(drw)`
 - `Drawing.save_dwg(drw, fmt: str)` (`"dwg-ac32"`, `"dwg-ac21"`, `"dwg-ac18"`, `"dwg-ac15"`), `save_dwg_r12(drw)`

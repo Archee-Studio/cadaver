@@ -12,7 +12,7 @@
 - A damaged drawing is refused by the ordinary commands or opens in part. `recover` reads as far as it can, with a list of what was lost.
 - When a file and its written specification disagree, the file made by the original program wins, and the reason goes in this folder.
 
-The CLI requires a recognizable drawing header. Text DXF can start with a UTF-8 byte order mark or group 999 comments, followed by a named section or the EOF record.
+The CLI requires a recognizable drawing header. Text DXF can start with a UTF-8 byte order mark or group 999 comments, followed by a named section or the EOF record. Group 999 comments may also appear between a SECTION marker and its name.
 
 ## Damaged drawings
 
@@ -20,9 +20,9 @@ The CLI requires a recognizable drawing header. Text DXF can start with a UTF-8 
 
 Only whole records are kept. In DWG every object carries a checksum, so an object with a wrong one is dropped and never guessed. When the handle map is damaged, objects are found by scanning, and how many were lost cannot be known. For R2004, R2010, R2013 and R2018 the data pages are found by their headers when the page map is gone. A polyline with a lost vertex, a block reference whose block is lost and an entity whose block is lost are left out whole. An entity whose layer is lost moves to layer 0, and lost styles read as their defaults.
 
-Text DXF has no checksums. Records with a broken group code, a number that does not parse or unreadable bytes are dropped, and so is the last record of a cut file. A byte changed into another valid byte cannot be noticed there, nor in R10, so the report says `"checksums":false` for both.
+Text DXF has no checksums. Recovery accepts a leading UTF-8 byte order mark and the full signed 64-bit range for groups 160 to 169. Boolean groups 290 to 299 must contain 0 or 1. Recovery reports missing section and table endings, unmatched endings and missing table starts. Records with a broken group code, a number that does not parse or unreadable bytes are dropped, and so is the last record of a cut file. A byte changed into another valid byte cannot be noticed there, nor in R10, so the report says `"checksums":false` for both.
 
-An R2007 drawing whose section map is damaged cannot be recovered, because nothing else says where its data is. R10 has no checksums, so only a cut file is handled there.
+An R2007 drawing whose section map is damaged cannot be recovered, because nothing else says where its data is. R10 has no checksums, so only a cut file is handled there. For an intact R10 to R12 DWG, `objects_read` counts decoded entities.
 
 ## Password protected drawings
 
