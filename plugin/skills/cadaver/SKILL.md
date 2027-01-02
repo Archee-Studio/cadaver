@@ -19,6 +19,14 @@ cadaver render-png plan.dxf before.png 1600 1000 --renderer cpu
 
 Read the version, counts by kind, layers and bounds. Compare the audit before and after an edit. Inspect previews with an image reader if available. Add `--layout Layout1` for a sheet. An unknown layout lists the choices.
 
+Over MCP, keep responses small:
+
+- `entities` accepts `compact: true` (`handle`, `type`, `layer`, `bounds`) or `fields: [...]`.
+- `query` accepts `count_only: true`, `compact: true`, or `offset`/`limit`.
+- `preview` accepts `diff: true` or `compact: true` for extents delta and `added`/`removed`/`modified`/`unchanged` counts without the full `changes` list.
+- `solve_constraints` runs the 2D geometric constraint solver without editing the drawing and defaults to `changed_only: true`.
+- `draft_preview` builds a drawing spec in memory, returns summary and audit counts, and optionally attaches a PNG preview (`png: true`).
+
 ## Select
 
 ```sh

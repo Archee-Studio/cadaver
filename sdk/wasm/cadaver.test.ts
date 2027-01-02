@@ -176,7 +176,9 @@ test("stdio discovery returns handles and an image, without a file tool", async 
     expect(run.exitCode).toBe(0);
     const replies = run.stdout.toString().trim().split("\n").map(s => JSON.parse(s));
     expect(replies.map(r => r.id)).toEqual(Array.from({length: 17}, (_, i) => i + 1));
-    expect(replies[1].result.tools.map(t => t.name)).toEqual(["summary", "audit", "entities", "query", "preview", "png"]);
+    expect(replies[1].result.tools.map(t => t.name)).toEqual([
+      "summary", "audit", "entities", "query", "preview", "png", "solve_constraints", "draft_preview",
+    ]);
     const value = i => JSON.parse(replies[i].result.content[0].text);
     expect(value(2).entity_count).toBe(1);
     expect(value(3).entities[0].handle).toBe("20");
@@ -405,4 +407,259 @@ test("constraint solver scales linearly on 500 disconnected entities with bounde
   expect(lres2.converged).toBe(true);
   expect(memRepeat).toBe(memAfter);
   console.log(`constraint-bench: 100-ent=${tSmall.toFixed(1)}ms 500-ent=${tLarge.toFixed(1)}ms cached=${tCached.toFixed(1)}ms ratio=${(tLarge / Math.max(tSmall, 0.1)).toFixed(2)}x memGrowth=${memGrowth}B`);
+});
+
+const richDraftSpec = [
+  { op: "units", insunits: 4 },
+  { op: "paper_limits", width: 420, height: 297 },
+  { op: "linetype", name: "DASHED", description: "Dashed", dashes: [5, -2.5] },
+  { op: "layer", name: "OUTLINE", color_aci: 7, color_rgb: 0x102030, line_type: "DASHED", line_weight: 35, plottable: true },
+  { op: "style", name: "LABEL", font: "txt", height: 0, width_factor: 0.9 },
+  { op: "line", layer: "OUTLINE", p1: [0, 0, 0], p2: [40, 0, 0] },
+  { op: "circle", layer: "OUTLINE", p1: [20, 15, 0], radius: 8 },
+  { op: "lwpolyline", layer: "OUTLINE", closed: true, width: 0.4, vertices: [{ x: 0, y: 0 }, { x: 40, y: 0 }, { x: 40, y: 30 }, { x: 0, y: 30 }] },
+  { op: "hatch", layer: "OUTLINE", name: "SOLID", is_solid: true, loops: [[{ x: 2, y: 2 }, { x: 8, y: 2 }, { x: 8, y: 8 }, { x: 2, y: 8 }]] },
+  { op: "mtext", layer: "OUTLINE", style: "LABEL", p1: [2, 26, 0], height: 2.5, width: 25, text: "PART A" },
+  { op: "dimension", layer: "OUTLINE", dim_kind: "linear", p1: [0, 0, 0], p2: [40, 0, 0], p3: [20, -6, 0], style: "Standard" },
+  { op: "leader", layer: "OUTLINE", points: [[28, 15, 0], [38, 22, 0]], text: "BORE", height: 2.5 },
+];
+
+test("engine.draft builds rich drawings in memory, enforces budget, and works in worker", async () => {
+  using engine = await cadaver(await wasm(), { maxDrawings: 1, maxPixels: 512 * 512 });
+  expect(() => engine.draft("not-an-array" as any)).toThrow();
+  expect(() => engine.draft([{ op: "unknown_op" }])).toThrow();
+  expect(engine.stats().drawings).toBe(0);
+  const { doc, handles } = engine.draft(richDraftSpec);
+  try {
+    expect(handles.length).toBe(richDraftSpec.length);
+    const sum = doc.summary();
+    expect(sum.insunits).toBe(4);
+    expect(sum.plimmax).toEqual([420, 297]);
+    expect(sum.entity_count).toBeGreaterThanOrEqual(7);
+    expect(doc.audit().errors).toBe(0);
+    expect([...doc.png(160, 120).slice(0, 4)]).toEqual([137, 80, 78, 71]);
+    expect(() => engine.draft([{ op: "line", p1: [0, 0, 0], p2: [1, 1, 0] }])).toThrow("budget");
+  } finally {
+    doc.close();
+  }
+  expect(engine.stats().drawings).toBe(0);
+
+  await using w = await worker(await wasm(), { maxDrawings: 1 });
+  const built = await w.draft([{ op: "line", p1: [0, 0, 0], p2: [10, 0, 0] }, { op: "circle", p1: [5, 5, 0], radius: 3 }]);
+  try {
+    expect(built.handles.length).toBe(2);
+    expect((await built.doc.summary()).entity_count).toBe(2);
+    expect((await w.stats()).drawings).toBe(1);
+  } finally {
+    await built.doc.close();
+  }
+  expect((await w.stats()).drawings).toBe(0);
+});
+
+test("preview diff reports extents delta and change counts without altering source", async () => {
+  using engine = await cadaver(await wasm(), { maxDrawings: 2 });
+  const dxf = new TextEncoder().encode([
+    "0\nSECTION\n2\nENTITIES",
+    "0\nLINE\n5\n20\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0",
+    "0\nLINE\n5\n21\n8\n0\n10\n0\n20\n5\n11\n10\n21\n5",
+    "0\nENDSEC\n0\nEOF",
+  ].join("\n") + "\n");
+  using doc = engine.open(dxf);
+  const legacy = doc.preview({ op: "move", handles: ["20"], args: [5, 2] });
+  expect(legacy.diff).toBeUndefined();
+  expect(() => doc.preview({ op: "move", handles: ["20"], args: [5, 2] }, { diff: true, tolerance: -1 })).toThrow("tolerance");
+  expect(engine.stats().drawings).toBe(1);
+
+  const moved = doc.preview({ op: "move", handles: ["20"], args: [5, 2] }, { diff: true });
+  expect(moved.before_extents).toEqual({ min: [0, 0, 0], max: [10, 5, 0] });
+  expect(moved.after_extents).toEqual({ min: [0, 2, 0], max: [15, 5, 0] });
+  expect(moved.extents_delta).toEqual({ min: [0, 2, 0], max: [5, 0, 0] });
+  expect(moved.diff).toEqual({ added: 0, removed: 0, modified: 1, unchanged: 1, max_delta: 5 });
+
+  const copied = doc.preview({ op: "copy", handles: ["20"], args: [0, 10] }, { diff: true });
+  expect(copied.diff.added).toBe(1);
+  expect(copied.diff.removed).toBe(0);
+
+  const deleted = doc.preview({ op: "delete", handles: ["21"] }, { diff: true });
+  expect(deleted.diff.removed).toBe(1);
+  expect(deleted.diff.unchanged).toBe(1);
+  expect(doc.bytes()).toEqual(dxf);
+  expect(engine.stats().drawings).toBe(1);
+});
+
+test("multi-step blind agent trial over MCP stdio achieves compact token budgets safely", async () => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { dirname, join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "cadaver-mcp-trial-"));
+  const file = join(dir, "plant sketch.dxf");
+  const ents: string[] = [
+    "0\nLINE\n5\n1\n8\nSKETCH\n10\n0\n20\n0\n11\n3\n21\n0",
+    "0\nLINE\n5\n2\n8\nSKETCH\n10\n2.8\n20\n0.5\n11\n3.2\n21\n3.6",
+    "0\nLINE\n5\n3\n8\nSKETCH\n10\n2.9\n20\n3.8\n11\n0.1\n21\n0.2",
+  ];
+  const moveHandles: string[] = [];
+  for (let i = 0; i < 197; i++) {
+    const h = (0x100 + i).toString(16).toUpperCase();
+    moveHandles.push(h);
+    const x = (i % 20) * 10;
+    const y = Math.floor(i / 20) * 10;
+    ents.push(`0\nLINE\n5\n${h}\n8\nMOVE\n10\n${x}\n20\n${y}\n11\n${x + 4}\n21\n${y + 2}`);
+  }
+  for (let i = 0; i < 100; i++) {
+    const h = (0x300 + i).toString(16).toUpperCase();
+    const x = (i % 20) * 10;
+    const y = Math.floor(i / 20) * 10;
+    ents.push(`0\nCIRCLE\n5\n${h}\n8\nKEEP\n10\n${x}\n20\n${y}\n40\n1.5`);
+  }
+  const drawing = new TextEncoder().encode("0\nSECTION\n2\nENTITIES\n" + ents.join("\n") + "\n0\nENDSEC\n0\nEOF\n");
+  try {
+    await Bun.write(file, drawing);
+    const script = join(dirname(process.env.CADAVER_WASM ?? "dist/cadaver.wasm"), "mcp.js");
+    const call = (id: number, name: string, args: unknown) => ({ id, method: "tools/call", params: { name, arguments: args } });
+    const baseFrames = [
+      { id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "agent", version: "1" } } },
+      { method: "notifications/initialized" },
+      { id: 2, method: "tools/list" },
+      call(3, "summary", {}),
+      call(4, "entities", { limit: 200 }),
+      call(5, "entities", { limit: 200, compact: true }),
+      call(6, "entities", { limit: 200, fields: ["handle", "type", "bounds"] }),
+      call(7, "query", { min: [-5, -5, -1], max: [250, 150, 1] }),
+      call(8, "query", { min: [-5, -5, -1], max: [250, 150, 1], compact: true }),
+      call(9, "query", { min: [-5, -5, -1], max: [250, 150, 1], count_only: true }),
+      call(10, "solve_constraints", {
+        constraints: [
+          { kind: "fixed", a: "1", first: 0, value: 0, value2: 0 },
+          { kind: "horizontal", a: "1" },
+          { kind: "distance", a: "1", value: 3 },
+          { kind: "coincident", a: "1", first: 1, b: "2", second: 0 },
+          { kind: "perpendicular", a: "1", b: "2" },
+          { kind: "distance", a: "2", value: 4 },
+          { kind: "coincident", a: "2", first: 1, b: "3", second: 0 },
+          { kind: "coincident", a: "3", first: 1, b: "1", second: 0 },
+        ],
+      }),
+      call(11, "solve_constraints", {
+        changed_only: false,
+        constraints: [
+          { kind: "fixed", a: "1", first: 0, value: 0, value2: 0 },
+          { kind: "horizontal", a: "1" },
+          { kind: "distance", a: "1", value: 3 },
+          { kind: "coincident", a: "1", first: 1, b: "2", second: 0 },
+          { kind: "perpendicular", a: "1", b: "2" },
+          { kind: "distance", a: "2", value: 4 },
+          { kind: "coincident", a: "2", first: 1, b: "3", second: 0 },
+          { kind: "coincident", a: "3", first: 1, b: "1", second: 0 },
+        ],
+      }),
+      call(12, "solve_constraints", {
+        constraints: [
+          { kind: "fixed", a: "1", first: 0, value: 0, value2: 0 },
+          { kind: "fixed", a: "1", first: 1, value: 10, value2: 0 },
+          { kind: "distance", a: "1", value: 5 },
+        ],
+      }),
+    ];
+    const run1 = Bun.spawnSync(["node", script, file], {
+      stdin: Buffer.from(baseFrames.map(f => JSON.stringify({ jsonrpc: "2.0", ...f })).join("\n") + "\n"),
+    });
+    expect(run1.exitCode).toBe(0);
+    const replies1 = run1.stdout.toString().trim().split("\n").map(s => JSON.parse(s));
+    const textOf = (list: any[], id: number) => list.find(r => r.id === id).result.content[0].text;
+    const jsonOf = (list: any[], id: number) => JSON.parse(textOf(list, id));
+
+    const toolList = replies1.find(r => r.id === 2).result.tools;
+    for (const t of toolList) {
+      expect(t.annotations).toEqual({ readOnlyHint: true, openWorldHint: false });
+      expect(t.inputSchema.additionalProperties).toBe(false);
+    }
+    expect(jsonOf(replies1, 3).entity_count).toBe(300);
+
+    const entFullBytes = textOf(replies1, 4).length;
+    const entCompactBytes = textOf(replies1, 5).length;
+    const entFieldsBytes = textOf(replies1, 6).length;
+    expect(entCompactBytes).toBeLessThan(entFullBytes);
+    expect(entFieldsBytes).toBeLessThan(entCompactBytes);
+    expect(Object.keys(jsonOf(replies1, 5).entities[0]).sort()).toEqual(["bounds", "handle", "layer", "type"]);
+    expect(Object.keys(jsonOf(replies1, 6).entities[0]).sort()).toEqual(["bounds", "handle", "type"]);
+
+    const qFullBytes = textOf(replies1, 7).length;
+    const qCompactBytes = textOf(replies1, 8).length;
+    const qCountBytes = textOf(replies1, 9).length;
+    expect(jsonOf(replies1, 7).length).toBe(300);
+    expect(jsonOf(replies1, 8)).toMatchObject({ total: 300, next: 16 });
+    expect(jsonOf(replies1, 8).handles.length).toBe(16);
+    expect(jsonOf(replies1, 9).total).toBe(300);
+    expect(qCompactBytes).toBeLessThan(qFullBytes);
+    expect(qCountBytes).toBeLessThan(qCompactBytes);
+
+    const solvedChanged = jsonOf(replies1, 10);
+    const solvedAll = jsonOf(replies1, 11);
+    const revision = solvedChanged.revision;
+    expect(solvedChanged.converged).toBe(true);
+    expect(solvedChanged.dof).toBe(0);
+    expect(solvedChanged.over_constrained).toBe(false);
+    expect(solvedChanged.entity_count).toBe(3);
+    expect(solvedChanged.changed_count).toBe(2);
+    expect(solvedChanged.entities.map((e: any) => e.handle)).toEqual(["2", "3"]);
+    expect(solvedAll.changed_count).toBe(3);
+    expect(textOf(replies1, 10).length).toBeLessThan(textOf(replies1, 11).length);
+
+    const conflict = jsonOf(replies1, 12);
+    expect(conflict.status).toBe("conflicting");
+    expect(conflict.over_constrained).toBe(true);
+    expect(conflict.converged).toBe(false);
+
+    const step2Frames = [
+      { id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "agent", version: "1" } } },
+      call(2, "preview", { revision, op: "move", handles: moveHandles, args: [10, 0] }),
+      call(3, "preview", { revision, op: "move", handles: moveHandles, args: [10, 0], diff: true }),
+      call(4, "preview", { revision, op: "move", handles: moveHandles, args: [10, 0], compact: true }),
+      call(5, "preview", { revision: "0-0", op: "move", handles: ["1"], args: [10, 0], compact: true }),
+      call(6, "draft_preview", { spec: richDraftSpec, png: true, width: 200, height: 150 }),
+      call(7, "draft_preview", { spec: [{ op: "line", p1: [0, 0, 0], p2: [1, 1, 0] }] }),
+      call(8, "draft_preview", { spec: [{ op: "bad_op" }] }),
+      call(9, "draft_preview", { spec: [{ op: "circle", p1: [0, 0, 0], radius: 5 }] }),
+    ];
+    const run2 = Bun.spawnSync(["node", script, file], {
+      stdin: Buffer.from(step2Frames.map(f => JSON.stringify({ jsonrpc: "2.0", ...f })).join("\n") + "\n"),
+    });
+    expect(run2.exitCode).toBe(0);
+    const replies2 = run2.stdout.toString().trim().split("\n").map(s => JSON.parse(s));
+    const prevFullBytes = textOf(replies2, 2).length;
+    const prevDiff = jsonOf(replies2, 3);
+    const prevCompact = jsonOf(replies2, 4);
+    const prevCompactBytes = textOf(replies2, 4).length;
+    expect(prevDiff.diff).toEqual({ added: 0, removed: 0, modified: 197, unchanged: 103, max_delta: 10 });
+    expect(prevCompact.changes).toBeUndefined();
+    expect(prevCompact.diff).toEqual(prevDiff.diff);
+    expect(prevCompact.extents_delta).toEqual({ min: [0, 0, 0], max: [10, 0, 0] });
+    expect(prevCompactBytes).toBeLessThan(prevFullBytes / 20);
+    expect(replies2.find(r => r.id === 5).result.isError).toBe(true);
+
+    const draftRes = replies2.find(r => r.id === 6).result;
+    const draftJson = JSON.parse(draftRes.content[0].text);
+    expect(draftJson.audit.clean).toBe(true);
+    expect(draftJson.audit.errors).toBe(0);
+    expect(draftJson.handles.length).toBe(richDraftSpec.length);
+    expect(draftJson.summary.insunits).toBe(4);
+    expect(draftRes.content[1].type).toBe("image");
+    expect(draftRes.content[1].data).toStartWith("iVBOR");
+
+    expect(jsonOf(replies2, 7).summary.entity_count).toBe(1);
+    expect(replies2.find(r => r.id === 8).result.isError).toBe(true);
+    expect(jsonOf(replies2, 9).summary.entity_count).toBe(1);
+
+    expect(new Uint8Array(await Bun.file(file).arrayBuffer())).toEqual(drawing);
+    const pct = (a: number, b: number) => `${((1 - b / a) * 100).toFixed(1)}%`;
+    console.log(
+      `mcp-budget: entities full=${entFullBytes}B compact=${entCompactBytes}B (${pct(entFullBytes, entCompactBytes)}) fields=${entFieldsBytes}B (${pct(entFullBytes, entFieldsBytes)}) | ` +
+      `query full=${qFullBytes}B compact=${qCompactBytes}B (${pct(qFullBytes, qCompactBytes)}) count=${qCountBytes}B (${pct(qFullBytes, qCountBytes)}) | ` +
+      `preview full=${prevFullBytes}B compact=${prevCompactBytes}B (${pct(prevFullBytes, prevCompactBytes)}) | ` +
+      `solve all=${textOf(replies1, 11).length}B changed_only=${textOf(replies1, 10).length}B (${pct(textOf(replies1, 11).length, textOf(replies1, 10).length)})`,
+    );
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
 });

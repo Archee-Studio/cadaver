@@ -51,7 +51,7 @@ try {
 }
 ```
 
-Here `file` is a browser File. Use `await engine.stats()` to check open drawings and memory. Closing the worker frees its Wasm memory. For synchronous drawing calls on the current thread, import `cadaver` instead. Both render on the CPU. Try `await drawing.entities("LINE", "", 0, 10)` or `await drawing.solve([{a: "A1", b: "B2"}])`.
+Here `file` is a browser File. Use `await engine.stats()` to check open drawings and memory. Closing the worker frees its Wasm memory. For synchronous drawing calls on the current thread, import `cadaver` instead. Both render on the CPU. Try `await drawing.entities("LINE", "", 0, 10)`, `await drawing.solve([{a: "A1", b: "B2"}])`, or `await engine.draft([{op: "line", p1: [0, 0, 0], p2: [10, 0, 0]}])` (which returns `{ doc, handles }` in memory and respects `maxDrawings`).
 
 `await pool(bytes, {size: 2})` shares one compiled module. Each open drawing reserves one worker until closed. A full pool rejects further opens. Defaults limit each input to 64 MiB and each PNG to 16,777,216 pixels. These limits do not cap total memory.
 
@@ -59,9 +59,17 @@ Import `view` from `view.js`. `await view(drawing, device)` snapshots model XY l
 
 ## MCP
 
-Run `node dist/mcp.js drawing.dwg` or the installed `cadaver-mcp drawing.dwg` over stdio. The server reads one file at startup. Use `summary`, `audit`, `entities`, `query` or `png` to inspect it. For large selections pass `limit` (1–256) to `query`. Send `next` as the next `offset` until it is null. Without either option you get the original handle list.
+Run `node dist/mcp.js drawing.dwg` or the installed `cadaver-mcp drawing.dwg` over stdio. The server reads one file at startup and never writes to disk. All tools carry `readOnlyHint: true` and `openWorldHint: false`:
 
-`preview` takes the same edit as `drawing.preview({op: "move", handles: ["20"], args: [3, 0]})`. It edits a temporary copy, returns changed handles and audit counts, then closes the copy. Allow two drawings in the Wasm budget. The server cannot save files. Use the [CLI](../io/files.md) to write a copy.
+- `summary` and `audit` inspect version, extents, entity counts and consistency.
+- `entities` pages through entities with hex handles. Pass `compact: true` for `handle`, `type`, `layer` and `bounds`, or `fields: [...]` to project specific fields.
+- `query` returns hex handles in an XYZ box. Pass `count_only: true` for just the total, `compact: true` for a 16-handle page, or `limit` (1–256) and `offset` using `next` until null. Without those options it returns the original handle array.
+- `preview` tests one edit on a temporary copy (`doc.preview(op)`), checks `revision`, returns changed handles and audit counts, then closes the copy. Pass `diff: true` for `before_extents`, `after_extents`, `extents_delta` and `diff` counts (`added`, `removed`, `modified`, `unchanged`, `max_delta`), or `compact: true` to also omit the `changes` array.
+- `solve_constraints` exposes the 2D damped LM constraint solver without modifying the drawing. It returns `status`, `converged`, `iterations`, `max_residual`, `variables`, `equations`, `rank`, `dof`, `components`, `over_constrained` and proposed coordinates (default `changed_only: true`; pass `changed_only: false` for all referenced entities).
+- `draft_preview` builds a drawing spec array via `engine.draft(spec)` in memory, returns summary and audit status (plus optional `include_handles` and `include_audit_issues`), optionally renders a PNG preview (`png: true`, `width`, `height`), and closes the draft immediately.
+- `png` plots the open drawing.
+
+Allow two drawings in the Wasm budget (`maxDrawings: 2`) for `preview` and `draft_preview`. Use the [CLI](../io/files.md) to write a copy to disk.
 
 ## GPU rendering
 
