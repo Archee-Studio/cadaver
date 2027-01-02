@@ -1,0 +1,1098 @@
+namespace lisp
+
+pub const DEG_TO_RAD: f64 = 0.01745329251994329577
+pub const RAD_TO_DEG: f64 = 57.2957795130823208768
+pub const PI: f64 = 3.14159265358979323846
+pub const TWO_PI: f64 = 6.28318530717958647692
+
+pub struct Runtime {
+    pub heap: Heap
+    pub drawing: sdk.Drawing
+    pub stdout: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub errors: Vec<str> = Vec.new<str>()
+    pub files: Map<str, str> = Map.new<str, str>()
+    pub tbl_cursors: Map<str, u64> = Map.new<str, u64>()
+    pub depth: u32 = 0u32
+    pub steps: u64 = 0u64
+    pub max_steps: u64 = 5000000u64
+    pub last_sset: Option<u32> = .None
+    pub dwg_name: str = ""
+    pub clayer: str = "0"
+    pub cmdecho: i64 = 0i64
+    pub dirty: bool = false
+    pub save_requested: bool = false
+    pub save_path: str = ""
+    pub save_version: str = ""
+    pub audit_ran: bool = false
+    pub audit_errors: u64 = 0u64
+    pub audit_warnings: u64 = 0u64
+    pub audit_fixes: u64 = 0u64
+    pub commands_run: u64 = 0u64
+    pub entities_created: u64 = 0u64
+    pub entities_modified: u64 = 0u64
+    pub entities_deleted: u64 = 0u64
+}
+
+pub fn Runtime.new(move drawing: sdk.Drawing, dwg_name: str) -> Runtime {
+    let rt = Runtime {
+        heap: Heap.new(),
+        drawing: move drawing,
+        dwg_name: dwg_name.clone(),
+    }
+    rt
+}
+
+pub fn Runtime.output(rt: Runtime) -> str {
+    rt.stdout.to_str() ?? ""
+}
+
+pub fn Runtime.mark_dirty(mut rt: Runtime) {
+    if !rt.dirty {
+        rt.drawing.doc.raw_source = Vec.new<u8>()
+        rt.dirty = true
+    }
+    rt.drawing.bvh = .None
+    rt.drawing.doc.rewrite()
+}
+
+pub fn Runtime.alloc_handle(mut rt: Runtime) -> u64 {
+    let h = rt.drawing.doc.handseed
+    if h == 0u64 { h = 256u64 }
+    rt.drawing.doc.handseed = h + 1u64
+    h
+}
+
+pub fn Runtime.ensure_layer(mut rt: Runtime, name: str) -> u32 {
+    if name == "" {
+        return rt.drawing.doc.tables.intern_layer("0").id
+    }
+    if rt.drawing.doc.tables.find_layer(name) is .Some(id) {
+        return id.id
+    }
+    let handle = rt.alloc_handle()
+    let layer = model.tables.Layer {
+        handle,
+        name: name.clone(),
+        color_aci: 7i16,
+        line_type: "Continuous",
+        is_on: true,
+        is_plottable: true,
+    }
+    let id = rt.drawing.doc.tables.upsert_layer(move layer)
+    rt.mark_dirty()
+    id.id
+}
+
+pub fn Runtime.find_ord_by_handle(rt: Runtime, handle: u64) -> Option<u64> {
+    let doc = rt.drawing.doc
+    if !doc.handle_index.is_empty() {
+        if doc.handle_index.lookup(handle) is .Some(ord) {
+            let idx = ord.to_u64()
+            if idx < doc.order_kind.len() && doc.handle_at(idx) == handle {
+                return .Some(idx)
+            }
+        }
+    }
+    for i in 0u64..doc.order_kind.len() {
+        if doc.handle_at(i) == handle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn Runtime.pt_val(mut rt: Runtime, x: f64, y: f64, z: f64) -> Val {
+    let xs = Val.Real(x)
+    let ys = Val.Real(y)
+    let zs = Val.Real(z)
+    let p = [xs, ys, zs]
+    rt.heap.make_list(p[..])
+}
+
+pub fn Runtime.pt2_val(mut rt: Runtime, x: f64, y: f64) -> Val {
+    let p = [Val.Real(x), Val.Real(y)]
+    rt.heap.make_list(p[..])
+}
+
+pub fn Runtime.read_pt(rt: Runtime, v: Val) -> Option<(f64, f64, f64)> {
+    let items = rt.heap.list_items(v)
+    if items.len() < 2u64 { return .None }
+    let x = as_f64(items[0u64]) ?? return .None
+    let y = as_f64(items[1u64]) ?? return .None
+    let z = if items.len() >= 3u64 { as_f64(items[2u64]) ?? 0.0 } else { 0.0 }
+    .Some((x, y, z))
+}
+
+pub fn Runtime.pair(mut rt: Runtime, code: i64, val: Val) -> Val {
+    rt.heap.cons(.Int(code), val)
+}
+
+pub fn Runtime.pair_pt(mut rt: Runtime, code: i64, x: f64, y: f64, z: f64) -> Val {
+    let tail = rt.pt_val(x, y, z)
+    rt.heap.cons(.Int(code), tail)
+}
+
+pub fn Runtime.pair_pt2(mut rt: Runtime, code: i64, x: f64, y: f64) -> Val {
+    let tail = rt.pt2_val(x, y)
+    rt.heap.cons(.Int(code), tail)
+}
+
+pub fn Runtime.pair_str(mut rt: Runtime, code: i64, s: str) -> Val {
+    let sv = rt.heap.new_str(s)
+    rt.heap.cons(.Int(code), sv)
+}
+
+pub fn Runtime.dxf_from_entity(mut rt: Runtime, e: model.doc.Entity) -> Val {
+    let items = Vec.new<Val>()
+    let handle = e.handle()
+    items.push(rt.pair(-1i64, .Ename(handle)))
+    match e {
+        .Line(r) => {
+            items.push(rt.pair_str(0i64, "LINE"))
+            items.push(rt.pair_str(5i64, model.types.format_hex(handle)))
+            items.push(rt.pair_str(8i64, rt.drawing.doc.tables.layer_name(r.layer)))
+            if r.color_aci != 256i16 { items.push(rt.pair(62i64, .Int(r.color_aci.to_i64()))) }
+            items.push(rt.pair_pt(10i64, r.x1, r.y1, r.z1))
+            items.push(rt.pair_pt(11i64, r.x2, r.y2, r.z2))
+        }
+        .Circle(r) => {
+            items.push(rt.pair_str(0i64, "CIRCLE"))
+            items.push(rt.pair_str(5i64, model.types.format_hex(handle)))
+            items.push(rt.pair_str(8i64, rt.drawing.doc.tables.layer_name(r.layer)))
+            if r.color_aci != 256i16 { items.push(rt.pair(62i64, .Int(r.color_aci.to_i64()))) }
+            items.push(rt.pair_pt(10i64, r.cx, r.cy, r.cz))
+            items.push(rt.pair(40i64, .Real(r.radius)))
+        }
+        .Arc(r) => {
+            items.push(rt.pair_str(0i64, "ARC"))
+            items.push(rt.pair_str(5i64, model.types.format_hex(handle)))
+            items.push(rt.pair_str(8i64, rt.drawing.doc.tables.layer_name(r.layer)))
+            if r.color_aci != 256i16 { items.push(rt.pair(62i64, .Int(r.color_aci.to_i64()))) }
+            items.push(rt.pair_pt(10i64, r.cx, r.cy, r.cz))
+            items.push(rt.pair(40i64, .Real(r.radius)))
+            items.push(rt.pair(50i64, .Real(r.start_angle * DEG_TO_RAD)))
+            items.push(rt.pair(51i64, .Real(r.end_angle * DEG_TO_RAD)))
+        }
+        .Point(r) => {
+            items.push(rt.pair_str(0i64, "POINT"))
+            items.push(rt.pair_str(5i64, model.types.format_hex(handle)))
+            items.push(rt.pair_str(8i64, rt.drawing.doc.tables.layer_name(r.layer)))
+            if r.color_aci != 256i16 { items.push(rt.pair(62i64, .Int(r.color_aci.to_i64()))) }
+            items.push(rt.pair_pt(10i64, r.x, r.y, r.z))
+        }
+        .LwPolyline(r, verts) => {
+            items.push(rt.pair_str(0i64, "LWPOLYLINE"))
+            items.push(rt.pair_str(5i64, model.types.format_hex(handle)))
+            items.push(rt.pair_str(8i64, rt.drawing.doc.tables.layer_name(r.layer)))
+            if r.color_aci != 256i16 { items.push(rt.pair(62i64, .Int(r.color_aci.to_i64()))) }
+            items.push(rt.pair(90i64, .Int(verts.len().to_i64())))
+            items.push(rt.pair(70i64, .Int(r.poly_flags.to_i64())))
+            items.push(rt.pair(43i64, .Real(r.const_width)))
+            items.push(rt.pair(38i64, .Real(r.elevation)))
+            for v in verts {
+                items.push(rt.pair_pt2(10i64, v.x, v.y))
+                if v.bulge != 0.0 { items.push(rt.pair(42i64, .Real(v.bulge))) }
+            }
+        }
+        .Text(r) => {
+            items.push(rt.pair_str(0i64, "TEXT"))
+            items.push(rt.pair_str(5i64, model.types.format_hex(handle)))
+            items.push(rt.pair_str(8i64, rt.drawing.doc.tables.layer_name(r.layer)))
+            if r.color_aci != 256i16 { items.push(rt.pair(62i64, .Int(r.color_aci.to_i64()))) }
+            items.push(rt.pair_pt(10i64, r.x, r.y, r.z))
+            items.push(rt.pair(40i64, .Real(r.height)))
+            items.push(rt.pair_str(1i64, r.value))
+            items.push(rt.pair(50i64, .Real(r.rotation * DEG_TO_RAD)))
+            items.push(rt.pair_str(7i64, r.style))
+            items.push(rt.pair(72i64, .Int(r.halign.to_i64())))
+            items.push(rt.pair(73i64, .Int(r.valign.to_i64())))
+            items.push(rt.pair_pt(11i64, r.ax, r.ay, r.az))
+        }
+        .MText(r) => {
+            items.push(rt.pair_str(0i64, "MTEXT"))
+            items.push(rt.pair_str(5i64, model.types.format_hex(handle)))
+            items.push(rt.pair_str(8i64, rt.drawing.doc.tables.layer_name(r.layer)))
+            if r.color_aci != 256i16 { items.push(rt.pair(62i64, .Int(r.color_aci.to_i64()))) }
+            items.push(rt.pair_pt(10i64, r.x, r.y, r.z))
+            items.push(rt.pair(40i64, .Real(r.height)))
+            items.push(rt.pair(41i64, .Real(r.rect_width)))
+            items.push(rt.pair_str(1i64, r.value))
+            items.push(rt.pair(50i64, .Real(r.rotation * DEG_TO_RAD)))
+            items.push(rt.pair_str(7i64, r.style))
+            items.push(rt.pair(71i64, .Int(r.attachment.to_i64())))
+        }
+        .Insert(r) => {
+            items.push(rt.pair_str(0i64, "INSERT"))
+            items.push(rt.pair_str(5i64, model.types.format_hex(handle)))
+            items.push(rt.pair_str(8i64, rt.drawing.doc.tables.layer_name(r.layer)))
+            if r.color_aci != 256i16 { items.push(rt.pair(62i64, .Int(r.color_aci.to_i64()))) }
+            items.push(rt.pair_str(2i64, r.block_name))
+            items.push(rt.pair_pt(10i64, r.x, r.y, r.z))
+            items.push(rt.pair(41i64, .Real(r.sx)))
+            items.push(rt.pair(42i64, .Real(r.sy)))
+            items.push(rt.pair(43i64, .Real(r.sz)))
+            items.push(rt.pair(50i64, .Real(r.rotation * DEG_TO_RAD)))
+        }
+        .Ellipse(r) => {
+            items.push(rt.pair_str(0i64, "ELLIPSE"))
+            items.push(rt.pair_str(5i64, model.types.format_hex(handle)))
+            items.push(rt.pair_str(8i64, rt.drawing.doc.tables.layer_name(r.layer)))
+            if r.color_aci != 256i16 { items.push(rt.pair(62i64, .Int(r.color_aci.to_i64()))) }
+            items.push(rt.pair_pt(10i64, r.cx, r.cy, r.cz))
+            items.push(rt.pair_pt(11i64, r.mx, r.my, r.mz))
+            items.push(rt.pair(40i64, .Real(r.ratio)))
+            items.push(rt.pair(41i64, .Real(r.start_param)))
+            items.push(rt.pair(42i64, .Real(r.end_param)))
+        }
+        .Solid(r) => {
+            let kind = if r.is_face3d { "3DFACE" } else { "SOLID" }
+            items.push(rt.pair_str(0i64, kind))
+            items.push(rt.pair_str(5i64, model.types.format_hex(handle)))
+            items.push(rt.pair_str(8i64, rt.drawing.doc.tables.layer_name(r.layer)))
+            if r.color_aci != 256i16 { items.push(rt.pair(62i64, .Int(r.color_aci.to_i64()))) }
+            items.push(rt.pair_pt(10i64, r.x1, r.y1, r.z1))
+            items.push(rt.pair_pt(11i64, r.x2, r.y2, r.z2))
+            items.push(rt.pair_pt(12i64, r.x3, r.y3, r.z3))
+            items.push(rt.pair_pt(13i64, r.x4, r.y4, r.z4))
+        }
+        .Ray(r) => {
+            let kind = if r.is_xline { "XLINE" } else { "RAY" }
+            items.push(rt.pair_str(0i64, kind))
+            items.push(rt.pair_str(5i64, model.types.format_hex(handle)))
+            items.push(rt.pair_str(8i64, rt.drawing.doc.tables.layer_name(r.layer)))
+            if r.color_aci != 256i16 { items.push(rt.pair(62i64, .Int(r.color_aci.to_i64()))) }
+            items.push(rt.pair_pt(10i64, r.bx, r.by, r.bz))
+            items.push(rt.pair_pt(11i64, r.dx, r.dy, r.dz))
+        }
+        .Raw(r) => {
+            items.push(rt.pair_str(0i64, r.type_name))
+            items.push(rt.pair_str(5i64, model.types.format_hex(handle)))
+            items.push(rt.pair_str(8i64, rt.drawing.doc.tables.layer_name(r.layer)))
+            if r.color_aci != 256i16 { items.push(rt.pair(62i64, .Int(r.color_aci.to_i64()))) }
+        }
+    }
+    rt.heap.make_list(items.view_of())
+}
+
+priv fn alist_str(h: Heap, alist: Val, code: i64) -> Option<str> {
+    let pair = h.assoc(.Int(code), alist)
+    if !(pair is .Cons(_)) { return .None }
+    match h.cdr(pair) {
+        .Str(id) => .Some(h.str_val(id)),
+        .Sym(id) => .Some(h.sym_name(id)),
+        _ => .None,
+    }
+}
+
+priv fn alist_f64(h: Heap, alist: Val, code: i64) -> Option<f64> {
+    let pair = h.assoc(.Int(code), alist)
+    if !(pair is .Cons(_)) { return .None }
+    as_f64(h.cdr(pair))
+}
+
+priv fn alist_i64(h: Heap, alist: Val, code: i64) -> Option<i64> {
+    let pair = h.assoc(.Int(code), alist)
+    if !(pair is .Cons(_)) { return .None }
+    as_i64(h.cdr(pair))
+}
+
+priv fn alist_pt(rt: Runtime, alist: Val, code: i64) -> Option<(f64, f64, f64)> {
+    let pair = rt.heap.assoc(.Int(code), alist)
+    if !(pair is .Cons(_)) { return .None }
+    rt.read_pt(rt.heap.cdr(pair))
+}
+
+pub fn Runtime.entity_from_dxf(mut rt: Runtime, alist: Val, base_handle: u64, owner: u64) -> Option<model.doc.Entity> {
+    let kind = std.text.ascii_upper_str(alist_str(rt.heap, alist, 0i64) ?? return .None)
+    let layer_name = alist_str(rt.heap, alist, 8i64) ?? rt.clayer.clone()
+    let layer = rt.ensure_layer(layer_name)
+    let color_aci = (alist_i64(rt.heap, alist, 62i64) ?? 256i64).to_i16()
+    if kind == "LINE" {
+        let p1 = alist_pt(rt, alist, 10i64) ?? (0.0, 0.0, 0.0)
+        let p2 = alist_pt(rt, alist, 11i64) ?? (0.0, 0.0, 0.0)
+        return .Some(.Line(model.entities.LineRow {
+            handle: base_handle, owner, layer, color_aci,
+            x1: p1.0, y1: p1.1, z1: p1.2,
+            x2: p2.0, y2: p2.1, z2: p2.2,
+        }))
+    }
+    if kind == "CIRCLE" {
+        let c = alist_pt(rt, alist, 10i64) ?? (0.0, 0.0, 0.0)
+        let radius = alist_f64(rt.heap, alist, 40i64) ?? 1.0
+        return .Some(.Circle(model.entities.CircleRow {
+            handle: base_handle, owner, layer, color_aci,
+            cx: c.0, cy: c.1, cz: c.2, radius,
+        }))
+    }
+    if kind == "ARC" {
+        let c = alist_pt(rt, alist, 10i64) ?? (0.0, 0.0, 0.0)
+        let radius = alist_f64(rt.heap, alist, 40i64) ?? 1.0
+        let sa = (alist_f64(rt.heap, alist, 50i64) ?? 0.0) * RAD_TO_DEG
+        let ea = (alist_f64(rt.heap, alist, 51i64) ?? 1.5707963267948966) * RAD_TO_DEG
+        return .Some(.Arc(model.entities.ArcRow {
+            handle: base_handle, owner, layer, color_aci,
+            cx: c.0, cy: c.1, cz: c.2, radius,
+            start_angle: sa, end_angle: ea,
+        }))
+    }
+    if kind == "POINT" {
+        let p = alist_pt(rt, alist, 10i64) ?? (0.0, 0.0, 0.0)
+        return .Some(.Point(model.entities.PointRow {
+            handle: base_handle, owner, layer, color_aci,
+            x: p.0, y: p.1, z: p.2,
+        }))
+    }
+    if kind == "LWPOLYLINE" {
+        let poly_flags = (alist_i64(rt.heap, alist, 70i64) ?? 0i64).to_u16()
+        let const_width = alist_f64(rt.heap, alist, 43i64) ?? 0.0
+        let elevation = alist_f64(rt.heap, alist, 38i64) ?? 0.0
+        let verts = Vec.new<model.entities.LwVertex>()
+        let entries = rt.heap.list_items(alist)
+        let min_x = 1e30
+        let min_y = 1e30
+        let max_x = -1e30
+        let max_y = -1e30
+        for entry in entries {
+            if entry is .Cons(_) {
+                let code = as_i64(rt.heap.car(entry)) ?? 999i64
+                if code == 10i64 {
+                    if rt.read_pt(rt.heap.cdr(entry)) is .Some(p) {
+                        if p.0 < min_x { min_x = p.0 }
+                        if p.1 < min_y { min_y = p.1 }
+                        if p.0 > max_x { max_x = p.0 }
+                        if p.1 > max_y { max_y = p.1 }
+                        verts.push(model.entities.LwVertex { x: p.0, y: p.1 })
+                    }
+                } else if code == 42i64 && !verts.is_empty() {
+                    if as_f64(rt.heap.cdr(entry)) is .Some(bulge) {
+                        let last = verts.len() - 1u64
+                        verts[last].bulge = bulge
+                    }
+                }
+            }
+        }
+        if verts.is_empty() {
+            min_x = 0.0; min_y = 0.0; max_x = 0.0; max_y = 0.0
+        }
+        return .Some(.LwPolyline(model.entities.LwPolyline {
+            handle: base_handle, owner, layer, color_aci,
+            poly_flags, const_width, elevation,
+            min_x, min_y, max_x, max_y,
+            min_z: elevation, max_z: elevation,
+        }, move verts))
+    }
+    if kind == "TEXT" {
+        let p = alist_pt(rt, alist, 10i64) ?? (0.0, 0.0, 0.0)
+        let a = alist_pt(rt, alist, 11i64) ?? p
+        let height = alist_f64(rt.heap, alist, 40i64) ?? rt.drawing.doc.drafting.textsize
+        let value = alist_str(rt.heap, alist, 1i64) ?? ""
+        let rotation = (alist_f64(rt.heap, alist, 50i64) ?? 0.0) * RAD_TO_DEG
+        let style = alist_str(rt.heap, alist, 7i64) ?? "Standard"
+        let halign = (alist_i64(rt.heap, alist, 72i64) ?? 0i64).to_i16()
+        let valign = (alist_i64(rt.heap, alist, 73i64) ?? 0i64).to_i16()
+        return .Some(.Text(model.entities.TextRow {
+            handle: base_handle, owner, layer, color_aci,
+            x: p.0, y: p.1, z: p.2,
+            ax: a.0, ay: a.1, az: a.2,
+            height, rotation, style, value, halign, valign,
+        }))
+    }
+    if kind == "MTEXT" {
+        let p = alist_pt(rt, alist, 10i64) ?? (0.0, 0.0, 0.0)
+        let height = alist_f64(rt.heap, alist, 40i64) ?? rt.drawing.doc.drafting.textsize
+        let rect_width = alist_f64(rt.heap, alist, 41i64) ?? 0.0
+        let value = alist_str(rt.heap, alist, 1i64) ?? ""
+        let rotation = (alist_f64(rt.heap, alist, 50i64) ?? 0.0) * RAD_TO_DEG
+        let style = alist_str(rt.heap, alist, 7i64) ?? "Standard"
+        let attachment = (alist_i64(rt.heap, alist, 71i64) ?? 1i64).to_i16()
+        return .Some(.MText(model.entities.MText {
+            handle: base_handle, owner, layer, color_aci,
+            x: p.0, y: p.1, z: p.2,
+            height, rect_width, rotation, style, value, attachment,
+        }))
+    }
+    if kind == "INSERT" {
+        let block_name = alist_str(rt.heap, alist, 2i64) ?? ""
+        let p = alist_pt(rt, alist, 10i64) ?? (0.0, 0.0, 0.0)
+        let sx = alist_f64(rt.heap, alist, 41i64) ?? 1.0
+        let sy = alist_f64(rt.heap, alist, 42i64) ?? 1.0
+        let sz = alist_f64(rt.heap, alist, 43i64) ?? 1.0
+        let rotation = (alist_f64(rt.heap, alist, 50i64) ?? 0.0) * RAD_TO_DEG
+        return .Some(.Insert(model.entities.InsertRow {
+            handle: base_handle, owner, layer, color_aci,
+            x: p.0, y: p.1, z: p.2, sx, sy, sz, rotation, block_name,
+        }))
+    }
+    if kind == "ELLIPSE" {
+        let c = alist_pt(rt, alist, 10i64) ?? (0.0, 0.0, 0.0)
+        let m = alist_pt(rt, alist, 11i64) ?? (1.0, 0.0, 0.0)
+        let ratio = alist_f64(rt.heap, alist, 40i64) ?? 1.0
+        let start_param = alist_f64(rt.heap, alist, 41i64) ?? 0.0
+        let end_param = alist_f64(rt.heap, alist, 42i64) ?? TWO_PI
+        return .Some(.Ellipse(model.entities.EllipseRow {
+            handle: base_handle, owner, layer, color_aci,
+            cx: c.0, cy: c.1, cz: c.2, mx: m.0, my: m.1, mz: m.2,
+            ratio, start_param, end_param,
+        }))
+    }
+    if kind == "SOLID" || kind == "3DFACE" {
+        let p1 = alist_pt(rt, alist, 10i64) ?? (0.0, 0.0, 0.0)
+        let p2 = alist_pt(rt, alist, 11i64) ?? (0.0, 0.0, 0.0)
+        let p3 = alist_pt(rt, alist, 12i64) ?? (0.0, 0.0, 0.0)
+        let p4 = alist_pt(rt, alist, 13i64) ?? p3
+        return .Some(.Solid(model.entities.SolidRow {
+            handle: base_handle, owner, layer, color_aci,
+            is_face3d: kind == "3DFACE",
+            x1: p1.0, y1: p1.1, z1: p1.2,
+            x2: p2.0, y2: p2.1, z2: p2.2,
+            x3: p3.0, y3: p3.1, z3: p3.2,
+            x4: p4.0, y4: p4.1, z4: p4.2,
+        }))
+    }
+    if kind == "RAY" || kind == "XLINE" {
+        let b = alist_pt(rt, alist, 10i64) ?? (0.0, 0.0, 0.0)
+        let d = alist_pt(rt, alist, 11i64) ?? (1.0, 0.0, 0.0)
+        return .Some(.Ray(model.entities.RayRow {
+            handle: base_handle, owner, layer, color_aci,
+            is_xline: kind == "XLINE",
+            bx: b.0, by: b.1, bz: b.2,
+            dx: d.0, dy: d.1, dz: d.2,
+        }))
+    }
+    .None
+}
+
+pub fn Runtime.entmake(mut rt: Runtime, alist: Val) -> Val {
+    let kind = std.text.ascii_upper_str(alist_str(rt.heap, alist, 0i64) ?? return .Nil)
+    if kind == "LAYER" {
+        let name = alist_str(rt.heap, alist, 2i64) ?? return .Nil
+        let color = (alist_i64(rt.heap, alist, 62i64) ?? 7i64).to_i16()
+        let is_on = color >= 0i16
+        let aci = if color < 0i16 { -color } else { color }
+        let flags = (alist_i64(rt.heap, alist, 70i64) ?? 0i64).to_u16()
+        let ltype = alist_str(rt.heap, alist, 6i64) ?? "Continuous"
+        let handle = if rt.drawing.doc.tables.find_layer(name) is .Some(id) {
+            match rt.drawing.doc.tables.layers.get_view(id) {
+                .Some(existing) => if existing.handle != 0u64 { existing.handle } else { rt.alloc_handle() },
+                .None => rt.alloc_handle(),
+            }
+        } else {
+            rt.alloc_handle()
+        }
+        let layer = model.tables.Layer {
+            handle,
+            name: name.clone(),
+            color_aci: aci,
+            line_type: ltype,
+            flags,
+            is_on,
+            is_plottable: true,
+        }
+        let _ = rt.drawing.doc.tables.upsert_layer(move layer)
+        rt.mark_dirty()
+        return alist
+    }
+    let owner = rt.drawing.doc.model_space()
+    let e = rt.entity_from_dxf(alist, 0u64, owner) ?? return .Nil
+    let _ = rt.drawing.doc.add(move e)
+    rt.mark_dirty()
+    rt.entities_created = rt.entities_created + 1u64
+    alist
+}
+
+pub fn Runtime.entmod(mut rt: Runtime, alist: Val) -> Val {
+    let epair = rt.heap.assoc(.Int(-1i64), alist)
+    if !(epair is .Cons(_)) { return .Nil }
+    let handle = match rt.heap.cdr(epair) {
+        .Ename(h) => h,
+        _ => return .Nil,
+    }
+    let ord = rt.find_ord_by_handle(handle) ?? return .Nil
+    let old = rt.drawing.doc.entity(ord) ?? return .Nil
+    let owner = old.owner()
+    let updated = rt.entity_from_dxf(alist, handle, owner) ?? {
+        let layer_name = alist_str(rt.heap, alist, 8i64)
+        let color_opt = alist_i64(rt.heap, alist, 62i64)
+        match move old {
+            .Raw(r) => {
+                if layer_name is .Some(ln) { r.layer = rt.ensure_layer(ln) }
+                if color_opt is .Some(c) { r.color_aci = c.to_i16() }
+                model.doc.Entity.Raw(move r)
+            }
+            other => move other,
+        }
+    }
+    if rt.drawing.doc.replace(handle, move updated) is .Some(_) {
+        rt.mark_dirty()
+        rt.entities_modified = rt.entities_modified + 1u64
+        return alist
+    }
+    .Nil
+}
+
+pub fn Runtime.entdel(mut rt: Runtime, handle: u64) -> Val {
+    let ord = rt.find_ord_by_handle(handle) ?? return .Nil
+    let dead = Vec.filled<bool>(rt.drawing.doc.order_kind.len(), false)
+    dead[ord] = true
+    let removed = rt.drawing.doc.erase(dead.view_of())
+    if removed.is_empty() { return .Nil }
+    rt.mark_dirty()
+    rt.entities_deleted = rt.entities_deleted + 1u64
+    .Ename(handle)
+}
+
+priv fn glob_match(pattern: [u8], text: [u8], pi: u64, ti: u64) -> bool {
+    let plen = pattern.len()
+    let tlen = text.len()
+    let p = pi
+    let t = ti
+    let star_p = 0u64
+    let star_t = 0u64
+    let has_star = false
+    while t < tlen {
+        if p < plen && (pattern[p] == 63u8 || std.text.ascii_upper(pattern[p]) == std.text.ascii_upper(text[t])) {
+            p = p + 1u64
+            t = t + 1u64
+        } else if p < plen && pattern[p] == 42u8 {
+            has_star = true
+            star_p = p + 1u64
+            star_t = t
+            p = p + 1u64
+        } else if has_star {
+            p = star_p
+            star_t = star_t + 1u64
+            t = star_t
+        } else {
+            return false
+        }
+    }
+    while p < plen && pattern[p] == 42u8 {
+        p = p + 1u64
+    }
+    p == plen
+}
+
+priv fn wcmatch_str(text: str, pattern: str) -> bool {
+    let tb = std.bytes.of_str(text)
+    for part in pattern.split(",") {
+        let trimmed = std.text.trim(part)
+        let pb = std.bytes.of_str(trimmed)
+        if glob_match(pb.view_of(), tb.view_of(), 0u64, 0u64) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn entity_kind_at(doc: model.doc.CadDocument, ord: u64) -> str {
+    let k = doc.order_kind[ord]
+    if k == model.kind.RAW {
+        let idx = doc.order_index[ord].to_u64()
+        if idx < doc.raw_entities.len() {
+            return std.text.ascii_upper_str(doc.raw_entities[idx].type_name)
+        }
+    }
+    model.entities.kind_name(k)
+}
+
+priv fn entity_layer_id_at(doc: model.doc.CadDocument, ord: u64) -> u32 {
+    let k = doc.order_kind[ord]
+    let i = doc.order_index[ord].to_u64()
+    if k == model.kind.LINE { return doc.lines.view_of().layer[i] }
+    if k == model.kind.CIRCLE { return doc.circles.view_of().layer[i] }
+    if k == model.kind.ARC { return doc.arcs.view_of().layer[i] }
+    if k == model.kind.POINT { return doc.points.view_of().layer[i] }
+    if k == model.kind.LWPOLYLINE { return doc.lwpolylines.view_of().layer[i] }
+    if k == model.kind.TEXT { return doc.texts.view_of().layer[i] }
+    if k == model.kind.MTEXT { return doc.mtexts.view_of().layer[i] }
+    if k == model.kind.INSERT { return doc.inserts.view_of().layer[i] }
+    if k == model.kind.ELLIPSE { return doc.ellipses.view_of().layer[i] }
+    if k == model.kind.SOLID || k == model.kind.FACE3D { return doc.solids.view_of().layer[i] }
+    if k == model.kind.RAY || k == model.kind.XLINE { return doc.rays.view_of().layer[i] }
+    if k == model.kind.RAW && i < doc.raw_entities.len() { return doc.raw_entities[i].layer }
+    0u32
+}
+
+priv fn entity_color_at(doc: model.doc.CadDocument, ord: u64) -> i16 {
+    let k = doc.order_kind[ord]
+    let i = doc.order_index[ord].to_u64()
+    if k == model.kind.LINE { return doc.lines.view_of().color_aci[i] }
+    if k == model.kind.CIRCLE { return doc.circles.view_of().color_aci[i] }
+    if k == model.kind.ARC { return doc.arcs.view_of().color_aci[i] }
+    if k == model.kind.POINT { return doc.points.view_of().color_aci[i] }
+    if k == model.kind.LWPOLYLINE { return doc.lwpolylines.view_of().color_aci[i] }
+    if k == model.kind.TEXT { return doc.texts.view_of().color_aci[i] }
+    if k == model.kind.MTEXT { return doc.mtexts.view_of().color_aci[i] }
+    if k == model.kind.INSERT { return doc.inserts.view_of().color_aci[i] }
+    if k == model.kind.ELLIPSE { return doc.ellipses.view_of().color_aci[i] }
+    if k == model.kind.SOLID || k == model.kind.FACE3D { return doc.solids.view_of().color_aci[i] }
+    if k == model.kind.RAY || k == model.kind.XLINE { return doc.rays.view_of().color_aci[i] }
+    if k == model.kind.RAW && i < doc.raw_entities.len() { return doc.raw_entities[i].color_aci }
+    256i16
+}
+
+priv fn match_filter_item(rt: Runtime, ord: u64, code: i64, target: Val, op: str) -> bool {
+    let doc = rt.drawing.doc
+    if code == 0i64 {
+        let kind = entity_kind_at(doc, ord)
+        let pat = match target {
+            .Str(id) => rt.heap.str_val(id),
+            .Sym(id) => rt.heap.sym_name(id),
+            _ => return false,
+        }
+        let ok = wcmatch_str(kind, pat)
+        return if op == "!=" || op == "/=" || op == "<>" { !ok } else { ok }
+    }
+    if code == 8i64 {
+        let lname = doc.tables.layer_name(entity_layer_id_at(doc, ord))
+        let pat = match target {
+            .Str(id) => rt.heap.str_val(id),
+            .Sym(id) => rt.heap.sym_name(id),
+            _ => return false,
+        }
+        let ok = wcmatch_str(lname, pat)
+        return if op == "!=" || op == "/=" || op == "<>" { !ok } else { ok }
+    }
+    if code == 62i64 {
+        let c = entity_color_at(doc, ord).to_f64()
+        let tv = as_f64(target) ?? return false
+        if op == ">" { return c > tv }
+        if op == ">=" { return c >= tv }
+        if op == "<" { return c < tv }
+        if op == "<=" { return c <= tv }
+        if op == "!=" || op == "/=" || op == "<>" { return c != tv }
+        return c == tv
+    }
+    if code == 5i64 {
+        let h = model.types.format_hex(doc.handle_at(ord))
+        let pat = match target {
+            .Str(id) => rt.heap.str_val(id),
+            _ => return false,
+        }
+        return wcmatch_str(h, pat)
+    }
+    if code == 6i64 {
+        let lname = doc.tables.layer_name(entity_layer_id_at(doc, ord))
+        let ltype = match doc.tables.find_layer(lname) {
+            .Some(id) => match doc.tables.layers.get_view(id) {
+                .Some(l) => l.line_type.clone(),
+                .None => "Continuous",
+            },
+            .None => "Continuous",
+        }
+        let pat = match target {
+            .Str(id) => rt.heap.str_val(id),
+            _ => return false,
+        }
+        return wcmatch_str(ltype, pat)
+    }
+    if code == 40i64 {
+        let k = doc.order_kind[ord]
+        let i = doc.order_index[ord].to_u64()
+        let val = if k == model.kind.CIRCLE { doc.circles.view_of().radius[i] }
+            else if k == model.kind.ARC { doc.arcs.view_of().radius[i] }
+            else if k == model.kind.TEXT { doc.texts.view_of().height[i] }
+            else if k == model.kind.MTEXT { doc.mtexts.view_of().height[i] }
+            else { return false }
+        let tv = as_f64(target) ?? return false
+        if op == ">" { return val > tv }
+        if op == ">=" { return val >= tv }
+        if op == "<" { return val < tv }
+        if op == "<=" { return val <= tv }
+        if op == "!=" || op == "/=" || op == "<>" { return val != tv }
+        return std.f64.abs(val - tv) < 1e-9
+    }
+    if code == 1i64 {
+        let k = doc.order_kind[ord]
+        let i = doc.order_index[ord].to_u64()
+        let text = if k == model.kind.TEXT { doc.texts.view_of().value[i].clone() }
+            else if k == model.kind.MTEXT { doc.mtexts.view_of().value[i].clone() }
+            else { return false }
+        let pat = match target {
+            .Str(id) => rt.heap.str_val(id),
+            _ => return false,
+        }
+        return wcmatch_str(text, pat)
+    }
+    if code == 2i64 {
+        let k = doc.order_kind[ord]
+        let i = doc.order_index[ord].to_u64()
+        if k != model.kind.INSERT { return false }
+        let bname = doc.inserts.view_of().block_name[i].clone()
+        let pat = match target {
+            .Str(id) => rt.heap.str_val(id),
+            _ => return false,
+        }
+        return wcmatch_str(bname, pat)
+    }
+    true
+}
+
+priv fn eval_filter_seq(rt: Runtime, ord: u64, items: [Val], idx: u64, stop_op: str) -> (bool, u64) {
+    let i = idx
+    let is_or = stop_op == "OR>"
+    let result = !is_or
+    let rel = "="
+    while i < items.len() {
+        let entry = items[i]
+        i = i + 1u64
+        if !(entry is .Cons(_)) { continue }
+        let code = as_i64(rt.heap.car(entry)) ?? continue
+        let val = rt.heap.cdr(entry)
+        if code == -4i64 {
+            let op_s = std.text.ascii_upper_str(match val {
+                .Str(id) => rt.heap.str_val(id),
+                .Sym(id) => rt.heap.sym_name(id),
+                _ => "",
+            })
+            if op_s == stop_op {
+                return (result, i)
+            }
+            if op_s == "<AND" {
+                let (sub, next) = eval_filter_seq(rt, ord, items, i, "AND>")
+                i = next
+                result = if is_or { result || sub } else { result && sub }
+            } else if op_s == "<OR" {
+                let (sub, next) = eval_filter_seq(rt, ord, items, i, "OR>")
+                i = next
+                result = if is_or { result || sub } else { result && sub }
+            } else if op_s == "<NOT" {
+                let (sub, next) = eval_filter_seq(rt, ord, items, i, "NOT>")
+                i = next
+                result = if is_or { result || !sub } else { result && !sub }
+            } else {
+                rel = op_s
+            }
+            continue
+        }
+        let m = match_filter_item(rt, ord, code, val, rel)
+        rel = "="
+        result = if is_or { result || m } else { result && m }
+    }
+    (result, i)
+}
+
+pub fn Runtime.ssget(mut rt: Runtime, mode: str, filter: Val) -> Val {
+    let um = std.text.ascii_upper_str(mode)
+    let handles = Vec.new<u64>()
+    let doc = rt.drawing.doc
+    if um == "L" {
+        if doc.order_kind.len() > 0u64 {
+            handles.push(doc.handle_at(doc.order_kind.len() - 1u64))
+        }
+    } else {
+        let items = rt.heap.list_items(filter)
+        for ord in 0u64..doc.order_kind.len() {
+            let h = doc.handle_at(ord)
+            if h == 0u64 { continue }
+            if items.is_empty() {
+                handles.push(h)
+            } else {
+                let (ok, _) = eval_filter_seq(rt, ord, items.view_of(), 0u64, "")
+                if ok { handles.push(h) }
+            }
+        }
+    }
+    if handles.is_empty() { return .Nil }
+    let sset = rt.heap.new_sset(move handles)
+    if sset is .Sset(id) { rt.last_sset = .Some(id) }
+    sset
+}
+
+pub fn Runtime.tbl_dxf(mut rt: Runtime, table: str, idx: u64) -> Val {
+    let ut = std.text.ascii_upper_str(table)
+    let doc = rt.drawing.doc
+    if ut == "LAYER" {
+        if idx >= doc.tables.layers.len() { return .Nil }
+        let l = doc.tables.layers.get_view(model.tables.LayerId { id: idx.to_u32() }) ?? return .Nil
+        let aci = if l.is_on { l.color_aci.to_i64() } else { -l.color_aci.to_i64() }
+        let ltype = if l.line_type == "" { "Continuous" } else { l.line_type.clone() }
+        let lname = l.name.clone()
+        let lflags = l.flags.to_i64()
+        let items = [
+            rt.pair_str(0i64, "LAYER"),
+            rt.pair_str(2i64, lname),
+            rt.pair(70i64, .Int(lflags)),
+            rt.pair(62i64, .Int(aci)),
+            rt.pair_str(6i64, ltype),
+        ]
+        return rt.heap.make_list(items[..])
+    }
+    if ut == "LTYPE" {
+        if idx >= doc.tables.line_types.len() { return .Nil }
+        let lt = doc.tables.line_types.get_view(model.tables.LineTypeId { id: idx.to_u32() }) ?? return .Nil
+        let items = [
+            rt.pair_str(0i64, "LTYPE"),
+            rt.pair_str(2i64, lt.name),
+            rt.pair(70i64, .Int(lt.flags.to_i64())),
+            rt.pair_str(3i64, lt.description),
+        ]
+        return rt.heap.make_list(items[..])
+    }
+    if ut == "STYLE" {
+        if idx >= doc.tables.text_styles.len() { return .Nil }
+        let st = doc.tables.text_styles.get_view(model.tables.TextStyleId { id: idx.to_u32() }) ?? return .Nil
+        let items = [
+            rt.pair_str(0i64, "STYLE"),
+            rt.pair_str(2i64, st.name),
+            rt.pair(70i64, .Int(st.flags.to_i64())),
+            rt.pair(40i64, .Real(st.height)),
+            rt.pair_str(3i64, st.font),
+        ]
+        return rt.heap.make_list(items[..])
+    }
+    if ut == "BLOCK" {
+        if idx >= doc.tables.block_records.len() { return .Nil }
+        let br = doc.tables.block_records.get_view(model.tables.BlockId { id: idx.to_u32() }) ?? return .Nil
+        let items = [
+            rt.pair_str(0i64, "BLOCK"),
+            rt.pair_str(2i64, br.name),
+            rt.pair_pt(10i64, br.base_point.x, br.base_point.y, br.base_point.z),
+        ]
+        return rt.heap.make_list(items[..])
+    }
+    .Nil
+}
+
+pub fn Runtime.tbl_len(rt: Runtime, table: str) -> u64 {
+    let ut = std.text.ascii_upper_str(table)
+    let doc = rt.drawing.doc
+    if ut == "LAYER" { return doc.tables.layers.len() }
+    if ut == "LTYPE" { return doc.tables.line_types.len() }
+    if ut == "STYLE" { return doc.tables.text_styles.len() }
+    if ut == "BLOCK" { return doc.tables.block_records.len() }
+    0u64
+}
+
+pub fn Runtime.tblsearch(mut rt: Runtime, table: str, name: str) -> Val {
+    let ut = std.text.ascii_upper_str(table)
+    let target = std.text.ascii_upper_str(name)
+    let n = rt.tbl_len(ut)
+    let doc = rt.drawing.doc
+    for i in 0u64..n {
+        let entry_name = if ut == "LAYER" {
+            match doc.tables.layers.get_view(model.tables.LayerId { id: i.to_u32() }) {
+                .Some(l) => l.name.clone(),
+                .None => "",
+            }
+        } else if ut == "LTYPE" {
+            match doc.tables.line_types.get_view(model.tables.LineTypeId { id: i.to_u32() }) {
+                .Some(lt) => lt.name.clone(),
+                .None => "",
+            }
+        } else if ut == "STYLE" {
+            match doc.tables.text_styles.get_view(model.tables.TextStyleId { id: i.to_u32() }) {
+                .Some(st) => st.name.clone(),
+                .None => "",
+            }
+        } else if ut == "BLOCK" {
+            match doc.tables.block_records.get_view(model.tables.BlockId { id: i.to_u32() }) {
+                .Some(br) => br.name.clone(),
+                .None => "",
+            }
+        } else { "" }
+        if std.text.ascii_upper_str(entry_name) == target {
+            return rt.tbl_dxf(ut, i)
+        }
+    }
+    .Nil
+}
+
+pub fn Runtime.tblnext(mut rt: Runtime, table: str, rewind: bool) -> Val {
+    let ut = std.text.ascii_upper_str(table)
+    let n = rt.tbl_len(ut)
+    let idx = if rewind { 0u64 } else { rt.tbl_cursors.lookup(ut) ?? 0u64 }
+    if idx >= n {
+        rt.tbl_cursors.insert(ut, n)
+        return .Nil
+    }
+    rt.tbl_cursors.insert(ut.clone(), idx + 1u64)
+    rt.tbl_dxf(ut, idx)
+}
+
+priv fn compute_extents(doc: model.doc.CadDocument) -> (model.types.Vec3, model.types.Vec3) {
+    let min_x = 1e30
+    let min_y = 1e30
+    let min_z = 1e30
+    let max_x = -1e30
+    let max_y = -1e30
+    let max_z = -1e30
+    let found = false
+    let lv = doc.lines.view_of()
+    for i in 0u64..doc.lines.len() {
+        found = true
+        if lv.x1[i] < min_x { min_x = lv.x1[i] }
+        if lv.x2[i] < min_x { min_x = lv.x2[i] }
+        if lv.y1[i] < min_y { min_y = lv.y1[i] }
+        if lv.y2[i] < min_y { min_y = lv.y2[i] }
+        if lv.z1[i] < min_z { min_z = lv.z1[i] }
+        if lv.z2[i] < min_z { min_z = lv.z2[i] }
+        if lv.x1[i] > max_x { max_x = lv.x1[i] }
+        if lv.x2[i] > max_x { max_x = lv.x2[i] }
+        if lv.y1[i] > max_y { max_y = lv.y1[i] }
+        if lv.y2[i] > max_y { max_y = lv.y2[i] }
+        if lv.z1[i] > max_z { max_z = lv.z1[i] }
+        if lv.z2[i] > max_z { max_z = lv.z2[i] }
+    }
+    let cv = doc.circles.view_of()
+    for i in 0u64..doc.circles.len() {
+        found = true
+        let r = cv.radius[i]
+        if cv.cx[i] - r < min_x { min_x = cv.cx[i] - r }
+        if cv.cy[i] - r < min_y { min_y = cv.cy[i] - r }
+        if cv.cz[i] < min_z { min_z = cv.cz[i] }
+        if cv.cx[i] + r > max_x { max_x = cv.cx[i] + r }
+        if cv.cy[i] + r > max_y { max_y = cv.cy[i] + r }
+        if cv.cz[i] > max_z { max_z = cv.cz[i] }
+    }
+    let pv = doc.points.view_of()
+    for i in 0u64..doc.points.len() {
+        found = true
+        if pv.x[i] < min_x { min_x = pv.x[i] }
+        if pv.y[i] < min_y { min_y = pv.y[i] }
+        if pv.z[i] < min_z { min_z = pv.z[i] }
+        if pv.x[i] > max_x { max_x = pv.x[i] }
+        if pv.y[i] > max_y { max_y = pv.y[i] }
+        if pv.z[i] > max_z { max_z = pv.z[i] }
+    }
+    let tv = doc.texts.view_of()
+    for i in 0u64..doc.texts.len() {
+        found = true
+        if tv.x[i] < min_x { min_x = tv.x[i] }
+        if tv.y[i] < min_y { min_y = tv.y[i] }
+        if tv.z[i] < min_z { min_z = tv.z[i] }
+        if tv.x[i] > max_x { max_x = tv.x[i] }
+        if tv.y[i] > max_y { max_y = tv.y[i] }
+        if tv.z[i] > max_z { max_z = tv.z[i] }
+    }
+    let wv = doc.lwpolylines.view_of()
+    for i in 0u64..doc.lwpolylines.len() {
+        found = true
+        if wv.min_x[i] < min_x { min_x = wv.min_x[i] }
+        if wv.min_y[i] < min_y { min_y = wv.min_y[i] }
+        if wv.min_z[i] < min_z { min_z = wv.min_z[i] }
+        if wv.max_x[i] > max_x { max_x = wv.max_x[i] }
+        if wv.max_y[i] > max_y { max_y = wv.max_y[i] }
+        if wv.max_z[i] > max_z { max_z = wv.max_z[i] }
+    }
+    if !found {
+        return (model.types.Vec3 { x: 0.0, y: 0.0, z: 0.0 }, model.types.Vec3 { x: 0.0, y: 0.0, z: 0.0 })
+    }
+    (model.types.Vec3 { x: min_x, y: min_y, z: min_z }, model.types.Vec3 { x: max_x, y: max_y, z: max_z })
+}
+
+pub fn Runtime.getvar(mut rt: Runtime, name: str) -> Val {
+    let key = std.text.ascii_upper_str(name)
+    let dr = rt.drawing.doc.drafting
+    if key == "CLAYER" { return rt.heap.new_str(rt.clayer.clone()) }
+    if key == "INSUNITS" { return .Int(dr.insunits.to_i64()) }
+    if key == "CMDECHO" { return .Int(rt.cmdecho) }
+    if key == "DWGNAME" { return rt.heap.new_str(rt.dwg_name.clone()) }
+    if key == "LTSCALE" { return .Real(dr.ltscale) }
+    if key == "CELTSCALE" { return .Real(dr.celtscale) }
+    if key == "DIMSCALE" { return .Real(dr.dimscale) }
+    if key == "TEXTSIZE" { return .Real(dr.textsize) }
+    if key == "CECOLOR" { return .Int(dr.cecolor.to_i64()) }
+    if key == "LUNITS" { return .Int(dr.lunits.to_i64()) }
+    if key == "LUPREC" { return .Int(dr.luprec.to_i64()) }
+    if key == "AUNITS" { return .Int(dr.aunits.to_i64()) }
+    if key == "AUPREC" { return .Int(dr.auprec.to_i64()) }
+    if key == "MIRRTEXT" { return .Int(dr.mirrtext.to_i64()) }
+    if key == "ELEVATION" { return .Real(dr.elevation) }
+    if key == "FILLETRAD" { return .Real(dr.filletrad) }
+    if key == "PDMODE" { return .Int(dr.pdmode.to_i64()) }
+    if key == "PDSIZE" { return .Real(dr.pdsize) }
+    if key == "TILEMODE" { return .Int(dr.tilemode.to_i64()) }
+    if key == "EXTMIN" {
+        let (mn, _) = compute_extents(rt.drawing.doc)
+        return rt.pt_val(mn.x, mn.y, mn.z)
+    }
+    if key == "EXTMAX" {
+        let (_, mx) = compute_extents(rt.drawing.doc)
+        return rt.pt_val(mx.x, mx.y, mx.z)
+    }
+    .Nil
+}
+
+pub fn Runtime.setvar(mut rt: Runtime, name: str, val: Val) -> Val {
+    let key = std.text.ascii_upper_str(name)
+    if key == "CLAYER" {
+        let s = match val {
+            .Str(id) => rt.heap.str_val(id),
+            .Sym(id) => rt.heap.sym_name(id),
+            _ => return .Nil,
+        }
+        let _ = rt.ensure_layer(s)
+        rt.clayer = s
+        return val
+    }
+    if key == "INSUNITS" {
+        if as_i64(val) is .Some(n) { rt.drawing.doc.drafting.insunits = n.to_i16(); rt.mark_dirty() }
+        return val
+    }
+    if key == "CMDECHO" {
+        if as_i64(val) is .Some(n) { rt.cmdecho = n }
+        return val
+    }
+    if key == "LTSCALE" {
+        if as_f64(val) is .Some(n) { rt.drawing.doc.drafting.ltscale = n; rt.mark_dirty() }
+        return val
+    }
+    if key == "CELTSCALE" {
+        if as_f64(val) is .Some(n) { rt.drawing.doc.drafting.celtscale = n; rt.mark_dirty() }
+        return val
+    }
+    if key == "DIMSCALE" {
+        if as_f64(val) is .Some(n) { rt.drawing.doc.drafting.dimscale = n; rt.mark_dirty() }
+        return val
+    }
+    if key == "TEXTSIZE" {
+        if as_f64(val) is .Some(n) { rt.drawing.doc.drafting.textsize = n; rt.mark_dirty() }
+        return val
+    }
+    if key == "CECOLOR" {
+        if as_i64(val) is .Some(n) { rt.drawing.doc.drafting.cecolor = n.to_i16(); rt.mark_dirty() }
+        return val
+    }
+    if key == "LUNITS" {
+        if as_i64(val) is .Some(n) { rt.drawing.doc.drafting.lunits = n.to_i16(); rt.mark_dirty() }
+        return val
+    }
+    if key == "LUPREC" {
+        if as_i64(val) is .Some(n) { rt.drawing.doc.drafting.luprec = n.to_i16(); rt.mark_dirty() }
+        return val
+    }
+    if key == "AUNITS" {
+        if as_i64(val) is .Some(n) { rt.drawing.doc.drafting.aunits = n.to_i16(); rt.mark_dirty() }
+        return val
+    }
+    if key == "AUPREC" {
+        if as_i64(val) is .Some(n) { rt.drawing.doc.drafting.auprec = n.to_i16(); rt.mark_dirty() }
+        return val
+    }
+    if key == "MIRRTEXT" {
+        if as_i64(val) is .Some(n) { rt.drawing.doc.drafting.mirrtext = n.to_i16(); rt.mark_dirty() }
+        return val
+    }
+    if key == "ELEVATION" {
+        if as_f64(val) is .Some(n) { rt.drawing.doc.drafting.elevation = n; rt.mark_dirty() }
+        return val
+    }
+    if key == "FILLETRAD" {
+        if as_f64(val) is .Some(n) { rt.drawing.doc.drafting.filletrad = n; rt.mark_dirty() }
+        return val
+    }
+    if key == "PDMODE" {
+        if as_i64(val) is .Some(n) { rt.drawing.doc.drafting.pdmode = n.to_i16(); rt.mark_dirty() }
+        return val
+    }
+    if key == "PDSIZE" {
+        if as_f64(val) is .Some(n) { rt.drawing.doc.drafting.pdsize = n; rt.mark_dirty() }
+        return val
+    }
+    if key == "TILEMODE" {
+        if as_i64(val) is .Some(n) { rt.drawing.doc.drafting.tilemode = n.to_i16(); rt.mark_dirty() }
+        return val
+    }
+    .Nil
+}
