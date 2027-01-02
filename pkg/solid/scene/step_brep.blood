@@ -282,6 +282,7 @@ priv fn step_sample_hyperbola(
 ) -> Vec<model.types.Vec3> {
     let la = ax.to_local(a_pt)
     let lb = ax.to_local(b_pt)
+    let sign_x = if la.x + lb.x < 0.0 { -1.0 } else { 1.0 }
     let ya = la.y / ry
     let yb = lb.y / ry
     let t0 = std.f64.ln(ya + std.f64.sqrt(ya * ya + 1.0))
@@ -295,7 +296,7 @@ priv fn step_sample_hyperbola(
         let em = 1.0 / et
         let ch = 0.5 * (et + em)
         let sh = 0.5 * (et - em)
-        out.push(ax.to_world(model.types.Vec3 { x: rx * ch, y: ry * sh, z: 0.0 }))
+        out.push(ax.to_world(model.types.Vec3 { x: sign_x * rx * ch, y: ry * sh, z: 0.0 }))
     }
     out.push(b_pt)
     out
@@ -345,6 +346,74 @@ priv fn step_sample_conic(
     }
     out.push(b_pt)
     out
+}
+
+priv fn step_sample_bspline_subrange(
+    knots: [f64], cx: [f64], cy: [f64], cz: [f64], cw: [f64],
+    p: u64, n: u64, a_pt: model.types.Vec3, b_pt: model.types.Vec3, closed: bool,
+) -> Vec<model.types.Vec3> {
+    let u0 = knots[p]
+    let u1 = knots[n]
+    let p_u32 = p.to_u32()
+    let q0 = model.spline.evaluate(knots, cx, cy, cz, cw, p_u32, u0)
+    let q1 = model.spline.evaluate(knots, cx, cy, cz, cw, p_u32, u1)
+    let d_fwd = step_vec_len(q0.subtract(a_pt)) + step_vec_len(q1.subtract(b_pt))
+    let d_rev = step_vec_len(q0.subtract(b_pt)) + step_vec_len(q1.subtract(a_pt))
+    let span = u1 - u0
+    let ua = u0
+    let ub = u1
+    if !closed && span > 1.0e-12 && std.num.min(d_fwd, d_rev) > 1.0e-5 * (1.0 + step_vec_len(b_pt.subtract(a_pt))) {
+        let scan = std.num.max(64u64, std.num.min(256u64, n * 6u64))
+        let best_da = 1.0e60
+        let best_db = 1.0e60
+        for i in 0u64..=scan {
+            let u = u0 + span * (i.to_f64() / scan.to_f64())
+            let pt = model.spline.evaluate(knots, cx, cy, cz, cw, p_u32, u)
+            let da = pt.subtract(a_pt).length_squared()
+            let db = pt.subtract(b_pt).length_squared()
+            if da < best_da { best_da = da; ua = u }
+            if db < best_db { best_db = db; ub = u }
+        }
+        let step_u = span / scan.to_f64()
+        let lo_a = std.num.max(u0, ua - step_u)
+        let hi_a = std.num.min(u1, ua + step_u)
+        let lo_b = std.num.max(u0, ub - step_u)
+        let hi_b = std.num.min(u1, ub + step_u)
+        for _ in 0u64..20u64 {
+            let m1 = lo_a + (hi_a - lo_a) / 3.0
+            let m2 = hi_a - (hi_a - lo_a) / 3.0
+            if model.spline.evaluate(knots, cx, cy, cz, cw, p_u32, m1).subtract(a_pt).length_squared()
+                <= model.spline.evaluate(knots, cx, cy, cz, cw, p_u32, m2).subtract(a_pt).length_squared() {
+                hi_a = m2
+            } else {
+                lo_a = m1
+            }
+        }
+        ua = 0.5 * (lo_a + hi_a)
+        for _ in 0u64..20u64 {
+            let m1 = lo_b + (hi_b - lo_b) / 3.0
+            let m2 = hi_b - (hi_b - lo_b) / 3.0
+            if model.spline.evaluate(knots, cx, cy, cz, cw, p_u32, m1).subtract(b_pt).length_squared()
+                <= model.spline.evaluate(knots, cx, cy, cz, cw, p_u32, m2).subtract(b_pt).length_squared() {
+                hi_b = m2
+            } else {
+                lo_b = m1
+            }
+        }
+        ub = 0.5 * (lo_b + hi_b)
+    } else if !closed && d_rev < d_fwd {
+        ua = u1
+        ub = u0
+    }
+    let segs = if p == 1u64 && n == 2u64 { 1u64 } else { std.num.max(16u64, std.num.min(64u64, n * 2u64)) }
+    let samples = Vec.with_capacity<model.types.Vec3>(segs + 1u64)
+    for i in 0u64..=segs {
+        let u = ua + (ub - ua) * (i.to_f64() / segs.to_f64())
+        samples.push(model.spline.evaluate(knots, cx, cy, cz, cw, p_u32, u))
+    }
+    samples[0u64] = a_pt
+    samples[segs] = if closed { a_pt } else { b_pt }
+    samples
 }
 
 priv fn step_sample_bspline(
@@ -471,31 +540,16 @@ priv fn step_sample_bspline(
     }
     let n = ctrl_pts.len()
     let p = if degree > n - 1u64 { n - 1u64 } else { degree }
+    if p == 1u64 && n == 2u64 {
+        let line_pts = Vec.with_capacity<model.types.Vec3>(2u64)
+        line_pts.push(a_pt)
+        line_pts.push(if closed { a_pt } else { b_pt })
+        return line_pts
+    }
     if knots.len() < n + p + 1u64 {
         fail solid.drawing.Error { msg: "Invalid STEP B-spline knot vector" }
     }
-    let u0 = knots[p]
-    let u1 = knots[n]
-    let segs = std.num.max(24u64, std.num.min(96u64, ctrl_pts.len() * 2u64))
-    let samples = Vec.with_capacity<model.types.Vec3>(segs + 1u64)
-    for i in 0u64..=segs {
-        let u = u0 + (u1 - u0) * (i.to_f64() / segs.to_f64())
-        samples.push(model.spline.evaluate(knots.view_of(), cx.view_of(), cy.view_of(), cz.view_of(), cw.view_of(), p.to_u32(), u))
-    }
-    let d_fwd = step_vec_len(samples[0u64].subtract(a_pt)) + step_vec_len(samples[segs].subtract(b_pt))
-    let d_rev = step_vec_len(samples[0u64].subtract(b_pt)) + step_vec_len(samples[segs].subtract(a_pt))
-    if !closed && d_rev < d_fwd {
-        let rev = Vec.with_capacity<model.types.Vec3>(samples.len())
-        let i = samples.len()
-        while i > 0u64 {
-            i = i - 1u64
-            rev.push(samples[i])
-        }
-        samples = move rev
-    }
-    samples[0u64] = a_pt
-    samples[segs] = if closed { a_pt } else { b_pt }
-    samples
+    step_sample_bspline_subrange(knots.view_of(), cx.view_of(), cy.view_of(), cz.view_of(), cw.view_of(), p, n, a_pt, b_pt, closed)
 }
 
 priv fn step_sample_edge(
@@ -1089,12 +1143,12 @@ priv fn step_tessellate_plane(
     let projected = Vec.with_capacity<model.types.Vec3>(points.len())
     for p in points {
         let d = p.subtract(base)
-        if std.f64.abs(d.dot(z)) > 1.0e-4 * (1.0 + d.length()) {
+        if std.f64.abs(d.dot(z)) > 5.0e-4 * (1.0 + d.length()) {
             fail solid.drawing.Error { msg: "STEP face is not planar" }
         }
         projected.push(model.types.Vec3 { x: d.dot(x), y: d.dot(y), z: 0.0 })
     }
-    let tris = match model.tin.triangulate_xy(projected.view_of(), starts.view_of()) {
+    let tris = match step_triangulate_xy(projected.view_of(), starts.view_of()) {
         .Some(t) => t,
         .None => {
             let clean_pts = Vec.new<model.types.Vec3>()
@@ -1113,7 +1167,7 @@ priv fn step_tessellate_plane(
                 }
             }
             if clean_starts.is_empty() { return }
-            let retry = model.tin.triangulate_xy(clean_proj.view_of(), clean_starts.view_of())
+            let retry = step_triangulate_xy(clean_proj.view_of(), clean_starts.view_of())
                 ?? fail solid.drawing.Error { msg: "STEP planar face triangulation failed" }
             points = move clean_pts
             retry
@@ -1272,7 +1326,7 @@ priv fn step_cyl_cone_uv_mesh(
         avg_r = std.f64.max(1.0e-3, sf.radius + v_mid * std.f64.tan(sf.semi_angle))
     }
     for p in uv_in { flat.push(model.types.Vec3 { x: p.0 * avg_r, y: p.1, z: 0.0 }) }
-    let tris = model.tin.triangulate_xy(flat.view_of(), starts) ?? return
+    let tris = step_triangulate_xy(flat.view_of(), starts) ?? return
     let uvs = Vec.with_capacity<(f64, f64)>(uv_in.len())
     for p in uv_in { uvs.push(p) }
     let pts = Vec.with_capacity<model.types.Vec3>(pts_in.len())
@@ -1699,7 +1753,8 @@ priv fn step_tessellate_sphere(
     let east = step_vec_norm(sf.axis.x.subtract(pole.scale(sf.axis.x.dot(pole))), model.types.Vec3 { x: 1.0, y: 0.0, z: 0.0 })
     if step_vec_len(east) < 0.5 { east = step_make_axis2(sf.axis.origin, pole, model.types.Vec3 { x: 0.0, y: 1.0, z: 0.0 }).x }
     let north = step_vec_norm(pole.cross(east), model.types.Vec3 { x: 0.0, y: 1.0, z: 0.0 })
-    let uv = Vec.new<model.types.Vec3>()
+    let uv = Vec.new<(f64, f64)>()
+    let flat = Vec.new<model.types.Vec3>()
     let pts = Vec.new<model.types.Vec3>()
     let starts = Vec.new<u64>()
     for r in rings {
@@ -1707,21 +1762,85 @@ priv fn step_tessellate_sphere(
         for p in r {
             let d = step_vec_norm(p.subtract(sf.axis.origin), pole)
             let denom = 1.0 + d.dot(pole)
-            if denom < 1.0e-6 {
+            if denom < 1.0e-5 {
                 step_tessellate_full_sphere(mut mesh, mut ids, sf, same_sense)
                 return
             }
-            uv.push(model.types.Vec3 { x: d.dot(east) / denom, y: d.dot(north) / denom, z: 0.0 })
+            let sx = d.dot(east) / denom
+            let sy = d.dot(north) / denom
+            uv.push((sx, sy))
+            flat.push(model.types.Vec3 { x: sx, y: sy, z: 0.0 })
             pts.push(p)
         }
     }
-    let tris = model.tin.triangulate_xy(uv.view_of(), starts.view_of()) ?? return
+    let tris = step_triangulate_xy(flat.view_of(), starts.view_of()) ?? return
+    let boundary = Set.new<u64>()
+    for r in 0u64..starts.len() {
+        let s0 = starts[r]
+        let s1 = if r + 1u64 < starts.len() { starts[r + 1u64] } else { uv.len() }
+        let len = s1 - s0
+        for i in 0u64..len {
+            let a = s0 + i
+            let b = s0 + (i + 1u64) % len
+            let key = if a < b { (a << 32u64) | b } else { (b << 32u64) | a }
+            let _ = boundary.insert(key)
+        }
+    }
+    let max_du = 0.13
+    for _ in 0u64..4u64 {
+        let mids = Map.new<u64, u64>()
+        for t in tris {
+            for s in 0u64..3u64 {
+                let a = t[s]
+                let b = t[(s + 1u64) % 3u64]
+                let key = if a < b { (a << 32u64) | b } else { (b << 32u64) | a }
+                if boundary.contains(key) || mids.contains(key) { continue }
+                let dx_u = uv[b].0 - uv[a].0
+                let dy_u = uv[b].1 - uv[a].1
+                if dx_u * dx_u + dy_u * dy_u > max_du * max_du {
+                    if pts.len() >= 16384u64 { break }
+                    let sx = 0.5 * (uv[a].0 + uv[b].0)
+                    let sy = 0.5 * (uv[a].1 + uv[b].1)
+                    let inv_d = 1.0 / (1.0 + sx * sx + sy * sy)
+                    let dx = 2.0 * sx * inv_d
+                    let dy = 2.0 * sy * inv_d
+                    let dz = (1.0 - sx * sx - sy * sy) * inv_d
+                    let mp = sf.axis.origin.add(east.scale(dx * sf.radius)).add(north.scale(dy * sf.radius)).add(pole.scale(dz * sf.radius))
+                    mids.insert(key, pts.len())
+                    uv.push((sx, sy))
+                    pts.push(mp)
+                }
+            }
+        }
+        if mids.is_empty() { break }
+        let next = Vec.with_capacity<[u64; 3]>(tris.len() * 2u64)
+        let none = 0xFFFFFFFFFFFFFFFFu64
+        for t in tris {
+            let a = t[0u64]
+            let b = t[1u64]
+            let c = t[2u64]
+            let k0 = if a < b { (a << 32u64) | b } else { (b << 32u64) | a }
+            let k1 = if b < c { (b << 32u64) | c } else { (c << 32u64) | b }
+            let k2 = if c < a { (c << 32u64) | a } else { (a << 32u64) | c }
+            let m0 = mids.lookup(k0) ?? none
+            let m1 = mids.lookup(k1) ?? none
+            let m2 = mids.lookup(k2) ?? none
+            if m0 == none && m1 == none && m2 == none { next.push(t) }
+            else if m1 == none && m2 == none { next.push([a, m0, c]); next.push([m0, b, c]) }
+            else if m0 == none && m2 == none { next.push([a, b, m1]); next.push([a, m1, c]) }
+            else if m0 == none && m1 == none { next.push([a, b, m2]); next.push([m2, b, c]) }
+            else if m2 == none { next.push([a, m0, c]); next.push([m0, b, m1]); next.push([m0, m1, c]) }
+            else if m0 == none { next.push([a, b, m2]); next.push([m2, b, m1]); next.push([m2, m1, c]) }
+            else if m1 == none { next.push([a, m0, m2]); next.push([m0, b, c]); next.push([m0, c, m2]) }
+            else { next.push([a, m0, m2]); next.push([m0, b, m1]); next.push([m2, m1, c]); next.push([m0, m1, m2]) }
+        }
+        tris = move next
+    }
     for t in tris {
-        let a = pts[t[0u64]]
-        let b = pts[t[1u64]]
-        let c = pts[t[2u64]]
-        let mid = a.add(b).add(c).scale(1.0 / 3.0)
-        step_emit_tri(mut mesh, mut ids, a, b, c, sf.normal_at(mid, same_sense))
+        let i0 = t[0u64]
+        let i1 = t[1u64]
+        let i2 = t[2u64]
+        step_emit_tri_uv(mut mesh, mut ids, pts[i0], pts[i1], pts[i2], uv[i0], uv[i1], uv[i2], same_sense)
     }
 }
 
@@ -1847,6 +1966,123 @@ priv fn step_tessellate_torus_band(
     }
 }
 
+priv fn step_torus_uv(sf: StepSurface, p: model.types.Vec3) -> (f64, f64) {
+    let l = sf.axis.to_local(p)
+    let rho = std.f64.sqrt(l.x * l.x + l.y * l.y)
+    let u = std.f64.atan2(l.y, l.x)
+    let v = std.f64.atan2(l.z, rho - sf.radius)
+    (u, v)
+}
+
+priv fn step_tessellate_torus_patch(
+    mut mesh: Mesh, mut ids: Map<Bits, u32>, sf: StepSurface, same_sense: bool, rings: [Vec<model.types.Vec3>],
+) -> bool {
+    let uvs = Vec.new<(f64, f64)>()
+    let flat = Vec.new<model.types.Vec3>()
+    let pts = Vec.new<model.types.Vec3>()
+    let starts = Vec.new<u64>()
+    let ref_u = 0.0
+    let ref_v = 0.0
+    let has_ref = false
+    for ri in 0u64..rings.len() {
+        let ring = rings[ri].view_of()
+        if ring.len() < 3u64 { continue }
+        starts.push(uvs.len())
+        let prev_u = 0.0
+        let prev_v = 0.0
+        for k in 0u64..ring.len() {
+            let (u, v) = step_torus_uv(sf, ring[k])
+            if k == 0u64 {
+                if has_ref {
+                    while u - ref_u > STEP_PI { u = u - STEP_TAU }
+                    while u - ref_u < -STEP_PI { u = u + STEP_TAU }
+                    while v - ref_v > STEP_PI { v = v - STEP_TAU }
+                    while v - ref_v < -STEP_PI { v = v + STEP_TAU }
+                } else {
+                    ref_u = u
+                    ref_v = v
+                    has_ref = true
+                }
+            } else {
+                while u - prev_u > STEP_PI { u = u - STEP_TAU }
+                while u - prev_u < -STEP_PI { u = u + STEP_TAU }
+                while v - prev_v > STEP_PI { v = v - STEP_TAU }
+                while v - prev_v < -STEP_PI { v = v + STEP_TAU }
+            }
+            prev_u = u
+            prev_v = v
+            uvs.push((u, v))
+            flat.push(model.types.Vec3 { x: u * sf.radius, y: v * sf.minor_radius, z: 0.0 })
+            pts.push(ring[k])
+        }
+    }
+    if starts.is_empty() { return false }
+    let tris = step_triangulate_xy(flat.view_of(), starts.view_of()) ?? return false
+    let boundary = Set.new<u64>()
+    for r in 0u64..starts.len() {
+        let s0 = starts[r]
+        let s1 = if r + 1u64 < starts.len() { starts[r + 1u64] } else { uvs.len() }
+        let len = s1 - s0
+        for i in 0u64..len {
+            let a = s0 + i
+            let b = s0 + (i + 1u64) % len
+            let key = if a < b { (a << 32u64) | b } else { (b << 32u64) | a }
+            let _ = boundary.insert(key)
+        }
+    }
+    let max_du = STEP_TAU / 48.0
+    let max_dv = STEP_TAU / 36.0
+    for _ in 0u64..5u64 {
+        let mids = Map.new<u64, u64>()
+        for t in tris {
+            for s in 0u64..3u64 {
+                let a = t[s]
+                let b = t[(s + 1u64) % 3u64]
+                let key = if a < b { (a << 32u64) | b } else { (b << 32u64) | a }
+                if boundary.contains(key) || mids.contains(key) { continue }
+                if std.f64.abs(uvs[b].0 - uvs[a].0) > max_du || std.f64.abs(uvs[b].1 - uvs[a].1) > max_dv {
+                    if uvs.len() >= 16384u64 { break }
+                    let um = 0.5 * (uvs[a].0 + uvs[b].0)
+                    let vm = 0.5 * (uvs[a].1 + uvs[b].1)
+                    mids.insert(key, uvs.len())
+                    uvs.push((um, vm))
+                    pts.push(sf.torus_point(um, vm))
+                }
+            }
+        }
+        if mids.is_empty() { break }
+        let next = Vec.with_capacity<[u64; 3]>(tris.len() * 2u64)
+        let none = 0xFFFFFFFFFFFFFFFFu64
+        for t in tris {
+            let a = t[0u64]
+            let b = t[1u64]
+            let c = t[2u64]
+            let k0 = if a < b { (a << 32u64) | b } else { (b << 32u64) | a }
+            let k1 = if b < c { (b << 32u64) | c } else { (c << 32u64) | b }
+            let k2 = if c < a { (c << 32u64) | a } else { (a << 32u64) | c }
+            let m0 = mids.lookup(k0) ?? none
+            let m1 = mids.lookup(k1) ?? none
+            let m2 = mids.lookup(k2) ?? none
+            if m0 == none && m1 == none && m2 == none { next.push(t) }
+            else if m1 == none && m2 == none { next.push([a, m0, c]); next.push([m0, b, c]) }
+            else if m0 == none && m2 == none { next.push([a, b, m1]); next.push([a, m1, c]) }
+            else if m0 == none && m1 == none { next.push([a, b, m2]); next.push([m2, b, c]) }
+            else if m2 == none { next.push([a, m0, c]); next.push([m0, b, m1]); next.push([m0, m1, c]) }
+            else if m0 == none { next.push([a, b, m2]); next.push([m2, b, m1]); next.push([m2, m1, c]) }
+            else if m1 == none { next.push([a, m0, m2]); next.push([m0, b, c]); next.push([m0, c, m2]) }
+            else { next.push([a, m0, m2]); next.push([m0, b, m1]); next.push([m2, m1, c]); next.push([m0, m1, m2]) }
+        }
+        tris = move next
+    }
+    for t in tris {
+        let i0 = t[0u64]
+        let i1 = t[1u64]
+        let i2 = t[2u64]
+        step_emit_tri_uv(mut mesh, mut ids, pts[i0], pts[i1], pts[i2], uvs[i0], uvs[i1], uvs[i2], same_sense)
+    }
+    true
+}
+
 priv fn step_tessellate_torus(
     mut mesh: Mesh, mut ids: Map<Bits, u32>, sf: StepSurface, same_sense: bool, bounds: [StepBound],
 ) {
@@ -1866,6 +2102,9 @@ priv fn step_tessellate_torus(
             step_tessellate_torus_band(mut mesh, mut ids, sf, same_sense, rings[0u64].view_of(), rings[1u64].view_of(), bounds)
             return
         }
+    }
+    if step_tessellate_torus_patch(mut mesh, mut ids, sf, same_sense, rings.view_of()) {
+        return
     }
     step_tessellate_full_torus(mut mesh, mut ids, sf, same_sense)
 }
@@ -1955,10 +2194,13 @@ priv fn step_body_brep(
             if s.take(data, ")")? { break }
             s.need(data, ",")?
         }
+        step_fix_t_junctions(mut mesh)
         return mesh
     }
     let sh = s.link(data, parts)?
     step_read_shell(mut sh, data, parts, mut cache, mut mesh, mut ids, mut budget)?
+    step_fix_t_junctions(mut mesh)
+    step_orient_closed_shells(mut mesh)
     mesh
 }
 
@@ -1978,10 +2220,86 @@ priv struct StepAssembly {
     has_nauo: bool = false
 }
 
-priv fn step_parse_rep_items(mut s: Step, data: [u8], parts: Map<u64, Step>) -> Vec<u64> fails { solid.drawing.Error } {
-    let out = Vec.new<u64>()
+priv fn step_read_transform_op(id: u64, data: [u8], parts: Map<u64, Step>) -> [f64; 16] fails { solid.drawing.Error } {
+    let rec = parts.lookup(id) ?? fail solid.drawing.Error { msg: "Missing STEP entity #$id" }
+    let peek = rec
+    if peek.take(data, "AXIS2_PLACEMENT_3D")? || peek.take(data, "AXIS1_PLACEMENT")? {
+        return step_read_axis2(id, data, parts)?.to_matrix()
+    }
+    let is_non_uniform = rec.take(data, "CARTESIAN_TRANSFORMATION_OPERATOR_3D_NON_UNIFORM")?
+    if !is_non_uniform {
+        if !rec.take(data, "CARTESIAN_TRANSFORMATION_OPERATOR_3D_UNIFORM")? {
+            rec.need(data, "CARTESIAN_TRANSFORMATION_OPERATOR_3D")?
+        }
+    }
+    rec.args(data)?
+    step_opt_name(mut rec, data)?
+    rec.need(data, ",")?
+    let x_hint = model.types.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    if !rec.take(data, "$")? { x_hint = step_read_dir(mut rec, data, parts)? }
+    rec.need(data, ",")?
+    let y_hint = model.types.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    if !rec.take(data, "$")? { y_hint = step_read_dir(mut rec, data, parts)? }
+    rec.need(data, ",")?
+    let origin = step_read_point(mut rec, data, parts)?
+    let sx = 1.0
+    let sy = 1.0
+    let sz = 1.0
+    if rec.take(data, ",")? && !rec.take(data, "$")? {
+        let s_val = rec.real(data)?
+        if s_val > 0.0 && std.f64.is_finite(s_val) { sx = s_val; sy = s_val; sz = s_val }
+    }
+    let z_hint = x_hint.cross(y_hint)
+    if rec.take(data, ",")? && !rec.take(data, "$")? {
+        z_hint = step_read_dir(mut rec, data, parts)?
+    }
+    if is_non_uniform {
+        if rec.take(data, ",")? && !rec.take(data, "$")? {
+            let v = rec.real(data)?
+            if v > 0.0 && std.f64.is_finite(v) { sy = v }
+        }
+        if rec.take(data, ",")? && !rec.take(data, "$")? {
+            let v = rec.real(data)?
+            if v > 0.0 && std.f64.is_finite(v) { sz = v }
+        }
+    }
+    let ax = step_make_axis2(origin, z_hint, x_hint)
+    let x = ax.x.scale(sx)
+    let y = ax.y.scale(sy)
+    let z = ax.z.scale(sz)
+    [
+        x.x, x.y, x.z, 0.0,
+        y.x, y.y, y.z, 0.0,
+        z.x, z.y, z.z, 0.0,
+        origin.x, origin.y, origin.z, 1.0,
+    ]
+}
+
+priv fn step_parse_mapped_item(
+    mut s: Step, data: [u8], parts: Map<u64, Step>,
+) -> (u64, [f64; 16]) fails { solid.drawing.Error } {
+    s.need(data, "MAPPED_ITEM")?
+    s.args(data)?
+    let map_id = s.ref(data)?
+    s.need(data, ",")?
+    let target_id = s.ref(data)?
+    let rm = parts.lookup(map_id) ?? fail solid.drawing.Error { msg: "STEP assemblies require resolved placements" }
+    rm.need(data, "REPRESENTATION_MAP")?
+    rm.need(data, "(")?
+    let src_id = rm.ref(data)?
+    rm.need(data, ",")?
+    let target_rep = rm.ref(data)?
+    let src_ax = step_read_axis2(src_id, data, parts)?
+    let dst_mat = step_read_transform_op(target_id, data, parts)?
+    (target_rep, solid.drawing.multiply(dst_mat, src_ax.inv_matrix()))
+}
+
+priv fn step_parse_rep_items(mut s: Step, data: [u8], parts: Map<u64, Step>) -> (Vec<u64>, Vec<u64>) fails { solid.drawing.Error } {
+    let bodies = Vec.new<u64>()
+    let mapped = Vec.new<u64>()
     s.args(data)?
     s.need(data, "(")?
+    if s.take(data, ")")? { return (bodies, mapped) }
     loop {
         let item_id = s.ref(data)?
         if parts.lookup(item_id) is .Some(it) {
@@ -1990,13 +2308,15 @@ priv fn step_parse_rep_items(mut s: Step, data: [u8], parts: Map<u64, Step>) -> 
                 || check.take(data, "FACETED_BREP")?
                 || check.take(data, "EXTRUDED_FACE_SOLID")?
                 || check.take(data, "SHELL_BASED_SURFACE_MODEL")? {
-                out.push(item_id)
+                bodies.push(item_id)
+            } else if check.take(data, "MAPPED_ITEM")? {
+                mapped.push(item_id)
             }
         }
         if s.take(data, ")")? { break }
         s.need(data, ",")?
     }
-    out
+    (bodies, mapped)
 }
 
 priv fn step_add_link(mut links: Map<u64, Vec<u64>>, a: u64, b: u64) {
@@ -2047,7 +2367,7 @@ priv fn step_collect_rep_bodies(
             let _ = r.take(data, "ADVANCED_BREP_SHAPE_REPRESENTATION")?
                 || r.take(data, "MANIFOLD_SURFACE_SHAPE_REPRESENTATION")?
                 || r.take(data, "SHAPE_REPRESENTATION")?
-            let items = step_parse_rep_items(mut r, data, parts)?
+            let (items, _) = step_parse_rep_items(mut r, data, parts)?
             for item_id in items {
                 if seen_bodies.insert(item_id) { out.push(item_id) }
             }
@@ -2219,6 +2539,37 @@ priv fn step_expand_assembly(
     }
 }
 
+priv fn step_expand_mapped_rep(
+    mut scene: Scene, rep_id: u64, parent_node: i64, local: [f64; 16],
+    rep_direct_bodies: Map<u64, Vec<u64>>, rep_mapped_refs: Map<u64, Vec<(u64, [f64; 16])>>,
+    body_mesh_ids: Map<u64, i64>, stack: [u64], depth: u64,
+) fails { solid.drawing.Error } {
+    if depth > 64u64 { fail solid.drawing.Error { msg: "STEP assembly hierarchy is too deep" } }
+    for prev in stack {
+        if prev == rep_id { fail solid.drawing.Error { msg: "STEP assemblies require resolved placements" } }
+    }
+    let next_stack = Vec.with_capacity<u64>(stack.len() + 1u64)
+    for prev in stack { next_stack.push(prev) }
+    next_stack.push(rep_id)
+    let node = scene.instance("part", parent_node, local, -1i64)?
+    if rep_direct_bodies.lookup(rep_id) is .Some(blist) {
+        for bid in blist {
+            if body_mesh_ids.lookup(bid) is .Some(mi) {
+                let mname = scene.meshes[mi.to_u64()].name.clone()
+                let _ = scene.instance(mname, node.to_i64(), solid.drawing.identity(), mi)?
+            }
+        }
+    }
+    if rep_mapped_refs.lookup(rep_id) is .Some(mlist) {
+        for (target_rep, mat) in mlist {
+            step_expand_mapped_rep(
+                mut scene, target_rep, node.to_i64(), mat,
+                rep_direct_bodies, rep_mapped_refs, body_mesh_ids, next_stack.view_of(), depth + 1u64,
+            )?
+        }
+    }
+}
+
 priv fn step_uniform_knots(n: u64, p: u64) -> Vec<f64> {
     let total = n + p + 1u64
     let knots = Vec.with_capacity<f64>(total)
@@ -2253,28 +2604,7 @@ priv fn step_sample_uniform_curve(
     let cz = Vec.with_capacity<f64>(n)
     let cw = Vec.filled<f64>(n, 1.0)
     for pt in ctrl_pts { cx.push(pt.x); cy.push(pt.y); cz.push(pt.z) }
-    let u0 = knots[p]
-    let u1 = knots[n]
-    let segs = if p == 1u64 && n == 2u64 { 1u64 } else { std.num.max(16u64, std.num.min(64u64, n * 2u64)) }
-    let samples = Vec.with_capacity<model.types.Vec3>(segs + 1u64)
-    for i in 0u64..=segs {
-        let u = u0 + (u1 - u0) * (i.to_f64() / segs.to_f64())
-        samples.push(model.spline.evaluate(knots.view_of(), cx.view_of(), cy.view_of(), cz.view_of(), cw.view_of(), p.to_u32(), u))
-    }
-    let d_fwd = step_vec_len(samples[0u64].subtract(a_pt)) + step_vec_len(samples[segs].subtract(b_pt))
-    let d_rev = step_vec_len(samples[0u64].subtract(b_pt)) + step_vec_len(samples[segs].subtract(a_pt))
-    if !closed && d_rev < d_fwd {
-        let rev = Vec.with_capacity<model.types.Vec3>(samples.len())
-        let i = samples.len()
-        while i > 0u64 {
-            i = i - 1u64
-            rev.push(samples[i])
-        }
-        samples = move rev
-    }
-    samples[0u64] = a_pt
-    samples[segs] = if closed { a_pt } else { b_pt }
-    samples
+    step_sample_bspline_subrange(knots.view_of(), cx.view_of(), cy.view_of(), cz.view_of(), cw.view_of(), p, n, a_pt, b_pt, closed)
 }
 
 @derive(Copy, Eq)
@@ -2525,9 +2855,11 @@ priv struct StepFreeformSurface {
     ext_dir: model.types.Vec3 = model.types.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
     profile: StepProfileCurve = StepProfileCurve { kind: .Line }
     u_periodic: bool = false
+    v_periodic: bool = false
+    offset: f64 = 0.0
 }
 
-priv fn StepFreeformSurface.eval(sf: StepFreeformSurface, u: f64, v: f64) -> model.types.Vec3 {
+priv fn StepFreeformSurface.eval_base(sf: StepFreeformSurface, u: f64, v: f64) -> model.types.Vec3 {
     match sf.kind {
         .BSpline => {
             let uc = u
@@ -2572,16 +2904,36 @@ priv fn StepFreeformSurface.eval(sf: StepFreeformSurface, u: f64, v: f64) -> mod
     }
 }
 
+priv fn StepFreeformSurface.normal_base(sf: StepFreeformSurface, u: f64, v: f64) -> model.types.Vec3 {
+    let du = match sf.kind {
+        .BSpline => std.num.max(1.0e-6, (sf.u1 - sf.u0) * 1.0e-4),
+        .Revolution => 1.0e-4,
+        .Extrusion => std.num.max(1.0e-6, (sf.u1 - sf.u0) * 1.0e-4),
+    }
+    let dv = match sf.kind {
+        .BSpline => std.num.max(1.0e-6, (sf.v1 - sf.v0) * 1.0e-4),
+        .Revolution => std.num.max(1.0e-6, (sf.v1 - sf.v0) * 1.0e-4),
+        .Extrusion => 1.0e-3,
+    }
+    let um = match sf.kind { .BSpline => if u - du >= sf.u0 { u - du } else { u }, _ => u - du }
+    let up = match sf.kind { .BSpline => if u + du <= sf.u1 { u + du } else { u }, _ => u + du }
+    let vm = match sf.kind { .BSpline => if v - dv >= sf.v0 { v - dv } else { v }, _ => v - dv }
+    let vp = match sf.kind { .BSpline => if v + dv <= sf.v1 { v + dv } else { v }, _ => v + dv }
+    let tu = sf.eval_base(up, v).subtract(sf.eval_base(um, v))
+    let tv = sf.eval_base(u, vp).subtract(sf.eval_base(u, vm))
+    step_vec_norm(tu.cross(tv), model.types.Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+}
+
+priv fn StepFreeformSurface.eval(sf: StepFreeformSurface, u: f64, v: f64) -> model.types.Vec3 {
+    let p = sf.eval_base(u, v)
+    if sf.offset != 0.0 {
+        return p.add(sf.normal_base(u, v).scale(sf.offset))
+    }
+    p
+}
+
 priv fn StepFreeformSurface.normal_at(sf: StepFreeformSurface, u: f64, v: f64, same_sense: bool) -> model.types.Vec3 {
-    let du = std.num.max(1.0e-6, (sf.u1 - sf.u0) * 1.0e-4)
-    let dv = std.num.max(1.0e-6, (sf.v1 - sf.v0) * 1.0e-4)
-    let um = if u - du >= sf.u0 { u - du } else { u }
-    let up = if u + du <= sf.u1 { u + du } else { u }
-    let vm = if v - dv >= sf.v0 { v - dv } else { v }
-    let vp = if v + dv <= sf.v1 { v + dv } else { v }
-    let tu = sf.eval(up, v).subtract(sf.eval(um, v))
-    let tv = sf.eval(u, vp).subtract(sf.eval(u, vm))
-    let n = step_vec_norm(tu.cross(tv), model.types.Vec3 { x: 0.0, y: 0.0, z: 1.0 })
+    let n = sf.normal_base(u, v)
     if same_sense { n } else { n.scale(-1.0) }
 }
 
@@ -2672,6 +3024,44 @@ priv fn step_read_surface_into(
         let minor = rec.real(data)?
         if !(major > 0.0) || !(minor > 0.0) { fail rec.error() }
         return StepSurface { kind: .Torus, axis: step_read_axis2(ax_id, data, parts)?, radius: major, minor_radius: minor }
+    }
+    if rec.take(data, "OFFSET_SURFACE")? {
+        rec.args(data)?
+        let basis_id = rec.ref(data)?
+        rec.need(data, ",")?
+        let dist = rec.real(data)?
+        let sf = step_read_surface_into(basis_id, data, parts, angle_scale, mut freeform)?
+        match sf.kind {
+            .Plane => {
+                let ax = sf.axis.clone()
+                ax.origin = ax.origin.add(ax.z.scale(dist))
+                return StepSurface { kind: .Plane, axis: ax, has_axis: sf.has_axis }
+            }
+            .Cylinder => {
+                let r = sf.radius + dist
+                if r > 1.0e-9 { return StepSurface { kind: .Cylinder, axis: sf.axis, radius: r } }
+            }
+            .Sphere => {
+                let r = sf.radius + dist
+                if r > 1.0e-9 { return StepSurface { kind: .Sphere, axis: sf.axis, radius: r } }
+            }
+            .Torus => {
+                let mr = sf.minor_radius + dist
+                if mr > 1.0e-9 { return StepSurface { kind: .Torus, axis: sf.axis, radius: sf.radius, minor_radius: mr } }
+            }
+            .Cone => {
+                let ca = std.f64.cos(sf.semi_angle)
+                if std.f64.abs(ca) > 1.0e-6 {
+                    let r = std.num.max(0.0, sf.radius + dist / ca)
+                    return StepSurface { kind: .Cone, axis: sf.axis, radius: r, semi_angle: sf.semi_angle }
+                }
+            }
+            .Freeform => {
+                freeform[sf.freeform_idx].offset = freeform[sf.freeform_idx].offset + dist
+                return sf
+            }
+        }
+        return sf
     }
     if rec.take(data, "SURFACE_OF_REVOLUTION")? {
         rec.args(data)?
@@ -2845,10 +3235,26 @@ priv fn step_read_surface_into(
     let u1 = ku[rows]
     let v0 = kv[deg_v]
     let v1 = kv[cols]
+    let u_periodic = false
+    if rows >= 3u64 {
+        u_periodic = for j in 0u64..cols {
+            let a = ctrl[j]
+            let b = ctrl[(rows - 1u64) * cols + j]
+            if step_vec_len(a.subtract(b)) > 1.0e-5 * (1.0 + step_vec_len(a)) { break false }
+        } else { true }
+    }
+    let v_periodic = false
+    if cols >= 3u64 {
+        v_periodic = for i in 0u64..rows {
+            let a = ctrl[i * cols]
+            let b = ctrl[i * cols + cols - 1u64]
+            if step_vec_len(a.subtract(b)) > 1.0e-5 * (1.0 + step_vec_len(a)) { break false }
+        } else { true }
+    }
     let idx = freeform.len()
     freeform.push(StepFreeformSurface {
         kind: .BSpline, deg_u, deg_v, rows, cols, knots_u: ku, knots_v: kv,
-        ctrl, weights, u0, u1, v0, v1,
+        ctrl, weights, u0, u1, v0, v1, u_periodic, v_periodic,
     })
     StepSurface { kind: .Freeform, axis: step_identity_axis(), freeform_idx: idx }
 }
@@ -2961,17 +3367,132 @@ priv fn step_project_freeform_uv(sf: StepFreeformSurface, target: model.types.Ve
     }
 }
 
+priv fn step_stitch_freeform_rings(
+    mut mesh: Mesh, mut ids: Map<Bits, u32>, sf: StepFreeformSurface, same_sense: bool,
+    ring_a: [model.types.Vec3], ring_b: [model.types.Vec3],
+) {
+    let na = ring_a.len()
+    let nb = ring_b.len()
+    if na < 3u64 || nb < 3u64 { return }
+    let ca = model.types.Vec3.zero()
+    for p in ring_a { ca = ca.add(p) }
+    ca = ca.scale(1.0 / na.to_f64())
+    let cb = model.types.Vec3.zero()
+    for p in ring_b { cb = cb.add(p) }
+    cb = cb.scale(1.0 / nb.to_f64())
+    let axis_vec = cb.subtract(ca)
+    if axis_vec.length_squared() <= 1.0e-18 {
+        axis_vec = model.types.Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+        let acc = model.types.Vec3.zero()
+        for i in 0u64..na {
+            acc = acc.add(ring_a[i].subtract(ca).cross(ring_a[(i + 1u64) % na].subtract(ca)))
+        }
+        if acc.length_squared() > 1.0e-18 { axis_vec = acc }
+    }
+    let ax = step_make_axis2(ca, axis_vec, ring_a[0u64].subtract(ca))
+    let a = Vec.with_capacity<model.types.Vec3>(na)
+    let b = Vec.with_capacity<model.types.Vec3>(nb)
+    for p in ring_a { a.push(p) }
+    let sa = 0.0
+    for i in 0u64..na {
+        let p0 = ax.to_local(ring_a[i])
+        let p1 = ax.to_local(ring_a[(i + 1u64) % na])
+        let d = std.f64.atan2(p1.y, p1.x) - std.f64.atan2(p0.y, p0.x)
+        while d > STEP_PI { d = d - STEP_TAU }
+        while d < -STEP_PI { d = d + STEP_TAU }
+        sa = sa + d
+    }
+    let sb = 0.0
+    for i in 0u64..nb {
+        let p0 = ax.to_local(ring_b[i])
+        let p1 = ax.to_local(ring_b[(i + 1u64) % nb])
+        let d = std.f64.atan2(p1.y, p1.x) - std.f64.atan2(p0.y, p0.x)
+        while d > STEP_PI { d = d - STEP_TAU }
+        while d < -STEP_PI { d = d + STEP_TAU }
+        sb = sb + d
+    }
+    if (sa > 0.0) != (sb > 0.0) {
+        let i = nb
+        while i > 0u64 { i = i - 1u64; b.push(ring_b[i]) }
+    } else {
+        for p in ring_b { b.push(p) }
+    }
+    let best_shift = 0u64
+    let best_d2 = 1.0e60
+    for j in 0u64..nb {
+        let d2 = b[j].subtract(a[0u64]).length_squared()
+        if d2 < best_d2 { best_d2 = d2; best_shift = j }
+    }
+    let dir = if sa >= 0.0 { 1.0 } else { -1.0 }
+    let ia = 0u64
+    let ib = 0u64
+    let la0 = ax.to_local(a[0u64])
+    let ang0 = std.f64.atan2(la0.y, la0.x)
+    while ia < na || ib < nb {
+        let pa = a[ia % na]
+        let pb = b[(best_shift + ib) % nb]
+        let step_a = if ia >= na { false } else if ib >= nb { true } else {
+            let la1 = ax.to_local(a[(ia + 1u64) % na])
+            let lb1 = ax.to_local(b[(best_shift + ib + 1u64) % nb])
+            let da = if ia + 1u64 == na { STEP_TAU } else {
+                let d = (std.f64.atan2(la1.y, la1.x) - ang0) * dir
+                while d < -1.0e-9 { d = d + STEP_TAU }
+                d
+            }
+            let db = if ib + 1u64 == nb { STEP_TAU } else {
+                let d = (std.f64.atan2(lb1.y, lb1.x) - ang0) * dir
+                while d < -1.0e-9 { d = d + STEP_TAU }
+                d
+            }
+            da <= db
+        }
+        if step_a {
+            let pa1 = a[(ia + 1u64) % na]
+            let mid = pa.add(pa1).add(pb).scale(1.0 / 3.0)
+            let (um, vm) = step_project_freeform_uv(sf, mid)
+            step_emit_tri(mut mesh, mut ids, pa, pa1, pb, sf.normal_at(um, vm, same_sense))
+            ia = ia + 1u64
+        } else {
+            let pb1 = b[(best_shift + ib + 1u64) % nb]
+            let mid = pa.add(pb1).add(pb).scale(1.0 / 3.0)
+            let (um, vm) = step_project_freeform_uv(sf, mid)
+            step_emit_tri(mut mesh, mut ids, pa, pb1, pb, sf.normal_at(um, vm, same_sense))
+            ib = ib + 1u64
+        }
+    }
+}
+
 priv fn step_tessellate_freeform(
     mut mesh: Mesh, mut ids: Map<Bits, u32>, sf: StepFreeformSurface, same_sense: bool, bounds: [StepBound],
 ) {
     let raw_rings = Vec.new<Vec<model.types.Vec3>>()
     let raw_outer = Vec.new<bool>()
+    let has_paired_seam = false
     for b in bounds {
         if b.vertex_loop { continue }
+        let counts = Map.new<u64, u64>()
+        for sg in b.segs {
+            if sg.edge_id != 0u64 {
+                counts.insert(sg.edge_id, (counts.lookup(sg.edge_id) ?? 0u64) + 1u64)
+            }
+        }
+        for sg in b.segs {
+            if sg.edge_id != 0u64 && (counts.lookup(sg.edge_id) ?? 0u64) >= 2u64 {
+                has_paired_seam = true
+                break
+            }
+        }
         let ring = step_clean_ring(step_bound_points(b).view_of(), 1.0e-9)
         if ring.len() < 3u64 { continue }
         raw_rings.push(move ring)
         raw_outer.push(b.outer)
+    }
+    if has_paired_seam && raw_rings.len() == 1u64 {
+        let (closed_rings, _) = step_extract_rings(bounds)
+        if closed_rings.len() == 2u64 {
+            step_stitch_freeform_rings(mut mesh, mut ids, sf, same_sense, closed_rings[0u64].view_of(), closed_rings[1u64].view_of())
+            return
+        }
     }
     if raw_rings.is_empty() {
         if sf.kind is .BSpline {
@@ -3001,20 +3522,65 @@ priv fn step_tessellate_freeform(
     let order = Vec.with_capacity<u64>(raw_rings.len())
     for i in 0u64..raw_outer.len() { if raw_outer[i] { order.push(i) } }
     for i in 0u64..raw_outer.len() { if !raw_outer[i] { order.push(i) } }
-    let periodic = sf.u_periodic || (sf.kind is .Extrusion && (sf.profile.kind is .Circle || sf.profile.kind is .Ellipse))
-    for idx in order {
-        starts.push(uvs.len())
+    let periodic_u = sf.u_periodic || (sf.kind is .Extrusion && (sf.profile.kind is .Circle || sf.profile.kind is .Ellipse))
+    let period_u = if sf.kind is .BSpline { sf.u1 - sf.u0 } else { STEP_TAU }
+    let period_v = sf.v1 - sf.v0
+    let first_u_mid = 0.0
+    let first_v_mid = 0.0
+    for oi in 0u64..order.len() {
+        let idx = order[oi]
+        let ring_start = uvs.len()
+        starts.push(ring_start)
         let ring = raw_rings[idx]
         let prev_u = 0.0
+        let prev_v = 0.0
         for k in 0u64..ring.len() {
             let (u, v) = step_project_freeform_uv(sf, ring[k])
-            if periodic && k > 0u64 {
-                while u - prev_u > STEP_PI { u = u - STEP_TAU }
-                while u - prev_u <= -STEP_PI { u = u + STEP_TAU }
+            if periodic_u && period_u > 1.0e-12 && k > 0u64 {
+                while u - prev_u > 0.5 * period_u { u = u - period_u }
+                while u - prev_u <= -0.5 * period_u { u = u + period_u }
+            }
+            if sf.v_periodic && period_v > 1.0e-12 && k > 0u64 {
+                while v - prev_v > 0.5 * period_v { v = v - period_v }
+                while v - prev_v <= -0.5 * period_v { v = v + period_v }
             }
             prev_u = u
+            prev_v = v
             uvs.push((u, v))
             pts.push(ring[k])
+        }
+        if oi == 0u64 && uvs.len() > ring_start {
+            let lo = uvs[ring_start].0
+            let hi = lo
+            let vlo = uvs[ring_start].1
+            let vhi = vlo
+            for k in ring_start..uvs.len() {
+                if uvs[k].0 < lo { lo = uvs[k].0 }
+                if uvs[k].0 > hi { hi = uvs[k].0 }
+                if uvs[k].1 < vlo { vlo = uvs[k].1 }
+                if uvs[k].1 > vhi { vhi = uvs[k].1 }
+            }
+            first_u_mid = 0.5 * (lo + hi)
+            first_v_mid = 0.5 * (vlo + vhi)
+        } else if uvs.len() > ring_start {
+            if periodic_u && period_u > 1.0e-12 {
+                let m = 0.0
+                for k in ring_start..uvs.len() { m = m + uvs[k].0 }
+                m = m / (uvs.len() - ring_start).to_f64()
+                let shift = std.f64.round((first_u_mid - m) / period_u) * period_u
+                if shift != 0.0 {
+                    for k in ring_start..uvs.len() { uvs[k] = (uvs[k].0 + shift, uvs[k].1) }
+                }
+            }
+            if sf.v_periodic && period_v > 1.0e-12 {
+                let m = 0.0
+                for k in ring_start..uvs.len() { m = m + uvs[k].1 }
+                m = m / (uvs.len() - ring_start).to_f64()
+                let shift = std.f64.round((first_v_mid - m) / period_v) * period_v
+                if shift != 0.0 {
+                    for k in ring_start..uvs.len() { uvs[k] = (uvs[k].0, uvs[k].1 + shift) }
+                }
+            }
         }
     }
     let u_min = uvs[0u64].0
@@ -3031,7 +3597,7 @@ priv fn step_tessellate_freeform(
     let dv_scale = if v_max - v_min > 1.0e-12 { 1.0 / (v_max - v_min) } else { 1.0 }
     let flat = Vec.with_capacity<model.types.Vec3>(uvs.len())
     for uv in uvs { flat.push(model.types.Vec3 { x: (uv.0 - u_min) * du_scale, y: (uv.1 - v_min) * dv_scale, z: 0.0 }) }
-    let tris = match model.tin.triangulate_xy(flat.view_of(), starts.view_of()) {
+    let tris = match step_triangulate_xy(flat.view_of(), starts.view_of()) {
         .Some(t) => t,
         .None => {
             let origin = pts[0u64]
@@ -3053,7 +3619,7 @@ priv fn step_tessellate_freeform(
                 let d = p.subtract(origin)
                 pf.push(model.types.Vec3 { x: d.dot(lx), y: d.dot(ly), z: 0.0 })
             }
-            let fb = model.tin.triangulate_xy(pf.view_of(), starts.view_of()) ?? return
+            let fb = step_triangulate_xy(pf.view_of(), starts.view_of()) ?? return
             for t in fb {
                 step_emit_tri(mut mesh, mut ids, pts[t[0u64]], pts[t[1u64]], pts[t[2u64]], lz)
             }
@@ -3120,9 +3686,6 @@ priv fn step_tessellate_freeform(
         let i0 = t[0u64]
         let i1 = t[1u64]
         let i2 = t[2u64]
-        let uc = (uvs[i0].0 + uvs[i1].0 + uvs[i2].0) / 3.0
-        let vc = (uvs[i0].1 + uvs[i1].1 + uvs[i2].1) / 3.0
-        let n = sf.normal_at(uc, vc, same_sense)
-        step_emit_tri(mut mesh, mut ids, pts[i0], pts[i1], pts[i2], n)
+        step_emit_tri_uv(mut mesh, mut ids, pts[i0], pts[i1], pts[i2], uvs[i0], uvs[i1], uvs[i2], same_sense)
     }
 }
