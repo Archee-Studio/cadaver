@@ -2,81 +2,31 @@ namespace gpu_plot
 
 pub struct Error { pub msg: str }
 
-priv fn open(move raw: Vec<u8>) -> (model.doc.CadDocument, Option<model.extended.Entities>) fails { Error } {
-    if raw.len() > 2u64 && raw[0u64] == 65u8 && raw[1u64] == 67u8 {
-        let (doc, entities) = if dwg.headers.detect_version(raw.view_of()).is_pre_r13() {
-            let doc = try { dwg.read.bytes(raw.view_of())? }
-            catch { dwg.read.Error { msg } => fail Error { msg } }
-            let entities = try { dwg.extended.read_bounded(raw.view_of(), dwg.extended.MeshBudget.unlimited())? }
-            catch { dwg.extended.Error { msg } => fail Error { msg } }
-            (move doc, move entities)
-        } else {
-            let source = try { dwg.source.Source.open(raw.view_of())? }
-            catch { dwg.headers.Error { msg } => fail Error { msg } }
-            let doc = source.document(raw.view_of())
-            let entities = source.entities(dwg.extended.MeshBudget.unlimited())
-            (move doc, move entities)
-        }
-        entities.relabel(doc.annotation_sources.view_of())
-        edit.hatch.convert_r14(mut doc, mut entities)
-        return (move doc, .Some(move entities))
+priv fn run(args: [str]) needs { std.sys.Fs, std.sys.Stdio, gpu.Device } fails { std.sys.IoError, Error, sdk.Error, gpu.Error } {
+    if args.len() == 1u64 && args[0u64] == "--check" {
+        let card = gpu.Device.adapter()
+        std.sys.Stdio.eprintln(card)
+        gpu.check()?
+        return
     }
-    if !dxf.read.is_text(raw.view_of()) { fail Error { msg: "Not a DWG or text DXF drawing" } }
-    let doc = dxf.read.owned(move raw)
-    if !dxf.read.is_attached(doc.raw_source.view_of(), doc) { return (move doc, .None) }
-    let entities = dxf.extended.Doc.into_geometry(dxf.extended.read(doc.raw_source.view_of()))
-    entities.relabel(doc.annotation_sources.view_of())
-    (move doc, .Some(move entities))
-}
-
-priv fn compile(d: model.doc.CadDocument, entities: Option<model.extended.Entities>, tol: f64) -> plot.render.Scene {
-    let scene = plot.render.Scene.new()
-    scene.model_only = true
-    scene.collect_sources = true
-    scene.collect_representations = true
-    scene.use_active_style = true
-    if entities is .Some(e) { plot.render.compile_extended(d, e, tol, mut scene) }
-    else { plot.render.compile_into(d, tol, mut scene) }
-    move scene
-}
-
-priv fn pixel(box: model.types.BBox3, width: u32, height: u32) -> f64 {
-    if !box.valid { return 0.01 }
-    let size = std.f64.max((box.max_x - box.min_x) / width.to_f64(), (box.max_y - box.min_y) / height.to_f64())
-    if std.f64.is_finite(size) && size > 0.0 { size * 0.2 } else { 0.01 }
-}
-
-priv fn fitted(d: model.doc.CadDocument, entities: Option<model.extended.Entities>, width: u32, height: u32) -> plot.render.Scene {
-    let tol = pixel(model.doc.CadDocument.typed_bbox(d), width, height)
-    let scene = compile(d, entities, tol)
-    let finer = pixel(scene.bounds, width, height)
-    if finer < tol * 0.5 { return compile(d, entities, finer) }
-    move scene
-}
-
-priv fn draw(d: model.doc.CadDocument, scene: plot.render.Scene, width: u32, height: u32) -> gpu.Image needs { gpu.Device } fails { gpu.Error } {
-    let renderer = gpu.Renderer.new(gpu.Config {})?
-    renderer.prepare(d, scene)?
-    let image = renderer.image(gpu.View.fit(scene.bounds, width, height), width, height)?
-    gpu.Renderer.close(move renderer)
-    move image
-}
-
-priv fn run(args: [str]) needs { std.sys.Fs, gpu.Device } fails { std.sys.IoError, Error, gpu.Error } {
     if args.len() < 2u64 { fail Error { msg: "usage: gpu_plot DRAWING OUT.png [WIDTH HEIGHT]" } }
     let width = if args.len() > 2u64 { size(args[2u64])? } else { 1600u32 }
     let height = if args.len() > 3u64 { size(args[3u64])? } else { 1200u32 }
-    let (d, entities) = open(std.sys.Fs.read(args[0u64])?)?
-    let scene = fitted(d, entities, width, height)
-    let image = draw(d, scene, width, height)?
-    let frame = plot.raster.Framebuffer { width: image.width, height: image.height, pixels: image.pixels.clone() }
-    std.sys.Fs.write(args[1u64], frame.encode_png())?
+    let bytes = std.sys.Fs.read(args[0u64])?
+    let drawing = sdk.plot.open(move bytes)?
+    let scene = drawing.model(width, height)
+    let renderer = gpu.Renderer.new(gpu.Config {})?
+    defer gpu.Renderer.close(move renderer)
+    renderer.prepare(drawing.doc, scene)?
+    let image = renderer.image(gpu.View.fit(scene.bounds, width, height), width, height)?
+    let frame = plot.raster.Framebuffer { width: image.width, height: image.height, pixels: move image.pixels }
+    std.sys.Fs.write(args[1u64], plot.raster.Framebuffer.into_png(move frame))?
 }
 
 priv fn size(text: str) -> u32 fails { Error } {
     let n = try { std.num.parse_u64(text)? }
     catch { std.Malformed { .. } | std.Overflow { .. } => fail Error { msg: "Size is not a number: $text" } }
-    if n == 0u64 || n > 16384u64 { fail Error { msg: "Size must be 1 to 16384: $text" } }
+    if n == 0u64 || n > gpu.SIDE.to_u64() { fail Error { msg: "Size must be 1 to ${gpu.SIDE}: $text" } }
     n.to_u32()
 }
 
@@ -85,6 +35,7 @@ priv fn status(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, gpu.Device 
         run(args)?
         0u8
     } catch {
+        sdk.Error { msg } => { std.sys.Stdio.eprintln(msg); 1u8 }
         Error { msg } => {
             std.sys.Stdio.eprintln(msg)
             1u8

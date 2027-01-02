@@ -1,0 +1,34 @@
+import { expect, test } from "bun:test";
+import { cadaver } from "./cadaver.js";
+
+test("draw, query, edit and reopen without host imports", async () => {
+  const module = await Bun.file(process.env.CADAVER_WASM ?? "dist/cadaver.wasm").arrayBuffer();
+  expect(WebAssembly.Module.imports(await WebAssembly.compile(module))).toEqual([]);
+  const engine = await cadaver(module);
+  const bytes = new TextEncoder().encode("0\nSECTION\n2\nENTITIES\n0\nLINE\n5\n20\n8\n0\n10\n1\n20\n2\n11\n4\n21\n6\n0\nENDSEC\n0\nEOF\n");
+  expect(() => engine.open(new Uint8Array())).toThrow();
+  const doc = engine.open(bytes);
+  expect(doc.bytes()).toEqual(bytes);
+  expect(doc.summary().entity_count).toBe(1);
+  expect([...doc.query([0,0,-1], [5,8,1])]).toEqual([32n]);
+  expect(doc.edit({op:"move", args:[10,0], handles:["20"]}).selected).toBe(1);
+  expect(doc.query([0,0,-1], [5,8,1]).length).toBe(0);
+  const dwg = engine.open(doc.save("dwg-ac32"));
+  expect(dwg.summary().extents.min[0]).toBe(11);
+  expect(dwg.audit().checked_entities).toBe(1);
+  expect(() => dwg.svg(-1, 100)).toThrow();
+  expect(() => dwg.png(1.5, 100)).toThrow();
+  expect(() => dwg.pdf(10, NaN)).toThrow();
+  const copy = engine.open(dwg.save("json"));
+  expect(copy.bytes()).toEqual(dwg.bytes());
+  copy.close();
+  expect(dwg.svg(256, 192)).toContain("<svg");
+  expect(dwg.pdf(256, 192)[0]).toBe(37);
+  expect([...dwg.png(256, 192).slice(0,4)]).toEqual([137,80,78,71]);
+  doc.close();
+  doc.close();
+  expect(() => doc.summary()).toThrow();
+  engine.close();
+  expect(() => dwg.summary()).toThrow();
+  expect(() => engine.open(bytes)).toThrow();
+});

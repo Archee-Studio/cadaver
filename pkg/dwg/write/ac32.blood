@@ -194,11 +194,13 @@ fn ObjBuilder32.reset(mut b: ObjBuilder32, version: bits.version.Version, page: 
 
 fn ObjBuilder32.kind(mut b: ObjBuilder32, type_code: i16) {
     bits.stream.BitWriter.write_type(mut b.main, type_code)
-    if b.version < .AC1024 {
-        b.has_saved_size = true
-        b.saved_size_bit = b.main.bit_position()
-        b.main.write_rl(0i32)
-    }
+    if b.version >= .AC1015 && b.version < .AC1024 { b.reserve_size() }
+}
+
+fn ObjBuilder32.reserve_size(mut b: ObjBuilder32) {
+    b.has_saved_size = true
+    b.saved_size_bit = b.main.bit_position()
+    b.main.write_rl(0i32)
 }
 
 fn ObjBuilder32.say(mut b: ObjBuilder32, value: str) {
@@ -282,6 +284,7 @@ struct ObjectStream32 {
     data: Vec<u8>
     handle_map: Vec<dwg.sections.HandleEntry>
     origins: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
+    sizes: Map<u64, u64> = Map.new<u64, u64>()
     raws: Map<u64, Vec<u64>> = Map.new<u64, Vec<u64>>()
     pool: Vec<ObjBuilder32> = Vec.with_capacity<ObjBuilder32>(1u64)
 }
@@ -399,6 +402,7 @@ fn ObjectStream32.emit(mut os: ObjectStream32, obj_handle: u64, move b: ObjBuild
             let before = b.main.bit_position()
             b.main = insert_apps(move b.main, os.payloads[i])
             let added = b.main.bit_position() - before
+            if b.version < .AC1015 { b.saved_size_bit = b.saved_size_bit + added }
             if b.graphic_start != 0u64 { b.graphic_start = b.graphic_start + added }
             let k = 0u64
             while k < b.raws.len() {
@@ -416,8 +420,13 @@ fn ObjectStream32.emit(mut os: ObjectStream32, obj_handle: u64, move b: ObjBuild
         for k in 0u64..b.raws.len() { b.raws[k] = b.raws[k] + added }
     }
     if b.graphic_start != 0u64 && os.previews.len() != 0u64 {
-        if os.previews.get_view(obj_handle) is .Some(preview) { b.insert_preview(preview.view_of()) }
+        if os.previews.get_view(obj_handle) is .Some(preview) {
+            let before = b.main.bit_position()
+            b.insert_preview(preview.view_of())
+            if b.version < .AC1015 { b.saved_size_bit = b.saved_size_bit + (b.main.bit_position() - before) }
+        }
     }
+    if b.version < .AC1015 { os.sizes.insert(obj_handle, b.saved_size_bit) }
     if !b.raws.is_empty() { os.raws.insert(obj_handle, b.raws.clone()) }
     let measured = b.version >= .AC1024
     let handle_bits: u64 = ObjBuilder32.finalize_in_place(mut b)
@@ -465,6 +474,7 @@ fn ob_style_data(
     b.kind(type_code)
     bits.stream.BitWriter.write_handle(mut b.main, REF_UNDEFINED, obj_handle)
     style_payload(mut b.main, acad, mark)
+    if b.version < .AC1015 { b.reserve_size() }
     bits.stream.BitWriter.write_handle(mut b.handle, REF_SOFT_PTR, owner_handle)
     bits.stream.BitWriter.write_bl(mut b.main, reactors.len().to_i32())
     let i = 0u64
@@ -545,6 +555,7 @@ fn ob_entity_tail(
     mut b: ObjBuilder32, entmode: u8, owner_handle: u64, layer_handle: u64,
     color_aci: i16, color_rgb: i32, line_weight: i16, extension: u64, reactors: [u64],
 ) {
+    if b.version < .AC1015 { b.reserve_size() }
     bits.stream.BitWriter.write_2bits(mut b.main, entmode)
     b.in_paper = entmode == 1u8
     if entmode == 0u8 {
@@ -556,10 +567,23 @@ fn ob_entity_tail(
     b.main.write_bl(reactors.len().to_i32())
     for reactor in reactors { b.handle.write_handle(REF_SOFT_PTR, reactor) }
     ob_extension(mut b, extension)
+    if b.version < .AC1015 {
+        b.handle.write_handle(REF_HARD_PTR, layer_handle)
+        b.layer_ref = b.handle.bit_position()
+        b.color_start = b.main.bit_position()
+        b.main.write_bit(true)
+    }
     if b.version < .AC1018 {
         b.main.write_bit(false)
         b.handle.write_handle(REF_SOFT_PTR, 0u64)
         b.handle.write_handle(REF_SOFT_PTR, 0u64)
+    }
+    if b.version < .AC1015 {
+        b.main.write_cmc(legacy_indexed(cm_color_from_aci_rgb(color_aci, color_rgb)))
+        b.main.write_bd(1.0)
+        b.material_start = b.main.bit_position()
+        b.main.write_bs(if b.invisible { 1i16 } else { 0i16 })
+        return
     }
     let ec: bits.stream.EncColor = enc_color_from_aci_rgb(color_aci, color_rgb)
     b.color_start = b.main.bit_position()
@@ -762,7 +786,7 @@ priv fn write_classes_ac32(
         for _ in 0u64..4u64 { b.main.write_bl(0i32) }
     }
     let pair: (Vec<u8>, u64) = ObjBuilder32.finish_three_stream(move b)
-    if version == .AC1015 { return classes_ac15(pair.0.view_of(), extra.len()) }
+    if version <= .AC1015 { return classes_ac15(pair.0.view_of(), extra.len()) }
     if version == .AC1018 {
         return wrap_section(dwg.sections.CLASSES_START_SENTINEL, dwg.sections.CLASSES_END_SENTINEL, pair.0.view_of())
     }
@@ -1065,13 +1089,17 @@ priv fn emit_dimstyle_control(mut os: ObjectStream32, plan: DimensionStyles) {
 
 priv fn emit_nod(mut os: ObjectStream32, a: NamedObjects, records: u64, data_start: u64, directories: Directories, fields: u64, map_root: u64, network: u64, underlays: [u64; 3], links: [(str, u64)], raster: u64, tree: TreePlan) fails { Error } {
     let entries = Vec.with_capacity<(str,u64)>(7u64 + a.records.len() + a.tree.roots.len())
-    entries.push(("ACAD_COLOR",H_ACAD_COLOR))
+    if os.version >= .AC1015 { entries.push(("ACAD_COLOR",H_ACAD_COLOR)) }
     entries.push(("ACAD_GROUP",H_ACAD_GROUP))
-    entries.push(("ACAD_LAYOUT",H_ACAD_LAYOUT))
-    entries.push(("ACAD_MATERIAL",H_ACAD_MATERIAL))
+    if os.version >= .AC1015 {
+        entries.push(("ACAD_LAYOUT",H_ACAD_LAYOUT))
+        entries.push(("ACAD_MATERIAL",H_ACAD_MATERIAL))
+    }
     entries.push(("ACAD_MLINESTYLE",H_ACAD_MLINESTYLE))
-    entries.push(("ACAD_PLOTSETTINGS",H_ACAD_PLOTSETTINGS))
-    entries.push(("ACAD_PLOTSTYLENAME",H_ACAD_PLOTSTYLENAME))
+    if os.version >= .AC1015 {
+        entries.push(("ACAD_PLOTSETTINGS",H_ACAD_PLOTSETTINGS))
+        entries.push(("ACAD_PLOTSTYLENAME",H_ACAD_PLOTSTYLENAME))
+    }
     if a.scales.len() > 0u64 { entries.push(("ACAD_SCALELIST", H_SCALES)) }
     for kind in [0u64, 1u64, 2u64] {
         if underlays[kind] != 0u64 { entries.push((model.extended.underlay_class(kind).dictionary, underlays[kind])) }
@@ -1120,9 +1148,7 @@ priv fn emit_nod(mut os: ObjectStream32, a: NamedObjects, records: u64, data_sta
     }
     let b = os.builder()
     ob_common_non_entity(mut b, OBJ_DICTIONARY, H_NOD, 0u64)
-    b.main.write_bl(count.to_i32())
-    b.main.write_bs(1i16)
-    b.main.write_byte(0u8)
+    dictionary_header(mut b, count.to_i32())
     for e in entries { dictionary_entry(mut b,e.0,e.1) }
     directory_entries(mut b, directories)
     ObjectStream32.emit(mut os, H_NOD, move b)
@@ -1131,18 +1157,14 @@ priv fn emit_nod(mut os: ObjectStream32, a: NamedObjects, records: u64, data_sta
 fn emit_empty_dict(mut os: ObjectStream32, handle: u64, owner: u64) {
     let b: ObjBuilder32 = os.builder()
     ob_common_non_entity(mut b, OBJ_DICTIONARY, handle, owner)
-    bits.stream.BitWriter.write_bl(mut b.main, 0i32)
-    bits.stream.BitWriter.write_bs(mut b.main, 1i16)
-    bits.stream.BitWriter.write_byte(mut b.main, 0u8)
+    dictionary_header(mut b, 0i32)
     ObjectStream32.emit(mut os, handle, move b)
 }
 
 fn emit_dict_1(mut os: ObjectStream32, handle: u64, owner: u64, key: str, val_h: u64) {
     let b: ObjBuilder32 = os.builder()
     ob_common_non_entity(mut b, OBJ_DICTIONARY, handle, owner)
-    bits.stream.BitWriter.write_bl(mut b.main, 1i32)
-    bits.stream.BitWriter.write_bs(mut b.main, 1i16)
-    bits.stream.BitWriter.write_byte(mut b.main, 0u8)
+    dictionary_header(mut b, 1i32)
     b.say(key)
     bits.stream.BitWriter.write_handle(mut b.handle, REF_SOFT_OWN, val_h)
     ObjectStream32.emit(mut os, handle, move b)
@@ -1151,9 +1173,7 @@ fn emit_dict_1(mut os: ObjectStream32, handle: u64, owner: u64, key: str, val_h:
 priv fn emit_dict_2(mut os: ObjectStream32, handle: u64, owner: u64, k1: str, v1: u64, k2: str, v2: u64) {
     let b: ObjBuilder32 = os.builder()
     ob_common_non_entity(mut b, OBJ_DICTIONARY, handle, owner)
-    bits.stream.BitWriter.write_bl(mut b.main, 2i32)
-    bits.stream.BitWriter.write_bs(mut b.main, 1i16)
-    bits.stream.BitWriter.write_byte(mut b.main, 0u8)
+    dictionary_header(mut b, 2i32)
     b.say(k1)
     bits.stream.BitWriter.write_handle(mut b.handle, REF_SOFT_OWN, v1)
     b.say(k2)
@@ -1236,9 +1256,13 @@ priv fn emit_dimension_style(
     ob_style_data(mut b, OBJ_DIMSTYLE, h, H_DIMSTYLE_CONTROL, 0u64, [], [], mark)
     b.say(row.name)
     dimension_xref(mut b.main, row)
-    b.say(row.dimpost)
-    b.say(row.dimapost)
-    dimension_values(mut b.main, row)
+    if b.version >= .AC1015 {
+        b.say(row.dimpost)
+        b.say(row.dimapost)
+        dimension_values(mut b.main, row)
+    } else {
+        legacy_style(mut b.main, row)
+    }
     if b.version >= .AC1024 {
         bits.stream.BitWriter.write_bit(mut b.main, row.dimtxtdirection)
         bits.stream.BitWriter.write_bd(mut b.main, row.dimaltmzf)
@@ -1294,20 +1318,22 @@ fn emit_block_header(
     b.main.write_bit((record.flags & 2u16) != 0u16)
     b.main.write_bit((record.flags & 4u16) != 0u16)
     b.main.write_bit((record.flags & 8u16) != 0u16)
-    b.main.write_bit(record.xref_unloaded)
+    if b.version >= .AC1015 { b.main.write_bit(record.xref_unloaded) }
     let plain = (record.flags & 12u16) == 0u16
     if plain && b.version >= .AC1018 { b.main.write_bl(owned_entities.len().to_i32()) }
     b.main.write_3bd(dwg.convert.to_pt3(record.base_point))
     b.say(record.xref_path)
-    let j = 0u64
-    while j < inserts.len() {
-        bits.stream.BitWriter.write_byte(mut b.main, 1u8)
-        j = j + 1u64
+    if b.version >= .AC1015 {
+        let j = 0u64
+        while j < inserts.len() {
+            bits.stream.BitWriter.write_byte(mut b.main, 1u8)
+            j = j + 1u64
+        }
+        bits.stream.BitWriter.write_byte(mut b.main, 0u8)
+        b.say(record.description)
+        bits.stream.BitWriter.write_bl(mut b.main, record.preview.len().to_i32())
+        b.main.write_bytes(record.preview.view_of())
     }
-    bits.stream.BitWriter.write_byte(mut b.main, 0u8)
-    b.say(record.description)
-    bits.stream.BitWriter.write_bl(mut b.main, record.preview.len().to_i32())
-    b.main.write_bytes(record.preview.view_of())
     if b.version >= .AC1021 {
         bits.stream.BitWriter.write_bs(mut b.main, record.units)
         bits.stream.BitWriter.write_bit(mut b.main, record.explodable)
@@ -1321,12 +1347,14 @@ fn emit_block_header(
         ob_ends(mut b, owned_entities)
     }
     bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_OWN, end_handle)
-    j = 0u64
-    while j < inserts.len() {
-        bits.stream.BitWriter.write_handle(mut b.handle, REF_SOFT_PTR, inserts[j])
-        j = j + 1u64
+    if b.version >= .AC1015 {
+        let j = 0u64
+        while j < inserts.len() {
+            bits.stream.BitWriter.write_handle(mut b.handle, REF_SOFT_PTR, inserts[j])
+            j = j + 1u64
+        }
+        bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_PTR, layout_handle)
     }
-    bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_PTR, layout_handle)
     ObjectStream32.emit(mut os, br_handle, move b)
 }
 
@@ -1370,11 +1398,13 @@ priv fn emit_layer(
     if (flags & 2u16) != 0u16 { vals = vals | 0x04i16 }
     if (flags & 4u16) != 0u16 { vals = vals | 0x08i16 }
     if is_plottable { vals = vals | 0x10i16 }
-    bits.stream.BitWriter.write_bs(mut b.main, vals)
+    if b.version < .AC1015 {
+        for mask in [1i16, 2i16, 4i16, 8i16] { b.main.write_bit((vals & mask) != 0i16) }
+    } else { b.main.write_bs(vals) }
     let c: bits.stream.CmColor = cm_color_from_aci_rgb(color_aci, color_rgb)
     bits.stream.BitWriter.write_cmc(mut b.main, c)
     bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_PTR, xref)
-    bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_PTR, plot)
+    if b.version >= .AC1015 { b.handle.write_handle(REF_HARD_PTR, plot) }
     if b.version >= .AC1021 { bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_PTR, material) }
     bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_PTR, pattern)
     if b.version >= .AC1027 { bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_PTR, 0u64) }
@@ -1480,33 +1510,8 @@ priv fn emit_text(
     let b: ObjBuilder32 = os.take_builder()
     b.invisible = invisible
     ob_entity_ext(mut b, OBJ_TEXT, h, space_mode(owner), owner, lh, aci, rgb, lw, extension)
-    let df: u8 = 0u8
-    if layout.generation == 0i16 { df = df | 0x20u8 }
-    if z == 0.0 { df = df | 0x01u8 }
-    if ax == 0.0 && ay == 0.0 && az == 0.0 { df = df | 0x02u8 }
-    if oblique == 0.0 { df = df | 0x04u8 }
-    if rotation == 0.0 { df = df | 0x08u8 }
-    if width_factor == 1.0 { df = df | 0x10u8 }
-    if halign == 0i16 { df = df | 0x40u8 }
-    if valign == 0i16 { df = df | 0x80u8 }
-    bits.stream.BitWriter.write_byte(mut b.main, df)
-    if (df & 0x01u8) == 0u8 { bits.stream.BitWriter.write_rd(mut b.main, z) }
-    bits.stream.BitWriter.write_rd(mut b.main, x)
-    bits.stream.BitWriter.write_rd(mut b.main, y)
-    if (df & 0x02u8) == 0u8 {
-        bits.stream.BitWriter.write_dd(mut b.main, ax, x)
-        bits.stream.BitWriter.write_dd(mut b.main, ay, y)
-    }
-    bits.stream.BitWriter.write_extrusion(mut b.main, bits.version.Pt3 { x: layout.nx, y: layout.ny, z: layout.nz })
-    bits.stream.BitWriter.write_thickness(mut b.main, layout.thickness)
-    if (df & 0x04u8) == 0u8 { bits.stream.BitWriter.write_rd(mut b.main, oblique * DEG_TO_RAD) }
-    if (df & 0x08u8) == 0u8 { bits.stream.BitWriter.write_rd(mut b.main, rotation * DEG_TO_RAD) }
-    bits.stream.BitWriter.write_rd(mut b.main, height)
-    if (df & 0x10u8) == 0u8 { bits.stream.BitWriter.write_rd(mut b.main, width_factor) }
-    b.say(value)
-    if (df & 0x20u8) == 0u8 { bits.stream.BitWriter.write_bs(mut b.main, layout.generation) }
-    if (df & 0x40u8) == 0u8 { bits.stream.BitWriter.write_bs(mut b.main, halign) }
-    if (df & 0x80u8) == 0u8 { bits.stream.BitWriter.write_bs(mut b.main, valign) }
+    write_text_entity_data(mut b, x, y, z, ax, ay, az, layout.nx, layout.ny, layout.nz, layout.thickness,
+        oblique * DEG_TO_RAD, rotation * DEG_TO_RAD, height, width_factor, value, layout.generation, halign, valign)
     bits.stream.BitWriter.write_handle(mut b.handle, REF_HARD_PTR, style)
     ObjectStream32.emit(mut os, h, move b)
 }
@@ -1590,6 +1595,7 @@ fn mtext_payload(
     b.main.write_bd(if embedded { layout.extents_height } else { layout.extents_width })
     b.say(value)
     b.handle.write_handle(REF_HARD_PTR, style)
+    if b.version < .AC1015 { return }
     b.main.write_bs(layout.spacing_style)
     b.main.write_bd(layout.spacing_factor)
     b.main.write_bit(false)
@@ -1653,7 +1659,9 @@ priv fn emit_insert(
     b.invisible = invisible
     ob_entity_ext(mut b, if pattern.is_array() { 8i16 } else { OBJ_INSERT }, h, space_mode(owner), owner, lh, aci, rgb, lw, extension)
     bits.stream.BitWriter.write_3bd(mut b.main, bits.version.Pt3 { x: x, y: y, z: z })
-    if sx == 1.0 && sy == 1.0 && sz == 1.0 {
+    if b.version < .AC1015 {
+        for scale in [sx, sy, sz] { b.main.write_bd(scale) }
+    } else if sx == 1.0 && sy == 1.0 && sz == 1.0 {
         bits.stream.BitWriter.write_2bits(mut b.main, 3u8)
     } else if sx == sy && sx == sz {
         bits.stream.BitWriter.write_2bits(mut b.main, 2u8)
@@ -2282,19 +2290,19 @@ priv fn can_encode_parallel(
 }
 
 priv fn is_supported_entity_kind(k: u8) -> bool {
-    k == model.entities.KIND_LINE
-        || k == model.entities.KIND_CIRCLE
-        || k == model.entities.KIND_ARC
-        || k == model.entities.KIND_POINT
-        || k == model.entities.KIND_LWPOLYLINE
-        || k == model.entities.KIND_TEXT
-        || k == model.entities.KIND_MTEXT
-        || k == model.entities.KIND_INSERT
-        || k == model.entities.KIND_ELLIPSE
-        || k == model.entities.KIND_SOLID
-        || k == model.entities.KIND_FACE3D
-        || k == model.entities.KIND_RAY
-        || k == model.entities.KIND_XLINE
+    k == model.kind.LINE
+        || k == model.kind.CIRCLE
+        || k == model.kind.ARC
+        || k == model.kind.POINT
+        || k == model.kind.LWPOLYLINE
+        || k == model.kind.TEXT
+        || k == model.kind.MTEXT
+        || k == model.kind.INSERT
+        || k == model.kind.ELLIPSE
+        || k == model.kind.SOLID
+        || k == model.kind.FACE3D
+        || k == model.kind.RAY
+        || k == model.kind.XLINE
 }
 
 @inline
@@ -2344,35 +2352,35 @@ priv fn encode_entities_shard(
             let idx: u64 = idx_at[oi].to_u64()
             let key = d.entity_owner(k, idx)
             let owner = if key == model.blocks.R12_PAPER_SPACE { H_PAPER_SPACE_BR } else { H_MODEL_SPACE_BR }
-            if k == model.entities.KIND_LINE {
+            if k == model.kind.LINE {
                 let lh: u64 = layer_handle_fast(layer_lut, lines_at.layer[idx], layer0_handle)
                 emit_line(mut os, eh, owner, 0u64, lh, d, idx)
-            } else if k == model.entities.KIND_CIRCLE {
+            } else if k == model.kind.CIRCLE {
                 let lh: u64 = layer_handle_fast(layer_lut, circles_at.layer[idx], layer0_handle)
                 emit_circle(mut os, eh, owner, 0u64, lh, d, idx)
-            } else if k == model.entities.KIND_ARC {
+            } else if k == model.kind.ARC {
                 let lh: u64 = layer_handle_fast(layer_lut, arcs_at.layer[idx], layer0_handle)
                 emit_arc(mut os, eh, owner, 0u64, lh, d, idx)
-            } else if k == model.entities.KIND_POINT {
+            } else if k == model.kind.POINT {
                 let lh: u64 = layer_handle_fast(layer_lut, points_at.layer[idx], layer0_handle)
                 emit_point(mut os, eh, owner, 0u64, lh, d, idx)
-            } else if k == model.entities.KIND_LWPOLYLINE {
+            } else if k == model.kind.LWPOLYLINE {
                 let lh: u64 = layer_handle_fast(layer_lut, lwpolylines_at.layer[idx], layer0_handle)
                 emit_lwpolyline(mut os, eh, owner, 0u64, lh, d, idx)
                 lwpoly_count = lwpoly_count + 1i32
-            } else if k == model.entities.KIND_TEXT {
+            } else if k == model.kind.TEXT {
                 let lh: u64 = layer_handle_fast(layer_lut, texts_at.layer[idx], layer0_handle)
                 emit_text(mut os, eh, owner, 0u64, lh, text_styles.handle_of(texts_at.style[idx]), texts_at.color_aci[idx], texts_at.color_rgb[idx], texts_at.line_weight[idx], (texts_at.flags[idx] & hmask) != 0u16, texts_at.x[idx], texts_at.y[idx], texts_at.z[idx], texts_at.ax[idx], texts_at.ay[idx], texts_at.az[idx], texts_at.height[idx], texts_at.rotation[idx], texts_at.width_factor[idx], texts_at.oblique[idx], texts_at.halign[idx], texts_at.valign[idx], texts_at.value[idx], texts_at.layout[idx])
-            } else if k == model.entities.KIND_MTEXT {
+            } else if k == model.kind.MTEXT {
                 let lh: u64 = layer_handle_fast(layer_lut, mtexts_at.layer[idx], layer0_handle)
                 emit_mtext(mut os, eh, owner, 0u64, lh, text_styles.handle_of(mtexts_at.style[idx]), d.mtexts, idx, Vec.new<u8>())
-            } else if k == model.entities.KIND_ELLIPSE {
+            } else if k == model.kind.ELLIPSE {
                 let lh: u64 = layer_handle_fast(layer_lut, ellipses_at.layer[idx], layer0_handle)
                 emit_ellipse(mut os, eh, owner, 0u64, lh, ellipses_at.color_aci[idx], ellipses_at.color_rgb[idx], ellipses_at.line_weight[idx], (ellipses_at.flags[idx] & hmask) != 0u16, ellipses_at.cx[idx], ellipses_at.cy[idx], ellipses_at.cz[idx], ellipses_at.mx[idx], ellipses_at.my[idx], ellipses_at.mz[idx], bits.version.Pt3 { x: ellipses_at.nx[idx], y: ellipses_at.ny[idx], z: ellipses_at.nz[idx] }, ellipses_at.ratio[idx], ellipses_at.start_param[idx], ellipses_at.end_param[idx])
-            } else if k == model.entities.KIND_SOLID || k == model.entities.KIND_FACE3D {
+            } else if k == model.kind.SOLID || k == model.kind.FACE3D {
                 let lh: u64 = layer_handle_fast(layer_lut, solids_at.layer[idx], layer0_handle)
                 emit_solid_or_face3d(mut os, eh, owner, 0u64, lh, d.solids, idx)
-            } else if k == model.entities.KIND_RAY || k == model.entities.KIND_XLINE {
+            } else if k == model.kind.RAY || k == model.kind.XLINE {
                 let lh: u64 = layer_handle_fast(layer_lut, rays_at.layer[idx], layer0_handle)
                 emit_ray_or_xline(mut os, eh, owner, 0u64, lh, rays_at.color_aci[idx], rays_at.color_rgb[idx], rays_at.line_weight[idx], (rays_at.flags[idx] & hmask) != 0u16, rays_at.is_xline[idx], rays_at.bx[idx], rays_at.by[idx], rays_at.bz[idx], rays_at.dx[idx], rays_at.dy[idx], rays_at.dz[idx])
             }
@@ -2795,19 +2803,19 @@ priv fn encode_geometry_prepare(
     let oi: u64 = 0u64
     while oi < ent_count {
         let k: u8 = d.order_kind[oi]
-        let supported: bool = k == model.entities.KIND_LINE
-            || k == model.entities.KIND_CIRCLE
-            || k == model.entities.KIND_ARC
-            || k == model.entities.KIND_POINT
-            || k == model.entities.KIND_LWPOLYLINE
-            || k == model.entities.KIND_TEXT
-            || k == model.entities.KIND_MTEXT
-            || k == model.entities.KIND_INSERT
-            || k == model.entities.KIND_ELLIPSE
-            || k == model.entities.KIND_SOLID
-            || k == model.entities.KIND_FACE3D
-            || k == model.entities.KIND_RAY
-            || k == model.entities.KIND_XLINE
+        let supported: bool = k == model.kind.LINE
+            || k == model.kind.CIRCLE
+            || k == model.kind.ARC
+            || k == model.kind.POINT
+            || k == model.kind.LWPOLYLINE
+            || k == model.kind.TEXT
+            || k == model.kind.MTEXT
+            || k == model.kind.INSERT
+            || k == model.kind.ELLIPSE
+            || k == model.kind.SOLID
+            || k == model.kind.FACE3D
+            || k == model.kind.RAY
+            || k == model.kind.XLINE
         if supported {
             let h: u64 = next_h
             next_h = next_h + 1u64
@@ -2823,7 +2831,7 @@ priv fn encode_geometry_prepare(
                 } else {
                     owned_ent_handles.push(h)
                 }
-                if k == model.entities.KIND_INSERT {
+                if k == model.kind.INSERT {
                     if a.spatial_filters.len() > 0u64 || ext.attribs.len() > 0u64 {
                         let original = d.inserts.view_of().handle[idx]
                         if original != 0u64 { inserts.insert(original, h) }
@@ -2847,7 +2855,7 @@ priv fn encode_geometry_prepare(
         let vertex_first = next_h
         let ord = 0u64
         while ord < ent_count {
-            if ord_handles[ord] != 0u64 && d.order_kind[ord] == model.entities.KIND_LWPOLYLINE {
+            if ord_handles[ord] != 0u64 && d.order_kind[ord] == model.kind.LWPOLYLINE {
                 let dictionary = dwg.vertices.queue(mut vertex_records, d, d.order_index[ord].to_u64(), ord_handles[ord], vertex_first, version >= .AC1021)
                 if dictionary != 0u64 { vertex_dictionaries.insert(ord_handles[ord], dictionary) }
             }
@@ -2935,7 +2943,7 @@ priv fn encode_geometry_prepare(
         }
         next_h = next_h + 3u64 * (blocks.records.len() + ext.tables.len() + ext.dimensions.len())
     }
-    let vx = if version == .AC1015 { vx_plan(d, ext, next_h) } else { VxPlan {} }
+    let vx = if version <= .AC1015 { vx_plan(d, ext, next_h) } else { VxPlan {} }
     next_h = next_h + vx.rows.len()
     geometry.vx = vx.viewports()
     let modeler = append_geometry(mut map, mut geometry, ext, a, classes.mpolygon, mut blocks, dimension_styles, text_styles, mut references, layer_handle_by_id, layer0_handle, mut owned_ent_handles, mut paper, mut next_h)?
@@ -3323,23 +3331,25 @@ priv fn encode_geometry_prepare(
     emit_nod(mut os, a, records, data_start, directories, field_first, map.root, associations.root, underlays, links.view_of(), raster,tree)?
     emit_collection(mut os, H_ACAD_GROUP, next_h, a.groups.len(), a)
     emit_mline_dictionary(mut os, ext, multiline_styles)
-    let paper_name = if primary_layout < d.layouts.len() { d.layouts[primary_layout].name.clone() } else { a.paper_layout.name.clone() }
-    if layout_rows.is_empty() {
-        emit_dict_2(mut os, H_ACAD_LAYOUT, H_NOD, "Model", H_LAYOUT_MODEL, paper_name, H_LAYOUT_PAPER)
-    } else {
-        let names = Vec.new<str>()
-        names.push("Model")
-        names.push(paper_name)
-        let handles = Vec.new<u64>()
-        handles.push(H_LAYOUT_MODEL)
-        handles.push(H_LAYOUT_PAPER)
-        let i = 0u64
-        while i < layout_rows.len() {
-            names.push(d.layouts[layout_rows[i]].name.clone())
-            handles.push(layout_first + i)
-            i = i + 1u64
+    if version >= .AC1015 {
+        let paper_name = if primary_layout < d.layouts.len() { d.layouts[primary_layout].name.clone() } else { a.paper_layout.name.clone() }
+        if layout_rows.is_empty() {
+            emit_dict_2(mut os, H_ACAD_LAYOUT, H_NOD, "Model", H_LAYOUT_MODEL, paper_name, H_LAYOUT_PAPER)
+        } else {
+            let names = Vec.new<str>()
+            names.push("Model")
+            names.push(paper_name)
+            let handles = Vec.new<u64>()
+            handles.push(H_LAYOUT_MODEL)
+            handles.push(H_LAYOUT_PAPER)
+            let i = 0u64
+            while i < layout_rows.len() {
+                names.push(d.layouts[layout_rows[i]].name.clone())
+                handles.push(layout_first + i)
+                i = i + 1u64
+            }
+            emit_layout_dictionary(mut os, names, handles.view_of())
         }
-        emit_layout_dictionary(mut os, names, handles.view_of())
     }
     emit_appid(mut os, H_APPID_ACAD, "ACAD")
     emit_standard_style(mut os, d.tables, text_styles, blocks, block_first)?
@@ -3355,31 +3365,35 @@ priv fn encode_geometry_prepare(
     emit_block_begin(mut os, H_PAPER_SPACE_BLK, H_PAPER_SPACE_BR, 1u8, "*Paper_Space", layer0_handle)
     emit_block_end(mut os, H_PAPER_SPACE_END, H_PAPER_SPACE_BR, 1u8, layer0_handle)
     emit_vport_active(mut os, d.tables, vports, sun, references)
-    emit_collection(mut os, H_ACAD_PLOTSETTINGS, plots, a.plots.len(), a)
-    emit_dict_wdflt_plotstylename(mut os, plot_list.view_of(), plot_first)
-    emit_collection(mut os, H_ACAD_MATERIAL, materials, a.materials.len(), a)
-    emit_color_dictionary(mut os, a, color_first)
+    if version >= .AC1015 {
+        emit_collection(mut os, H_ACAD_PLOTSETTINGS, plots, a.plots.len(), a)
+        emit_dict_wdflt_plotstylename(mut os, plot_list.view_of(), plot_first)
+        emit_collection(mut os, H_ACAD_MATERIAL, materials, a.materials.len(), a)
+        emit_color_dictionary(mut os, a, color_first)
+    }
     if multiline_styles.standard == 0u64 { emit_mlinestyle_standard(mut os) }
     else { emit_mline_style(mut os, ext.mline_styles[multiline_styles.standard - 1u64], H_MLINESTYLE_STANDARD, line_types)? }
-    if version < .AC1018 { os.layout_type = proxy_base(classes.last, a) + foreign.rows.len().to_i16() + 1i16 }
-    if model_layout < d.layouts.len() {
-        let page = bound_layout(d.layouts[model_layout], references, sheet_viewports(ext))
-        page.viewport_handle = references.lookup(d.layouts[model_layout].viewport_handle) ?? 0u64
-        emit_layout(mut os, H_LAYOUT_MODEL, page, H_MODEL_SPACE_BR)
-    } else {
-        emit_layout(mut os, H_LAYOUT_MODEL, import_page(d, a.model_layout), H_MODEL_SPACE_BR)
+    if version >= .AC1015 {
+        if version < .AC1018 { os.layout_type = proxy_base(classes.last, a) + foreign.rows.len().to_i16() + 1i16 }
+        if model_layout < d.layouts.len() {
+            let page = bound_layout(d.layouts[model_layout], references, sheet_viewports(ext))
+            page.viewport_handle = references.lookup(d.layouts[model_layout].viewport_handle) ?? 0u64
+            emit_layout(mut os, H_LAYOUT_MODEL, page, H_MODEL_SPACE_BR)
+        } else {
+            emit_layout(mut os, H_LAYOUT_MODEL, import_page(d, a.model_layout), H_MODEL_SPACE_BR)
+        }
+        if primary_layout < d.layouts.len() {
+            emit_layout(mut os, H_LAYOUT_PAPER, bound_layout(d.layouts[primary_layout], references, sheet_viewports(ext)), H_PAPER_SPACE_BR)
+        } else {
+            emit_layout(mut os, H_LAYOUT_PAPER, import_page(d, a.paper_layout), H_PAPER_SPACE_BR)
+        }
+        let extra = 0u64
+        while extra < layout_rows.len() {
+            emit_layout(mut os, layout_first + extra, bound_layout(d.layouts[layout_rows[extra]], references, sheet_viewports(ext)), block_first + 3u64 * layout_slots[extra])
+            extra = extra + 1u64
+        }
+        emit_placeholder(mut os, H_PLACEHOLDER_NORMAL, H_ACAD_PLOTSTYLENAME)
     }
-    if primary_layout < d.layouts.len() {
-        emit_layout(mut os, H_LAYOUT_PAPER, bound_layout(d.layouts[primary_layout], references, sheet_viewports(ext)), H_PAPER_SPACE_BR)
-    } else {
-        emit_layout(mut os, H_LAYOUT_PAPER, import_page(d, a.paper_layout), H_PAPER_SPACE_BR)
-    }
-    let extra = 0u64
-    while extra < layout_rows.len() {
-        emit_layout(mut os, layout_first + extra, bound_layout(d.layouts[layout_rows[extra]], references, sheet_viewports(ext)), block_first + 3u64 * layout_slots[extra])
-        extra = extra + 1u64
-    }
-    emit_placeholder(mut os, H_PLACEHOLDER_NORMAL, H_ACAD_PLOTSTYLENAME)
     if a.scales.len() > 0u64 { emit_collection(mut os, H_SCALES, scales, a.scales.len(), a) }
     if a.images.len() > 0u64 { emit_collection(mut os, H_IMAGES, images, a.images.len(), a) }
     emit_model_extensions(mut os, if has_geo { geo } else { 0u64 }, if a.draw_order.len() > 0u64 { records + a.records.len() } else { 0u64 }, associations.root)
@@ -3483,40 +3497,40 @@ priv fn encode_geometry_prepare(
                     let key = d.entity_owner(k, idx)
                     if blocks.records.len() > 0u64 && blocks.by_handle.lookup(key) is .Some(index) { owner = block_first + 3u64 * index }
                     else if model.blocks.is_paper(sheet, key) { owner = H_PAPER_SPACE_BR }
-                    if k == model.entities.KIND_LINE {
+                    if k == model.kind.LINE {
                         let lh: u64 = layer_handle_by_id.lookup(lines_at.layer[idx]) ?? layer0_handle
                         emit_line(mut os, eh, owner, extension, lh, d, idx)
-                    } else if k == model.entities.KIND_CIRCLE {
+                    } else if k == model.kind.CIRCLE {
                         let lh: u64 = layer_handle_by_id.lookup(circles_at.layer[idx]) ?? layer0_handle
                         emit_circle(mut os, eh, owner, extension, lh, d, idx)
-                    } else if k == model.entities.KIND_ARC {
+                    } else if k == model.kind.ARC {
                         let lh: u64 = layer_handle_by_id.lookup(arcs_at.layer[idx]) ?? layer0_handle
                         emit_arc(mut os, eh, owner, extension, lh, d, idx)
-                    } else if k == model.entities.KIND_POINT {
+                    } else if k == model.kind.POINT {
                         let lh: u64 = layer_handle_by_id.lookup(points_at.layer[idx]) ?? layer0_handle
                         emit_point(mut os, eh, owner, extension, lh, d, idx)
-                    } else if k == model.entities.KIND_LWPOLYLINE {
+                    } else if k == model.kind.LWPOLYLINE {
                         let lh: u64 = layer_handle_by_id.lookup(lwpolylines_at.layer[idx]) ?? layer0_handle
                         emit_lwpolyline(mut os, eh, owner, extension, lh, d, idx)
                         lwpoly_count = lwpoly_count + 1i32
-                    } else if k == model.entities.KIND_TEXT {
+                    } else if k == model.kind.TEXT {
                         let lh: u64 = layer_handle_by_id.lookup(texts_at.layer[idx]) ?? layer0_handle
                         emit_text(mut os, eh, owner, extension, lh, text_styles.handle_of(texts_at.style[idx]), texts_at.color_aci[idx], texts_at.color_rgb[idx], texts_at.line_weight[idx], (texts_at.flags[idx] & os.hidden_mask) != 0u16, texts_at.x[idx], texts_at.y[idx], texts_at.z[idx], texts_at.ax[idx], texts_at.ay[idx], texts_at.az[idx], texts_at.height[idx], texts_at.rotation[idx], texts_at.width_factor[idx], texts_at.oblique[idx], texts_at.halign[idx], texts_at.valign[idx], texts_at.value[idx], texts_at.layout[idx])
-                    } else if k == model.entities.KIND_MTEXT {
+                    } else if k == model.kind.MTEXT {
                         let lh: u64 = layer_handle_by_id.lookup(mtexts_at.layer[idx]) ?? layer0_handle
                         let columns = if os.version == .AC1021 { column_eed(d.attached, d.handle_at(oi), mtexts_at.layout[idx], mtexts_at.heights[idx].view_of()) } else { Vec.new<u8>() }
                         emit_mtext(mut os, eh, owner, extension, lh, text_styles.handle_of(mtexts_at.style[idx]), d.mtexts, idx, move columns)
-                    } else if k == model.entities.KIND_INSERT {
+                    } else if k == model.kind.INSERT {
                         let lh: u64 = layer_handle_by_id.lookup(inserts_at.layer[idx]) ?? layer0_handle
                         let target = blocks.by_name.lookup(model.blocks.key(inserts_at.block_name[idx])) ?? 0u64
                         emit_insert(mut os, eh, owner, block_first + 3u64 * target, extension, lh, inserts_at.color_aci[idx], inserts_at.color_rgb[idx], inserts_at.line_weight[idx], (inserts_at.flags[idx] & os.hidden_mask) != 0u16, inserts_at.x[idx], inserts_at.y[idx], inserts_at.z[idx], inserts_at.sx[idx], inserts_at.sy[idx], inserts_at.sz[idx], inserts_at.rotation[idx], children, inserts_at.pattern[idx])
-                    } else if k == model.entities.KIND_ELLIPSE {
+                    } else if k == model.kind.ELLIPSE {
                         let lh: u64 = layer_handle_by_id.lookup(ellipses_at.layer[idx]) ?? layer0_handle
                         emit_ellipse(mut os, eh, owner, extension, lh, ellipses_at.color_aci[idx], ellipses_at.color_rgb[idx], ellipses_at.line_weight[idx], (ellipses_at.flags[idx] & os.hidden_mask) != 0u16, ellipses_at.cx[idx], ellipses_at.cy[idx], ellipses_at.cz[idx], ellipses_at.mx[idx], ellipses_at.my[idx], ellipses_at.mz[idx], bits.version.Pt3 { x: ellipses_at.nx[idx], y: ellipses_at.ny[idx], z: ellipses_at.nz[idx] }, ellipses_at.ratio[idx], ellipses_at.start_param[idx], ellipses_at.end_param[idx])
-                    } else if k == model.entities.KIND_SOLID || k == model.entities.KIND_FACE3D {
+                    } else if k == model.kind.SOLID || k == model.kind.FACE3D {
                         let lh: u64 = layer_handle_by_id.lookup(solids_at.layer[idx]) ?? layer0_handle
                         emit_solid_or_face3d(mut os, eh, owner, extension, lh, d.solids, idx)
-                    } else if k == model.entities.KIND_RAY || k == model.entities.KIND_XLINE {
+                    } else if k == model.kind.RAY || k == model.kind.XLINE {
                         let lh: u64 = layer_handle_by_id.lookup(rays_at.layer[idx]) ?? layer0_handle
                         emit_ray_or_xline(mut os, eh, owner, extension, lh, rays_at.color_aci[idx], rays_at.color_rgb[idx], rays_at.line_weight[idx], (rays_at.flags[idx] & os.hidden_mask) != 0u16, rays_at.is_xline[idx], rays_at.bx[idx], rays_at.by[idx], rays_at.bz[idx], rays_at.dx[idx], rays_at.dy[idx], rays_at.dz[idx])
                     }
@@ -3628,6 +3642,8 @@ priv fn encode_geometry_prepare(
     }
     for pair in geometry.origins { os.born(pair.0, pair.1) }
     for pair in links_out.origins { os.born(pair.0, pair.1) }
+    for h in geometry.sizes.keys_view() { os.sizes.insert(h, geometry.sizes.lookup(h) ?? 0u64) }
+    for h in links_out.sizes.keys_view() { os.sizes.insert(h, links_out.sizes.lookup(h) ?? 0u64) }
     for h in geometry.raws.keys_view() {
         if geometry.raws.get_cloned(h) is .Some(list) { os.raws.insert(h, move list) }
     }
@@ -3642,11 +3658,11 @@ priv fn encode_geometry_prepare(
         dwg.metadata.check_identifiers(d)?
         if reorder || !layout_rows.is_empty() || !vertex_records.is_empty() { order_property_handles(mut os,handseed)? }
         let plan = relabeling(d, ord_handles.view_of(), os.origins.view_of(), os.handle_map.view_of(), handseed)
-        if !plan.names.is_empty() { relabel_objects(mut os.data, mut os.handle_map, version, plan.names.view_of(), os.raws) }
+        if !plan.names.is_empty() { relabel_objects(mut os.data, mut os.handle_map, version, plan.names.view_of(), os.raws, os.sizes) }
         let records = moved(current, plan.names.view_of())
-        let seed = carry_attached(mut os.data, mut os.handle_map, d, ext, version, os.page, ord_handles.view_of(), os.origins.view_of(), plan.names.view_of(), app_list.view_of(), app_first, layer_list(layer_names.view_of(), layer_handles.view_of()).view_of(), plan.seed, listed.view_of(), solid_histories(ext.solid3ds).view_of(), mut extra_classes)
+        let seed = if version < .AC1015 { plan.seed } else { carry_attached(mut os.data, mut os.handle_map, d, ext, version, os.page, ord_handles.view_of(), os.origins.view_of(), plan.names.view_of(), app_list.view_of(), app_first, layer_list(layer_names.view_of(), layer_handles.view_of()).view_of(), plan.seed, listed.view_of(), solid_histories(ext.solid3ds).view_of(), mut extra_classes) }
         if !extra_classes.is_empty() { classes_sec = write_classes_ac32(lwpoly_count, a, ext, associations, version, foreign.rows.view_of(), extra_classes.view_of()) }
-        if version == .AC1015 {
+        if version <= .AC1015 {
             os.chains.push(model_owned.clone())
             os.chains.push(paper.clone())
             for members in blocks.members { os.chains.push(members.clone()) }
@@ -3662,10 +3678,10 @@ priv fn encode_geometry_prepare(
                     c = c + 1u64
                 }
             }
-            link_chains(mut os.data, mut os.handle_map, os.chains)
+            link_chains(mut os.data, mut os.handle_map, os.chains, dwg.convert.from_bits(version))
             return PreparedModern {
                 early_done: true,
-                early_bytes: seal_ac15(d, os.data, os.handle_map, seed, records, bbox, classes_sec, plan.names.view_of(), header_arrows(d, blocks, block_first, plan.names.view_of()).view_of(), !vx.rows.is_empty())?,
+                early_bytes: seal_ac15(dwg.convert.from_bits(version), d, os.data, os.handle_map, seed, records, bbox, classes_sec, plan.names.view_of(), header_arrows(d, blocks, block_first, plan.names.view_of()).view_of(), !vx.rows.is_empty())?,
             }
         }
         if version == .AC1018 {
@@ -3682,7 +3698,7 @@ priv fn encode_geometry_prepare(
     if reorder || !layout_rows.is_empty() { order_property_handles(mut os,handseed)? }
     let plan = relabeling(d, ord_handles.view_of(), os.origins.view_of(), os.handle_map.view_of(), handseed)
     if !plan.names.is_empty() {
-        relabel_objects(mut os.data, mut os.handle_map, version, plan.names.view_of(), os.raws)
+        relabel_objects(mut os.data, mut os.handle_map, version, plan.names.view_of(), os.raws, os.sizes)
         let k = 0u64
         while k < sab.len() {
             sab[k].handle = named(plan.names.view_of(), sab[k].handle)

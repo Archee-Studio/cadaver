@@ -1,8 +1,8 @@
 # Benchmarks
 
-Cadaver (Blood) is benchmarked head-to-head against [acadrust 0.6.9](https://github.com/hakanaktt/acadrust/tree/198c1e27) (Rust) on Linux x86-64 using identical inputs, alternating fresh processes, and verified outputs. Full raw samples, hardware `perf stat` counters, and reproduction scripts live in [`bench/`](../bench/README.md).
+[Raw samples and commands](../bench/README.md) compare Cadaver with [acadrust 0.6.9](https://github.com/hakanaktt/acadrust/tree/198c1e27) on Linux x86-64. These historical results use Blood 0.0.24.
 
-Measured with Blood 0.0.24 (`a5f2a914`, release) vs `acadrust` 0.6.9 (`198c1e27`, `rustc 1.100.1`, release) on one four-vCPU AMD EPYC VM. Every reported timing and peak RSS is the median of 8 fresh processes; `perf stat` counters come from pinned runs (`instructions`, `IPC`, and LLC `cache-misses`).
+Both release builds ran on one four-vCPU AMD EPYC VM (Blood `a5f2a914`, rustc 1.100.1). Every reported timing and peak RSS is the median of 8 fresh processes; `perf stat` counters come from pinned runs (`instructions`, `IPC`, and LLC `cache-misses`).
 
 ## Million-entity readers
 
@@ -12,8 +12,8 @@ One million network entities loaded from memory (disk I/O, checksums, and teardo
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | R2018 DWG (18.42 MB) | Elapsed time | 2,030.12 ms | 348.15 ms | 5.83× faster | 250.27 ms | 8.11× faster |
 | Text DXF (123.27 MB) | Elapsed time | 2,756.98 ms | 254.11 ms | 10.85× faster | 337.32 ms | 8.17× faster |
-| R2018 DWG | Peak RSS | 1,020.56 MiB | 253.09 MiB | 4.03× less | 402.11 MiB | 2.54× less |
-| Text DXF | Peak RSS | 897.52 MiB | 283.03 MiB | 3.17× less | 391.66 MiB | 2.29× less |
+| R2018 DWG | Peak RSS | 1,020.56 MiB | 253.09 MiB | 75% lower | 402.11 MiB | 61% lower |
+| Text DXF | Peak RSS | 897.52 MiB | 283.03 MiB | 68% lower | 391.66 MiB | 56% lower |
 | R2018 DWG | Instructions / IPC / LLC misses | 11.40B / 1.46 / 63.00M | 5.69B / 4.66 / 0.99M | 63.6× fewer misses | 6.57B / 4.09 / 3.07M | 20.5× fewer misses |
 | Text DXF | Instructions / IPC / LLC misses | 24.52B / 2.21 / 62.52M | 3.19B / 3.46 / 1.63M | 38.4× fewer misses | 7.62B / 4.12 / 2.42M | 25.9× fewer misses |
 
@@ -50,7 +50,7 @@ Fifteen standalone Linux suites compare individual geometry, editing, annotation
 - **Tiny wall chains** ([`bench/walls`](../bench/walls/README.md)): Rust's linear loop is faster at 16 (`0.68×`) and 32 (`0.84×`) segments; Cadaver's grid index pulls ahead from 64 segments onward (`254.51×` at 20,000).
 - **Incompressible PNG filters** ([`bench/png`](../bench/png/README.md)): Rust leads on 4 of 5 filters (None `0.95×`, Sub `0.86×`, Up `0.99×`, Average `0.85×`); Blood leads on Paeth (`1.08×`).
 - **Civil planar arrangement** ([`bench/civil`](../bench/civil/README.md)): Blood runs `1.46×` faster with less memory (`8.2` vs `13.3 MiB`) at 16×16, while recording more LLC misses (`1.13M` vs `910K`) and lower IPC (`3.98` vs `4.60`).
-- **Intermediate plot SVG and small GLB sizes**: At 5,000 entities, SVG uses higher peak RSS (`48.7` vs `36.8 MiB`) and LLC misses (`167K` vs `153K`), reversing by 20,000 entities (`112.8` vs `129.7 MiB`, `225K` vs `622K`).
+- **Intermediate SVG plots**: At 5,000 entities, SVG uses higher peak RSS (`48.7` vs `36.8 MiB`) and LLC misses (`167K` vs `153K`), reversing by 20,000 entities (`112.8` vs `129.7 MiB`, `225K` vs `622K`).
 
 ## Reproduce
 
@@ -68,4 +68,4 @@ blood build examples/headless-pipeline --release -o /tmp/headless-pipeline
 /tmp/headless-pipeline --stress --out /tmp/network
 ```
 
-The `--stress` preset generates one million entities, translates 1,024 scattered circles, and fails if entity counts, spatial query counts, handle lookup, delta patching, semantic diff (1,024 changed / 998,976 unchanged), or the internal audit disagree. Note that the two libraries materialize different document structures; see each suite README for its exact parity checks.
+The `--stress` preset generates one million entities, translates 1,024 scattered circles, and fails if entity counts, spatial query counts, handle lookup, delta patching, semantic diff (1,024 changed / 998,976 unchanged), or the internal audit disagree. Each suite states which outputs it checks.

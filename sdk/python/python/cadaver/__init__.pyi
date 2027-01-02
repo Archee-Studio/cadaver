@@ -108,7 +108,24 @@ class CadDocument:
     def render_png(
         self, width: int = 1024, height: int = 768, bg_rgba: int = 0xFFFFFFFF
     ) -> bytes: ...
+    def gpu(
+        self, width: int = 1024, height: int = 768, bg_rgba: int = 0xFFFFFFFF
+    ) -> bytes: ...
     def export_glb(self) -> bytes: ...
+    bytes = raw_bytes
+    query = query_bbox
+    save = save_as
+    svg = render_svg
+    pdf = render_pdf
+    png = render_png
+    glb = export_glb
+    move = edit_move
+    copy = edit_copy
+    scale = edit_scale
+    rotate = edit_rotate
+    mirror = edit_mirror
+    explode = edit_explode
+    delete = edit_delete
 
 def version() -> str: ...
 def open(path: str | PathLike[str], password: str | None = None) -> CadDocument: ...
@@ -142,3 +159,9 @@ __all__ = [
     "thumbnail_bytes",
     "version",
 ]
+
+Drawing = CadDocument
+read = open_bytes
+recover = recover_bytes
+convert = convert_bytes
+thumbnail = thumbnail_bytes

@@ -1,19 +1,12 @@
 # Port
 
-Cadaver starts as a port of [acadrust](https://github.com/hakanaktt/acadrust), a Rust library by Hakan Seven and its contributors. The whole library moves to Blood.
+[Cadaver's port table](port.tsv) tracks 488 Rust files from [acadrust](https://github.com/hakanaktt/acadrust/tree/198c1e27/src). New [toolset records](https://github.com/hakanaktt/acadrust/pull/2090) fall outside that count.
 
-## Order
-
-1. `bits`, then the parts of a DWG file.
-2. `model`, from the `records` tables.
-3. Reading DWG, newest version first.
-4. Writing DWG.
-5. DXF both ways.
-6. `solid`, `plot` and `edit`.
+Two later changes apply to plotting. [Wipeout frames](https://github.com/hakanaktt/acadrust/pull/2083) follow the clip and the drawing variables. Tests cover inverted clips and hidden frames in text DXF, binary DXF and R2018 DWG. The [hatch sweep](https://github.com/hakanaktt/acadrust/commit/b08b5304) skips distant loops. A test checks the same grouping and order on 4,000 rings along each axis.
 
 ## Progress
 
-`just progress` prints how far the port is. `just progress dxf` lists the files whose path holds that word, and `just progress partial` the files in that state, longest first. The numbers come from [port.tsv](port.tsv), which has one row for each of the 488 Rust files of the pinned acadrust. Quote its numbers and no others.
+Run `just progress` for totals, `just progress dxf` to filter paths or `just progress partial` for unfinished comparisons, longest first. Quote only these counts.
 
 | State | Meaning |
 | --- | --- |

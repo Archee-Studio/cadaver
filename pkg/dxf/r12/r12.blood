@@ -698,10 +698,15 @@ struct Held {
     definitions: Map<u64, Vec<u64>> = Map.new<u64, Vec<u64>>()
 }
 
-priv fn held_of(d: model.doc.CadDocument, ext: model.extended.Entities) -> Held {
+priv fn held_of(d: model.doc.CadDocument, ext: model.extended.Entities, plan: model.blocks.Plan) -> Held {
     let held = Held {}
     let wanted = Map.new<u64, u8>()
-    for row in d.raw_entities { if row.handle != 0u64 { wanted.insert(row.handle, 1u8) } }
+    let copied = Map.new<u64, bool>()
+    for i in 0u64..d.raw_entities.len() {
+        let row = d.raw_entities[i]
+        if row.handle != 0u64 { wanted.insert(row.handle, 1u8) }
+        if row.type_name == "ATTDEF" && original(d, i) { copied.insert(row.span_start.to_u64(), true) }
+    }
     held.targets = ext.targets(wanted)
     for i in 0u64..ext.attribs.len() {
         let owner = ext.attribs.view_of().owner[i]
@@ -709,8 +714,8 @@ priv fn held_of(d: model.doc.CadDocument, ext: model.extended.Entities) -> Held 
         list.push(i)
         held.attributes.insert(owner, move list)
     }
-    let plan = model.blocks.Plan.build(d)
     for i in 0u64..ext.attdefs.len() {
+        if copied.contains(ext.attdefs.view_of().span_start[i].to_u64()) { continue }
         let owner = ext.attdefs.view_of().owner[i]
         let scope = 0u64
         if plan.by_handle.lookup(owner) is .Some(index) {
@@ -764,27 +769,28 @@ priv fn write_r12_stamped(
     let linetype = linetype_of(d, ext, handle)
     let kind = d.order_kind[ord]
     let idx = d.order_index[ord].to_u64()
-    if linetype == "" && !paper && kind != model.entities.KIND_RAW && kind != model.entities.KIND_INSERT {
+    if linetype == "" && !paper && kind != model.kind.RAW && kind != model.kind.INSERT {
         write_r12_entity(d, ord, mut out, reach, false)
         return
     }
     let one = std.bytes.Bytes.new()
     let extended = false
-    if kind == model.entities.KIND_RAW {
+    if kind == model.kind.RAW {
         if held.targets.lookup(handle) is .Some(t) {
             extended = true
-            if t.kind == model.extended.KIND_POLYLINE { write_r12_polyline(mut one, d, ext, t.row) }
-            else if t.kind == model.extended.KIND_DIMENSION { write_r12_dimension(mut one, d, ext, t.row) }
-            else if t.kind == model.extended.KIND_VIEWPORT { write_r12_viewport(mut one, d, ext, t.row) }
+            if t.kind == model.kind.POLYLINE { write_r12_polyline(mut one, d, ext, t.row) }
+            else if t.kind == model.kind.DIMENSION { write_r12_dimension(mut one, d, ext, t.row) }
+            else if t.kind == model.kind.SHAPE && !original(d, idx) { shape(mut one, d, ext, t.row) }
+            else if t.kind == model.kind.VIEWPORT { write_r12_viewport(mut one, d, ext, t.row) }
             else { extended = false }
         }
     }
     if !extended {
-        write_r12_entity(d, ord, mut one, reach, kind == model.entities.KIND_INSERT && held.attributes.contains(handle))
+        write_r12_entity(d, ord, mut one, reach, kind == model.kind.INSERT && held.attributes.contains(handle))
     }
     if linetype == "" && !paper { out.push_bytes(one.view_of()) }
     else { push_stamped(mut out, one.view_of(), linetype, paper) }
-    if kind == model.entities.KIND_INSERT {
+    if kind == model.kind.INSERT {
         let attrs = dxf.read.attributes(d.raw_source.view_of(), d, idx)
         if attrs.start >= attrs.end && handle != 0u64 && held.attributes.get_view(handle) is .Some(list) {
             for row in list {
@@ -801,6 +807,24 @@ priv fn write_r12_stamped(
 
 priv fn push_optional(mut out: std.bytes.Bytes, code: i64, value: f64, plain: f64) {
     if value != plain { push_code_f64(mut out, code, value) }
+}
+
+priv fn original(d: model.doc.CadDocument, idx: u64) -> bool {
+    let row = d.raw_entities[idx]
+    d.version.is_pre_r13() && row.span_end > row.span_start && row.span_end.to_u64() <= d.raw_source.len()
+}
+
+priv fn shape(mut out: std.bytes.Bytes, d: model.doc.CadDocument, ext: model.extended.Entities, i: u64) {
+    let v = ext.shapes.view_of()
+    push_code_str(mut out, 0i64, "SHAPE")
+    write_r12_common(mut out, sanitize_r12_name(d.tables.layer_name(v.layer[i])), v.color_aci[i])
+    push_pt3(mut out, 10i64, v.x[i], v.y[i], v.z[i])
+    push_code_f64(mut out, 40i64, v.size[i])
+    push_code_str(mut out, 2i64, if v.shape_name[i] == "" { "${v.shape_number[i].to_u16()}" } else { v.shape_name[i].clone() })
+    push_optional(mut out, 50i64, v.rotation[i], 0.0)
+    push_optional(mut out, 41i64, v.rel_x_scale[i], 1.0)
+    push_optional(mut out, 51i64, v.oblique[i], 0.0)
+    dxf.write.push_plane(mut out, v.thickness[i], v.nx[i], v.ny[i], v.nz[i])
 }
 
 priv fn write_r12_attribute(mut out: std.bytes.Bytes, d: model.doc.CadDocument, ext: model.extended.Entities, i: u64) {
@@ -980,7 +1004,7 @@ fn write_r12_entity(
     let kind: u8 = d.order_kind[ord]
     let idx: u64 = d.order_index[ord].to_u64()
 
-    if kind == model.entities.KIND_RAW && d.legacy.get_view(d.raw_entities[idx].span_start) is .Some(record) {
+    if kind == model.kind.RAW && d.legacy.get_view(d.raw_entities[idx].span_start) is .Some(record) {
         let row = d.raw_entities[idx]
         push_code_str(mut out, 0i64, record.value.name())
         write_r12_common(mut out, sanitize_r12_name(d.tables.layer_name(row.layer)), row.color_aci)
@@ -988,7 +1012,7 @@ fn write_r12_entity(
         return
     }
 
-    if kind == model.entities.KIND_LINE {
+    if kind == model.kind.LINE {
         let row = d.lines.view_of()
         let layer: str = sanitize_r12_name(model.tables.Tables.layer_name(d.tables, row.layer[idx]))
         push_code_str(mut out, 0i64, "LINE")
@@ -999,7 +1023,7 @@ fn write_r12_entity(
         return
     }
 
-    if kind == model.entities.KIND_CIRCLE {
+    if kind == model.kind.CIRCLE {
         let row = d.circles.view_of()
         let layer: str = sanitize_r12_name(model.tables.Tables.layer_name(d.tables, row.layer[idx]))
         push_code_str(mut out, 0i64, "CIRCLE")
@@ -1010,7 +1034,7 @@ fn write_r12_entity(
         return
     }
 
-    if kind == model.entities.KIND_ARC {
+    if kind == model.kind.ARC {
         let row = d.arcs.view_of()
         let layer: str = sanitize_r12_name(model.tables.Tables.layer_name(d.tables, row.layer[idx]))
         push_code_str(mut out, 0i64, "ARC")
@@ -1023,7 +1047,7 @@ fn write_r12_entity(
         return
     }
 
-    if kind == model.entities.KIND_POINT {
+    if kind == model.kind.POINT {
         let row = d.points.view_of()
         let layer: str = sanitize_r12_name(model.tables.Tables.layer_name(d.tables, row.layer[idx]))
         push_code_str(mut out, 0i64, "POINT")
@@ -1034,19 +1058,19 @@ fn write_r12_entity(
         return
     }
 
-    if kind == model.entities.KIND_LWPOLYLINE {
+    if kind == model.kind.LWPOLYLINE {
         let layer: str = sanitize_r12_name(model.tables.Tables.layer_name(d.tables, d.lwpolylines.view_of().layer[idx]))
         write_r12_lwpolyline(mut out, d, idx, layer)
         return
     }
 
-    if kind == model.entities.KIND_ELLIPSE {
+    if kind == model.kind.ELLIPSE {
         let layer: str = sanitize_r12_name(model.tables.Tables.layer_name(d.tables, d.ellipses.view_of().layer[idx]))
         write_r12_ellipse(mut out, d, idx, layer)
         return
     }
 
-    if kind == model.entities.KIND_TEXT {
+    if kind == model.kind.TEXT {
         let row = d.texts.view_of()
         let layer: str = sanitize_r12_name(model.tables.Tables.layer_name(d.tables, row.layer[idx]))
         let raw_style: str = row.style[idx]
@@ -1074,7 +1098,7 @@ fn write_r12_entity(
         return
     }
 
-    if kind == model.entities.KIND_MTEXT {
+    if kind == model.kind.MTEXT {
         let row = d.mtexts.view_of()
         let layer: str = sanitize_r12_name(model.tables.Tables.layer_name(d.tables, row.layer[idx]))
         let raw_style: str = row.style[idx]
@@ -1094,19 +1118,17 @@ fn write_r12_entity(
         return
     }
 
-    if kind == model.entities.KIND_RAW {
-        if d.version.is_pre_r13() {
+    if kind == model.kind.RAW {
+        if original(d, idx) {
             let start = d.raw_entities[idx].span_start.to_u64()
             let end = d.raw_entities[idx].span_end.to_u64()
-            if end > start && d.raw_source.len() >= end {
-                if dxf.binary.is_binary(d.raw_source.view_of()) { dxf.binary.ascii_span(d.raw_source.view_of(), start, end, mut out) }
-                else { out.push_bytes(d.raw_source[start..end]) }
-            }
+            if dxf.binary.is_binary(d.raw_source.view_of()) { dxf.binary.ascii_span(d.raw_source.view_of(), start, end, mut out) }
+            else { out.push_bytes(d.raw_source[start..end]) }
         }
         return
     }
 
-    if kind == model.entities.KIND_INSERT {
+    if kind == model.kind.INSERT {
         let row = d.inserts.view_of()
         let layer: str = sanitize_r12_name(model.tables.Tables.layer_name(d.tables, row.layer[idx]))
         let bname: str = block_name_r12(row.block_name[idx])
@@ -1129,10 +1151,10 @@ fn write_r12_entity(
         return
     }
 
-    if kind == model.entities.KIND_SOLID || kind == model.entities.KIND_FACE3D {
+    if kind == model.kind.SOLID || kind == model.kind.FACE3D {
         let row = d.solids.view_of()
         let layer: str = sanitize_r12_name(model.tables.Tables.layer_name(d.tables, row.layer[idx]))
-        let is_face: bool = kind == model.entities.KIND_FACE3D || row.is_face3d[idx]
+        let is_face: bool = kind == model.kind.FACE3D || row.is_face3d[idx]
         push_code_str(mut out, 0i64, if is_face { "3DFACE" } else if row.is_trace[idx] { "TRACE" } else { "SOLID" })
         write_r12_common(mut out, layer, row.color_aci[idx])
         push_pt3(mut out, 10i64, row.x1[idx], row.y1[idx], row.z1[idx])
@@ -1147,10 +1169,10 @@ fn write_r12_entity(
         return
     }
 
-    if kind == model.entities.KIND_RAY || kind == model.entities.KIND_XLINE {
+    if kind == model.kind.RAY || kind == model.kind.XLINE {
         let row = d.rays.view_of()
         let layer: str = sanitize_r12_name(model.tables.Tables.layer_name(d.tables, row.layer[idx]))
-        let is_xl: bool = kind == model.entities.KIND_XLINE || row.is_xline[idx]
+        let is_xl: bool = kind == model.kind.XLINE || row.is_xline[idx]
         let dx: f64 = row.dx[idx]
         let dy: f64 = row.dy[idx]
         let dz: f64 = row.dz[idx]
@@ -1281,7 +1303,7 @@ pub fn write_extended(d: model.doc.CadDocument, ext: model.extended.Entities) ->
         }
         member = member + 1u64
     }
-    let held = held_of(d, ext)
+    let held = held_of(d, ext, plan)
     write_r12_blocks(mut out, d, ext, held, plan, block_names, reach)
 
     push_code_str(mut out, 0i64, "SECTION")

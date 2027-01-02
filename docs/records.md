@@ -1,11 +1,5 @@
 # Records
 
-A drawing is thousands of small records: a line, a layer, a dimension. Most of them are only a list of fields.
+A handle identifies a record in the drawing. A row index identifies it in memory. For example, LINE and CIRCLE have separate arrays in [the document](../pkg/model/doc/doc.blood). Each can have a row zero. Use `handle_at` for the handle at a position in drawing order.
 
-`records` holds one table for each kind. A row says what the field is called, how it is stored, and which versions have it. The DWG and DXF readers and writers all follow the same table, so a field is described once.
-
-Code is written by hand only for what a table can't say: hatches, tables, solids and long text.
-
-- Every table names where its layout came from.
-- A layout comes from the published specification or from a drawing we made. It never comes from code under a licence we can't follow.
-- A new field needs a drawing that has it.
+Start with [entity fields](../pkg/model/entities/entities.blood), then check both [DWG](files.md) and [DXF](dxf.md) for version differences. For a new field, record the layout source and test a drawing that contains it. Check the value again after saving and reopening.

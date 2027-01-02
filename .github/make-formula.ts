@@ -75,9 +75,21 @@ end
 
 writeFileSync(join(folder, "cadaver.rb"), formula);
 
+const windows = `cadaver-${version}-windows-x86_64`;
+const archive = windows + ".zip";
+const scoop = {
+  version,
+  description: ABOUT,
+  homepage: HOME,
+  license: "MPL-2.0",
+  architecture: { "64bit": { url: link(archive), hash: sum(archive), extract_dir: windows } },
+  bin: "cadaver.exe",
+};
+writeFileSync(join(folder, "cadaver.json"), JSON.stringify(scoop, null, 4) + "\n");
+
 const archives = readdirSync(folder)
-  .filter((name) => name.endsWith(".tar.gz"))
+  .filter((name) => /\.(tar\.gz|zip|whl)$/.test(name))
   .sort();
 const lines = archives.map((name) => `${sum(name)}  ${name}`).join("\n") + "\n";
 writeFileSync(join(folder, "checksums.txt"), lines);
-console.log(`wrote cadaver.rb and checksums.txt (${archives.length} archives)`);
+console.log(`wrote cadaver.rb, cadaver.json and checksums.txt (${archives.length} archives)`);

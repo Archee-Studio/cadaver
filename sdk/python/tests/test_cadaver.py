@@ -25,6 +25,8 @@ SAMPLE_DXF = (
 
 DWG_VERSIONS = [
     ("dwg-r12", b"AC1009"),
+    ("dwg-r13", b"AC1012"),
+    ("dwg-r14", b"AC1014"),
     ("dwg-ac15", b"AC1015"),
     ("dwg-ac18", b"AC1018"),
     ("dwg-ac21", b"AC1021"),
@@ -261,3 +263,35 @@ def test_error_handling() -> None:
 
     with pytest.raises(CadaverError):
         doc.render_png(100, 0)
+
+
+def test_gpu() -> None:
+    doc = cadaver.open_bytes(SAMPLE_DXF)
+    with pytest.raises(CadaverError):
+        doc.render_png(65535, 65535)
+    try:
+        png = doc.gpu(128, 96)
+    except CadaverError as error:
+        assert "GPU" in str(error) or "Metal" in str(error)
+    else:
+        assert png[16:24] == bytes.fromhex("0000008000000060")
+        assert png == doc.gpu(128, 96)
+
+
+def test_json():
+    doc = cadaver.open_bytes(SAMPLE_DXF)
+    for raw in (SAMPLE_DXF, doc.save_dwg(), doc.save_dxf("dxf-binary")):
+        snapshot = cadaver.open_bytes(raw).save_as("json")
+        assert cadaver.open_bytes(snapshot).raw_bytes() == raw
+    with pytest.raises(CadaverError):
+        cadaver.open_bytes(b'{"cadaver":2}')
+
+
+def test_short_calls():
+    d = cadaver.read(SAMPLE_DXF)
+    assert isinstance(d, cadaver.Drawing)
+    assert d.bytes() == SAMPLE_DXF
+    assert d.query(0, 0, 10, 10) == d.query_bbox(0, 0, 10, 10)
+    assert d.move(2, 0, handles=["20"])["selected"] == 1
+    assert d.png(100, 100) == d.render_png(100, 100)
+    assert cadaver.read(d.save("json")).bytes() == d.bytes()

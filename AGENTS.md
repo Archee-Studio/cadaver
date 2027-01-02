@@ -48,9 +48,9 @@ Change the documentation in the same pull request when a decision changes.
 
 | Repository | How it connects |
 | --- | --- |
-| arc | writes machines as text, and will use Cadaver to read and write drawings |
+| arc | describes machines in text and calls the Cadaver CLI |
 | [archee-studio](https://github.com/Archee-Studio/archee-studio) | the app, which will open drawings with it |
-| [homebrew-tap](https://github.com/Archee-Studio/homebrew-tap) | will install it |
+| [homebrew-tap](https://github.com/Archee-Studio/homebrew-tap) | installs the CLI |
 | [linesman](https://github.com/Archee-Studio/linesman) | tests whether agents can draw proper mechanical work |
 
 ## Rules
@@ -71,4 +71,4 @@ Change the documentation in the same pull request when a decision changes.
 
 ## Check
 
-`just check` needs [just](https://just.systems) and [Bun](https://bun.sh). Install Blood 0.0.30 and run `blood pkg fetch` first. The check covers layout, links, source comments, compilation, lint and release tests. Linux CI runs the suite. Windows CI checks the repository layout and source files. GitHub runs it after the merge, and before that only for a pull request from a fork, once one of us starts it.
+`just check` needs [just](https://just.systems) and [Bun](https://bun.sh). Install Blood 0.0.30 and run `blood pkg fetch` first. The check covers layout, links, source comments, compilation, lint and release tests. Linux and Windows CI run the suite. Windows also tests an unpacked CLI archive. GitHub runs it after the merge, and before that only for a pull request from a fork, once one of us starts it.
