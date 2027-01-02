@@ -1,12 +1,12 @@
 # Blood SDK
 
-Add `Dep { name: "sdk", caps: [] }` to your package. The host reads files and supplies fonts, images and references. The [SDK](../../pkg/sdk/package.blood) works in memory.
+Add `Dep { name: "sdk", caps: [] }` to your package. The host reads files and supplies fonts, images and references. The [drawing API](../../pkg/api/package.blood) works in memory. The package name stays `sdk`. Both `api.open` and `sdk.open` return `sdk.Drawing`.
 
 ## Quickstart
 
 ```blood
 fn preview(move bytes: Vec<u8>) -> Vec<u8> fails { sdk.Error } {
-    let drawing = sdk.plot.open(move bytes)?
+    let drawing = api.plot.open(move bytes)?
     drawing.svg(1024u64, 768u64)
 }
 ```
@@ -18,7 +18,7 @@ fn preview(move bytes: Vec<u8>) -> Vec<u8> fails { sdk.Error } {
 | Inspect | `drawing.audit()`, `drawing.inventory()`, `drawing.layout_names()` |
 | Count or select | `drawing.count(box)` builds an index once. `drawing.query(box, kinds, layers)` scans for handles. Empty filters accept everything. |
 | Inspect geometry | `drawing.near(handle, limit)?` ranks lines by endpoint gap. `drawing.tangent(line, circle)` returns a signed radial gap when the perpendicular foot lies on the segment in the same XY plane. |
-| Edit | [`sdk.edit.run`](../../pkg/sdk/edit.blood) applies a request to bytes. Compare the result with `sdk.Drawing.diff(before, after, tolerance)`. |
+| Edit | [`sdk.edit.run`](../../pkg/api/edit.blood) applies a request to bytes. Compare the result with `sdk.Drawing.diff(before, after, tolerance)`. |
 | Save | `drawing.save("dwg-ac32")?` needs `std.tasks.Tasks`. Check [version limits](../io/files.md) before converting. |
 | Plot | Open with `sdk.plot.open(move bytes)?` for styles and geometry. Use `drawing.svg(w, h)`, `drawing.pdf(w, h)` or `drawing.png(w, h, rgba)`. |
 | Export | `drawing.glb()?` writes a 3D model. `drawing.model(w, h)` prepares a scene for the renderer. |
@@ -62,7 +62,7 @@ Run `node dist/mcp.js drawing.dwg` or the installed `cadaver-mcp drawing.dwg` ov
 
 `drawing.png` uses the CPU. For automatic fallback, use `drawing.render_png(sdk.RasterOptions { width: 1600u32, height: 1200u32 })`. It needs `sdk.Accelerator` and can fail with `sdk.Error`. The options also take `background` (RGBA), `margin` in pixels and `renderer` (`.Auto`, `.Cpu` or `.Gpu`). For a compiled scene, `drawing.raster(scene, options)` returns the framebuffer in `frame` and the renderer name in `backend`.
 
-Provide `sdk.Accelerator.Offline` in an application without graphics libraries. A graphics host depends on `gpu` with `allow_ffi: true`. Follow the [Metal entry](../../examples/gpu-plot/cli.blood) or [wgpu entry](../../examples/wgpu-plot/cli.blood) and the [wgpu link settings](../../examples/wgpu-plot/package.blood). Metal hosts link Objective-C, Foundation and Metal as in the [example manifest](../../examples/gpu-plot/package.blood). The [host SDKs](rust.md) expose Metal separately on macOS.
+Provide `sdk.Accelerator.Offline` in an application without graphics libraries. A graphics host depends on `gpu` with `allow_ffi: true`. Follow the [Metal entry](../../app/metal/cli.blood) or [wgpu entry](../../app/wgpu/cli.blood) and the [wgpu link settings](../../app/wgpu/package.blood). Metal hosts link Objective-C, Foundation and Metal as in the [example manifest](../../app/metal/package.blood). The [host SDKs](rust.md) expose Metal separately on macOS.
 
 For repeated frames, provide `gpu.Device.Metal` or `gpu.Device.Wgpu` inside the corresponding services. Create one `gpu.Renderer`, defer `gpu.Renderer.close(move renderer)` and call `renderer.prepare(drawing.doc, scene)` once. Call `renderer.render(target, view)` for a device texture or `renderer.image(view, width, height)` for CPU pixels. A camera change reuses the geometry. Equal image dimensions also reuse the depth and multisample textures.
 

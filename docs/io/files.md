@@ -14,7 +14,7 @@ R11 and R12 share a signature. Their writers emit 204 and 205 header variables r
 
 DXF reads text and binary from R12 through R2018. Use `dxf` for text, `dxf-binary` for binary, `dxf-delta` for source edits or `dxf-r12` for legacy text. Only R12 has a dedicated DXF version switch.
 
-[Known limits](../release.md#known-limits) lists what a save can lose. See also [plotting](plot.md), [records and library calls](../model/entities.md), [solids](../model/solids.md) and [DXF](dxf.md).
+[Known limits](../dev/release.md#known-limits) lists what a save can lose. See also [plotting](plot.md), [records and library calls](../model/entities.md), [solids](../model/solids.md) and [DXF](dxf.md).
 
 Start with `cadaver parity plan.dwg` for the version, entity counts and bounds. A damaged file can open in part. Use [recovery](#damaged-drawings) if the counts look wrong.
 

@@ -1,0 +1,80 @@
+namespace api
+
+@derive(Copy, Eq, Show)
+pub enum Detail {
+    Scan,
+    Basic,
+    Geometry,
+    Records,
+    Full,
+}
+
+priv const PARALLEL_BYTES: u64 = 1048576u64
+
+priv fn parallel(data: [u8], dwg_file: bool) -> Option<sdk.Drawing> needs { std.tasks.Tasks } fails { sdk.Error } {
+    if data.len() < PARALLEL_BYTES { return .None }
+    let width = std.tasks.Tasks.width()
+    if width < 2u64 { return .None }
+    if dwg_file {
+        let version = dwg.headers.detect_version(data)
+        if version == .Unknown || version.is_pre_r13() { return .None }
+        let shards = if width > 8u64 { 8u64 } else { width }
+        let doc = try { dwg.parallel.read(data, shards)? }
+        catch { dwg.parallel.Error { msg } => fail sdk.Error { msg } }
+        return .Some(sdk.Drawing { doc: move doc, format: .Dwg, bvh: .None })
+    }
+    if dxf.binary.is_binary(data) || !dxf.read.is_text(data) { return .None }
+    .Some(sdk.Drawing { doc: dxf.simd.read_parallel(data), format: .Dxf, bvh: .None })
+}
+
+priv fn load_dxf_ext(mut drw: sdk.Drawing, with_extended: bool, with_attached: bool) {
+    if !with_extended && !with_attached { return }
+    if !dxf.read.is_attached(drw.doc.raw_source.view_of(), drw.doc) { return }
+    let ext = dxf.extended.read(drw.doc.raw_source.view_of())
+    if with_attached {
+        if drw.doc.layouts.is_empty() {
+            for l in ext.objects.layouts.values_view() { drw.doc.layouts.push(l.clone()) }
+        }
+        if drw.doc.attached.items.is_empty() {
+            drw.doc.controls = dxf.extended.read_attached(drw.doc.raw_source.view_of(), mut drw.doc.attached)
+            if drw.doc.named_dictionaries.is_empty() { drw.doc.named_dictionaries = drw.doc.attached.named() }
+        }
+    }
+    if with_extended { drw.bind(move ext) }
+}
+
+pub fn load(data: [u8], detail: Detail) -> sdk.Drawing needs { std.tasks.Tasks } fails { sdk.Error } {
+    let dwg_file = sdk.dwg_signature(data)
+    if dwg_file && detail != .Scan && dwg.headers.detect_version(data) == .Unknown {
+        fail sdk.Error { msg: "unrecognized DWG version header" }
+    }
+    if detail == .Scan || detail == .Basic {
+        if move parallel(data, dwg_file)? is .Some(drawing) { return move drawing }
+        if detail == .Scan || dwg_file { return read(data)? }
+    }
+    let with_extended = detail == .Geometry || detail == .Full
+    let with_attached = detail == .Records || detail == .Full
+    let copy = Vec.with_capacity<u8>(data.len())
+    copy.push_bytes(data)
+    if dwg_file {
+        let budget: Option<dwg.extended.MeshBudget> = if with_extended {
+            .Some(dwg.extended.MeshBudget.unlimited())
+        } else { .None }
+        let drw = sdk.Drawing.open_source(move copy, budget)?
+        if with_attached {
+            match move drw.source {
+                .Some(source) => {
+                    source.layouts(mut drw.doc)
+                    source.attached(mut drw.doc.attached)
+                    source.defaults(mut drw.doc.attached)
+                    drw.source = .Some(move source)
+                }
+                .None => { drw.source = .None }
+            }
+        }
+        return drw
+    }
+    let drw = open(move copy)?
+    load_dxf_ext(mut drw, with_extended, with_attached)
+    drw
+}

@@ -64,8 +64,8 @@ cadaver bench path/to/drawing.dwg
 To reproduce the 1,000,000-entity Linux benchmark, generate the stress drawing and run the reader harness in [`bench/README.md`](../../bench/README.md#run-it):
 
 ```sh
-blood build examples/headless-pipeline --release -o /tmp/headless-pipeline
-/tmp/headless-pipeline --stress --out /tmp/network
+blood build bench/pipeline --release -o /tmp/pipeline
+/tmp/pipeline --stress --out /tmp/network
 ```
 
 The `--stress` preset generates one million entities, translates 1,024 scattered circles, and fails if entity counts, spatial query counts, handle lookup, delta patching, semantic diff (1,024 changed / 998,976 unchanged), or the internal audit disagree. Each suite states which outputs it checks.

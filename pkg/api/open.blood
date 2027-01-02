@@ -1,0 +1,176 @@
+namespace sdk
+
+pub fn dwg_signature(data: [u8]) -> bool {
+    if data.len() < 6u64 || data[0u64] != 65u8 || (data[1u64] != 67u8 && data[1u64] != 68u8) { return false }
+    let i = 2u64
+    while i < 6u64 {
+        if data[i] < 48u8 || data[i] > 57u8 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+pub fn unlock(move raw: Vec<u8>, password: str) -> Vec<u8> fails { Error } {
+    if !dwg_signature(raw.view_of()) { return move raw }
+    if password == "" {
+        if dwg.security.is_protected(raw.view_of()) {
+            fail Error { msg: "This drawing is password protected. Give its password with --password-file PATH, or --password-file - to type it on standard input" }
+        }
+        return move raw
+    }
+    try {
+        dwg.security.unlock(raw.view_of(), password)?
+    } catch {
+        dwg.headers.Error { msg } => fail Error { msg }
+    }
+}
+
+pub fn read(data: [u8]) -> Drawing fails { Error } {
+    api.read(data)?
+}
+
+pub fn open(move data: Vec<u8>) -> Drawing fails { Error } {
+    api.open(move data)?
+}
+
+pub fn Drawing.open_bytes(data: [u8]) -> Drawing fails { Error } {
+    if archived(data) { return Drawing.open_vec(restore(data)?)? }
+    if dwg_signature(data) {
+        let doc: model.doc.CadDocument = try {
+            dwg.read.bytes(data)?
+        } catch {
+            dwg.read.Error { msg } => {
+                fail unreadable(msg)
+            }
+        }
+        return Drawing {
+            doc: doc,
+            format: .Dwg,
+            bvh: .None,
+        }
+    }
+    if dxf.binary.is_binary(data) {
+        let ascii: Vec<u8> = try {
+            dxf.binary.to_ascii(data)?
+        } catch {
+            dxf.binary.Error { msg } => { fail Error { msg: msg } }
+        }
+        return Drawing {
+            doc: dxf.read.owned(move ascii),
+            format: .BinaryDxf,
+            bvh: .None,
+        }
+    }
+    if !dxf.read.is_text(data) { fail Error { msg: "Missing or invalid drawing header. If the file is damaged, cadaver recover may read part of it" } }
+    Drawing {
+        doc: dxf.read.bytes(data),
+        format: .Dxf,
+        bvh: .None,
+    }
+}
+
+pub fn Drawing.open_vec(move raw: Vec<u8>) -> Drawing fails { Error } {
+    if archived(raw.view_of()) { raw = restore(raw.view_of())? }
+    if dwg_signature(raw.view_of()) || dxf.binary.is_binary(raw.view_of()) {
+        return Drawing.open_bytes(raw.view_of())?
+    }
+    if !dxf.read.is_text(raw.view_of()) { fail Error { msg: "Missing or invalid drawing header. If the file is damaged, cadaver recover may read part of it" } }
+    Drawing {
+        doc: dxf.read.owned(move raw),
+        format: .Dxf,
+        bvh: .None,
+    }
+}
+
+pub fn Drawing.open_source(move raw: Vec<u8>, budget: Option<dwg.extended.MeshBudget>) -> Drawing fails { Error } {
+    let version = dwg.headers.detect_version(raw.view_of())
+    if !dwg_signature(raw.view_of()) || version == .Unknown || version.is_pre_r13() {
+        let drw = Drawing.open_bytes(raw.view_of())?
+        if budget is .Some(limit) {
+            drw.hold_entities(try { dwg.extended.read_bounded(raw.view_of(), limit)? }
+            catch { dwg.extended.Error { msg } => { fail Error { msg: msg } } })?
+        }
+        return drw
+    }
+    let source = try { dwg.source.Source.open(raw.view_of())? }
+    catch { dwg.headers.Error { msg } => fail unreadable(msg) }
+    let drw = Drawing { doc: source.document(raw.view_of()), format: .Dwg, bvh: .None }
+    if budget is .Some(limit) {
+        drw.hold_entities(source.entities(limit))?
+        if drw.needs_objects() {
+            drw.load_objects(raw.view_of())
+        }
+        drw.shape_figures(raw.view_of())
+    }
+    drw.source = .Some(move source)
+    drw
+}
+
+pub fn Drawing.open_plot(move raw: Vec<u8>) -> Drawing fails { Error } {
+    Drawing.open_plot_with_budget(move raw, dwg.extended.MeshBudget.unlimited())?
+}
+
+pub fn Drawing.open_plot_with_budget(move raw: Vec<u8>, budget: dwg.extended.MeshBudget) -> Drawing fails { Error } {
+    if archived(raw.view_of()) { raw = restore(raw.view_of())? }
+    if dwg_signature(raw.view_of()) {
+        let drw = Drawing.open_source(move raw, .Some(budget))?
+        if drw.extended is .Some(e) && e.wipeouts.len() > 0u64 { drw.read_attached(true) }
+        drw.source = .None
+        return drw
+    }
+    let drw = Drawing.open_vec(move raw)?
+    if dxf.read.is_attached(drw.doc.raw_source.view_of(), drw.doc) {
+        let ext = dxf.extended.read(drw.doc.raw_source.view_of())
+        drw.apply_variables(ext.objects)
+        if ext.ext_entities.wipeouts.len() > 0u64 { drw.read_attached(true) }
+        drw.bind(move ext)
+    }
+    drw
+}
+
+pub fn Drawing.bind(mut drw: Drawing, move ext: dxf.extended.Doc) {
+    let up = Set.new<u64>()
+    for style in ext.objects.table_styles.values_view() { if style.flow_direction == 1i16 { let _ = up.insert(style.handle) } }
+    ext.ext_entities.bind_table_flow(up)
+    let geometry = dxf.extended.Doc.into_geometry(move ext)
+    if drw.doc.version.is_pre_r13() { dxf.read.bind_legacy(drw.doc.raw_source.view_of(), drw.doc, mut geometry) }
+    geometry.relabel(drw.doc.annotation_sources.view_of())
+    edit.hatch.convert_r14(mut drw.doc, mut geometry)
+    drw.extended = .Some(move geometry)
+}
+
+namespace sdk.plot
+
+pub fn open(move data: Vec<u8>) -> sdk.Drawing fails { sdk.Error } {
+    api.plot.open(move data)?
+}
+
+namespace api.plot
+
+pub fn open(move data: Vec<u8>) -> sdk.Drawing fails { sdk.Error } {
+    sdk.Drawing.open_plot(move data)?
+}
+
+namespace api
+
+pub fn open(move data: Vec<u8>) -> sdk.Drawing fails { sdk.Error } {
+    sdk.Drawing.open_vec(move data)?
+}
+
+pub fn read(data: [u8]) -> sdk.Drawing fails { sdk.Error } {
+    sdk.Drawing.open_bytes(data)?
+}
+
+pub fn preview(data: [u8]) -> Option<model.doc.Preview> {
+    dwg.preview.read(data)
+}
+
+pub fn format(data: [u8]) -> sdk.Format {
+    if sdk.dwg_signature(data) { return .Dwg }
+    if dxf.binary.is_binary(data) { return .BinaryDxf }
+    .Dxf
+}
+
+pub fn patchable(data: [u8]) -> bool {
+    sdk.dwg_signature(data) && dwg.delta.is_editable(data)
+}

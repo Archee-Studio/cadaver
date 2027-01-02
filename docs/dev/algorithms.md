@@ -14,9 +14,9 @@ The host SDK returns handles. Copying k hits costs Ω(k). Its cache compares all
 
 ## Line queries
 
-[`near`](../../pkg/sdk/near.blood) scans n lines and keeps a max heap of k candidates. After each line the root is the worst retained pair of distance and numeric handle. Replacing it only for a smaller pair preserves the best k. Compare rounded distances so a reported tie always uses handle order. Only the final k lines need a normalized direction. Time is Ω(n) and O(n log(k + 1)), with O(k) extra space. The API caps k at 64.
+[`near`](../../pkg/api/near.blood) scans n lines and keeps a max heap of k candidates. After each line the root is the worst retained pair of distance and numeric handle. Replacing it only for a smaller pair preserves the best k. Compare rounded distances so a reported tie always uses handle order. Only the final k lines need a normalized direction. Time is Ω(n) and O(n log(k + 1)), with O(k) extra space. The API caps k at 64.
 
-[`Sketch`](../../pkg/sdk/solve.blood) indexes n lines once. Each tied coordinate belongs to one disjoint set. Joining sets combines their means in proportion to the number of distinct endpoints. A repeated tie within a set changes nothing. The mean minimizes the sum of squared displacements because the derivative is twice the sum of deviations. With p participating endpoints and m ties, expected time is O(n + (p + m) α(p + 1)) using hashing, path compression and union by size. Storage is O(n + p). Reading all proposed points costs Ω(p).
+[`Sketch`](../../pkg/api/solve.blood) indexes n lines once. Each tied coordinate belongs to one disjoint set. Joining sets combines their means in proportion to the number of distinct endpoints. A repeated tie within a set changes nothing. The mean minimizes the sum of squared displacements because the derivative is twice the sum of deviations. With p participating endpoints and m ties, expected time is O(n + (p + m) α(p + 1)) using hashing, path compression and union by size. Storage is O(n + p). Reading all proposed points costs Ω(p).
 
 ## Layouts and conversion
 

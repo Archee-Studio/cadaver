@@ -47,97 +47,23 @@ pub fn unlock_bytes(data: [u8], password: str) -> Vec<u8> fails { Error } {
     }
 }
 
-priv fn load_dxf_ext(mut drw: sdk.Drawing, with_extended: bool, with_attached: bool) {
-    if !with_extended && !with_attached { return }
-    if !dxf.read.is_attached(drw.doc.raw_source.view_of(), drw.doc) { return }
-    let ext = dxf.extended.read(drw.doc.raw_source.view_of())
-    if with_attached {
-        if drw.doc.layouts.is_empty() {
-            for l in ext.objects.layouts.values_view() { drw.doc.layouts.push(l.clone()) }
-        }
-        if drw.doc.attached.items.is_empty() {
-            drw.doc.controls = dxf.extended.read_attached(drw.doc.raw_source.view_of(), mut drw.doc.attached)
-            if drw.doc.named_dictionaries.is_empty() { drw.doc.named_dictionaries = drw.doc.attached.named() }
-        }
-    }
-    if with_extended { drw.bind(move ext) }
-}
-
-const PARALLEL_DWG_MIN_BYTES: u64 = 1048576u64
-
-priv fn open_dwg_simple(data: [u8]) -> sdk.Drawing needs { std.tasks.Tasks } fails { Error } {
-    if data.len() >= PARALLEL_DWG_MIN_BYTES {
-        let ver = dwg.headers.detect_version(data)
-        if ver != .Unknown && !ver.is_pre_r13() {
-            let width = std.tasks.Tasks.width()
-            let shards = if width < 2u64 { 1u64 } else if width > 8u64 { 8u64 } else { width }
-            if shards >= 2u64 {
-                let doc = try {
-                    dwg.parallel.read(data, shards)?
-                } catch {
-                    dwg.parallel.Error { msg } => fail Error { code: STATUS_PARSE, msg }
-                }
-                return sdk.Drawing { doc: move doc, format: .Dwg, bvh: .None }
-            }
-        }
-    }
-    try { sdk.read(data)? }
+priv fn open_unlocked(data: [u8], detail: api.Detail) -> sdk.Drawing needs { std.tasks.Tasks } fails { Error } {
+    try { api.load(data, detail)? }
     catch { sdk.Error { msg } => fail Error { code: STATUS_PARSE, msg } }
 }
 
-priv fn open_unlocked(data: [u8], with_extended: bool, with_attached: bool) -> sdk.Drawing needs { std.tasks.Tasks } fails { Error } {
-    if dwg_signature(data) {
-        let version = dwg.headers.detect_version(data)
-        if version == .Unknown {
-            fail Error { code: STATUS_PARSE, msg: "unrecognized DWG version header" }
-        }
-        if !with_extended && !with_attached {
-            return open_dwg_simple(data)?
-        }
-        let copy = Vec.with_capacity<u8>(data.len())
-        copy.push_bytes(data)
-        let budget: Option<dwg.extended.MeshBudget> = if with_extended {
-            .Some(dwg.extended.MeshBudget.unlimited())
-        } else { .None }
-        let drw = try { sdk.Drawing.open_source(move copy, budget)? }
-        catch { sdk.Error { msg } => fail Error { code: STATUS_PARSE, msg } }
-        if with_attached {
-            match move drw.source {
-                .Some(source) => {
-                    source.layouts(mut drw.doc)
-                    source.attached(mut drw.doc.attached)
-                    source.defaults(mut drw.doc.attached)
-                    drw.source = .Some(move source)
-                }
-                .None => { drw.source = .None }
-            }
-        }
-        return drw
-    }
-    if !with_extended && !with_attached && data.len() >= PARALLEL_DWG_MIN_BYTES && !dxf.binary.is_binary(data) && dxf.read.is_text(data) && std.tasks.Tasks.width() >= 2u64 {
-        let doc = dxf.simd.read_parallel(data)
-        return sdk.Drawing { doc: move doc, format: .Dxf, bvh: .None }
-    }
-    let copy = Vec.with_capacity<u8>(data.len())
-    copy.push_bytes(data)
-    let drw = try { sdk.open(move copy)? }
-    catch { sdk.Error { msg } => fail Error { code: STATUS_PARSE, msg } }
-    load_dxf_ext(mut drw, with_extended, with_attached)
-    drw
-}
-
-priv fn open_loaded(raw: [u8], password: str, with_extended: bool, with_attached: bool) -> sdk.Drawing needs { std.tasks.Tasks } fails { Error } {
+priv fn open_loaded(raw: [u8], password: str, detail: api.Detail) -> sdk.Drawing needs { std.tasks.Tasks } fails { Error } {
     let unlocked = unlock_bytes(raw, password)?
-    open_unlocked(unlocked.view_of(), with_extended, with_attached)?
+    open_unlocked(unlocked.view_of(), detail)?
 }
 
-priv fn load_handle(doc: u64, with_extended: bool, with_attached: bool) -> sdk.Drawing needs { std.tasks.Tasks } fails { Error } {
+priv fn load_handle(doc: u64, detail: api.Detail) -> sdk.Drawing needs { std.tasks.Tasks } fails { Error } {
     let data = read_doc_data(doc)?
-    open_unlocked(data.view_of(), with_extended, with_attached)?
+    open_unlocked(data.view_of(), detail)?
 }
 
 pub fn summary_json(drw: sdk.Drawing) -> Vec<u8> {
-    let counts = edit.audit.count_entities(drw.doc)
+    let counts = drw.counts()
     let bb = model.doc.CadDocument.typed_bbox(drw.doc)
     let out = std.bytes.Bytes.with_capacity(512u64)
     out.push_str("{\"format\":\"")
@@ -185,9 +111,9 @@ pub fn summary_json(drw: sdk.Drawing) -> Vec<u8> {
 
 pub fn audit_json(move drw: sdk.Drawing, do_fix: bool) -> Vec<u8> {
     let report = if do_fix {
-        edit.audit.fix(mut drw.doc)
+        drw.fix()
     } else {
-        edit.audit.check(drw.doc)
+        drw.audit()
     }
     let out = std.bytes.Bytes.with_capacity(256u64 + report.issues.len() * 80u64)
     out.push_str("{\"checked_entities\":")
@@ -523,12 +449,10 @@ pub fn save_loaded(move drw: sdk.Drawing, fmt: str) -> Vec<u8> needs { std.tasks
 
 pub fn recover_bytes(raw: [u8], password: str) -> (Vec<u8>, Vec<u8>, u8) fails { Error } {
     let data = unlock_bytes(raw, password)?
-    let recovered = try { sdk.recover(data.view_of())? }
+    let recovered = try { api.recover(data.view_of())? }
     catch { sdk.Error { msg } => fail Error { code: STATUS_PARSE, msg } }
     let out_bytes = if recovered.bytes.is_empty() { move data } else { move recovered.bytes }
-    let fmt: u8 = if dwg_signature(out_bytes.view_of()) { FMT_DWG }
-        else if dxf.binary.is_binary(out_bytes.view_of()) { FMT_DXF_BINARY }
-        else { FMT_DXF }
+    let fmt = format_byte(api.format(out_bytes.view_of()))
     let report = recovered.damage.to_json()
     (move out_bytes, move report, fmt)
 }

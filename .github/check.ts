@@ -8,8 +8,8 @@ import { bindings, sync, manifests, source, versionedManifest, versionSource } f
 const root = join(import.meta.dir, "..");
 const read = (path: string) => readFileSync(join(root, path), "utf8");
 const allowed = new Set([
-  ".agents", ".claude-plugin", ".gitattributes", ".github", ".gitignore", "AGENTS.md", "LICENSE", "README.md", "SECURITY.md",
-  "THIRD_PARTY_NOTICES.md", "VERSION", "app", "bench", "docs", "examples", "justfile",
+  ".claude-plugin", ".gitattributes", ".github", ".gitignore", "AGENTS.md", "LICENSE", "README.md", "SECURITY.md",
+  "THIRD_PARTY_NOTICES.md", "VERSION", "app", "bench", "docs", "justfile",
   "package.lock", "pkg", "plugin", "sdk", "web", "workspace.blood",
 ]);
 const problems: string[] = portProblems();
@@ -29,14 +29,11 @@ for (const path of bindings) {
   if (!text.includes(`"${version}"`) || sync(text, version) !== text) problems.push(`Run just version ${version} to sync ${path}`);
 }
 const plugin = JSON.parse(read("plugin/plugin.json"));
-for (const [key, value] of Object.entries(JSON.parse(read("plugin/.claude-plugin/plugin.json")))) {
-  if (!Bun.deepEquals(plugin[key], value)) problems.push(`plugin/plugin.json and plugin/.claude-plugin/plugin.json disagree on ${key}`);
-}
-for (const path of [".agents/plugins/marketplace.json", ".claude-plugin/marketplace.json"]) {
-  const catalog = JSON.parse(read(path));
-  const matches = catalog.plugins.filter((entry: { name: string }) => entry.name === plugin.name);
-  const source = matches[0]?.source;
-  if (matches.length !== 1 || (source?.path ?? source) !== "./plugin") problems.push(`${path} must point to ./plugin once`);
+const catalog = JSON.parse(read(".claude-plugin/marketplace.json"));
+const entry = catalog.plugins.find((item: { name: string }) => item.name === plugin.name);
+if (catalog.name !== plugin.name || catalog.plugins.length !== 1 || entry?.source !== "./plugin" ||
+    entry.version !== plugin.version || entry.description !== plugin.description) {
+  problems.push("The marketplace must point to ./plugin and match its manifest");
 }
 const skills: object[] = [];
 await adapter.setup({ skill: { transform: change => change({ add: skill => skills.push(skill) }) } });
