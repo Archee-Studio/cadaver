@@ -33,6 +33,16 @@ Use `blood show sdk.Drawing` for fields and signatures. Constants belong to the 
 
 `drawing.solve_constraints(constraints, options)?` solves general 2D geometric constraints with damped Levenberg-Marquardt, analytical Jacobians, sparse row accumulation and connected-component decomposition so disconnected sub-sketches solve independently. Supported kinds on lines, circles, arcs and points are `coincident`, `fixed` (default target `(value, value2)`, or `mode`: `"current"`, `"x"`, `"y"`), `horizontal`, `vertical`, `distance` (line length or point-point), `parallel`, `perpendicular`, `equal_length`, `angle` (radians or `mode: "deg"`, `signed` true/false), `point_on_line`, `point_on_circle`, `concentric`, `radius`, `equal_radius` and `tangent` (line-circle or circle-circle with `mode`: `"external"`, `"internal"`, or auto). It returns convergence status, iteration count, `max_residual`, `variables`, `equations`, `rank`, `dof`, `components`, `over_constrained` and proposed `entities` without modifying the drawing. Over Wasm, call `drawing.solveConstraints(request)` with either a constraint array or `{ constraints, max_iterations, tolerance }`.
 
+## 2D geometry
+
+[`pkg/api/geom2d.blood`](../../pkg/api/geom2d.blood) exposes the pure-Blood 2D CAD geometry kernel without duplicating math from `edit.region`, `edit.modify`, `edit.nurbs` or `edit.geom`:
+
+- Polygon booleans: `sdk.boolean_2d(a, b, op)` (`.Union`, `.Intersection`, `.Difference`) and `sdk.boolean_2d_json(request)` return rings, signed area and vertex count.
+- Modify ops: `sdk.fillet_2d`, `sdk.chamfer_2d`, `sdk.offset_2d`, `sdk.trim_2d`, `sdk.extend_2d`, `sdk.break_line_2d`, `sdk.array_rect_2d` and `sdk.array_polar_2d`. Arrays return only the generated copies, excluding the source items.
+- Drawing helpers: `drawing.offset_polyline(handle, distance, miter_limit)`, `drawing.fillet_lines(h1, h2, radius)` and `drawing.chamfer_lines(h1, h2, dist1, dist2)` propose new 2D geometry without modifying the drawing.
+- NURBS curves: `sdk.nurbs_eval(curve, u)`, `sdk.nurbs_split(curve, u)` and `sdk.nurbs_intersect_2d(a, b, tolerance)` evaluate, subdivide and intersect clamped rational B-splines.
+- JSON dispatch: `sdk.geom2d_json(request)` accepts `{ "op": "..." }` for `union`, `intersection`, `difference`, `fillet`, `chamfer`, `offset`, `trim`, `extend`, `break_line`, `array_rect`, `array_polar`, `nurbs_eval`, `nurbs_split` and `nurbs_intersect`.
+
 ## Wasm
 
 Run `just wasm dist` with Blood 0.0.30, a Wasm linker and Bun. Serve the Wasm file with `cadaver.js`, `worker.js` and `view.js`. The [JavaScript wrapper](../../sdk/wasm/cadaver.js) accepts buffers.
