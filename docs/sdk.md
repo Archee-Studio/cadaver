@@ -53,6 +53,8 @@ Package {
 
 ### Inspection, saving and conversion (`namespace sdk`)
 
+Before saving to R12, call `drw.lower("dwg-r12")` or `drw.lower("dxf-r12")` on the drawing you want to export. This changes the drawing in place and reports conversions and losses. It converts ellipses to polylines and clips rays and construction lines to the drawing. The CLI and native bindings already do this.
+
 - `Drawing.audit(mut drw) -> edit.audit.Report` (loads the attached object map automatically when needed)
 - `Drawing.diff(a, b, tol: f64) -> edit.diff.Diff`
 - `Drawing.query_bbox(mut drw, q: model.types.BBox3) -> u64` caches a spatial index for repeated searches and checks the remaining entity types separately.

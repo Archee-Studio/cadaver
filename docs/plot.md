@@ -2,6 +2,12 @@
 
 `render-png`, `convert` to SVG, PDF or PNG, and `Drawing.open_plot` decode extended records. Plots are flat projections without a depth buffer. Sheet viewports remove hidden lines. See [known limits](release.md#known-limits).
 
+## PNG and PDF export
+
+`Framebuffer.into_png(move fb)` reuses the pixel buffer. It moves rows from the bottom up to make room for a filter byte at the start of each row. Use `fb.encode_png()` when you still need the pixels. The two calls write identical PNGs.
+
+PDF export measures the finished page commands, then makes room for the header in the same buffer. Image objects and the cross-reference table follow the page stream.
+
 ## What is drawn
 
 A plot shows model space. When model space is empty it shows the first paper layout that holds something, and `cadaver render-png` names that layout in a note and as `layout` in its JSON. Paper content is never drawn over model space. Invisible entities, layers that are off, frozen or marked not to plot, and the constraint dimensions of dynamic blocks are left out.
