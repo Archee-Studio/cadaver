@@ -175,7 +175,7 @@ Cadaver refuses a file that acadrust reads in part: a face that names a missing 
 
 ### Mesh output
 
-`cadaver convert input part.glb glb` writes mesh output from a drawing or a mesh file. The targets are `glb`, `gltf` with a `.bin` beside it, `fbx` (binary 7.4, which Blender opens), `fbx-ascii`, `obj` with a `.mtl` beside it, `dae`, `step` (AP242 triangles) and `stl` (binary).
+`cadaver convert input part.glb glb` writes mesh output from a drawing or a mesh file. The targets are `glb`, `gltf` with a `.bin` beside it, `fbx` (binary 7.4, which Blender opens), `fbx-ascii`, `obj` with a `.mtl` beside it, `dae`, `step` (AP242 triangles, or analytic AP242 `MANIFOLD_SOLID_BREP` when the drawing contains only model-space analytic ACIS solids), `step-brep` (analytic AP242 `MANIFOLD_SOLID_BREP` only, refusing mixed or non-analytic drawings) and `stl` (binary).
 
 | Target | Unit | Up axis |
 | --- | --- | --- |
