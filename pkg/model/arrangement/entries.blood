@@ -17,6 +17,7 @@ priv struct Layout {
     next: i32 = 1i32
     enabled: bool = true
     keep: Map<i32, model.types.Vec2> = Map.new<i32, model.types.Vec2>()
+    mesh: Mesh = Mesh {}
 }
 
 priv fn add_face(mut layout: Layout, h: Half) {
@@ -37,35 +38,6 @@ priv fn reversed_cuts(marks: Cuts) -> Cuts {
     move out
 }
 
-priv fn cuts_for_fast(s: Split, cuts: [Cuts], index: Map<u64, u64>, halves: [Half], h: Half) -> Option<Cuts> {
-    if h.a < 0x100000000u64 && h.b < 0x100000000u64 {
-        if index.lookup((h.a << 32u64) | h.b) is .Some(k) {
-            let side = halves[k]
-            if same(h, side) { return .Some(cuts[k].clone()) }
-        }
-        if index.lookup((h.b << 32u64) | h.a) is .Some(k) {
-            let side = halves[k]
-            if same(h, twin(side)) { return .Some(reversed_cuts(cuts[k])) }
-        }
-    }
-    cuts_for(s, cuts, h)
-}
-
-priv fn cuts_for(s: Split, cuts: [Cuts], h: Half) -> Option<Cuts> {
-    let k = 0u64
-    for edge in s.edges {
-        let i = 0u64
-        while i < count(edge) {
-            let side = half(edge, i)
-            if same(h, side) { return .Some(cuts[k].clone()) }
-            if same(h, twin(side)) { return .Some(reversed_cuts(cuts[k])) }
-            k = k + 1u64
-            i = i + 1u64
-        }
-    }
-    .None
-}
-
 priv fn portion(h: Half, marks: Cuts, k: u64) -> Half {
     let from = if k == 0u64 { Cut { node: h.a, t: 0.0 } } else { marks.points[k - 1u64] }
     let to = if k == marks.points.len() { Cut { node: h.b, t: 1.0 } } else { marks.points[k] }
@@ -78,42 +50,48 @@ priv fn has_node(e: Edge, node: u64) -> bool {
 }
 
 priv fn split_entries(mut layout: Layout, s: Split, e: Edge, cuts: [Cuts]) -> bool {
-    let changed = for c in cuts { if c.points.len() > 0u64 { break true } } else { false }
-    if !changed { return true }
-    let m = mesh(s, s.edges.len(), false) ?? return false
-    let halves = Vec.with_capacity<Half>(cuts.len())
-    let index = Map.with_capacity<u64, u64>(cuts.len())
+    ensure_fans(mut layout.mesh, s.nodes.len())
+    let cut_segs = Vec.new<(Half, u64)>()
+    let index = Map.new<u64, u64>()
+    let fallback = false
     let seg_k = 0u64
     for edge in s.edges {
         let si = 0u64
         while si < count(edge) {
-            let side = half(edge, si)
-            if side.a < 0x100000000u64 && side.b < 0x100000000u64 {
-                let key = (side.a << 32u64) | side.b
-                if !index.contains(key) {
-                    index.insert(key, seg_k)
+            if cuts[seg_k].points.len() > 0u64 {
+                let side = half(edge, si)
+                let pos = cut_segs.len()
+                cut_segs.push((side, seg_k))
+                if side.a < 0x100000000u64 && side.b < 0x100000000u64 {
+                    let key = (side.a << 32u64) | side.b
+                    if index.contains(key) {
+                        fallback = true
+                    } else {
+                        index.insert(key, pos)
+                    }
+                } else {
+                    fallback = true
                 }
             }
-            halves.push(side)
             seg_k = seg_k + 1u64
             si = si + 1u64
         }
     }
-    let hv = halves.view_of()
+    if cut_segs.len() == 0u64 { return true }
     let f = 0u64
     while f < layout.faces.len() {
         let k = 0u64
         while k < layout.faces[f].entries.len() {
             let h = layout.faces[f].entries[k].h
-            let along = cuts_for_fast(s, cuts, index, hv, h) ?? return false
-            if along.points.len() > 0u64 {
-                let after = mesh_next(m, h) ?? return false
+            let along_opt = lookup_cut(cut_segs.view_of(), index, cuts, h, fallback)
+            if along_opt is .Some(along) {
+                let after = mesh_next(layout.mesh, h) ?? return false
                 let first = portion(h, along, 0u64)
                 let loose = same(after, twin(h))
                 if loose && has_node(e, along.points[0u64].node) {
                     layout.faces[f].entries[k] = Entry { h: first }
                 } else {
-                    let back = cuts_for_fast(s, cuts, index, hv, after) ?? return false
+                    let back = lookup_cut(cut_segs.view_of(), index, cuts, after, fallback) ?? Cuts {}
                     let skip = 0u64
                     if loose {
                         for mark in back.points {
@@ -128,7 +106,39 @@ priv fn split_entries(mut layout: Layout, s: Split, e: Edge, cuts: [Cuts]) -> bo
         }
         f = f + 1u64
     }
+    for item in cut_segs {
+        let side = item.0
+        let marks = cuts[item.1]
+        if remove_half(mut layout.mesh, side) is .Some(faces_pair) {
+            let pieces_n = marks.points.len() + 1u64
+            let p = 0u64
+            while p < pieces_n {
+                let sub_h = portion(side, marks, p)
+                if !add_half_with_faces(mut layout.mesh, s, sub_h, faces_pair.0, faces_pair.1) { return false }
+                p = p + 1u64
+            }
+        }
+    }
     true
+}
+
+priv fn lookup_cut(cut_segs: [(Half, u64)], index: Map<u64, u64>, cuts: [Cuts], h: Half, fallback: bool) -> Option<Cuts> {
+    if h.a < 0x100000000u64 && h.b < 0x100000000u64 {
+        if index.lookup((h.a << 32u64) | h.b) is .Some(pos) {
+            let side = cut_segs[pos].0
+            if same(h, side) { return .Some(cuts[cut_segs[pos].1].clone()) }
+        }
+        if index.lookup((h.b << 32u64) | h.a) is .Some(pos) {
+            let side = cut_segs[pos].0
+            if same(h, twin(side)) { return .Some(reversed_cuts(cuts[cut_segs[pos].1])) }
+        }
+        if !fallback { return .None }
+    }
+    for item in cut_segs {
+        if same(h, item.0) { return .Some(cuts[item.1].clone()) }
+        if same(h, twin(item.0)) { return .Some(reversed_cuts(cuts[item.1])) }
+    }
+    .None
 }
 
 priv fn face_at(layout: Layout, s: Split, m: Mesh, p: model.types.Vec2) -> Option<u64> {
@@ -154,14 +164,8 @@ priv fn wedge(layout: Layout, s: Split, m: Mesh, h: Half) -> Option<u64> {
     let rays = m.fans[h.a].rays.view_of()
     if rays.len() == 0u64 { return .None }
     let angle = direction(s, h)
-    let next = for r in rays { if r.angle > angle { break r.h } } else { rays[0u64].h }
-    let ring = cycle(m, next) ?? return .None
-    let i = 0u64
-    for face in layout.faces {
-        for entry in face.entries { if contains(ring.view_of(), entry.h) { return .Some(i) } }
-        i = i + 1u64
-    }
-    .None
+    let next = for r in rays { if r.angle > angle { break r } } else { rays[0u64] }
+    .Some(next.face)
 }
 
 priv fn join_loops(mut face: Region, ring: [Half]) {
@@ -202,6 +206,8 @@ priv fn through(s: Split, run: [Half], p: model.types.Vec2) -> bool {
 }
 
 priv fn first_side(s: Split, m: Mesh, left: [Half], right: [Half]) -> Option<bool> {
+    let any_align = for e in s.edges { if e.alignment { break true } } else { false }
+    if !any_align { return .None }
     for e in s.edges {
         let i = 0u64
         while i < count(e) {
