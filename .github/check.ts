@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import adapter from "../plugin/opencode";
 import { problems as portProblems } from "./progress";
 import { bindings, sync, manifests, source, versionedManifest, versionSource } from "./version";
 
@@ -30,6 +31,18 @@ for (const path of bindings) {
 const plugin = JSON.parse(read("plugin/plugin.json"));
 for (const [key, value] of Object.entries(JSON.parse(read("plugin/.claude-plugin/plugin.json")))) {
   if (!Bun.deepEquals(plugin[key], value)) problems.push(`plugin/plugin.json and plugin/.claude-plugin/plugin.json disagree on ${key}`);
+}
+for (const path of [".agents/plugins/marketplace.json", ".claude-plugin/marketplace.json"]) {
+  const catalog = JSON.parse(read(path));
+  const matches = catalog.plugins.filter((entry: { name: string }) => entry.name === plugin.name);
+  const source = matches[0]?.source;
+  if (matches.length !== 1 || (source?.path ?? source) !== "./plugin") problems.push(`${path} must point to ./plugin once`);
+}
+const skills: object[] = [];
+await adapter.setup({ skill: { transform: change => change({ add: skill => skills.push(skill) }) } });
+const [skill] = skills as { id: string, name: string, description: string, content: string }[];
+if (skills.length !== 1 || skill?.id !== plugin.name || skill.name !== plugin.name || !skill.description || !skill.content.trim()) {
+  problems.push("OpenCode must load the shared Cadaver skill");
 }
 for (const path of manifests) {
   const text = read(path);

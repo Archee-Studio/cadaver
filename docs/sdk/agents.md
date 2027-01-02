@@ -1,0 +1,57 @@
+# Agents
+
+For edits, [install Cadaver](../release.md#install) and run `cadaver parity --help` in the agent’s shell. Expect drawing commands. A WebDAV client has the same name.
+
+For read-only tools on one drawing, skip to [MCP](#mcp).
+
+## Install
+
+Each plugin loads the same [skill](../../plugin/skills/cadaver/SKILL.md). Run one row. Review the [plugin](../../plugin) before using Grok’s `--trust`, which skips confirmation.
+
+| Agent | Install |
+| --- | --- |
+| Claude Code | `claude plugin install cadaver --marketplace Archee-Studio/cadaver` |
+| Codex | `codex plugin marketplace add Archee-Studio/cadaver && codex plugin add cadaver@cadaver` |
+| OpenCode | `opencode plugin add 'github:Archee-Studio/cadaver#main::path:plugin'` |
+| Antigravity | `agy plugin install https://github.com/Archee-Studio/cadaver/tree/main/plugin` |
+| Muse Code | `muse plugins marketplace add cadaver https://github.com/Archee-Studio/cadaver && muse plugins install cadaver@cadaver` |
+| Grok Build | `grok plugin install Archee-Studio/cadaver#plugin --trust` |
+
+## Run once
+
+In a trusted project, put a copy of `plan.dwg` in the current directory. Set the prompt in a POSIX shell and run one row.
+
+```sh
+task='Use Cadaver to count the circles in plan.dwg. Leave the file unchanged.'
+```
+
+| Agent | Check installation | Run without a window | MCP default |
+| --- | --- | --- | --- |
+| [Claude Code](https://code.claude.com/docs/en/plugins/install) | `claude plugin details cadaver@cadaver` | `claude -p "$task"` | Local to this project |
+| [Codex](https://developers.openai.com/plugins/build/plugins) | `codex plugin list` | `codex exec "$task"` | User |
+| [OpenCode](https://opencode.ai/docs/cli/commands) | `opencode api skill.list` | `opencode run "$task"` | Project |
+| [Antigravity](https://antigravity.google/docs/cli/reference/) | `agy plugin list` | `agy -p "$task"` | User |
+| [Muse Code](https://dev.meta.ai/docs/muse-code/extending) | `muse plugins inspect cadaver` | `muse exec "$task"` | User |
+| [Grok Build](https://grok.com/news/grok-plugin-marketplace) | `grok plugin details cadaver` | `grok -p "$task"` | User |
+
+Look for `cadaver`. OpenCode can return an empty list during startup. Retry after it loads. Keep tool approvals on. Compare the answer with `cadaver parity plan.dwg`.
+
+## MCP
+
+With Node installed, download one [npm archive](https://github.com/Archee-Studio/cadaver/releases) into a private folder with the drawing. Replace `codex` with any CLI above. Run the setup once.
+
+```sh
+npm install --prefix "$PWD" ./archee-studio-cadaver-*.tgz
+codex mcp add cadaver -- node "$PWD/node_modules/@archee-studio/cadaver/mcp.js" "$PWD/plan.dwg"
+codex mcp list
+```
+
+Ask for `summary` in a new session. The [five tools](blood.md#mcp) read the file as it was at startup. Restart the server after edits. Other shell permissions still apply.
+
+User settings follow you across projects. Remove the entry with `codex mcp remove cadaver` using your CLI name. In OpenCode, remove `mcp.servers.cadaver` from `opencode.json`. Keep local paths out of Git.
+
+## Add an agent
+
+1. Point the client at the [skill](../../plugin/skills/cadaver/SKILL.md) or the [plugin manifest](../../plugin/plugin.json). Keep one copy of the instructions.
+2. For marketplace installs, follow the [Codex](../../.agents/plugins/marketplace.json) or [Claude](../../.claude-plugin/marketplace.json) catalog. Both point to `./plugin`. Only add an [adapter](../../plugin/opencode.ts) if the client needs one.
+3. In a clean profile, check discovery, run the count above and compare the original bytes. Test MCP with a path containing spaces. Record installation and task results separately.
