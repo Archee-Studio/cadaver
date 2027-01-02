@@ -64,6 +64,8 @@ test "STL numbers stay as written in a millimetre drawing" {
 test "every mesh format gives back the same triangles in the same place and size" {
     let glb = Scene.write_glb(source()?)?
     assert expected(corners(from_gltf(glb.view_of(), [])?).view_of())
+    let step = Scene.write_step(source()?)?
+    assert expected(corners(from_step(step.view_of())?).view_of())
     let stl = Scene.write_stl(source()?)?
     assert expected(corners(from_stl(stl.view_of(), "a")?).view_of())
     let obj = Scene.write_obj(source()?, "a.mtl")?
@@ -136,4 +138,94 @@ test "scene unit conversion ignores zero or nonfinite units and to_srgb guards N
     s.convert(std.f64.NAN, true)
     assert s.unit == before
     assert std.f32.is_finite(to_srgb(std.f32.NAN))
+}
+
+priv fn part21(body: str) -> Vec<u8> {
+    std.bytes.of_str("ISO-10303-21;\nHEADER;FILE_DESCRIPTION(('test;'),'2;1');ENDSEC;DATA;\n$body\nENDSEC;END-ISO-10303-21;")
+}
+
+priv fn refused_step(data: [u8]) -> bool {
+    try {
+        let _ = from_step(data)?
+        false
+    } catch { solid.drawing.Error { .. } => true }
+}
+
+test "STEP surfaces resolve forward references, normals and position indices in metres" {
+    let data = part21("#2=TRIANGULATED_SURFACE_SET('port''s;side',#3,3,((0.,0.,1.)),(2,3,1),((1,2,3)));\n#1=(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT($,.METRE.));\n/* #3=(); */ #3=COORDINATES_LIST('',3,((0.,0.,0.),(2.E-3,0.,0.),(0.,4.E-3,0.)));")
+    let scene = read("shaft.StP", data.view_of(), [], "")?
+    assert scene.nodes[0u64].name == "port's;side" && scene.unit == 1.0
+    assert scene.meshes[0u64].normals.len() == 3u64
+    let files = scene.write("shaft.step", "shaft")?
+    let copy = from_step(files[0u64].bytes.view_of())?
+    assert copy.unit == 0.001 && copy.nodes[0u64].name == "port's;side"
+    assert copy.meshes[0u64].normals.len() == 3u64 && copy.meshes[0u64].normals[1u64].z == 1.0f32
+    let points = corners(copy)
+    assert points.len() == 3u64 && close(points[0u64].x, 2.0) && close(points[1u64].y, 4.0)
+}
+
+test "STEP triangulated faces share coordinates and reach drawing meshes" {
+    let data = part21("#1=COORDINATES_LIST('',4,((0.,0.,0.),(1.,0.,0.),(1.,1.,0.),(0.,1.,0.)));#2=TRIANGULATED_FACE('a',#1,4,(),$,(),((1,2,3)));#3=TRIANGULATED_FACE('b',#1,4,(),$,(),((1,3,4)));")
+    let scene = from_step(data.view_of())?
+    assert scene.meshes.len() == 2u64 && scene.placed_triangles()? == 2u64
+    let drawing = scene.to_document()?
+    assert drawing.ext.meshes.len() == 2u64
+}
+
+test "STEP faceted loops project vertical faces and respect reverse bounds" {
+    let data = part21("#1=FACETED_BREP('inlet',#2);#2=CLOSED_SHELL('',(#3));#3=FACE('',(#4));#4=FACE_OUTER_BOUND('',#5,.F.);#5=POLY_LOOP('',(#6,#7,#8,#9));#6=CARTESIAN_POINT('',(4.,0.,0.));#7=CARTESIAN_POINT('',(4.,3.,0.));#8=CARTESIAN_POINT('',(4.,3.,2.));#9=CARTESIAN_POINT('',(4.,0.,2.));")
+    let mesh = from_step(data.view_of())?
+    let p = corners(mesh)
+    assert p.len() == 6u64
+    let a = p[1u64].subtract(p[0u64]).cross(p[2u64].subtract(p[0u64]))
+    let b = p[4u64].subtract(p[3u64]).cross(p[5u64].subtract(p[3u64]))
+    assert close(a.x + b.x, -12.0)
+}
+
+test "STEP refuses absent vertices, invalid counts, unsupported placements and mixed units" {
+    let points = "#3=COORDINATES_LIST('',3,((0.,0.,0.),(1.,0.,0.),(0.,1.,0.)));"
+    let faces = "#1=TRIANGULATED_SURFACE_SET('',#3,3,(),(),((1,2,3)));"
+    for body in [
+        "$faces", "$points$points$faces", "$points$faces#2=MAPPED_ITEM('',#3,#4);",
+        "$points#1=TRIANGULATED_FACE('',#3,3,(),$,(),((1,2,4)));",
+        "$points#1=TRIANGULATED_FACE('',#3,3,(),$,(1,0,3),((1,2,3)));",
+        "$points#1=TRIANGULATED_SURFACE_SET('',#3,4,(),(),((1,2,3)));",
+        "$points$faces#5=(LENGTH_UNIT() SI_UNIT(.MILLI.,.METRE.));#6=(LENGTH_UNIT() SI_UNIT($,.METRE.));",
+        "$points$faces/*", "#2=MANIFOLD_SOLID_BREP('',#2);",
+    ] {
+        let data = part21(body)
+        assert refused_step(data.view_of())
+    }
+}
+
+test "every prefix missing the STEP terminator is refused" {
+    let data = Scene.write_step(source()?)?
+    for i in 0u64..(data.len() - 1u64) { assert refused_step(data.view_of()[0u64..i]) }
+}
+
+test "STEP planar face edges close in order and curved substitutes are refused" {
+    let shell = "#1=MANIFOLD_SOLID_BREP('rim',#2);#2=CLOSED_SHELL('',(#3));#3=ADVANCED_FACE('',(#4),#6,.T.);#4=FACE_BOUND('',#5,.T.);#5=EDGE_LOOP('',(#10,#11,#12));#6=PLANE('',#7);"
+    let edges = "#10=ORIENTED_EDGE('',*,*,#20,.T.);#11=ORIENTED_EDGE('',*,*,#21,.F.);#12=ORIENTED_EDGE('',*,*,#22,.T.);#20=EDGE_CURVE('',#30,#31,#50,.T.);#21=EDGE_CURVE('',#32,#31,#50,.F.);#22=EDGE_CURVE('',#32,#30,#50,.T.);"
+    let vertices = "#30=VERTEX_POINT('',#40);#31=VERTEX_POINT('',#41);#32=VERTEX_POINT('',#42);#40=CARTESIAN_POINT('',(0.,0.,0.));#41=CARTESIAN_POINT('',(3.,0.,0.));#42=CARTESIAN_POINT('',(0.,2.,0.));"
+    let data = part21("$shell$edges$vertices#50=LINE('',#40,#51);")
+    let scene = from_step(data.view_of())?
+    let p = corners(scene)
+    assert p.len() == 3u64 && p[1u64].x == 3.0 && p[2u64].y == 2.0
+    let curve = part21("$shell$edges$vertices#50=CIRCLE('',#7,1.);")
+    assert refused_step(curve.view_of())
+}
+
+test "STEP holes listed first leave the outer winding intact" {
+    let shape = "#1=FACETED_BREP('rim',#2);#2=CLOSED_SHELL('',(#3));#3=FACE('',(#4,#5));#4=FACE_BOUND('',#6,.T.);#5=FACE_OUTER_BOUND('',#7,.T.);#6=POLY_LOOP('',(#8,#9,#10,#11));#7=POLY_LOOP('',(#12,#13,#14,#15));"
+    let hole = "#8=CARTESIAN_POINT('',(1.,1.,0.));#9=CARTESIAN_POINT('',(1.,3.,0.));#10=CARTESIAN_POINT('',(3.,3.,0.));#11=CARTESIAN_POINT('',(3.,1.,0.));"
+    let rim = "#12=CARTESIAN_POINT('',(0.,0.,0.));#13=CARTESIAN_POINT('',(4.,0.,0.));#14=CARTESIAN_POINT('',(4.,4.,0.));#15=CARTESIAN_POINT('',(0.,4.,0.));"
+    let data = part21("$shape$hole$rim")
+    let p = corners(from_step(data.view_of())?)
+    let area = 0.0f64
+    let i = 0u64
+    while i < p.len() {
+        area = area + p[i + 1u64].subtract(p[i]).cross(p[i + 2u64].subtract(p[i])).z * 0.5
+        i = i + 3u64
+    }
+    assert close(area, 12.0)
 }

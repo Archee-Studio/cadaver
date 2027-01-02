@@ -229,6 +229,17 @@ extern "C" {
         needed: *mut u64,
     ) -> i32;
 
+    pub fn cadaver_doc_gpu(
+        ctx: u64,
+        doc: u64,
+        width: u32,
+        height: u32,
+        bg_rgba: u32,
+        out_ptr: *mut u8,
+        out_len: usize,
+        needed: *mut u64,
+    ) -> i32;
+
     pub fn cadaver_doc_export_glb(
         ctx: u64,
         doc: u64,

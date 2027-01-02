@@ -154,9 +154,12 @@ test "ffi cache keeps the last eight outputs until the document changes" {
     assert out[0u64] == 1u8
     let wide = [0x0102030405060708u64, 0xFFFFFFFFFFFFFFFFu64]
     let found = Vec.filled<u64>(2u64, 0u64)
-    assert write_cached_u64(doc, CACHE_QUERY_BBOX, 1u64, wide, mut found.items.slice_mut(0u64, 0u64), mut needed) == STATUS_BUFFER_TOO_SMALL
+    let window = Window { bounds: [1u64; 6] }
+    let hits = Vec.new<u64>()
+    for h in wide { hits.push(h) }
+    assert save_hits(doc, window, move hits, mut found.items.slice_mut(0u64, 0u64), mut needed) == STATUS_BUFFER_TOO_SMALL
     assert needed == 2u64
-    assert try_serve_cached_u64(doc, CACHE_QUERY_BBOX, 1u64, mut found.items.slice_mut(0u64, 2u64), mut needed) is .Some(_)
+    assert cached_hits(doc, window, mut found.items.slice_mut(0u64, 2u64), mut needed) is .Some(_)
     assert found[0u64] == wide[0u64] && found[1u64] == wide[1u64]
     doc_replace(doc, data.view_of(), data.view_of(), FMT_DWG, 32u8, 2u64) ?? fail std.Malformed { at: 0u64 }
     assert try_serve_cached(doc, CACHE_SVG, 1u64, mut out.items.slice_mut(0u64, 1u64), mut needed) is .None
@@ -172,4 +175,97 @@ test "ffi windows include text edges and the origins of rays and construction li
     assert drawing.query_bbox(edge) == 3u64
     assert hits.len() == 3u64
     assert hits[0u64] == 0xABu64 && hits[1u64] == 0xACu64 && hits[2u64] == 0xADu64
+}
+
+priv fn fixture(kind: str) -> Vec<u8> {
+    std.bytes.of_str("0\nSECTION\n2\nHEADER\n9\n$$ACADVER\n1\nAC1027\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\n$kind\n5\n20\n8\n0\n10\n0\n20\n0\n11\n1\n21\n0\n12\n1\n22\n1\n13\n0\n23\n1\n0\nENDSEC\n0\nEOF\n")
+}
+
+test "ffi lists face corners" {
+    let drawing = sdk.Drawing.open_bytes(fixture("3DFACE").view_of())?
+    let json = entities_json(drawing.doc, "3dface", "", 0u64, 1u64)
+    assert (json.view_of().to_str() ?? "").contains("\"c4\"")
+}
+
+test "ffi lists construction lines" {
+    let drawing = sdk.Drawing.open_bytes(fixture("XLINE").view_of())?
+    let json = entities_json(drawing.doc, "", "", 0u64, 1u64)
+    assert (json.view_of().to_str() ?? "").contains("\"dir\"")
+}
+
+test "ffi distinguishes traces from solids" {
+    let drawing = sdk.Drawing.open_bytes(fixture("TRACE").view_of())?
+    let json = entities_json(drawing.doc, "trace", "", 0u64, 1u64)
+    assert (json.view_of().to_str() ?? "").contains("\"c4\"")
+}
+
+test "ffi explodes faces into edges" {
+    provide { std.tasks.PoolTasks } {
+        let op: [u8] = "{\"op\":\"explode\",\"handles\":[\"20\"]}"
+        let (data, _, _) = apply_edit_bytes(fixture("3DFACE").view_of(), "", op, false)?
+        let drawing = sdk.Drawing.open_bytes(data.view_of())?
+        assert drawing.doc.lines.len() == 4u64
+    }
+}
+
+test "ffi caches only the requested window" {
+    let doc = 0u64
+    let raw: [u8] = "0\nSECTION\n2\nENTITIES\n0\nPOINT\n5\n20\n10\n0\n20\n0\n0\nENDSEC\n0\nEOF\n"
+    assert cadaver_open_bytes(0u64, raw, [], mut doc) == STATUS_OK
+    defer doc_free(doc)
+    let found = Vec.filled<u64>(1u64, 0u64)
+    let n = 0u64
+    assert cadaver_doc_query_bbox(0u64, doc, -1.0, -1.0, -1.0, 2.0, 2.0, 2.0, mut found.items.slice_mut(0u64, 1u64), mut n) == STATUS_OK
+    assert n == 1u64
+    assert cadaver_doc_query_bbox(0u64, doc, 1.0, 1.0, -1.0, 2.0, 2.0, 2.0, mut found.items.slice_mut(0u64, 1u64), mut n) == STATUS_OK
+    assert n == 0u64
+}
+
+test "trace counts and filters agree" {
+    let d = sdk.Drawing.open_bytes(fixture("TRACE").view_of())?
+    let q = model.types.BBox3.from_bounds(-2.0, -2.0, -2.0, 2.0, 2.0, 2.0)
+    assert d.query_bbox_filtered(q, ["TRACE"], []) == 1u64
+    assert d.query_bbox_filtered(q, ["SOLID"], []) == 0u64
+    assert (summary_json(d).view_of().to_str() ?? "").contains("\"TRACE\":1")
+}
+
+test "tilted arcs and circles agree across SDK filters, the index and handles" {
+    let drawing = sdk.Drawing.new()
+    let _ = drawing.doc.push_circle(move model.entities.CircleRow {
+        handle: 1u64, cx: 2.0, cy: 3.0, cz: 10.0, radius: 2.0, nx: 1.0, nz: 0.0,
+    })
+    let _ = drawing.doc.push_arc(move model.entities.ArcRow {
+        handle: 2u64, cx: 2.0, cy: 3.0, cz: 10.0, radius: 2.0, nx: 1.0, nz: 0.0, end_angle: 90.0,
+    })
+    let edge = model.types.BBox3.from_bounds(10.0, 2.0, 5.0, 10.0, 2.0, 5.0)
+    assert drawing.query_bbox_filtered(edge, ["CIRCLE"], []) == 1u64
+    assert drawing.query_bbox_filtered(edge, ["ARC"], []) == 1u64
+    assert drawing.query_bbox(edge) == 2u64
+    let hits = query_bbox_handles(drawing.doc, edge)
+    assert hits.len() == 2u64 && hits[0u64] == 1u64 && hits[1u64] == 2u64
+}
+
+test "window filters and handles use the minor radius and world solid corners" {
+    let drawing = sdk.Drawing.new()
+    let _ = drawing.doc.push_ellipse(move model.entities.EllipseRow { handle: 1u64, mx: 4.0, ratio: 0.25 })
+    let _ = drawing.doc.push_solid(move model.entities.SolidRow {
+        handle: 2u64, nx: 1.0, nz: 0.0, z1: 6.0, z2: 6.0, z3: 6.0, z4: 6.0,
+    })
+    let miss = model.types.BBox3.from_bounds(0.0, 2.0, 0.0, 0.0, 3.0, 0.0)
+    let edge = model.types.BBox3.from_bounds(6.0, 0.0, 0.0, 6.0, 1.0, 1.0)
+    assert drawing.query_bbox_filtered(miss, ["ELLIPSE"], []) == 0u64
+    assert drawing.query_bbox_filtered(edge, ["SOLID"], []) == 1u64
+    assert drawing.query_bbox(miss) == 0u64 && drawing.query_bbox(edge) == 1u64
+    assert query_bbox_handles(drawing.doc, miss).is_empty()
+    let hits = query_bbox_handles(drawing.doc, edge)
+    assert hits.len() == 1u64 && hits[0u64] == 2u64
+}
+
+test "ffi paginates typed entities past the last record" {
+    let d = sdk.Drawing.open_bytes(sample_dxf().view_of())?
+    let page = entities_json(d.doc, "", "", 1u64, 1u64)
+    let json = page.view_of().to_str() ?? ""
+    assert json.contains("CIRCLE") && !json.contains("TEXT") && json.contains("\"total_matched\":3")
+    let empty = entities_json(d.doc, "", "", 0xFFFFFFFFFFFFFFFFu64, 1u64)
+    assert (empty.view_of().to_str() ?? "").contains("\"total_matched\":3,\"returned\":0")
 }

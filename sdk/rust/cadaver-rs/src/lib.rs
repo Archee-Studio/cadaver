@@ -217,6 +217,8 @@ impl From<u8> for DrawingFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DwgVersion {
     R12,
+    Ac1012,
+    Ac1014,
     Ac1015,
     Ac1018,
     Ac1021,
@@ -229,6 +231,8 @@ impl DwgVersion {
     pub fn as_format_str(self) -> &'static str {
         match self {
             Self::R12 => "dwg-r12",
+            Self::Ac1012 => "dwg-r13",
+            Self::Ac1014 => "dwg-r14",
             Self::Ac1015 => "dwg-ac15",
             Self::Ac1018 => "dwg-ac18",
             Self::Ac1021 => "dwg-ac21",
@@ -486,6 +490,37 @@ impl Drop for CadDocument {
     }
 }
 
+impl Serialize for CadDocument {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let bytes = self.save_as("json").map_err(serde::ser::Error::custom)?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes).map_err(serde::ser::Error::custom)?;
+        value.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for CadDocument {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if !value.is_object() {
+            return Err(serde::de::Error::custom("expected a Cadaver drawing"));
+        }
+        let bytes = serde_json::to_vec(&value).map_err(serde::de::Error::custom)?;
+        Self::open_bytes(&bytes).map_err(serde::de::Error::custom)
+    }
+}
+
+pub use CadDocument as Drawing;
+pub use convert_bytes as convert;
+pub use thumbnail_bytes as thumbnail;
+
+pub fn open(bytes: &[u8]) -> Result<Drawing> {
+    Drawing::open_bytes(bytes)
+}
+
+pub fn recover(bytes: &[u8]) -> Result<(Drawing, serde_json::Value)> {
+    Recover::from_bytes(bytes)
+}
+
 impl CadDocument {
     pub fn open_bytes(bytes: &[u8]) -> Result<Self> {
         Self::open_bytes_with_password(bytes, "")
@@ -526,7 +561,12 @@ impl CadDocument {
         unsafe { sys::cadaver_doc_entity_count(self.handle) }
     }
 
+    #[doc(hidden)]
     pub fn raw_bytes(&self) -> Result<Vec<u8>> {
+        self.bytes()
+    }
+
+    pub fn bytes(&self) -> Result<Vec<u8>> {
         call_bytes(|ctx, ptr, len, needed| unsafe {
             sys::cadaver_doc_bytes(ctx, self.handle, ptr, len, needed)
         })
@@ -544,7 +584,12 @@ impl CadDocument {
         })
     }
 
+    #[doc(hidden)]
     pub fn query_bbox(&self, min: [f64; 3], max: [f64; 3]) -> Result<Vec<u64>> {
+        self.query(min, max)
+    }
+
+    pub fn query(&self, min: [f64; 3], max: [f64; 3]) -> Result<Vec<u64>> {
         let ctx = enter_ctx();
         let mut needed: u64 = 0;
         let rc = unsafe {
@@ -632,14 +677,24 @@ impl CadDocument {
         })
     }
 
+    #[doc(hidden)]
     pub fn save_as(&self, format: &str) -> Result<Vec<u8>> {
+        self.save(format)
+    }
+
+    pub fn save(&self, format: &str) -> Result<Vec<u8>> {
         let (fp, fl) = slice_parts(format.as_bytes());
         call_bytes(|ctx, ptr, len, needed| unsafe {
             sys::cadaver_doc_save_bytes(ctx, self.handle, fp, fl, ptr, len, needed)
         })
     }
 
+    #[doc(hidden)]
     pub fn apply_edit(&mut self, op: &EditOp, selection: &EditSelection) -> Result<EditReport> {
+        self.edit(op, selection)
+    }
+
+    pub fn edit(&mut self, op: &EditOp, selection: &EditSelection) -> Result<EditReport> {
         let ctx = enter_ctx();
         let payload = encode_edit_request(op, selection)?;
         let (op_ptr, op_len) = slice_parts(&payload);
@@ -682,25 +737,51 @@ impl CadDocument {
         Ok(serde_json::from_slice(&buf)?)
     }
 
+    #[doc(hidden)]
     pub fn render_svg(&self, width: u64, height: u64) -> Result<Vec<u8>> {
+        self.svg(width, height)
+    }
+
+    pub fn svg(&self, width: u64, height: u64) -> Result<Vec<u8>> {
         call_bytes(|ctx, ptr, len, needed| unsafe {
             sys::cadaver_doc_render_svg(ctx, self.handle, width, height, ptr, len, needed)
         })
     }
 
+    #[doc(hidden)]
     pub fn render_pdf(&self, width: f64, height: f64) -> Result<Vec<u8>> {
+        self.pdf(width, height)
+    }
+
+    pub fn pdf(&self, width: f64, height: f64) -> Result<Vec<u8>> {
         call_bytes(|ctx, ptr, len, needed| unsafe {
             sys::cadaver_doc_render_pdf(ctx, self.handle, width, height, ptr, len, needed)
         })
     }
 
+    #[doc(hidden)]
     pub fn render_png(&self, width: u32, height: u32, bg_rgba: u32) -> Result<Vec<u8>> {
+        self.png(width, height, bg_rgba)
+    }
+
+    pub fn png(&self, width: u32, height: u32, bg_rgba: u32) -> Result<Vec<u8>> {
         call_bytes(|ctx, ptr, len, needed| unsafe {
             sys::cadaver_doc_render_png(ctx, self.handle, width, height, bg_rgba, ptr, len, needed)
         })
     }
 
+    pub fn gpu(&self, width: u32, height: u32, bg_rgba: u32) -> Result<Vec<u8>> {
+        call_bytes(|ctx, ptr, len, needed| unsafe {
+            sys::cadaver_doc_gpu(ctx, self.handle, width, height, bg_rgba, ptr, len, needed)
+        })
+    }
+
+    #[doc(hidden)]
     pub fn export_glb(&self) -> Result<Vec<u8>> {
+        self.glb()
+    }
+
+    pub fn glb(&self) -> Result<Vec<u8>> {
         call_bytes(|ctx, ptr, len, needed| unsafe {
             sys::cadaver_doc_export_glb(ctx, self.handle, ptr, len, needed)
         })

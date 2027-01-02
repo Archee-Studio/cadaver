@@ -32,9 +32,9 @@ Associations: `Entities.dimension_links` rebuild extension dictionaries, DIMASSO
 
 ## Lines, polylines and filled shapes
 
-LINE, POINT, ARC and CIRCLE keep signed thickness (group 39) and normal (210, 220, 230). Line and point coordinates are world, arc and circle centers object. A POINT keeps its symbol angle `x_axis_angle` in degrees; DWG encodes radians, keeping negative angles and full turns.
+LINE, POINT, ARC and CIRCLE keep signed thickness (group 39) and normal (210, 220, 230). Lines and points use world coordinates. Arc and circle centers use object coordinates. Queries bound the full circle in world space, including signed thickness. A POINT keeps its symbol angle `x_axis_angle` in degrees; DWG encodes radians, keeping negative angles and full turns.
 
-`LwPolyline` stores an object plane with vertices at `elevation`, normal (default +Z) and thickness; group 70 bit 1 closes and bit 128 continues linetype across vertices. Moving or reflecting updates plane and vertices together. Queries use the vertex rectangle's world bounds, which can miss a bulge or width beyond it. Bounds are cached: use `CadDocument.push_lwpolyline` and the edit functions, or call `model.entities.LwPolyline.SoA.refresh_bounds(mut doc.lwpolylines, doc.lw_verts, index)` after editing vertices directly. Readers check optional array sizes before reading.
+`LwPolyline` stores an object plane with vertices at `elevation`, normal (default +Z) and thickness; group 70 bit 1 closes and bit 128 continues linetype across vertices. Moving or reflecting updates plane and vertices together. Query bounds include curved edges and the closing bulge, but exclude stroke width. After a change, use `CadDocument.push_lwpolyline` and the edit functions, or call `model.entities.LwPolyline.SoA.refresh_bounds(mut doc.lwpolylines, doc.lw_verts, index)` after editing vertices directly. Readers check optional array sizes before reading.
 
 DXF keeps vertex identifiers in `LwVertex.vertex_id`: group 91 from R2010, and an `ACAD_XREC_ROUNDTRIP` record from R13 to R2007, applied only to polylines without IDs. Full saves choose the form for the target; use one after editing IDs in older files, since a delta save keeps the dictionary.
 

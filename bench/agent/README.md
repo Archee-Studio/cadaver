@@ -19,3 +19,24 @@ blood build bench/agent --release -o /tmp/agent
 /tmp/agent loop-dwg /tmp/agent-data/network_100000.dwg
 /tmp/agent loop-dxf /tmp/agent-data/network_100000.dxf
 ```
+
+## Blind first use
+
+Run [the trial](trial.main.ts) with Bun from the repository root. Point `cli` at the executable under test. Pick a fresh directory outside the checkout and a seed from 0 through 4294967295.
+
+```sh
+cli=/path/to/cadaver
+trial=/tmp/cadaver-trial
+seed=123
+bun bench/agent/trial.main.ts "$cli" "$trial" "$seed"
+```
+
+Give a fresh agent only the printed prompt and access to the trial directory. It contains the executable and a pipe drawing. Allow 100 seconds without hints. Record elapsed time, commands, failures and the reply. Pass just the JSON object from the reply as the last argument.
+
+```sh
+bun bench/agent/trial.main.ts "$cli" "$trial" "$seed" "$answer"
+```
+
+The grader exits nonzero on a mismatch. It rebuilds the expected drawing from the seed, checks the original bytes and reported counts, then compares each handle, type, layer, coordinate and radius in both outputs. One target crosses the window edge. A PIPE line, a circle on another layer and an outside PIPE circle must stay put. The grader checks the DWG signature and uses the original executable to decode and audit the DWG. It checks PNG framing and dimensions. Review the command trace separately to confirm the agent audited and rendered the final file.
+
+Use the same seed in separate directories to compare builds. Change it between independent trials to vary handles, order, coordinates and counts.

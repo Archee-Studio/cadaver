@@ -102,21 +102,16 @@ fn radix_pass(
     }
 }
 
-fn radix_sort_morton(mut codes: Vec<u32>, mut indices: Vec<u32>) {
+fn radix(mut codes: Vec<u32>, mut indices: Vec<u32>, linear: bool) {
     let n: u64 = codes.len()
     if n <= 1u64 {
         return
     }
-    let tmp_c: Vec<u32> = Vec.with_capacity<u32>(n)
-    let tmp_i: Vec<u32> = Vec.with_capacity<u32>(n)
-    let k: u64 = 0u64
-    while k < n {
-        tmp_c.push(0u32)
-        tmp_i.push(0u32)
-        k = k + 1u64
-    }
+    let tmp_c = Vec.filled<u32>(n, 0u32)
+    let tmp_i = Vec.filled<u32>(n, 0u32)
     radix_pass(codes, indices, mut tmp_c, mut tmp_i, 0u32)
     radix_pass(tmp_c, tmp_i, mut codes, mut indices, 8u32)
+    if linear { return }
     radix_pass(codes, indices, mut tmp_c, mut tmp_i, 16u32)
     radix_pass(tmp_c, tmp_i, mut codes, mut indices, 24u32)
 }
@@ -130,10 +125,7 @@ fn find_morton_split(codes: Vec<u32>, start: u64, count: u64) -> u64 {
         return start + (count >> 1u64)
     }
     let diff: u32 = first_code ^ last_code
-    let bit: u32 = 31u32
-    while bit > 0u32 && ((diff >> bit) & 1u32) == 0u32 {
-        bit = bit - 1u32
-    }
+    let bit = 31u32 - diff.leading_zeros()
     let mask: u32 = 1u32 << bit
     let lo: u64 = start
     let hi: u64 = last
@@ -148,6 +140,49 @@ fn find_morton_split(codes: Vec<u32>, start: u64, count: u64) -> u64 {
     hi
 }
 
+fn order(p: PrimitiveBox.SoA, b: model.types.BBox3, mut codes: Vec<u32>) -> (bool, bool) {
+    let vertical = b.max_z > b.min_z
+    let xz = vertical && b.min_y == b.max_y
+    let zy = vertical && !xz && b.min_x == b.max_x
+    let x0 = if zy { p.min_z.view_of() } else { p.min_x.view_of() }
+    let x1 = if zy { p.max_z.view_of() } else { p.max_x.view_of() }
+    let y0 = if xz { p.min_z.view_of() } else { p.min_y.view_of() }
+    let y1 = if xz { p.max_z.view_of() } else { p.max_y.view_of() }
+    let left = if zy { b.min_z } else { b.min_x }
+    let bottom = if xz { b.min_z } else { b.min_y }
+    let width = (if zy { b.max_z } else { b.max_x }) - left
+    let height = (if xz { b.max_z } else { b.max_y }) - bottom
+    let dx = if width > 0.0 { 1.0 / width } else { 0.0 }
+    let dy = if height > 0.0 { 1.0 / height } else { 0.0 }
+    let linear = dx == 0.0 || dy == 0.0
+    let sorted = true
+    let last = 0u32
+    for i in 0u64..p.len() {
+        let x = quantize_u16((x0[i] + x1[i]) * 0.5, left, dx)
+        let y = quantize_u16((y0[i] + y1[i]) * 0.5, bottom, dy)
+        let code = if linear { x | y } else { morton_2d(x, y) }
+        if code < last { sorted = false }
+        codes.push(code)
+        last = code
+    }
+    (sorted, linear)
+}
+
+fn shuffle(p: PrimitiveBox.SoA, mut codes: Vec<u32>, linear: bool) -> PrimitiveBox.SoA {
+    let indices = Vec.with_capacity<u32>(p.len())
+    for i in 0u64..p.len() { indices.push(i.to_u32()) }
+    radix(mut codes, mut indices, linear)
+    let out = PrimitiveBox.SoA.with_capacity(p.len())
+    for index in indices {
+        let i = index.to_u64()
+        out.push(move PrimitiveBox {
+            min_x: p.min_x[i], min_y: p.min_y[i], min_z: p.min_z[i],
+            max_x: p.max_x[i], max_y: p.max_y[i], max_z: p.max_z[i],
+        })
+    }
+    out
+}
+
 pub fn Morton.empty() -> Morton {
     Morton {
         nodes: Node.SoA.new(),
@@ -155,6 +190,15 @@ pub fn Morton.empty() -> Morton {
         root_bounds: model.types.BBox3.empty(),
         prim_count: 0u64,
     }
+}
+
+@inline
+fn append(mut boxes: PrimitiveBox.SoA, mut centers: model.types.BBox3, b: model.types.BBox3) {
+    boxes.push(move PrimitiveBox {
+        min_x: b.min_x, min_y: b.min_y, min_z: b.min_z,
+        max_x: b.max_x, max_y: b.max_y, max_z: b.max_z,
+    })
+    centers.expand_point((b.min_x + b.max_x) * 0.5, (b.min_y + b.max_y) * 0.5, (b.min_z + b.max_z) * 0.5)
 }
 
 pub fn Morton.build(doc: model.doc.CadDocument) -> Morton {
@@ -166,6 +210,10 @@ pub fn Morton.build(doc: model.doc.CadDocument) -> Morton {
         + doc.texts.len()
         + doc.mtexts.len()
         + doc.inserts.len()
+        + doc.ellipses.len()
+        + doc.solids.len()
+        + doc.rays.len()
+    for r in doc.raw_entities { if r.has_bbox { est = est + 1u64 } }
     if est == 0u64 {
         return Morton.empty()
     }
@@ -196,24 +244,14 @@ pub fn Morton.build(doc: model.doc.CadDocument) -> Morton {
     let nc: u64 = doc.circles.len()
     i = 0u64
     while i < nc {
-        let cx: f64 = doc.circles.cx[i]
-        let cy: f64 = doc.circles.cy[i]
-        let cz: f64 = doc.circles.cz[i]
-        let r: f64 = doc.circles.radius[i]
-        raw_prims.push(move PrimitiveBox { min_x: cx - r, min_y: cy - r, min_z: cz, max_x: cx + r, max_y: cy + r, max_z: cz })
-        model.types.BBox3.expand_point(mut center_bounds, cx, cy, cz)
+        append(mut raw_prims, mut center_bounds, doc.circle_bounds(i))
         i = i + 1u64
     }
 
     let na: u64 = doc.arcs.len()
     i = 0u64
     while i < na {
-        let cx: f64 = doc.arcs.cx[i]
-        let cy: f64 = doc.arcs.cy[i]
-        let cz: f64 = doc.arcs.cz[i]
-        let r: f64 = doc.arcs.radius[i]
-        raw_prims.push(move PrimitiveBox { min_x: cx - r, min_y: cy - r, min_z: cz, max_x: cx + r, max_y: cy + r, max_z: cz })
-        model.types.BBox3.expand_point(mut center_bounds, cx, cy, cz)
+        append(mut raw_prims, mut center_bounds, doc.arc_bounds(i))
         i = i + 1u64
     }
 
@@ -232,9 +270,7 @@ pub fn Morton.build(doc: model.doc.CadDocument) -> Morton {
     i = 0u64
     while i < nlw {
         if doc.lwpolylines.vert_len[i] > 0u32 {
-            let b = model.entities.lw_bounds(doc.lwpolylines, i)
-            raw_prims.push(move PrimitiveBox { min_x:b.min_x, min_y:b.min_y, min_z:b.min_z, max_x:b.max_x, max_y:b.max_y, max_z:b.max_z })
-            center_bounds.expand_point((b.min_x+b.max_x)*0.5, (b.min_y+b.max_y)*0.5, (b.min_z+b.max_z)*0.5)
+            append(mut raw_prims, mut center_bounds, model.entities.lw_bounds(doc.lwpolylines, i))
         }
         i = i + 1u64
     }
@@ -242,9 +278,7 @@ pub fn Morton.build(doc: model.doc.CadDocument) -> Morton {
     let nt: u64 = doc.texts.len()
     i = 0u64
     while i < nt {
-        let box = doc.text_bounds(i)
-        raw_prims.push(move PrimitiveBox { min_x: box.min_x, min_y: box.min_y, min_z: box.min_z, max_x: box.max_x, max_y: box.max_y, max_z: box.max_z })
-        center_bounds.expand_point((box.min_x + box.max_x) * 0.5, (box.min_y + box.max_y) * 0.5, box.min_z)
+        append(mut raw_prims, mut center_bounds, doc.text_bounds(i))
         i = i + 1u64
     }
 
@@ -270,45 +304,24 @@ pub fn Morton.build(doc: model.doc.CadDocument) -> Morton {
         i = i + 1u64
     }
 
+    for j in 0u64..doc.ellipses.len() { append(mut raw_prims, mut center_bounds, doc.ellipse_bounds(j)) }
+    for j in 0u64..doc.solids.len() { append(mut raw_prims, mut center_bounds, doc.solid_bounds(j)) }
+    for j in 0u64..doc.rays.len() { append(mut raw_prims, mut center_bounds, doc.ray_bounds(j)) }
+    for r in doc.raw_entities {
+        if r.has_bbox {
+            let box = model.types.BBox3.from_bounds(r.min_x, r.min_y, r.min_z, r.max_x, r.max_y, r.max_z)
+            append(mut raw_prims, mut center_bounds, box)
+        }
+    }
+
     let n: u64 = raw_prims.len()
     if n == 0u64 {
         return Morton.empty()
     }
 
-    let span_x: f64 = center_bounds.max_x - center_bounds.min_x
-    let span_y: f64 = center_bounds.max_y - center_bounds.min_y
-    let inv_x: f64 = if span_x > 0.0 { 1.0 / span_x } else { 0.0 }
-    let inv_y: f64 = if span_y > 0.0 { 1.0 / span_y } else { 0.0 }
-
-    let codes: Vec<u32> = Vec.with_capacity<u32>(n)
-    let indices: Vec<u32> = Vec.with_capacity<u32>(n)
-    i = 0u64
-    while i < n {
-        let cx: f64 = (raw_prims.min_x[i] + raw_prims.max_x[i]) * 0.5
-        let cy: f64 = (raw_prims.min_y[i] + raw_prims.max_y[i]) * 0.5
-        let qx: u32 = quantize_u16(cx, center_bounds.min_x, inv_x)
-        let qy: u32 = quantize_u16(cy, center_bounds.min_y, inv_y)
-        codes.push(morton_2d(qx, qy))
-        indices.push(i.to_u32())
-        i = i + 1u64
-    }
-
-    radix_sort_morton(mut codes, mut indices)
-
-    let prims: PrimitiveBox.SoA = PrimitiveBox.SoA.with_capacity(n)
-    i = 0u64
-    while i < n {
-        let src: u64 = indices[i].to_u64()
-        prims.push(move PrimitiveBox {
-            min_x: raw_prims.min_x[src],
-            min_y: raw_prims.min_y[src],
-            min_z: raw_prims.min_z[src],
-            max_x: raw_prims.max_x[src],
-            max_y: raw_prims.max_y[src],
-            max_z: raw_prims.max_z[src],
-        })
-        i = i + 1u64
-    }
+    let codes = Vec.with_capacity<u32>(n)
+    let (sorted, linear) = order(raw_prims, center_bounds, mut codes)
+    let prims = if sorted { move raw_prims } else { shuffle(raw_prims, mut codes, linear) }
 
     let max_nodes: u64 = (n / LEAF_SIZE + 2u64) * 4u64
     let nodes: Node.SoA = Node.SoA.with_capacity(max_nodes)
@@ -449,7 +462,7 @@ pub fn Morton.build(doc: model.doc.CadDocument) -> Morton {
 }
 
 pub fn Morton.query_bbox(bvh: Morton, q: model.types.BBox3) -> u64 {
-    if bvh.nodes.len() == 0u64 {
+    if !q.ordered() || bvh.nodes.len() == 0u64 {
         return 0u64
     }
     let qx0: f64 = q.min_x

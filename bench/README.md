@@ -6,8 +6,8 @@ One million network entities, eight fresh processes per reader and format. Each 
 | --- | ---: | ---: | ---: | ---: | ---: |
 | R2018 DWG, 18,420,503 bytes | 2,030.12 ms | 348.15 ms | 5.83× | 250.27 ms | 8.11× |
 | Text DXF, 123,273,360 bytes | 2,756.98 ms | 254.11 ms | 10.85× | 337.32 ms | 8.17× |
-| DWG peak RSS | 1,020.56 MiB | 253.09 MiB | 4.03× less | 402.11 MiB | 2.54× less |
-| DXF peak RSS | 897.52 MiB | 283.03 MiB | 3.17× less | 391.66 MiB | 2.29× less |
+| DWG peak RSS | 1,020.56 MiB | 253.09 MiB | 75% lower | 402.11 MiB | 61% lower |
+| DXF peak RSS | 897.52 MiB | 283.03 MiB | 68% lower | 391.66 MiB | 56% lower |
 | DWG instructions / IPC / LLC misses | 11.40B / 1.46 / 63.00M | 5.69B / 4.66 / 0.99M | 63.6× fewer misses | 6.57B / 4.09 / 3.07M | 20.5× fewer misses |
 | DXF instructions / IPC / LLC misses | 24.52B / 2.21 / 62.52M | 3.19B / 3.46 / 1.63M | 38.4× fewer misses | 7.62B / 4.12 / 2.42M | 25.9× fewer misses |
 

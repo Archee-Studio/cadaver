@@ -67,7 +67,20 @@ pub fn Drawing.from_import(move model: solid.drawing.Import) -> Drawing {
     Drawing { doc: move doc, format: .Dwg, bvh: .None, extended: .Some(move entities) }
 }
 
+pub fn read(data: [u8]) -> Drawing fails { Error } {
+    Drawing.open_bytes(data)?
+}
+
+pub fn recover(data: [u8]) -> Recovered fails { Error } {
+    Drawing.recover_bytes(data)?
+}
+
+pub fn open(move data: Vec<u8>) -> Drawing fails { Error } {
+    Drawing.open_vec(move data)?
+}
+
 pub fn Drawing.open_bytes(data: [u8]) -> Drawing fails { Error } {
+    if archived(data) { return Drawing.open_vec(restore(data)?)? }
     if dwg_signature(data) {
         let doc: model.doc.CadDocument = try {
             dwg.read.bytes(data)?
@@ -103,6 +116,7 @@ pub fn Drawing.open_bytes(data: [u8]) -> Drawing fails { Error } {
 }
 
 pub fn Drawing.open_vec(move raw: Vec<u8>) -> Drawing fails { Error } {
+    if archived(raw.view_of()) { raw = restore(raw.view_of())? }
     if dwg_signature(raw.view_of()) || dxf.binary.is_binary(raw.view_of()) {
         return Drawing.open_bytes(raw.view_of())?
     }
@@ -143,8 +157,10 @@ pub fn Drawing.open_plot(move raw: Vec<u8>) -> Drawing fails { Error } {
 }
 
 pub fn Drawing.open_plot_with_budget(move raw: Vec<u8>, budget: dwg.extended.MeshBudget) -> Drawing fails { Error } {
+    if archived(raw.view_of()) { raw = restore(raw.view_of())? }
     if dwg_signature(raw.view_of()) {
         let drw = Drawing.open_source(move raw, .Some(budget))?
+        if drw.extended is .Some(e) && e.wipeouts.len() > 0u64 { drw.read_attached(true) }
         drw.source = .None
         return drw
     }
@@ -152,6 +168,7 @@ pub fn Drawing.open_plot_with_budget(move raw: Vec<u8>, budget: dwg.extended.Mes
     if dxf.read.is_attached(drw.doc.raw_source.view_of(), drw.doc) {
         let ext = dxf.extended.read(drw.doc.raw_source.view_of())
         drw.apply_variables(ext.objects)
+        if ext.ext_entities.wipeouts.len() > 0u64 { drw.read_attached(true) }
         let up = Set.new<u64>()
         for style in ext.objects.table_styles.values_view() { if style.flow_direction == 1i16 { let _ = up.insert(style.handle) } }
         ext.ext_entities.bind_table_flow(up)
@@ -203,8 +220,6 @@ pub fn Drawing.recover_bytes(raw: [u8]) -> Recovered fails { Error } {
 
 priv fn q_lo2(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
 priv fn q_hi2(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
-priv fn q_lo4(a: f64, b: f64, c: f64, d: f64) -> f64 { q_lo2(q_lo2(a, b), q_lo2(c, d)) }
-priv fn q_hi4(a: f64, b: f64, c: f64, d: f64) -> f64 { q_hi2(q_hi2(a, b), q_hi2(c, d)) }
 
 priv fn q_overlaps(
     ax0: f64, ay0: f64, az0: f64, ax1: f64, ay1: f64, az1: f64,
@@ -228,16 +243,33 @@ priv fn q_layer_ok(has_layers: bool, allowed: Set<u32>, layer: u32) -> bool {
     allowed.contains(layer)
 }
 
+pub fn Drawing.query(drw: Drawing, q: model.types.BBox3, kinds: [str], layers: [str]) -> Vec<u64> {
+    handles(drw.doc, q, kinds, layers)
+}
+
+pub fn Drawing.count(mut drw: Drawing, q: model.types.BBox3) -> u64 {
+    drw.query_bbox(q)
+}
+
 pub fn Drawing.query_bbox_filtered(
     mut drw: Drawing,
     q: model.types.BBox3,
     kinds: [str],
     layers: [str],
 ) -> u64 {
-    if !q.valid || !(q.min_x <= q.max_x && q.min_y <= q.max_y && q.min_z <= q.max_z) {
-        return 0u64
-    }
     if kinds.is_empty() && layers.is_empty() && drw.bvh is .Some(_) { return drw.query_bbox(q) }
+    let out = Vec.new<u64>()
+    scan(drw.doc, q, kinds, layers, false, mut out)
+}
+
+pub fn handles(d: model.doc.CadDocument, q: model.types.BBox3, kinds: [str], layers: [str]) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let _ = scan(d, q, kinds, layers, true, mut out)
+    move out
+}
+
+priv fn scan(d: model.doc.CadDocument, q: model.types.BBox3, kinds: [str], layers: [str], collect: bool, mut out: Vec<u64>) -> u64 {
+    if !q.ordered() { return 0u64 }
     let want_kinds = Vec.with_capacity<str>(kinds.len())
     let ki = 0u64
     while ki < kinds.len() {
@@ -253,10 +285,10 @@ pub fn Drawing.query_bbox_filtered(
             let _ = want_layers.insert(model.blocks.key(layers[li]))
             li = li + 1u64
         }
-        let n_layers = drw.doc.tables.layers.len()
+        let n_layers = d.tables.layers.len()
         let lid = 0u64
         while lid < n_layers {
-            let name = drw.doc.tables.layer_name(lid.to_u32())
+            let name = d.tables.layer_name(lid.to_u32())
             if want_layers.contains(model.blocks.key(name)) {
                 let _ = allowed_layers.insert(lid.to_u32())
             }
@@ -265,7 +297,6 @@ pub fn Drawing.query_bbox_filtered(
         if allowed_layers.is_empty() { return 0u64 }
     }
     let wk = want_kinds.view_of()
-    let d = drw.doc
     let hits = 0u64
     if q_kind_wanted(wk, "LINE") {
         let lines = d.lines.view_of()
@@ -277,6 +308,7 @@ pub fn Drawing.query_bbox_filtered(
                 q,
             ) {
                 hits = hits + 1u64
+                if collect { out.push(lines.handle[i]) }
             }
             i = i + 1u64
         }
@@ -285,13 +317,9 @@ pub fn Drawing.query_bbox_filtered(
         let circles = d.circles.view_of()
         let i = 0u64
         while i < d.circles.len() {
-            let r = std.f64.abs(circles.radius[i])
-            if q_layer_ok(has_layers, allowed_layers, circles.layer[i]) && q_overlaps(
-                circles.cx[i] - r, circles.cy[i] - r, circles.cz[i],
-                circles.cx[i] + r, circles.cy[i] + r, circles.cz[i],
-                q,
-            ) {
+            if q_layer_ok(has_layers, allowed_layers, circles.layer[i]) && d.circle_bounds(i).intersects(q) {
                 hits = hits + 1u64
+                if collect { out.push(circles.handle[i]) }
             }
             i = i + 1u64
         }
@@ -300,13 +328,9 @@ pub fn Drawing.query_bbox_filtered(
         let arcs = d.arcs.view_of()
         let i = 0u64
         while i < d.arcs.len() {
-            let r = std.f64.abs(arcs.radius[i])
-            if q_layer_ok(has_layers, allowed_layers, arcs.layer[i]) && q_overlaps(
-                arcs.cx[i] - r, arcs.cy[i] - r, arcs.cz[i],
-                arcs.cx[i] + r, arcs.cy[i] + r, arcs.cz[i],
-                q,
-            ) {
+            if q_layer_ok(has_layers, allowed_layers, arcs.layer[i]) && d.arc_bounds(i).intersects(q) {
                 hits = hits + 1u64
+                if collect { out.push(arcs.handle[i]) }
             }
             i = i + 1u64
         }
@@ -321,6 +345,7 @@ pub fn Drawing.query_bbox_filtered(
                 q,
             ) {
                 hits = hits + 1u64
+                if collect { out.push(points.handle[i]) }
             }
             i = i + 1u64
         }
@@ -335,6 +360,7 @@ pub fn Drawing.query_bbox_filtered(
                 q,
             ) {
                 hits = hits + 1u64
+                if collect { out.push(lwps.handle[i]) }
             }
             i = i + 1u64
         }
@@ -345,6 +371,7 @@ pub fn Drawing.query_bbox_filtered(
         while i < d.texts.len() {
             if q_layer_ok(has_layers, allowed_layers, texts.layer[i]) && d.text_bounds(i).intersects(q) {
                 hits = hits + 1u64
+                if collect { out.push(texts.handle[i]) }
             }
             i = i + 1u64
         }
@@ -359,6 +386,7 @@ pub fn Drawing.query_bbox_filtered(
                 q,
             ) {
                 hits = hits + 1u64
+                if collect { out.push(mtexts.handle[i]) }
             }
             i = i + 1u64
         }
@@ -373,49 +401,40 @@ pub fn Drawing.query_bbox_filtered(
                 q,
             ) {
                 hits = hits + 1u64
+                if collect { out.push(inserts.handle[i]) }
             }
             i = i + 1u64
         }
     }
-    hits + count_unindexed(d, q, wk, has_layers, allowed_layers)
+    hits + count_extra(d, q, wk, has_layers, allowed_layers, collect, mut out)
 }
 
-priv fn count_unindexed(d: model.doc.CadDocument, q: model.types.BBox3, wk: [str], has_layers: bool, allowed_layers: Set<u32>) -> u64 {
+priv fn count_extra(d: model.doc.CadDocument, q: model.types.BBox3, wk: [str], has_layers: bool, allowed_layers: Set<u32>, collect: bool, mut out: Vec<u64>) -> u64 {
     let hits = 0u64
     if q_kind_wanted(wk, "ELLIPSE") {
         let ellipses = d.ellipses.view_of()
         let i = 0u64
         while i < d.ellipses.len() {
-            let maj = std.f64.sqrt(ellipses.mx[i] * ellipses.mx[i] + ellipses.my[i] * ellipses.my[i] + ellipses.mz[i] * ellipses.mz[i])
-            if q_layer_ok(has_layers, allowed_layers, ellipses.layer[i]) && q_overlaps(
-                ellipses.cx[i] - maj, ellipses.cy[i] - maj, ellipses.cz[i] - maj,
-                ellipses.cx[i] + maj, ellipses.cy[i] + maj, ellipses.cz[i] + maj,
-                q,
-            ) {
+            if q_layer_ok(has_layers, allowed_layers, ellipses.layer[i]) && d.ellipse_bounds(i).intersects(q) {
                 hits = hits + 1u64
+                if collect { out.push(ellipses.handle[i]) }
             }
             i = i + 1u64
         }
     }
     let want_solid = q_kind_wanted(wk, "SOLID")
     let want_face = q_kind_wanted(wk, "3DFACE")
-    if want_solid || want_face {
+    let trace = q_kind_wanted(wk, "TRACE")
+    if want_solid || want_face || trace {
         let solids = d.solids.view_of()
         let i = 0u64
         while i < d.solids.len() {
-            let is_face = solids.is_face3d[i]
-            if ((is_face && want_face) || (!is_face && want_solid))
+            let wanted = if solids.is_face3d[i] { want_face } else if solids.is_trace[i] { trace } else { want_solid }
+            if wanted
                 && q_layer_ok(has_layers, allowed_layers, solids.layer[i])
-                && q_overlaps(
-                    q_lo4(solids.x1[i], solids.x2[i], solids.x3[i], solids.x4[i]),
-                    q_lo4(solids.y1[i], solids.y2[i], solids.y3[i], solids.y4[i]),
-                    q_lo4(solids.z1[i], solids.z2[i], solids.z3[i], solids.z4[i]),
-                    q_hi4(solids.x1[i], solids.x2[i], solids.x3[i], solids.x4[i]),
-                    q_hi4(solids.y1[i], solids.y2[i], solids.y3[i], solids.y4[i]),
-                    q_hi4(solids.z1[i], solids.z2[i], solids.z3[i], solids.z4[i]),
-                    q,
-                ) {
+                && d.solid_bounds(i).intersects(q) {
                 hits = hits + 1u64
+                if collect { out.push(solids.handle[i]) }
             }
             i = i + 1u64
         }
@@ -435,6 +454,7 @@ priv fn count_unindexed(d: model.doc.CadDocument, q: model.types.BBox3, wk: [str
                     q,
                 ) {
                 hits = hits + 1u64
+                if collect { out.push(rays.handle[i]) }
             }
             i = i + 1u64
         }
@@ -447,6 +467,7 @@ priv fn count_unindexed(d: model.doc.CadDocument, q: model.types.BBox3, wk: [str
             && (wk.is_empty() || q_kind_wanted(wk, std.text.ascii_upper_str(r.type_name)))
             && q_overlaps(r.min_x, r.min_y, r.min_z, r.max_x, r.max_y, r.max_z, q) {
             hits = hits + 1u64
+            if collect { out.push(r.handle) }
         }
         raw_i = raw_i + 1u64
     }
@@ -454,12 +475,12 @@ priv fn count_unindexed(d: model.doc.CadDocument, q: model.types.BBox3, wk: [str
 }
 
 pub fn Drawing.query_bbox(mut drw: Drawing, q: model.types.BBox3) -> u64 {
-    if !q.valid || !(q.min_x <= q.max_x && q.min_y <= q.max_y && q.min_z <= q.max_z) { return 0u64 }
+    if !q.ordered() { return 0u64 }
     if drw.bvh is .None {
         drw.bvh = .Some(model.bvh.Morton.build(drw.doc))
     }
     if drw.bvh is .Some(b) {
-        return model.bvh.Morton.query_bbox(b, q) + count_unindexed(drw.doc, q, [], false, Set.new<u32>())
+        return model.bvh.Morton.query_bbox(b, q)
     }
     0u64
 }
@@ -478,4 +499,21 @@ pub fn Drawing.audit(mut drw: Drawing) -> edit.audit.Report {
 
 pub fn Drawing.diff(a: Drawing, b: Drawing, tol: f64) -> edit.diff.Diff {
     edit.diff.compare(a.doc, b.doc, tol)
+}
+
+pub fn Drawing.png(drw: Drawing, w: u32, h: u32, rgba: u32) -> Vec<u8> {
+    drw.plot_png(w, h, rgba)
+}
+
+pub fn Drawing.svg(drw: Drawing, w: u64, h: u64) -> Vec<u8> {
+    drw.plot_svg(w, h)
+}
+
+pub fn Drawing.pdf(drw: Drawing, w: f64, h: f64) -> Vec<u8> {
+    drw.plot_pdf(w, h)
+}
+
+pub fn Drawing.glb(drw: Drawing) -> Vec<u8> fails { Error } {
+    let model = drw.export_model()?
+    move model.glb
 }

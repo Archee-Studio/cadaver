@@ -21,7 +21,7 @@ pub enum EditOp {
     Delete,
 }
 
-priv struct ParsedEdit {
+priv struct Edit {
     op: EditOp
     numbers: Vec<f64>
     handles: Vec<u64>
@@ -86,7 +86,7 @@ priv fn parse_hex_handle(s: str) -> Option<u64> {
     .Some(v)
 }
 
-priv fn decode_request(raw: [u8]) -> ParsedEdit fails { Error } {
+priv fn decode_request(raw: [u8]) -> Edit fails { Error } {
     let text = parse_utf8_arg(raw, "op_json")?
     let req: EditRequest = try {
         std.json.decode<EditRequest>(text)?
@@ -120,7 +120,7 @@ priv fn decode_request(raw: [u8]) -> ParsedEdit fails { Error } {
     if !handles.is_empty() && (!layers.is_empty() || !kinds.is_empty()) {
         fail Error { code: STATUS_INVALID_ARG, msg: "provide either handles or layers/kinds, not both" }
     }
-    ParsedEdit { op, numbers: move req.args, handles: move handles, layers: move layers, kinds: move kinds }
+    Edit { op, numbers: move req.args, handles: move handles, layers: move layers, kinds: move kinds }
 }
 
 priv fn point3(numbers: [f64], at: u64) -> model.types.Vec3 {
@@ -131,7 +131,7 @@ priv fn offset_mat(numbers: [f64]) -> model.transform.Mat4 {
     model.transform.Mat4.translation(numbers[0u64], numbers[1u64], if numbers.len() > 2u64 { numbers[2u64] } else { 0.0 })
 }
 
-priv fn edit_matrix(req: ParsedEdit) -> (model.transform.Mat4, f64) {
+priv fn edit_matrix(req: Edit) -> (model.transform.Mat4, f64) {
     let n = req.numbers.view_of()
     match req.op {
         .Rotate => (
@@ -166,7 +166,7 @@ priv fn edit_matrix(req: ParsedEdit) -> (model.transform.Mat4, f64) {
     }
 }
 
-priv fn dwg_motion(req: ParsedEdit) -> dwg.delta.Motion {
+priv fn dwg_motion(req: Edit) -> dwg.delta.Motion {
     let n = req.numbers.view_of()
     match req.op {
         .Move => dwg.delta.Motion { tx: n[0u64], ty: n[1u64], tz: if n.len() > 2u64 { n[2u64] } else { 0.0 }, plain: true }
@@ -190,7 +190,7 @@ priv fn dwg_motion(req: ParsedEdit) -> dwg.delta.Motion {
     }
 }
 
-priv fn apply_transform(mut doc: model.doc.CadDocument, mut ext: model.extended.Entities, req: ParsedEdit, handles: [u64]) -> edit.spatial.Outcome fails { Error } {
+priv fn apply_transform(mut doc: model.doc.CadDocument, mut ext: model.extended.Entities, req: Edit, handles: [u64]) -> edit.spatial.Outcome fails { Error } {
     let n = req.numbers.view_of()
     match req.op {
         .Rotate => edit.spatial.rotate_drawing(mut doc, mut ext, handles,
@@ -234,7 +234,7 @@ priv fn layer_of(data: [u8], sheet: edit.splice.Sheet, record: u64, page: str) -
     }
 }
 
-priv fn select_records(data: [u8], sheet: edit.splice.Sheet, req: ParsedEdit, page: str) -> Vec<u64> fails { Error } {
+priv fn select_records(data: [u8], sheet: edit.splice.Sheet, req: Edit, page: str) -> Vec<u64> fails { Error } {
     let out = Vec.new<u64>()
     let seen = Map.new<u64, u8>()
     for h in req.handles {
@@ -328,13 +328,13 @@ priv fn build_dwg_plan(data: [u8], sheet: edit.splice.Sheet, selected: [u64], op
     move plan
 }
 
-priv struct ChangeItem {
+priv struct Change {
     handle: u64
     kind: str
     fresh: Vec<u64> = Vec.new<u64>()
 }
 
-priv fn edit_report_json(format: str, op: EditOp, changes: [ChangeItem]) -> Vec<u8> {
+priv fn edit_report_json(format: str, op: EditOp, changes: [Change]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(128u64 + changes.len() * 64u64)
     out.push_str("{\"format\":\"")
     out.push_str(format)
@@ -388,29 +388,26 @@ priv fn counterpart(data: [u8], sheet: edit.splice.Sheet, record: u64, other: [u
     .Some(move theirs)
 }
 
-priv fn explode_doc(mut doc: model.doc.CadDocument, mut ext: model.extended.Entities, handle: u64) -> Option<model.doc.CadDocument> {
-    let ord = doc.handle_index.lookup(handle) ?? return .None
-    let idx_u64 = ord.to_u64()
-    if idx_u64 >= doc.order_kind.len() { return .None }
-    let kind = doc.order_kind[idx_u64]
-    let row = doc.order_index[idx_u64].to_u64()
-    if kind == model.entities.KIND_INSERT {
+priv fn explode_doc(mut doc: model.doc.CadDocument, mut ext: model.extended.Entities, ord: u64) -> Option<model.doc.CadDocument> {
+    let kind = doc.order_kind[ord]
+    let row = doc.order_index[ord].to_u64()
+    if kind == model.kind.INSERT {
         let ex = edit.explode.Explosion.build(doc)
         let res = ex.insert_extended(doc, ext, row) ?? return .None
         return .Some(move res.doc)
     }
     let out = model.doc.CadDocument.new()
-    if kind == model.entities.KIND_LWPOLYLINE {
+    if kind == model.kind.LWPOLYLINE {
         let n = edit.explode.lwpolyline(doc, row, mut out)
         if n > 0u64 { return .Some(move out) }
         return .None
     }
-    if kind == model.entities.KIND_SOLID {
+    if kind == model.kind.SOLID || kind == model.kind.FACE3D {
         let n = edit.explode.solid(doc, row, mut out)
         if n > 0u64 { return .Some(move out) }
         return .None
     }
-    if kind == model.entities.KIND_CIRCLE {
+    if kind == model.kind.CIRCLE {
         let n = edit.explode.circle(doc, row, mut out)
         if n > 0u64 { return .Some(move out) }
         return .None
@@ -421,7 +418,7 @@ priv fn explode_doc(mut doc: model.doc.CadDocument, mut ext: model.extended.Enti
 priv fn dwg_piece(doc: model.doc.CadDocument, ord: u64, source: u64, target: u64) -> Option<dwg.delta.Piece> {
     let k = doc.order_kind[ord]
     let row = doc.order_index[ord].to_u64()
-    if k == model.entities.KIND_LINE {
+    if k == model.kind.LINE {
         let v = doc.lines.view_of()
         return .Some(dwg.delta.Piece {
             source, target,
@@ -431,7 +428,7 @@ priv fn dwg_piece(doc: model.doc.CadDocument, ord: u64, source: u64, target: u64
             thickness: v.thickness[row],
         })
     }
-    if k == model.entities.KIND_ARC {
+    if k == model.kind.ARC {
         let v = doc.arcs.view_of()
         let center = model.types.Vec3 { x: v.cx[row], y: v.cy[row], z: v.cz[row] }
         return .Some(dwg.delta.Piece {
@@ -487,7 +484,7 @@ pub fn apply_edit_unlocked(unlocked: [u8], op_json: [u8], require_dwg_patch: boo
     let selected = select_records(dxf_data.view_of(), sheet, req, page)?
     let top = if sheet.highest >= sheet.seed { sheet.highest + 1u64 } else { sheet.seed }
     let plan = edit.splice.Plan {}
-    let changes = Vec.new<ChangeItem>()
+    let changes = Vec.new<Change>()
     let next = top
     let patched = Vec.new<u8>()
 
@@ -501,7 +498,7 @@ pub fn apply_edit_unlocked(unlocked: [u8], op_json: [u8], require_dwg_patch: boo
         }
         let all = edit.splice.objects(dxf_data.view_of(), sheet)
         for record in selected {
-            let done = ChangeItem { handle: sheet.records[record].handle, kind: kind_text(dxf_data.view_of(), sheet, record) }
+            let done = Change { handle: sheet.records[record].handle, kind: kind_text(dxf_data.view_of(), sheet, record) }
             for r in edit.splice.unit(sheet, record) {
                 plan.drop.insert(r, 1u8)
                 for held in edit.splice.owned_by(dxf_data.view_of(), sheet, all, r) { plan.cut(all, held) }
@@ -513,6 +510,7 @@ pub fn apply_edit_unlocked(unlocked: [u8], op_json: [u8], require_dwg_patch: boo
         if cur.doc.version.is_pre_r13() { cur.doc.version = .AC1015 }
         let cur_ext = match move cur.extended { .Some(e) => move e, .None => model.extended.Entities.new() }
         let dplan = dwg.delta.EditPlan {}
+        let index: Option<Map<u64,u64>> = .None
         let all = edit.splice.objects(dxf_data.view_of(), sheet)
         for record in selected {
             let kind = kind_text(dxf_data.view_of(), sheet, record)
@@ -520,7 +518,8 @@ pub fn apply_edit_unlocked(unlocked: [u8], op_json: [u8], require_dwg_patch: boo
                 fail Error { code: STATUS_UNSUPPORTED, msg: "cannot explode $kind in place inside DWG" }
             }
             let source = sheet.records[record].handle
-            let built = explode_doc(mut cur.doc, mut cur_ext, source) ?? fail Error { code: STATUS_UNSUPPORTED, msg: "cannot explode $kind" }
+            let ord = sdk.edit.ordinal(cur.doc, source, mut index) ?? fail Error { code: STATUS_UNSUPPORTED, msg: "Missing $kind" }
+            let built = explode_doc(mut cur.doc, mut cur_ext, ord) ?? fail Error { code: STATUS_UNSUPPORTED, msg: "cannot explode $kind" }
             let text = std.bytes.Bytes.new()
             text.push_str("0\nSECTION\n2\nENTITIES\n")
             built.tables = move cur.doc.tables
@@ -546,7 +545,7 @@ pub fn apply_edit_unlocked(unlocked: [u8], op_json: [u8], require_dwg_patch: boo
                 dplan.erase.push(source)
                 dplan.listings.push(move listing)
             }
-            let done = ChangeItem { handle: source, kind }
+            let done = Change { handle: source, kind }
             let added = std.bytes.Bytes.new()
             let k = 0u64
             while k < piece_sheet.records.len() {
@@ -628,7 +627,7 @@ pub fn apply_edit_unlocked(unlocked: [u8], op_json: [u8], require_dwg_patch: boo
                 }
                 i = i + 1u64
             }
-            let done = ChangeItem { handle: sheet.records[record].handle, kind: kind_text(dxf_data.view_of(), sheet, record) }
+            let done = Change { handle: sheet.records[record].handle, kind: kind_text(dxf_data.view_of(), sheet, record) }
             if copying {
                 plan.add_after(unit[unit.len() - 1u64], text.into_vec())
                 plan.objects_end = all.end

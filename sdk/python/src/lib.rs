@@ -431,6 +431,18 @@ impl CadDocument {
         Ok(PyBytes::new(py, &bytes))
     }
 
+    #[pyo3(signature = (width=1024, height=768, bg_rgba=0xFFFF_FFFF))]
+    fn gpu<'py>(
+        &self,
+        py: Python<'py>,
+        width: u32,
+        height: u32,
+        bg_rgba: u32,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let bytes = self.with_doc(py, |doc| doc.gpu(width, height, bg_rgba))?;
+        Ok(PyBytes::new(py, &bytes))
+    }
+
     fn export_glb<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let bytes = self.with_doc(py, |doc| doc.export_glb())?;
         Ok(PyBytes::new(py, &bytes))

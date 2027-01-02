@@ -28,7 +28,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           major=$(clang --version 2>/dev/null | sed -n 's/.*clang version \([0-9]*\).*/\1/p' | head -n 1 || true)
-          if [ "${major:-0}" -lt 18 ]; then
+          if [ "${major:-0}" -lt 18 ] || ! (command -v wasm-ld-18 || command -v wasm-ld) >/dev/null; then
             sudo install -d -m 0755 /etc/apt/keyrings
             curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /etc/apt/keyrings/llvm-snapshot.gpg
             echo "deb [signed-by=/etc/apt/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
@@ -44,15 +44,74 @@ jobs:
         if: "!matrix.full_check"
         run: blood check
       - run: bash .github/package.sh "$RUNNER_TEMP/dist" "${{ matrix.target }}"
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.14"
+      - name: Install and test the wheel against the packaged library
+        run: |
+          mkdir "$RUNNER_TEMP/sdk"
+          tar -xzf "$RUNNER_TEMP"/dist/libcadaver-*.tar.gz -C "$RUNNER_TEMP/sdk" --strip-components=1
+          bash .github/wheel.sh "$RUNNER_TEMP/dist" "$RUNNER_TEMP/sdk"
+      - name: Check the Rust packages without a checkout
+        if: matrix.full_check
+        run: |
+          bun .github/crates.ts "$RUNNER_TEMP/crates"
+          cd "$RUNNER_TEMP/crates"
+          cargo package --workspace
+      - name: Build the browser SDK
+        if: matrix.full_check
+        run: |
+          BLOOD_WASM_LD="$(command -v wasm-ld-18 || command -v wasm-ld)"
+          export BLOOD_WASM_LD
+          just wasm "$RUNNER_TEMP/wasm"
+          tar -czf "$RUNNER_TEMP/dist/cadaver-$(cat VERSION)-wasm.tar.gz" -C "$RUNNER_TEMP/wasm" .
+      - name: Open and plot with the packaged CLI on clean Linux systems
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/dist/cadaver-$(cat VERSION)-${{ matrix.target }}.tar.gz"
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/unpacked" --strip-components=1
+          for os in debian:12-slim debian:13-slim ubuntu:22.04 ubuntu:24.04 fedora:latest; do
+            docker run --rm -i -v "$RUNNER_TEMP/unpacked:/app:ro" "$os" sh -eu <<'EOF'
+          cd /tmp
+          test "$(/app/cadaver --version)" = "cadaver $(cat /app/VERSION)"
+          printf '%s\n' 0 SECTION 2 ENTITIES 0 LINE 5 100 8 0 10 1 20 2 11 4 21 6 0 ENDSEC 0 EOF > input.dxf
+          /app/cadaver convert input.dxf plan.dwg dwg-ac32
+          /app/cadaver parity plan.dwg | grep -F '"entity_count":1,'
+          /app/cadaver render-png plan.dwg preview.png 257 193
+          test -s preview.png
+          EOF
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}
           path: |
             ${{ runner.temp }}/dist/*.tar.gz
             ${{ runner.temp }}/dist/*.sha256
+            ${{ runner.temp }}/dist/*.whl
+          if-no-files-found: error
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: just
+      - run: ./.github/windows.ps1 -Install
+      - run: just check
+      - run: ./.github/windows.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: windows-x86_64
+          path: ${{ runner.temp }}/dist/*
           if-no-files-found: error
   draft:
-    needs: [build]
+    needs: [build, windows]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -69,6 +128,6 @@ jobs:
       - run: bun run .github/make-formula.ts dist
       - run: ruby -c dist/cadaver.rb
       - run: (cd dist && sha256sum -c checksums.txt)
-      - run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.sha256 dist/checksums.txt dist/cadaver.rb --draft --verify-tag --generate-notes
+      - run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.zip dist/*.whl dist/cadaver.json dist/*.sha256 dist/checksums.txt dist/cadaver.rb --draft --verify-tag --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

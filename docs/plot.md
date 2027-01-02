@@ -1,6 +1,6 @@
 # Plotting
 
-`render-png`, `convert` to SVG, PDF or PNG, and `Drawing.open_plot` decode extended records. Plots are flat projections without a depth buffer. Sheet viewports remove hidden lines. See [known limits](release.md#known-limits).
+`render-png`, `convert` to SVG, PDF or PNG, and `Drawing.open_plot` decode extended records. CPU plots use flat projections. Sheet viewports can remove hidden lines. See [known limits](release.md#known-limits).
 
 ## PNG and PDF export
 
@@ -43,7 +43,11 @@ A layout uses each viewport's saved render mode. Wireframe modes draw solid edge
 
 ## Wipeouts
 
-A wipeout hides the lines, fills and referenced images drawn before it and nothing drawn after it, in PNG, SVG and PDF. Draw order is the handle order, or the sort key of the drawing's sort table, level by level through block references. Where strokes of one kind overlap, the one with the higher handle is on top, also in a DXF that lists them in another order. The frame of a wipeout is not drawn. A wipeout on a layer that is off or frozen masks nothing. On a layout, a paper wipeout drawn after a viewport also hides what the viewport shows, and paper objects drawn before the viewport lie under it. The layout setting that plots paper space last puts every viewport first.
+In PNG, SVG and PDF, a wipeout hides earlier strokes, fills and images. Off or frozen layers hide nothing. Cadaver uses handle order unless a sort table sets the order, including inside blocks. A higher handle wins where strokes of the same kind overlap, even if the DXF lists them in reverse.
+
+A frame follows the clip, including both outlines of an inverted clip. Cadaver uses the first valid mode in `FRAME`, `WIPEOUTFRAME`, then `ACAD_WIPEOUT_VARS`. Mode 1 plots the frame by default. Modes 0 (hidden) and 2 (screen only) omit it.
+
+On paper, a wipeout can cover a viewport drawn before it. Plotting paper space last puts every viewport first.
 
 A rectangular viewport's frame is plotted after its content unless the viewport is invisible or its layer does not plot. A clipped viewport shows its clip object instead.
 
@@ -165,8 +169,24 @@ just build cadaver wgpu
 LD_LIBRARY_PATH=examples/wgpu-plot/lib ./cadaver render-png plan.dwg plan.png 1600 1200 --renderer gpu
 ```
 
-The GPU renders offscreen with a depth buffer and four samples per pixel. Both paths use the same margins and scene bounds. The GPU path subtracts the view center before reducing XY coordinates to 32 bits. Stroke widths, antialiasing and blending can differ from the CPU. A single export includes device setup, uploading geometry and copying pixels back. The CPU can be faster for that job.
+PNG exports through the CLI and `Drawing.raster` accept 1 to 65,535 pixels per side and at most 268,435,456 pixels total. GPU exports upload the drawing once and draw tiles up to 4,096 pixels per side. Individual textures, including embedded pictures, still have a 16,384-pixel side limit. The host holds the full image.
 
-The standalone examples still build as `gpu_plot.main` and `wgpu_plot.main`. See [the Blood SDK](sdk.md#gpu-rendering) to keep a drawing on the device across frames.
+GPU plots use a depth buffer and four samples per pixel. XY coordinates become 32-bit after centering the view. Stroke coverage, antialiasing and blending can differ from the CPU. For one export, device setup and pixel transfer can make the CPU faster.
 
-The scene carries line segments and triangles, so circles, splines and text reach the card as segments at the chosen tolerance. `Batch` also takes arcs, NURBS, spheres, tori and glyph runs from a caller that has them. Picking, panning and a window belong to the caller.
+The CPU tessellates scene curves and text. A [Blood caller](sdk.md#gpu-rendering) can supply arcs, NURBS, glyphs, spheres and tori directly through `Batch`. For each sphere or torus, the GPU projects its bounding sphere and clips the rectangle to the tile. Only those pixels need a ray test. Picking and spatial queries still run on the CPU.
+
+### Check a card
+
+The standalone examples compare every pixel of front, plan and tiled views against a CPU calculation. Run the one for your backend.
+
+```sh
+blood build gpu_plot.main --release -o probe
+./probe --check
+```
+
+```sh
+blood build wgpu_plot.main --release -o probe
+LD_LIBRARY_PATH=examples/wgpu-plot/lib ./probe --check
+```
+
+Exit code zero means the pixels matched. Record the adapter name printed by `gpu.Device.adapter()`. A wgpu result of `software` or `unknown adapter` leaves physical GPU support unverified. On Windows, put the wgpu DLL beside `probe.exe` and run `.\probe.exe --check`.
